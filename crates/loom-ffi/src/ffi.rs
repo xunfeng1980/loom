@@ -158,6 +158,10 @@ impl LoomSidecarError {
 /// * `3` — Sidecar data found but could not be decoded.
 /// * `4` — Internal panic caught.
 /// * `5` — No sidecar found (neither external nor embedded).
+///
+/// # Safety
+///
+/// The path must be a valid C string. Both output pointers must be writable and disjoint.
 #[no_mangle]
 pub unsafe extern "C" fn loom_extract(
     file_path: *const c_char,
@@ -243,6 +247,10 @@ pub unsafe extern "C" fn loom_extract(
 /// * `3` — Overlay or IR bytes are malformed/truncated.
 /// * `6` — IR program failed semantic verification.
 /// * `4` — Internal panic caught.
+///
+/// # Safety
+///
+/// The overlay must be readable for its declared length and the output slot writable and disjoint.
 #[no_mangle]
 pub unsafe extern "C" fn loom_verify(
     overlay_bytes: *const u8,
@@ -303,6 +311,10 @@ pub unsafe extern "C" fn loom_verify(
 /// * `1` — A required pointer argument is null.
 /// * `3` — Overlay decode or routing failure.
 /// * `4` — Internal panic caught.
+///
+/// # Safety
+///
+/// Input buffers must be readable for their declared lengths. The output slot must be writable and disjoint.
 #[no_mangle]
 pub unsafe extern "C" fn loom_route(
     overlay_bytes: *const u8,
@@ -384,6 +396,10 @@ pub unsafe extern "C" fn loom_route(
 /// * `1` — A required pointer argument is null.
 /// * `3` — Overlay or IR bytes are malformed/truncated.
 /// * `4` — Internal panic caught.
+///
+/// # Safety
+///
+/// The overlay must be readable for its declared length and the output slot writable and disjoint.
 #[no_mangle]
 pub unsafe extern "C" fn loom_verify_json(
     overlay_bytes: *const u8,
@@ -674,6 +690,10 @@ pub unsafe extern "C" fn loom_decode_carray(
 /// * `1` — A required pointer argument is null.
 /// * `3` — Overlay or IR bytes are malformed/truncated.
 /// * `4` — Internal panic caught.
+///
+/// # Safety
+///
+/// Input buffers must be readable for their declared lengths. Output slots must be writable and disjoint from each other and the inputs.
 #[no_mangle]
 pub unsafe extern "C" fn loom_decode(
     overlay_bytes: *const u8,
@@ -798,6 +818,10 @@ pub unsafe extern "C" fn loom_decode(
 ///
 /// * `0` — Buffer freed.
 /// * `1` — `ptr` is null.
+///
+/// # Safety
+///
+/// A non-null pointer and length must identify a live byte buffer returned by Loom. Free it only once.
 #[no_mangle]
 pub unsafe extern "C" fn loom_free_bytes(ptr: *mut u8, len: usize) -> i32 {
     if ptr.is_null() {
@@ -841,6 +865,10 @@ pub unsafe extern "C" fn loom_free_bytes(ptr: *mut u8, len: usize) -> i32 {
 ///
 /// * `0` — String freed.
 /// * `1` — `ptr` is null.
+///
+/// # Safety
+///
+/// A non-null pointer must identify a live C string returned by Loom. Free it only once.
 #[no_mangle]
 pub unsafe extern "C" fn loom_free_cstr(ptr: *mut c_char) -> i32 {
     if ptr.is_null() {

@@ -559,6 +559,7 @@ pub fn phase42_vortex_verified_native_coverage_report() -> VortexSemanticCompati
     VortexSemanticCompatibilityReport { rows, diagnostics }
 }
 
+#[expect(clippy::too_many_arguments, reason = "one argument per compatibility matrix column")]
 fn phase42_vortex_row(
     shape_id: &str,
     original_vortex_shape: &str,
@@ -1472,6 +1473,7 @@ fn split_facts_from_file(
     }
 }
 
+#[expect(clippy::result_large_err, reason = "preserve the shared ingress report API")]
 fn opened_buffer_or_report(bytes: &[u8]) -> Result<VortexFile, VortexIngressReport> {
     let session = default_session();
     session
@@ -1499,6 +1501,7 @@ pub fn inspect_vortex_buffer(bytes: &[u8]) -> VortexIngressReport {
 /// Valid but unsupported files still return facts with `support = Unsupported`
 /// and `emission_kind = None`. Invalid input returns a rejected ingress report
 /// and no partial Loom artifact may be emitted.
+#[expect(clippy::result_large_err, reason = "preserve the shared ingress report API")]
 pub fn reader_facts_from_vortex_buffer(
     bytes: &[u8],
 ) -> Result<VortexReaderFacts, VortexIngressReport> {
@@ -1523,6 +1526,7 @@ pub fn inspect_vortex_path(path: &Path) -> VortexIngressReport {
 }
 
 /// Extract Phase 18 complete-reader facts from a local Vortex file path.
+#[expect(clippy::result_large_err, reason = "preserve the shared ingress report API")]
 pub fn reader_facts_from_vortex_path(
     path: &Path,
 ) -> Result<VortexReaderFacts, VortexIngressReport> {
@@ -1543,6 +1547,7 @@ pub fn reader_facts_from_vortex_path(
 ///
 /// This is oracle evidence for tests and diagnostics; it does not expose Vortex
 /// types or bypass the emitted `LMC1` verifier/decode path.
+#[expect(clippy::result_large_err, reason = "preserve the shared ingress report API")]
 pub fn scan_i32_values_from_vortex_buffer(bytes: &[u8]) -> Result<Vec<i32>, VortexIngressReport> {
     let file = opened_buffer_or_report(bytes)?;
     let facts = facts_from_file(&file, VortexIngressSourceKind::Buffer);
@@ -1557,6 +1562,7 @@ pub fn scan_i32_values_from_vortex_buffer(bytes: &[u8]) -> Result<Vec<i32>, Vort
 }
 
 /// Scan the supported real Vortex Int64 slice through Vortex for oracle evidence.
+#[expect(clippy::result_large_err, reason = "preserve the shared ingress report API")]
 pub fn scan_i64_values_from_vortex_buffer(bytes: &[u8]) -> Result<Vec<i64>, VortexIngressReport> {
     let file = opened_buffer_or_report(bytes)?;
     let facts = facts_from_file(&file, VortexIngressSourceKind::Buffer);
@@ -1571,6 +1577,7 @@ pub fn scan_i64_values_from_vortex_buffer(bytes: &[u8]) -> Result<Vec<i64>, Vort
 }
 
 /// Scan the supported real Vortex Float32 slice through Vortex for oracle evidence.
+#[expect(clippy::result_large_err, reason = "preserve the shared ingress report API")]
 pub fn scan_f32_values_from_vortex_buffer(bytes: &[u8]) -> Result<Vec<f32>, VortexIngressReport> {
     let file = opened_buffer_or_report(bytes)?;
     let facts = facts_from_file(&file, VortexIngressSourceKind::Buffer);
@@ -1585,6 +1592,7 @@ pub fn scan_f32_values_from_vortex_buffer(bytes: &[u8]) -> Result<Vec<f32>, Vort
 }
 
 /// Scan the supported real Vortex Float64 slice through Vortex for oracle evidence.
+#[expect(clippy::result_large_err, reason = "preserve the shared ingress report API")]
 pub fn scan_f64_values_from_vortex_buffer(bytes: &[u8]) -> Result<Vec<f64>, VortexIngressReport> {
     let file = opened_buffer_or_report(bytes)?;
     let facts = facts_from_file(&file, VortexIngressSourceKind::Buffer);

@@ -2,7 +2,7 @@
 
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use arrow_array::{
@@ -145,13 +145,13 @@ fn nested_struct_batch() -> RecordBatch {
     RecordBatch::try_new(schema, vec![Arc::new(struct_array)]).expect("nested struct record batch")
 }
 
-fn write_lmc2_batch(out_dir: &PathBuf, file_name: &str, batch: RecordBatch) {
+fn write_lmc2_batch(out_dir: &Path, file_name: &str, batch: RecordBatch) {
     let payload = ArrowSemanticPayload::from_record_batches(&[batch]).expect("semantic payload");
     let wrapped = encode_arrow_semantic_container_payload(&payload).expect("encode LMC2");
     fs::write(out_dir.join(file_name), wrapped).expect("write LMC2 fixture");
 }
 
-fn write_lma1_batch(out_dir: &PathBuf, file_name: &str, batch: RecordBatch) {
+fn write_lma1_batch(out_dir: &Path, file_name: &str, batch: RecordBatch) {
     let payload = ArrowSemanticPayload::from_record_batches(&[batch]).expect("semantic payload");
     let direct = encode_arrow_semantic_payload(&payload).expect("encode direct LMA1");
     fs::write(out_dir.join(file_name), direct).expect("write direct LMA1 fixture");

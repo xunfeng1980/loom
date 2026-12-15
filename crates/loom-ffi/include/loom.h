@@ -36,6 +36,10 @@ typedef struct RuntimeAbiVersion RuntimeAbiVersion;
  * * `3` — Sidecar data found but could not be decoded.
  * * `4` — Internal panic caught.
  * * `5` — No sidecar found (neither external nor embedded).
+ *
+ * # Safety
+ *
+ * The path must be a valid C string. Both output pointers must be writable and disjoint.
  */
 int32_t loom_extract(const char *file_path, uint8_t **out_bytes, uintptr_t *out_len);
 
@@ -55,6 +59,10 @@ int32_t loom_extract(const char *file_path, uint8_t **out_bytes, uintptr_t *out_
  * * `3` — Overlay or IR bytes are malformed/truncated.
  * * `6` — IR program failed semantic verification.
  * * `4` — Internal panic caught.
+ *
+ * # Safety
+ *
+ * The overlay must be readable for its declared length and the output slot writable and disjoint.
  */
 int32_t loom_verify(const uint8_t *overlay_bytes, uintptr_t overlay_len, const char **out_hash);
 
@@ -72,6 +80,10 @@ int32_t loom_verify(const uint8_t *overlay_bytes, uintptr_t overlay_len, const c
  * * `1` — A required pointer argument is null.
  * * `3` — Overlay decode or routing failure.
  * * `4` — Internal panic caught.
+ *
+ * # Safety
+ *
+ * Input buffers must be readable for their declared lengths. The output slot must be writable and disjoint.
  */
 int32_t loom_route(const uint8_t *overlay_bytes,
                    uintptr_t overlay_len,
@@ -112,6 +124,10 @@ int32_t loom_route(const uint8_t *overlay_bytes,
  * * `1` — A required pointer argument is null.
  * * `3` — Overlay or IR bytes are malformed/truncated.
  * * `4` — Internal panic caught.
+ *
+ * # Safety
+ *
+ * The overlay must be readable for its declared length and the output slot writable and disjoint.
  */
 int32_t loom_verify_json(const uint8_t *overlay_bytes,
                          uintptr_t overlay_len,
@@ -190,6 +206,10 @@ int32_t loom_decode_carray(const uint8_t *overlay_bytes,
  * * `1` — A required pointer argument is null.
  * * `3` — Overlay or IR bytes are malformed/truncated.
  * * `4` — Internal panic caught.
+ *
+ * # Safety
+ *
+ * Input buffers must be readable for their declared lengths. Output slots must be writable and disjoint from each other and the inputs.
  */
 int32_t loom_decode(const uint8_t *overlay_bytes,
                     uintptr_t overlay_len,
@@ -211,8 +231,13 @@ int32_t loom_decode(const uint8_t *overlay_bytes,
  *
  * * `0` — Buffer freed.
  * * `1` — `ptr` is null.
+ *
+ * # Safety
+ *
+ * A non-null pointer and length must identify a live byte buffer returned by Loom. Free it only once.
  */
-int32_t loom_free_bytes(uint8_t *ptr, uintptr_t len);
+int32_t loom_free_bytes(uint8_t *ptr,
+                        uintptr_t len);
 
 /**
  * Free a C string previously returned by [`loom_verify`] or
@@ -227,6 +252,10 @@ int32_t loom_free_bytes(uint8_t *ptr, uintptr_t len);
  *
  * * `0` — String freed.
  * * `1` — `ptr` is null.
+ *
+ * # Safety
+ *
+ * A non-null pointer must identify a live C string returned by Loom. Free it only once.
  */
 int32_t loom_free_cstr(char *ptr);
 

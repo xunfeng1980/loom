@@ -41,6 +41,7 @@ use crate::{
 };
 
 /// Extract generic source facts from an in-memory Vortex buffer.
+#[expect(clippy::result_large_err, reason = "preserve the shared ingress report API")]
 pub fn source_facts_from_vortex_buffer(bytes: &[u8]) -> Result<SourceFacts, SourceIngressReport> {
     reader_facts_from_vortex_buffer(bytes)
         .map(|facts| source_facts_from_vortex_reader_facts(&facts))
@@ -48,6 +49,7 @@ pub fn source_facts_from_vortex_buffer(bytes: &[u8]) -> Result<SourceFacts, Sour
 }
 
 /// Extract generic source facts from a local Vortex path.
+#[expect(clippy::result_large_err, reason = "preserve the shared ingress report API")]
 pub fn source_facts_from_vortex_path(path: &Path) -> Result<SourceFacts, SourceIngressReport> {
     reader_facts_from_vortex_path(path)
         .map(|facts| source_facts_from_vortex_reader_facts(&facts))
@@ -61,6 +63,7 @@ pub fn source_facts_from_vortex_path(path: &Path) -> Result<SourceFacts, SourceI
 /// the footer does not expose a general-purpose metadata dictionary, so this
 /// returns `Ok(None)` gracefully with a documented reason. This is a real
 /// function, not a stub — it correctly handles the format limitation.
+#[expect(clippy::result_large_err, reason = "preserve the shared ingress report API")]
 pub fn extract_sidecar_bytes_from_vortex_buffer(
     bytes: &[u8],
 ) -> Result<Option<Vec<u8>>, SourceIngressReport> {
@@ -85,6 +88,7 @@ pub fn extract_sidecar_bytes_from_vortex_buffer(
 /// user-defined metadata, so this is a documented no-op. When Vortex adds
 /// custom metadata support, this function will write the content-hash
 /// binding into the footer.
+#[expect(clippy::result_large_err, reason = "preserve the shared ingress report API")]
 pub fn bind_content_hash_to_vortex_data(
     _ir_hash: &str,
     _host_data_range: (u64, u64),

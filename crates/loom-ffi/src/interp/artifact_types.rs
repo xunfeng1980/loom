@@ -90,7 +90,7 @@ impl ArtifactLoweringDiagnostic {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ArtifactLoweringReadiness {
     pub ready: bool,
     pub backend: Option<String>,
@@ -122,16 +122,6 @@ impl ArtifactLoweringReadiness {
             ready: false,
             backend: backend.map(Into::into),
             diagnostics: vec![diagnostic],
-        }
-    }
-}
-
-impl Default for ArtifactLoweringReadiness {
-    fn default() -> Self {
-        Self {
-            ready: false,
-            backend: None,
-            diagnostics: Vec::new(),
         }
     }
 }
@@ -194,21 +184,11 @@ impl ArtifactVerificationFacts {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ArtifactVerificationOptions {
     pub require_l2_core_for_lowering: bool,
     pub lowering_backend: Option<String>,
     pub compute_lowering_readiness: bool,
-}
-
-impl Default for ArtifactVerificationOptions {
-    fn default() -> Self {
-        Self {
-            require_l2_core_for_lowering: false,
-            lowering_backend: None,
-            compute_lowering_readiness: false,
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

@@ -128,6 +128,7 @@ pub struct LoweringArtifact {
     pub row_count: u64,
 }
 
+#[expect(clippy::result_large_err, reason = "the public lowering API returns its full support report")]
 pub fn lower_to_textual_mlir(
     program: &L2CoreProgram,
     report: &FullVerificationReport,
@@ -165,6 +166,7 @@ pub fn lower_to_textual_mlir(
 /// This helper is intentionally not a general `L2Core` interpreter. It exists so
 /// Phase 14 can compare the verifier-gated textual lowering shape against the
 /// same bounded Int32 copy semantics without generating Arrow buffers directly.
+#[expect(clippy::result_large_err, reason = "the public lowering API returns its full support report")]
 pub fn execute_supported_copy_i32(
     program: &L2CoreProgram,
     report: &FullVerificationReport,

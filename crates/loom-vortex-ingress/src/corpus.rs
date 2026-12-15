@@ -131,7 +131,7 @@ fn mk_schema(idx: usize, nullable: bool) -> Vec<(String, ScalarType, bool)> {
     let col_count = 1 + (idx % 4); // 1..=4 columns
     for c in 0..col_count {
         let ty = base_types[(idx + c) % base_types.len()].clone();
-        let is_nullable = nullable && ((idx + c) % 2 == 0);
+        let is_nullable = nullable && (idx + c).is_multiple_of(2);
         cols.push((format!("col{}", c), ty, is_nullable));
     }
     cols
@@ -146,7 +146,8 @@ fn mk_expr(depth: usize, ty: &ScalarType, builder: &CorpusBuilder) -> ScalarExpr
         return mk_leaf_expr(ty.clone());
     }
 
-    let mut ops: Vec<fn(Box<ScalarExpr>, Box<ScalarExpr>) -> ScalarExpr> = vec![
+    type BinaryOp = fn(Box<ScalarExpr>, Box<ScalarExpr>) -> ScalarExpr;
+    let mut ops: Vec<BinaryOp> = vec![
         ScalarExpr::Add,
         ScalarExpr::Sub,
         ScalarExpr::Mul,
@@ -162,6 +163,7 @@ fn mk_expr(depth: usize, ty: &ScalarType, builder: &CorpusBuilder) -> ScalarExpr
     ops[op_idx](Box::new(lhs), Box::new(rhs))
 }
 
+#[expect(clippy::approx_constant, reason = "the corpus fixes the exact bits of decimal 3.14")]
 fn mk_leaf_expr(ty: ScalarType) -> ScalarExpr {
     ScalarExpr::Const(match ty {
         ScalarType::Int32 => ScalarValue::Int32(42),

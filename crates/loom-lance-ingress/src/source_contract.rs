@@ -127,6 +127,7 @@ pub async fn extract_sidecar_bytes_from_lance_path(
 /// user-defined metadata, so this is a documented no-op. When Lance adds
 /// custom metadata support, this function will write the content-hash
 /// binding into the manifest.
+#[expect(clippy::result_large_err, reason = "preserve the shared ingress report API")]
 pub fn bind_content_hash_to_lance_data(
     _ir_hash: &str,
     _host_data_range: (u64, u64),

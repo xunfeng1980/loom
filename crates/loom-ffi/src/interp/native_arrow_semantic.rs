@@ -2326,18 +2326,18 @@ fn copy_supported_column_traced(
     let builder_id = model_builder_id(column_index, field.name());
     let type_name = model_type_name(field.data_type(), column_index)?;
     match column.data_type() {
-        DataType::Boolean => copy_boolean_column_traced(column, &builder_id, &type_name),
+        DataType::Boolean => copy_boolean_column_traced(column, &builder_id, type_name),
         DataType::Int32 => {
-            copy_primitive_column_traced::<Int32Type>(column, &builder_id, &type_name)
+            copy_primitive_column_traced::<Int32Type>(column, &builder_id, type_name)
         }
         DataType::Int64 => {
-            copy_primitive_column_traced::<Int64Type>(column, &builder_id, &type_name)
+            copy_primitive_column_traced::<Int64Type>(column, &builder_id, type_name)
         }
         DataType::Float32 => {
-            copy_primitive_column_traced::<Float32Type>(column, &builder_id, &type_name)
+            copy_primitive_column_traced::<Float32Type>(column, &builder_id, type_name)
         }
         DataType::Float64 => {
-            copy_primitive_column_traced::<Float64Type>(column, &builder_id, &type_name)
+            copy_primitive_column_traced::<Float64Type>(column, &builder_id, type_name)
         }
         other => Err(NativeArrowSemanticDiagnostic::new(
             NativeArrowSemanticDiagnosticCode::UnsupportedType,
@@ -2543,6 +2543,6 @@ fn _assert_record_batch_is_owned(batch: &RecordBatch) -> Vec<ArrayRef> {
     batch
         .columns()
         .iter()
-        .map(|column| Arc::clone(column))
+        .map(Arc::clone)
         .collect()
 }
