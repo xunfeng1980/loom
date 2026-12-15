@@ -1,5 +1,7 @@
 # Reusing a physical decoder across files in DuckDB
 
+The [direct DuckDB output backend](DUCKDB.md) adds a sixth scan to the comparison. The five-path measurements below record the earlier buffered implementation.
+
 ## Reproduce
 
 Use the [kernel benchmark toolchain](README.md#reproduce). From the repository root run
@@ -67,7 +69,7 @@ Each query starts before the synchronous DuckDB call and ends after materializin
 
 The JSON records file read plus digest, template verification, input checks, compilation, guest setup, decoding, and transfer into DuckDB vectors. The remainder covers SQL plus other uninstrumented work, including result conversion and buffer management. Individual stage medians need not add to median total time. A failed comparison or unexpected JIT count terminates the run.
 
-## Recorded run on 2026-12-15
+## Recorded run before direct vector output on 2026-12-15
 
 Apple M1, macOS 26.5.2, one DuckDB 1.5.3 thread, Rust 1.92.0, LLVM 22.1.7 and Wasmtime 26.0.1. The [SQL samples](results/apple-m1-flights.json) include all nine warm timings in nanoseconds, first use, group and row checks, cache counts and per-stage measurements.
 

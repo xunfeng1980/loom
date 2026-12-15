@@ -1,5 +1,7 @@
 # Four-way physical decoder comparison
 
+[DuckDB vector output and matched SQL measurements](DUCKDB.md) compare the buffered JIT with the direct DuckDB JIT backend.
+
 For the flight SQL benchmark, cache lifecycle, and SIMD results see
 [DuckDB over real flight records](FLIGHTS.md). The historical table below
 predates cached machine code and vector lowering.
