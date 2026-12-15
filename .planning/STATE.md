@@ -12,3 +12,4 @@ The physical integer scan is available in DuckDB. The generator rejects unsuppor
 | 261215-voc | Direct DuckDB vector JIT and matched SQL benchmark | 2026-12-15 | 291924a | [Summary](quick/261215-voc-duckdb-direct-vector-physical-backend-an/SUMMARY.md) |
 | 261215-w00 | Verified batch cache for direct DuckDB flight scans | 2026-12-15 | ff42677 | [Summary](quick/261215-w00-cache-verified-duckdb-physical-batches-a/261215-w00-SUMMARY.md) |
 | 261215-wex | SQL and CLI failures, loop budgets and CI regression tests | 2026-12-15 | 337280e | [Summary](quick/261215-wex-fix-scan-and-cli-errors-ci-gates-and-ver/261215-wex-SUMMARY.md) |
+| 261216-0e3 | Link DuckDB v1.5.3 privately in the Linux extension | 2026-12-16 | 65f3955 | [Summary](quick/261216-0e3-fix-linux-duckdb-extension-linking-and-v/261216-0e3-SUMMARY.md) |
