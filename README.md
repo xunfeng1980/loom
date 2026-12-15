@@ -32,7 +32,8 @@ don't keep reading with their own host-native reader.
 Run from the repository root with Rust, CMake, a C++17 compiler and DuckDB CLI
 v1.5.3. The script builds and loads the extension, writes 10,000 temporary rows,
 compares every value and row position against DuckDB, checks a filtered aggregate
-and verifies that a stale sidecar produces a diagnostic.
+and verifies that missing, stale and corrupt sidecars raise SQL errors even
+under `COUNT(*)`. Use `read_parquet` explicitly for native fallback.
 
 ```bash
 DUCKDB_CLI=/path/to/duckdb bash scripts/duckdb-physical.sh
@@ -82,6 +83,11 @@ Edit `assets/quickstart.ron` or write your own.
 cargo run --release -p loom-cli -- convert assets/quickstart.ron assets/quickstart.l2ir
 cargo run --release -p loom-cli -- verify-l2core assets/quickstart.l2ir
 ```
+
+`verify-l2core` exits nonzero on malformed or rejected IR and reports the
+reason on stderr. The verifier accounts for loop iterations in the step and
+output event limits. A cursor starts at zero and advances by the positive
+constant in `cursor + stride`.
 
 ### 4. Embed as external sidecar
 

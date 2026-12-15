@@ -232,37 +232,25 @@ fn default_sidecar_program() -> L2CoreProgram {
 // ── verify-l2core ────────────────────────────────────────────────────────
 
 fn verify_l2core_cmd(mode: &str) -> Result<(), String> {
-    match mode {
-        "--sample" => {
-            let program = default_sidecar_program();
-            let result = verify_l2_core(&program);
-            if result.is_ok() {
-                println!("Verification: passed");
-            } else {
-                println!("Verification: failed");
-                for diag in result.diagnostics() {
-                    println!("  [{:?}] {}: {}", diag.code, diag.path, diag.message);
-                }
-            }
-            Ok(())
-        }
+    let program = match mode {
+        "--sample" => default_sidecar_program(),
         path => {
             let bytes =
                 fs::read(path).map_err(|e| format!("failed to read IR file {path}: {e}"))?;
             let program = decode_l2core_program(&bytes)
                 .map_err(|e| format!("failed to decode L2Core program: {e}"))?;
-            let hash = l2core_program_hash(&program);
-            println!("L2Core program hash: {}", hash);
-            let result = verify_l2_core(&program);
-            if result.is_ok() {
-                println!("Verification: passed");
-            } else {
-                println!("Verification: failed");
-                for diag in result.diagnostics() {
-                    println!("  [{:?}] {}: {}", diag.code, diag.path, diag.message);
-                }
-            }
-            Ok(())
+            println!("L2Core program hash: {}", l2core_program_hash(&program));
+            program
         }
+    };
+    let result = verify_l2_core(&program);
+    if !result.is_ok() {
+        let mut error = String::from("Verification: failed");
+        for diag in result.diagnostics() {
+            error.push_str(&format!("\n  [{:?}] {}: {}", diag.code, diag.path, diag.message));
+        }
+        return Err(error);
     }
+    println!("Verification: passed");
+    Ok(())
 }

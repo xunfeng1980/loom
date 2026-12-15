@@ -22,6 +22,10 @@ target/release/loom sidecar generate "$data"
 cp "$data" "$work/stale.parquet"
 cp "$data.loomsidecar" "$work/stale.parquet.loomsidecar"
 printf 'X' >> "$work/stale.parquet"
+cp "$data" "$work/missing.parquet"
+cp "$data" "$work/corrupt.parquet"
+printf 'broken' > "$work/corrupt.parquet.loomsidecar"
+cp "$data.loomsidecar" "$work/no-host.parquet.loomsidecar"
 
 # WITH ORDINALITY makes duplicate counts and scan order part of the comparison.
 "$duckdb" -unsigned -bail -c "
@@ -40,7 +44,23 @@ SELECT CASE WHEN
     (SELECT row(count(*), sum(amount)) FROM loom_scan('$data') WHERE id < 0) =
     (SELECT row(count(*), sum(amount)) FROM read_parquet('$data') WHERE id < 0)
     THEN 'PASS' ELSE error('filtered aggregate mismatch') END AS filtered_aggregate;
-SELECT CASE WHEN contains(diagnostic, 'HashMismatch')
-    THEN 'PASS' ELSE error('unexpected stale sidecar diagnostic') END AS stale_sidecar
-    FROM loom_scan('$work/stale.parquet');
 "
+
+# An aggregate can hide a diagnostic row. Require a SQL error and its cause.
+expect_scan_error() {
+    local input=$1 reason=$2
+    if "$duckdb" -unsigned -bail -c "
+        LOAD '$PWD/$build/loom.duckdb_extension';
+        SELECT count(*) FROM loom_scan('$work/$input.parquet');
+    " > "$work/error.log" 2>&1; then
+        echo "Unexpected successful COUNT(*) for $input" >&2
+        cat "$work/error.log" >&2
+        exit 1
+    fi
+    grep -Fq "$reason" "$work/error.log" || { cat "$work/error.log" >&2; exit 1; }
+    echo "PASS $input ($reason)"
+}
+expect_scan_error stale HashMismatch
+expect_scan_error missing NoSidecar
+expect_scan_error corrupt "sidecar/extract-failed"
+expect_scan_error no-host "host/read-failed"

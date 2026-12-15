@@ -7,9 +7,8 @@
 // file through the L2Core interpreter. Only ask loom_route for diagnostics on
 // failure so a successful query hashes the file once.
 //
-// Files routing to HostNativeReader (or with no sidecar) yield a single
-// VARCHAR `diagnostic` column instructing the caller to use DuckDB's native
-// reader. Links only libloom_ffi.a (JIT/LLVM excluded — see CMakeLists.txt).
+// Failed binds raise SQL errors. A diagnostic must never be counted as data.
+// Links only libloom_ffi.a (JIT/LLVM excluded — see CMakeLists.txt).
 //
 // Thread-safety: each query creates fresh bind+global state; no shared mutable
 // state is used in this extension.
@@ -93,9 +92,6 @@ static bool ArrowFormatToLogicalType(const char *format, LogicalType &out) {
 
 struct SidecarBindData : TableFunctionData {
     string file_path;
-    // Fallback (non-loom-native) single-column diagnostic.
-    bool loom_native = false;
-    string diagnostic;
     // Loom-native decoded columns.
     shared_ptr<DecodedArrow> decoded;
     vector<LogicalType> col_types;
@@ -104,8 +100,6 @@ struct SidecarBindData : TableFunctionData {
     unique_ptr<FunctionData> Copy() const override {
         auto copy = make_uniq<SidecarBindData>();
         copy->file_path = file_path;
-        copy->loom_native = loom_native;
-        copy->diagnostic = diagnostic;
         copy->decoded = decoded;  // shared ownership
         copy->col_types = col_types;
         copy->row_count = row_count;
@@ -120,7 +114,6 @@ struct SidecarBindData : TableFunctionData {
 
 struct SidecarScanState : GlobalTableFunctionState {
     idx_t row_offset = 0;     // loom-native: next row to emit
-    bool diag_emitted = false;  // fallback: single row emitted
 
     idx_t MaxThreads() const override {
         return 1;
@@ -208,9 +201,7 @@ static void FillVector(Vector &vec, const LogicalType &type, const ArrowArray *c
         break;
     }
     default:
-        // Unsupported materialization type — mark all rows null (fail-soft).
-        for (idx_t i = 0; i < n; i++) out_validity.SetInvalid(i);
-        break;
+        throw InternalException("loom_scan cannot materialize type %s", type.ToString());
     }
 }
 
@@ -227,53 +218,40 @@ static unique_ptr<FunctionData> SidecarBind(
     auto bind_data = make_uniq<SidecarBindData>();
     bind_data->file_path = input.inputs[0].GetValue<string>();
 
-    auto fallback = [&](const string &msg) {
-        bind_data->loom_native = false;
-        bind_data->diagnostic = msg;
-        return_types.clear();
-        names.clear();
-        return_types.push_back(LogicalType::VARCHAR);
-        names.push_back("diagnostic");
-    };
-
     uint8_t *overlay_bytes = nullptr;
     uintptr_t overlay_len = 0;
     int32_t extract_rc = loom_extract(bind_data->file_path.c_str(),
                                               &overlay_bytes, &overlay_len);
 
-    if (extract_rc != 0 || overlay_bytes == nullptr || overlay_len == 0) {
-        if (extract_rc == 5) {
-            fallback("loom_scan[sidecar/NoSidecar]: no Loom sidecar overlay found. "
-                     "Use DuckDB's native reader for this file.");
-        } else {
-            fallback("loom_scan[sidecar/extract-failed]: sidecar extraction failed "
-                     "with code " + std::to_string(static_cast<int>(extract_rc)));
-        }
-        return std::move(bind_data);
+    auto release_overlay = [overlay_len](uint8_t *ptr) { loom_free_bytes(ptr, overlay_len); };
+    std::unique_ptr<uint8_t, decltype(release_overlay)> overlay(overlay_bytes, release_overlay);
+    if (extract_rc == 5) {
+        throw BinderException("loom_scan[sidecar/NoSidecar]: no Loom sidecar for '%s'. "
+                              "Use DuckDB's native reader for this file.", bind_data->file_path);
+    }
+    if (extract_rc != 0 || !overlay || overlay_len == 0) {
+        throw BinderException("loom_scan[sidecar/extract-failed]: code %d for '%s'",
+                              extract_rc, bind_data->file_path);
     }
 
-    // Read host bytes so routing can verify content-hash bindings.
     std::vector<uint8_t> host;
-    bool host_ok = ReadFileBytes(bind_data->file_path, host);
-    const uint8_t *host_ptr = host_ok && !host.empty() ? host.data() : nullptr;
-    uintptr_t host_len = host_ok ? host.size() : 0;
+    if (!ReadFileBytes(bind_data->file_path, host)) {
+        throw IOException("loom_scan[host/read-failed]: cannot read '%s'", bind_data->file_path);
+    }
+    const uint8_t *host_ptr = host.empty() ? nullptr : host.data();
+    uintptr_t host_len = host.size();
 
     auto decoded = make_shared_ptr<DecodedArrow>();
     int32_t decode_rc = loom_decode_carray(overlay_bytes, overlay_len, host_ptr, host_len,
                                          &decoded->schema, &decoded->array);
-    if (decode_rc != 0 || decoded->schema.release == nullptr) {
+    if (decode_rc != 0 || !decoded->schema.release || !decoded->array.release) {
         const char *decision_json = nullptr;
         loom_route(overlay_bytes, overlay_len, host_ptr, host_len, &decision_json);
-        string decision = CStringOrEmpty(decision_json);
-        if (decision_json != nullptr) {
-            loom_free_cstr(const_cast<char *>(decision_json));
-        }
-        loom_free_bytes(overlay_bytes, overlay_len);
-        fallback("loom_scan[decode/failed]: code " + std::to_string(static_cast<int>(decode_rc)) +
-                 ". Use DuckDB's native reader for this file. " + decision);
-        return std::move(bind_data);
+        std::unique_ptr<char, decltype(&loom_free_cstr)> decision(
+            const_cast<char *>(decision_json), &loom_free_cstr);
+        throw BinderException("loom_scan[decode/failed]: code %d for '%s'. %s",
+                              decode_rc, bind_data->file_path, CStringOrEmpty(decision.get()));
     }
-    loom_free_bytes(overlay_bytes, overlay_len);
 
     // The exported struct array's children are the output columns.
     int64_t n_children = decoded->schema.n_children;
@@ -281,10 +259,8 @@ static unique_ptr<FunctionData> SidecarBind(
         const ArrowSchema *child = decoded->schema.children[c];
         LogicalType type;
         if (!ArrowFormatToLogicalType(child->format, type)) {
-            fallback("loom_scan[decode/unsupported-type]: column '" +
-                     CStringOrEmpty(child->name) + "' has Arrow format '" +
-                     CStringOrEmpty(child->format) + "' not yet materializable");
-            return std::move(bind_data);
+            throw BinderException("loom_scan[decode/unsupported-type]: column '%s' has Arrow format '%s'",
+                                  CStringOrEmpty(child->name), CStringOrEmpty(child->format));
         }
         bind_data->col_types.push_back(type);
         return_types.push_back(type);
@@ -292,7 +268,6 @@ static unique_ptr<FunctionData> SidecarBind(
                                                : ("col" + std::to_string(c)));
     }
 
-    bind_data->loom_native = true;
     bind_data->row_count = static_cast<idx_t>(decoded->array.length);
     bind_data->decoded = decoded;
     return std::move(bind_data);
@@ -312,19 +287,6 @@ static void SidecarScan(
 {
     auto &state = data.global_state->Cast<SidecarScanState>();
     auto &bind_data = data.bind_data->Cast<SidecarBindData>();
-
-    if (!bind_data.loom_native) {
-        // Fallback: emit the single diagnostic row once.
-        if (state.diag_emitted) {
-            output.SetCardinality(0);
-            return;
-        }
-        output.SetCardinality(1);
-        FlatVector::GetData<string_t>(output.data[0])[0] =
-            StringVector::AddString(output.data[0], bind_data.diagnostic);
-        state.diag_emitted = true;
-        return;
-    }
 
     // Loom-native: emit decoded rows in STANDARD_VECTOR_SIZE chunks.
     idx_t remaining = bind_data.row_count - state.row_offset;

@@ -24,7 +24,9 @@ Sidecar 是携带在宿主数据旁的可剥离元数据：
 
 在仓库根目录运行下面的脚本。需要 Rust、CMake、C++17 编译器和 DuckDB CLI v1.5.3。
 脚本会在临时目录生成一万行数据，构建并加载扩展，用 DuckDB 原生读取器逐行核对
-值和顺序，检查过滤聚合结果，并验证过期的 sidecar 会触发诊断。
+值和顺序，检查过滤聚合结果。sidecar 缺失、过期或损坏时，即使只查询
+`COUNT(*)`，`loom_scan` 也会抛出 SQL 错误。需要原生读取时，请显式调用
+`read_parquet`。
 
 ```bash
 DUCKDB_CLI=/path/to/duckdb bash scripts/duckdb-physical.sh
@@ -71,6 +73,10 @@ cat assets/quickstart.ron
 cargo run --release -p loom-cli -- convert assets/quickstart.ron assets/quickstart.l2ir
 cargo run --release -p loom-cli -- verify-l2core assets/quickstart.l2ir
 ```
+
+IR 格式错误或未通过验证时，`verify-l2core` 返回非零退出码，并把原因写到标准错误。
+验证器按循环执行次数计算步数和输出事件预算。游标从零开始，每次按
+`cursor + stride` 中的正整数步长推进。
 
 ### 4. 嵌入为外部 sidecar
 
