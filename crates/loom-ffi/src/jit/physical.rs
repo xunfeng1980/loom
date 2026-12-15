@@ -8,6 +8,8 @@ use melior::ir::operation::OperationLike;
 use melior::{dialect::DialectRegistry, ir::Module, pass, utility, Context, ExecutionEngine};
 use std::fmt::Write;
 
+pub mod duckdb;
+
 type Entry = unsafe extern "C" fn(*const u8, *mut u8, *const usize);
 
 /// Bounded by the three closed templates. Cache ownership follows the caller
@@ -71,30 +73,7 @@ impl MachineCode {
             return Err("physical kernels require a 64-bit little-endian target");
         }
         let text = lower(program, simd);
-        let context = Context::new();
-        let registry = DialectRegistry::new();
-        utility::register_all_dialects(&registry);
-        context.append_dialect_registry(&registry);
-        context.load_all_available_dialects();
-        utility::register_all_llvm_translations(&context);
-        utility::register_all_passes();
-        let mut module = Module::parse(&context, &text).ok_or("physical MLIR parse failed")?;
-        let pm = pass::PassManager::new(&context);
-        utility::parse_pass_pipeline(
-            pm.as_operation_pass_manager(),
-            "builtin.module(llvm.func(mem2reg,canonicalize,cse))",
-        )
-        .map_err(|_| "physical MLIR pipeline parse failed")?;
-        pm.run(&mut module)
-            .map_err(|_| "physical MLIR optimization failed")?;
-        if !module.as_operation().verify() {
-            return Err("invalid physical module");
-        }
-        let engine = ExecutionEngine::new(&module, 3, &[], false, false);
-        let symbol = engine.lookup("loom_physical");
-        if symbol.is_null() {
-            return Err("missing physical entry point");
-        }
+        let (engine, symbol) = build_engine(&text)?;
         // SAFETY: lower() defines this exact C ABI and we retain the engine.
         let entry = unsafe { std::mem::transmute::<*mut (), Entry>(symbol) };
         Ok(Self {
@@ -123,14 +102,45 @@ impl MachineCode {
     }
 }
 
+fn build_engine(text: &str) -> Result<(ExecutionEngine, *mut ()), &'static str> {
+    let context = Context::new();
+    let registry = DialectRegistry::new();
+    utility::register_all_dialects(&registry);
+    context.append_dialect_registry(&registry);
+    context.load_all_available_dialects();
+    utility::register_all_llvm_translations(&context);
+    utility::register_all_passes();
+    let mut module = Module::parse(&context, text).ok_or("physical MLIR parse failed")?;
+    let pm = pass::PassManager::new(&context);
+    utility::parse_pass_pipeline(
+        pm.as_operation_pass_manager(),
+        "builtin.module(llvm.func(mem2reg,canonicalize,cse))",
+    )
+    .map_err(|_| "physical MLIR pipeline parse failed")?;
+    pm.run(&mut module)
+        .map_err(|_| "physical MLIR optimization failed")?;
+    if !module.as_operation().verify() {
+        return Err("invalid physical module");
+    }
+    let engine = ExecutionEngine::new(&module, 3, &[], false, false);
+    let symbol = engine.lookup("loom_physical");
+    if symbol.is_null() {
+        return Err("missing physical entry point");
+    }
+
+    Ok((engine, symbol))
+}
+
 struct Emitter {
+    boolean: bool,
     text: String,
     next: usize,
 }
 
-fn lower(program: &VerifiedKernel, simd: bool) -> String {
+fn emitter(signature: &str, boolean: bool) -> Emitter {
     let mut e = Emitter {
-        text: "module {\nllvm.func @loom_physical(%in: !llvm.ptr, %out: !llvm.ptr, %args: !llvm.ptr) {\n".into(),
+        text: format!("module {{\nllvm.func @loom_physical(%in: !llvm.ptr, %out: !llvm.ptr, %args: !llvm.ptr{signature} {{\n"),
+        boolean,
         next: 0,
     };
     let one = e.constant(1);
@@ -151,6 +161,12 @@ fn lower(program: &VerifiedKernel, simd: bool) -> String {
         .unwrap();
         writeln!(e.text, "%p{i} = llvm.load %slot{i} : !llvm.ptr -> i64").unwrap();
     }
+
+    e
+}
+
+fn lower(program: &VerifiedKernel, simd: bool) -> String {
+    let mut e = emitter(")", false);
     let ops = program.instructions();
     if simd && program.encoding() == Encoding::PackedStatus {
         e.packed(ops);
@@ -214,7 +230,8 @@ impl Emitter {
         )
         .unwrap();
         self.text.push_str("%bits = llvm.mlir.constant(dense<[1,2,4,8,16,32,64,-128,1,2,4,8,16,32,64,-128]> : vector<16xi8>) : vector<16xi8>\n");
-        for (name, val) in [("one", b'F'), ("zero", b'O')] {
+        let (zero_code, one_code) = if self.boolean { (0, 1) } else { (b'O', b'F') };
+        for (name, val) in [("one", one_code), ("zero", zero_code)] {
             writeln!(
                 self.text,
                 "%{name} = llvm.mlir.constant(dense<{val}> : vector<16xi8>) : vector<16xi8>"
@@ -314,6 +331,7 @@ impl Emitter {
                     let mask = self.constant(1 << bit);
                     let x = self.value(format!("and {b}, {mask} : i64"));
                     let c = self.value(format!("icmp \"eq\" {x}, {mask} : i64"));
+                    let (zero, one) = if self.boolean { (0, 1) } else { (zero, one) };
                     let f = self.constant(zero.into());
                     let t = self.constant(one.into());
                     let v = self.value(format!("select {c}, {t}, {f} : i1, i64"));
