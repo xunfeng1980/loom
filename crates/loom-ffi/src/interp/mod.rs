@@ -13,6 +13,7 @@ pub mod l2_kernel_registry;
 pub mod l2core_interp;
 pub mod native_arrow_semantic;
 pub mod native_lowering;
+pub mod physical;
 pub mod production_native_lowering;
 pub mod runtime_abi;
 pub mod verify_layout_types;
