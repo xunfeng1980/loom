@@ -7,3 +7,4 @@ The physical integer scan is available in DuckDB. The generator rejects unsuppor
 | ID | Description | Date | Commit | Directory |
 | --- | --- | --- | --- | --- |
 | 261215-txc | Physical PLAIN integer decoding and DuckDB verification | 2026-12-15 | 6f018b8 | [Summary](quick/261215-txc-parquet-physical-plain-decode-and-duckdb/SUMMARY.md) |
+| 261215-uvl | Four-way RLE, bitpacking and FSST decoder benchmark | 2026-12-15 | aa04478 | [Summary](quick/261215-uvl-four-way-rle-bitpacking-fsst-decoder-ben/SUMMARY.md) |
