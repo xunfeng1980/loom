@@ -1,10 +1,11 @@
-mod data;
-mod native;
-mod wasm;
+use loom_decoder_bench::{data, native, wasm};
 
 use anyhow::{ensure, Context, Result};
 use data::Case;
-use loom_ffi::{interp::physical::Program, jit::physical::Compiled};
+use loom_ffi::{
+    interp::physical::{Encoding, Program, VerifiedKernel},
+    jit::physical::{Compiled, MachineCode},
+};
 use serde_json::{json, Value};
 use std::{env, fs, hint::black_box, path::Path, time::Instant};
 use wasmtime::{Engine, Module};
@@ -30,9 +31,13 @@ fn setup<'a>(
     raw: &[u8],
 ) -> Result<(Program<'a>, Compiled<'a>, wasm::Guest, Value)> {
     let start = Instant::now();
-    let plan =
-        Program::prepare(case.encoding, &case.input, case.rows).map_err(anyhow::Error::msg)?;
-    let prepare_ns = start.elapsed().as_nanos();
+    let template = VerifiedKernel::verify(case.encoding).map_err(anyhow::Error::msg)?;
+    let verify_ns = start.elapsed().as_nanos();
+    let start = Instant::now();
+    let plan = template
+        .bind(&case.input, case.rows)
+        .map_err(anyhow::Error::msg)?;
+    let bind_ns = start.elapsed().as_nanos();
     let start = Instant::now();
     let kernel = Compiled::compile(&plan).map_err(anyhow::Error::msg)?;
     let jit_ns = start.elapsed().as_nanos();
@@ -47,7 +52,8 @@ fn setup<'a>(
     let guest = wasm::Guest::new(engine, &module, case)?;
     let instantiate_ns = start.elapsed().as_nanos();
     let times = json!({
-        "loom_verify_and_plan":prepare_ns, "loom_compile_and_lookup":jit_ns,
+        "loom_verify_program":verify_ns, "loom_bind_input":bind_ns,
+        "loom_verify_and_plan":verify_ns+bind_ns, "loom_compile_and_lookup":jit_ns,
         "wasm_validate_standalone": validate_ns, "wasm_compile_including_validation":compile_ns,
         "wasm_instantiate_and_stage":instantiate_ns
     });
@@ -136,6 +142,25 @@ fn run(case: &Case, engine: &Engine, dir: &Path, samples: usize) -> Result<Value
             "throughput_vs_native": native_ns / ns
         }));
     }
+    let mut scalar_control = Value::Null;
+    if case.encoding == Encoding::PackedStatus {
+        let scalar = MachineCode::scalar(plan.kernel()).map_err(anyhow::Error::msg)?;
+        let mut out = vec![0; plan.output_len()];
+        scalar.decode(&plan, &mut out).map_err(anyhow::Error::msg)?;
+        check(case, &out, "scalar control")?;
+        let mut times = Vec::new();
+        for _ in 0..samples {
+            let start = Instant::now();
+            for _ in 0..iterations[3] {
+                scalar.decode(&plan, &mut out).map_err(anyhow::Error::msg)?;
+                black_box(out.as_slice());
+            }
+            times.push(start.elapsed().as_nanos() as f64 / iterations[3] as f64);
+        }
+        check(case, &out, "scalar control")?;
+        scalar_control = json!({"simd_speedup":median(&times)/median(&timings[3]),
+            "scalar_sample_ns_per_batch":times});
+    }
     // Keep first-use initialization separate from subsequent uncached compiles.
     let mut repeated_setup = Vec::new();
     for _ in 0..5 {
@@ -147,7 +172,7 @@ fn run(case: &Case, engine: &Engine, dir: &Path, samples: usize) -> Result<Value
         "input_blake3": blake3::hash(&case.input).to_hex().as_str(),
         "wasm_file":case.module, "wasm_blake3": blake3::hash(&raw).to_hex().as_str(),
         "first_setup_ns":initial_setup, "repeated_setup_ns":repeated_setup,
-        "results":results
+        "results":results, "packed_control":scalar_control
     }))
 }
 
@@ -160,7 +185,7 @@ fn main() -> Result<()> {
     let rows: usize = args[2].parse()?;
     let samples: usize = args[3].parse()?;
     ensure!(
-        rows > 0 && rows <= 1_000_000 && rows % 8 == 0,
+        rows > 0 && rows <= 1_000_000 && rows.is_multiple_of(8),
         "rows must be a multiple of 8 in 8..=1000000"
     );
     ensure!(

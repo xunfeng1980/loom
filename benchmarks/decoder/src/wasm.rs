@@ -16,6 +16,16 @@ pub struct Guest {
 
 impl Guest {
     pub fn new(engine: &Engine, module: &Module, case: &Case) -> Result<Self> {
+        Self::instantiate(engine, module, &case.input, case.rows, case.columns.len())
+    }
+
+    pub fn instantiate(
+        engine: &Engine,
+        module: &Module,
+        input: &[u8],
+        rows: usize,
+        columns: usize,
+    ) -> Result<Self> {
         let mut store = Store::new(engine, ());
         let mut linker = Linker::new(engine);
         linker.func_wrap(
@@ -33,17 +43,17 @@ impl Guest {
         let entry = instance.get_typed_func(&mut store, "anyblox_decode")?;
         // Reserve the input and one zeroed state page beyond the guest's
         // static memory. The guest grows memory itself for output buffers.
-        let pages = case.input.len().div_ceil(65536) as u64;
+        let pages = input.len().div_ceil(65536) as u64;
         let base = memory.grow(&mut store, pages + 1)? * 65536;
-        memory.write(&mut store, base as usize, &case.input)?;
+        memory.write(&mut store, base as usize, input)?;
         let state = base + pages * 65536;
         let args = (
             base.try_into()?,
-            case.input.len().try_into()?,
+            input.len().try_into()?,
             0,
-            case.rows.try_into()?,
+            rows.try_into()?,
             state.try_into()?,
-            (1 << case.columns.len()) - 1,
+            (1 << columns) - 1,
             0,
         );
         Ok(Self {
@@ -57,6 +67,24 @@ impl Guest {
 
     pub fn decode(&mut self) -> Result<()> {
         self.result = self.entry.call(&mut self.store, self.args)?;
+        Ok(())
+    }
+
+    #[cfg(feature = "sql")]
+    pub fn copy_column(&self, column: usize, index: usize, dst: &mut [u8]) -> Result<()> {
+        let mem = self.memory.data(&self.store);
+        let root = self.result as usize;
+        ensure!(column < word(mem, root + 16), "missing output column");
+        let child = word(mem, word(mem, root + 24) + 4 * column);
+        ensure!(
+            word(mem, child) == self.args.3 as usize
+                && word(mem, child + 4) == 0
+                && word(mem, child + 8) == 0
+                && index < word(mem, child + 12),
+            "invalid guest batch"
+        );
+        let data = word(mem, word(mem, child + 20) + 4 * index);
+        self.memory.read(&self.store, data, dst)?;
         Ok(())
     }
 
