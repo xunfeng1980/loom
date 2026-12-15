@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# Check the sidecar dependency boundary and the library linked by DuckDB.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+export CARGO_TARGET_DIR="$PWD/target"
+work=$(mktemp -d "${TMPDIR:-/tmp}/loom-invariants.XXXXXXXX")
+trap 'rm -rf "$work"' EXIT
+cargo build --release --locked --no-default-features -p loom-ffi
+dependencies() {
+    cargo tree --locked --no-default-features --edges normal --prefix none -p "$1" | awk '{print $1, $2}' | sort -u
+}
+dependencies loom-ir-core > "$work/ir"
+dependencies loom-ffi > "$work/ffi"
+if grep -E '^(arrow|parquet|vortex|lance)(-| )' "$work/ir" ||
+   grep -E '^(vortex|lance|melior|llvm-sys)(-| )' "$work/ffi"; then
+    echo "Unexpected dependency in IR or interpreter-only FFI" >&2
+    exit 1
+fi
+awk '/^arrow(-| )/ && seen[$1]++ {print "Conflicting Arrow versions for", $1; bad=1} END {exit bad}' "$work/ffi"
+
+grep -Eq '^panic *= *"unwind"' Cargo.toml
+grep -A1 '^#\[global_allocator\]' crates/loom-ffi/src/lib.rs | grep -Eq ': System = System;'
+header=crates/loom-ffi/include/loom.h
+git diff --exit-code -- "$header"
+nm -g target/release/libloom_ffi.a > "$work/symbols" 2>"$work/nm.log" || { cat "$work/nm.log" >&2; exit 1; }
+for name in loom_extract loom_verify loom_route loom_decode_carray loom_free_bytes loom_free_cstr; do
+    grep -Fq " $name(" "$header"
+    grep -Eq "[[:space:]]T[[:space:]]_?$name$" "$work/symbols"
+done
+if grep -Eq '[[:space:]][TDB][[:space:]]_?((je_|mi_|tc_)?(malloc|free|calloc|realloc)|jemalloc)$' "$work/symbols"; then
+    echo "Unexpected allocator exported by loom-ffi" >&2
+    exit 1
+fi
+echo "PASS core dependencies, allocator, release panic policy and C ABI"

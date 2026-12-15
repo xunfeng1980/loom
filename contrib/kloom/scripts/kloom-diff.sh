@@ -1,23 +1,6 @@
 #!/usr/bin/env bash
-# kloom-diff.sh — Differential validation gate: K spec-oracle vs native.
-#
-# This script is the Phase 40+ differential gate. It:
-#   1. kompiles kloom.k (Haskell backend) if needed
-#   2. Runs krun on the semantics test corpus, extracting K trace
-#   3. Runs loom-core tests (which exercise K harness vs native trace)
-#   4. Any divergence → fail-closed (exit non-zero)
-#
-# Environment:
-#   KLOOM_DEF: path to kompiled kloom definition (default: contrib/kloom/.build)
-#   KLOOM_SRC: path to kloom.k (default: contrib/kloom/src/kloom.k)
-#
-# Trust model: K is the specification baseline. Native execution is
-# validated against K inside cargo test. This script is part of CI,
-# not production.
-#
-# STRICT: This gate intentionally does NOT set LOOM_ALLOW_K_ORACLE_SKIP.
-# krun absence or divergence is a hard fail.  Local development without
-# K may use LOOM_ALLOW_K_ORACLE_SKIP=1 in direct cargo test invocations.
+# Check the K corpus against its expected results and compare a cursor
+# program with the Rust interpreter. Missing K tools or divergence fail CI.
 
 set -euo pipefail
 
@@ -77,8 +60,8 @@ fi
 # Step 2: Run krun on each semantics test, extract K trace
 # ---------------------------------------------------------------------------
 info "Running kloom semantics tests ..."
-K_OK=0
-K_FAIL=0
+results="${TMPDIR}/semantics.results"
+: > "$results"
 for testfile in "${TEST_DIR}"/*.kloom; do
     [ -f "$testfile" ] || continue
     basename="$(basename "$testfile" .kloom)"
@@ -99,49 +82,22 @@ for testfile in "${TEST_DIR}"/*.kloom; do
             }
         ' "${TMPDIR}/${basename}.krun.out" > "$ktrace"
 
-        # Verify we got at least one event or an explicit empty trace.
-        if [ -s "$ktrace" ] || grep -q '<events>' "${TMPDIR}/${basename}.krun.out"; then
-            ok "${basename} — krun (${K_OK} ok so far)"
-            K_OK=$((K_OK + 1))
-        else
-            fail "${basename} — krun produced no events"
-            K_FAIL=$((K_FAIL + 1))
-        fi
+        # krun can exit successfully with an unfinished or rejected program.
+        status=$(awk '/<status>/ {getline; print $1}' "${TMPDIR}/${basename}.krun.out")
+        appends=$(awk '/^append-(value|null):/ {n++} END {print n+0}' "$ktrace")
+        printf '%s %s %s\n' "$basename" "$status" "$appends" >> "$results"
     else
         fail "${basename} — krun failed"
-        K_FAIL=$((K_FAIL + 1))
     fi
 done
-
-info "krun results: ${K_OK} passed, ${K_FAIL} failed"
-[ "$K_FAIL" -eq 0 ] || fail "kloom semantics tests failed"
-
-# ---------------------------------------------------------------------------
-# Step 3: Run loom-core tests (K harness vs native trace)
-# ---------------------------------------------------------------------------
-info "Running loom-core differential tests (K harness vs native) ..."
-
-# Ensure krun is on PATH for the test subprocesses.
-if ! cargo test -p loom-ffi --lib kloom_harness 2>&1; then
-    fail "loom kloom harness tests failed"
-fi
-ok "kloom harness tests passed"
-
-# Run the native arrow semantic model validation tests (these compare against K).
-info "Running native model validation tests (K oracle vs native) ..."
-if ! cargo test -p loom-ffi native_arrow_semantic_shape_disable 2>&1; then
-    fail "native model validation tests failed"
-fi
-ok "native model validation tests passed"
+LC_ALL=C sort -o "$results" "$results"
+diff -u "$TEST_DIR/expected.txt" "$results" || fail "unexpected K status or append count"
+ok "K corpus status and append counts"
 
 # ---------------------------------------------------------------------------
-# Step 4: Full workspace test suite (excluding known pre-existing failures)
+# Step 3: Compare the K trace with the same program run through the decoder.
+# This gate does not require LLVM. The native JIT has its own test targets.
 # ---------------------------------------------------------------------------
-info "Running full workspace test suite ..."
-if ! cargo test --workspace 2>&1; then
-    info "Note: some pre-existing test failures in non-core crates (vortex ingress, parquet reader facts)"
-fi
-ok "full workspace test suite completed"
-
-echo ""
-echo "${GRN}=== kloom differential gate completed ===${RST}"
+cargo test --release --locked --no-default-features -p loom-ffi --lib kloom_harness
+cargo test --release --locked --no-default-features -p loom-ffi --test verified_loops -- --include-ignored
+ok "kloom differential gate completed"

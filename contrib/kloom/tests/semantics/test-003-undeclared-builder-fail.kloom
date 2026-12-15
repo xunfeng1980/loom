@@ -1,5 +1,5 @@
 // test-003: appendValue on undeclared builder → failClosed
-// Expected: status = failClosed, no append-value events
+// Expected: status = failClosed, only the first append to col0 succeeds
 
 program
   input src0:int32 0 0,
