@@ -1,9 +1,9 @@
 use crate::{
-    files::{Batch, CODECS},
+    files::{Batch, FileVersion, CODECS},
     native,
     wasm::Guest,
 };
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use loom_ffi::jit::physical::duckdb::{BoundVectors, DuckDbCache};
 use loom_ffi::{interp::physical::VerifiedKernel, jit::physical::KernelCache};
 use serde_json::{json, Value};
@@ -17,11 +17,28 @@ pub enum Backend {
     Interp,
     Jit,
     DuckDb,
+    DuckDbCached,
+}
+
+impl Backend {
+    fn direct(self) -> bool {
+        matches!(self, Self::DuckDb | Self::DuckDbCached)
+    }
+}
+
+// A slot belongs to exactly one batch index in this scan's immutable
+// manifest. BoundVectors owns both the compiled code and the checked bytes.
+struct VerifiedBatch {
+    version: FileVersion,
+    vectors: Vec<BoundVectors>,
 }
 
 #[derive(Default)]
 pub struct Timings {
     read_hash: u128,
+    batch_cache: u128,
+    batch_hits: usize,
+    batch_misses: usize,
     verify: u128,
     bind: u128,
     compile: u128,
@@ -40,6 +57,7 @@ pub struct Timings {
 impl Timings {
     pub fn result(&self, elapsed: u128) -> Value {
         let measured = self.read_hash
+            + self.batch_cache
             + self.verify
             + self.bind
             + self.compile
@@ -48,6 +66,8 @@ impl Timings {
             + self.bridge
             + self.fused;
         json!({"total_ns":elapsed, "file_read_hash_ns":self.read_hash,"program_verify_ns":self.verify,
+            "batch_cache_ns":self.batch_cache,"batch_cache_hits":self.batch_hits,
+            "batch_cache_misses":self.batch_misses,
             "input_check_ns":self.bind,"compile_ns":self.compile,"guest_setup_ns":self.guest_setup,
             "decode_ns":self.decode,"bridge_ns":self.bridge,
             "fused_decode_write_ns":self.fused,"direct_chunks":self.direct_chunks,
@@ -73,6 +93,7 @@ pub struct Scan {
     cache: KernelCache,
     direct_cache: DuckDbCache,
     vectors: Vec<BoundVectors>,
+    verified_batches: Vec<Option<VerifiedBatch>>,
     batch: usize,
     pub pos: usize,
     pub buffers: [Vec<u8>; 3],
@@ -81,9 +102,14 @@ pub struct Scan {
 
 impl Scan {
     pub fn new(backend: Backend, files: Rc<Vec<Batch>>, wasm_dir: PathBuf) -> Self {
+        let mut verified_batches = Vec::new();
+        if backend == Backend::DuckDbCached {
+            verified_batches.resize_with(files.len(), || None);
+        }
         Self {
             backend,
             files,
+            verified_batches,
             wasm_dir,
             engine: None,
             guests: Default::default(),
@@ -102,8 +128,7 @@ impl Scan {
         self.batch = 0;
         self.times = Timings::default();
     }
-    // Called only from the DuckDB table function. Every query rereads and
-    // decodes the bytes, including on warm executions.
+    // Every query decodes into fresh DuckDB chunks, including on cache hits.
     pub fn current(&mut self) -> Result<Option<BatchView<'_>>> {
         if self.batch == 0 || self.pos == self.files[self.batch - 1].rows {
             if self.batch == self.files.len() {
@@ -113,10 +138,15 @@ impl Scan {
             self.batch += 1;
             self.pos = 0;
         }
-        let output = if self.backend == Backend::DuckDb {
-            Output::Direct(&self.vectors)
-        } else {
-            Output::Buffered(&self.buffers)
+        let output = match self.backend {
+            Backend::DuckDbCached => {
+                let batch = self.verified_batches[self.batch - 1]
+                    .as_ref()
+                    .context("missing verified batch")?;
+                Output::Direct(&batch.vectors)
+            }
+            Backend::DuckDb => Output::Direct(&self.vectors),
+            _ => Output::Buffered(&self.buffers),
         };
         Ok(Some((&self.files[self.batch - 1], output, self.pos)))
     }
@@ -124,6 +154,23 @@ impl Scan {
     fn decode_next(&mut self) -> Result<()> {
         let batch = &self.files[self.batch];
         let times = &mut self.times;
+        let version = if self.backend == Backend::DuckDbCached {
+            let t = Instant::now();
+            let slot = &mut self.verified_batches[self.batch];
+            let previous = slot.take();
+            let version = batch.version()?;
+            if let Some(hit) = previous.filter(|entry| entry.version == version) {
+                *slot = Some(hit);
+                times.batch_hits += 1;
+                times.batch_cache += t.elapsed().as_nanos();
+                return Ok(());
+            }
+            times.batch_misses += 1;
+            times.batch_cache += t.elapsed().as_nanos();
+            Some(version)
+        } else {
+            None
+        };
         let t = Instant::now();
         self.vectors.clear();
         let raw = Rc::new(batch.read()?);
@@ -132,7 +179,7 @@ impl Scan {
         for (i, input) in batch.columns(&raw).into_iter().enumerate() {
             let (kind, name) = CODECS[i];
             let out = &mut self.buffers[i];
-            if self.backend != Backend::DuckDb {
+            if !self.backend.direct() {
                 out.resize(batch.output[i], 0);
             }
             match self.backend {
@@ -178,7 +225,7 @@ impl Scan {
                     }
                     times.bridge += t.elapsed().as_nanos();
                 }
-                Backend::Interp | Backend::Jit | Backend::DuckDb => {
+                Backend::Interp | Backend::Jit | Backend::DuckDb | Backend::DuckDbCached => {
                     if self.templates[i].is_none() {
                         let t = Instant::now();
                         self.templates[i] =
@@ -187,7 +234,7 @@ impl Scan {
                         times.templates += 1;
                     }
                     let verified = self.templates[i].as_ref().unwrap();
-                    if self.backend == Backend::DuckDb {
+                    if self.backend.direct() {
                         let before = self.direct_cache.compilations();
                         let t = Instant::now();
                         let code = self
@@ -239,6 +286,19 @@ impl Scan {
                     }
                 }
             }
+        }
+        if let Some(version) = version {
+            // Publish only after the digest and all three bindings succeed.
+            let t = Instant::now();
+            ensure!(
+                batch.version()? == version,
+                "file changed during verification"
+            );
+            self.verified_batches[self.batch] = Some(VerifiedBatch {
+                version,
+                vectors: std::mem::take(&mut self.vectors),
+            });
+            times.batch_cache += t.elapsed().as_nanos();
         }
         Ok(())
     }

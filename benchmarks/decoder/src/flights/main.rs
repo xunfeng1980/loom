@@ -21,13 +21,15 @@ const REF: &str = "read_parquet('ref.parquet')";
 const ROUNDS: usize = 9;
 const BUFFERED: usize = 4;
 const DIRECT: usize = 5;
-const MODES: [&str; 6] = [
+const CACHED: usize = 6;
+const MODES: [&str; 7] = [
     "parquet",
     "native",
     "anyblox_wasm",
     "loom_interp",
     "loom_jit",
     "loom_duckdb",
+    "loom_duckdb_cached",
 ];
 
 fn median(samples: &[Value], key: &str) -> u64 {
@@ -75,6 +77,7 @@ fn main() -> Result<()> {
         Backend::Interp,
         Backend::Jit,
         Backend::DuckDb,
+        Backend::DuckDbCached,
     ] {
         scans.push(Some(Rc::new(RefCell::new(Scan::new(
             backend,
@@ -109,18 +112,37 @@ fn main() -> Result<()> {
             } else {
                 json!({"total_ns":elapsed})
             };
-            if matches!(i, BUFFERED | DIRECT) {
+            if matches!(i, BUFFERED | DIRECT | CACHED) {
                 let compiled = if round == 0 { 3 } else { 0 };
-                let calls = files.len() * 3;
+                let cached = i == CACHED && round > 0;
+                let calls = if cached {
+                    0
+                } else {
+                    files.len() * files::CODECS.len()
+                };
+                let hits = if cached { files.len() } else { 0 };
+                let misses = if i == CACHED && round == 0 {
+                    files.len()
+                } else {
+                    0
+                };
                 ensure!(
                     timing["input_checks"] == calls
                         && timing["program_verifications"] == compiled
                         && timing["compilations"] == compiled
-                        && timing["cache_hits"] == calls - compiled,
+                        && timing["cache_hits"] == calls - compiled
+                        && timing["batch_cache_hits"] == hits
+                        && timing["batch_cache_misses"] == misses,
                     "unexpected cache statistics: {timing}"
                 );
+                if cached {
+                    ensure!(
+                        timing["file_read_hash_ns"] == 0 && timing["input_check_ns"] == 0,
+                        "verified batch was reloaded: {timing}"
+                    );
+                }
             }
-            if i == DIRECT {
+            if matches!(i, DIRECT | CACHED) {
                 let direct = handle.unwrap().borrow();
                 ensure!(
                     direct.buffers.iter().all(|b| b.capacity() == 0),

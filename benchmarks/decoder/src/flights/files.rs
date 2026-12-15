@@ -6,6 +6,7 @@ use loom_ffi::interp::physical::Encoding;
 use std::{
     fs::{self, File},
     io::{Read, Seek, SeekFrom, Write},
+    time::SystemTime,
 };
 
 pub const CODECS: [(Encoding, &str); 3] = [
@@ -31,7 +32,29 @@ pub struct StringLayout {
     pub len: usize,
 }
 
+// A freshness check for the local fixture. Only the encoder's digest can
+// authorize new bytes. Cache hits operate on the original immutable bytes.
+#[derive(PartialEq, Eq)]
+pub struct FileVersion {
+    len: u64,
+    modified: SystemTime,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+}
+
 impl Batch {
+    pub fn version(&self) -> Result<FileVersion> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        let m = fs::metadata(&self.file)?;
+        Ok(FileVersion {
+            len: m.len(),
+            modified: m.modified()?,
+            #[cfg(unix)]
+            identity: (m.dev(), m.ino(), m.ctime(), m.ctime_nsec()),
+        })
+    }
+
     pub fn read(&self) -> Result<Vec<u8>> {
         let mut f = File::open(&self.file)?;
         f.seek(SeekFrom::Start(self.offset))?;
@@ -196,17 +219,37 @@ fn duckdb_keeps_long_values_after_input_and_vector_reuse() -> Result<()> {
             .collect();
         batches.push(encode(&rows, file.as_file_mut(), &path)?);
     }
+    let batches = Rc::new(batches);
     let scan = Rc::new(RefCell::new(Scan::new(
-        Backend::DuckDb,
-        Rc::new(batches),
+        Backend::DuckDbCached,
+        batches.clone(),
         Default::default(),
     )));
+    db.query("SELECT count(*) FROM flight_scan()", Some(&scan))?;
+    let cold = scan.borrow().times.result(0);
+    assert_eq!(cold["batch_cache_misses"], 2);
+    assert_eq!(cold["input_checks"], 6);
+    scan.borrow_mut().reset();
     db.query(
         "CREATE TEMP TABLE persisted AS FROM flight_scan()",
         Some(&scan),
     )?;
+    let warm = scan.borrow().times.result(0);
+    assert_eq!(warm["batch_cache_hits"], 2);
+    assert_eq!(warm["input_checks"], 0);
+    assert_eq!(warm["file_read_hash_ns"], 0);
     assert_eq!(scan.borrow().times.heap_strings, 6168);
     assert_eq!(scan.borrow().times.direct_chunks, 4);
+    let control = Rc::new(RefCell::new(Scan::new(
+        Backend::DuckDb,
+        batches,
+        Default::default(),
+    )));
+    assert_eq!(
+        db.query("FROM persisted ORDER BY rowid", None)?,
+        db.query("FROM flight_scan()", Some(&control))?
+    );
+    drop(control);
     drop(scan);
     drop(file);
     let result = db.query(
@@ -224,5 +267,90 @@ fn duckdb_keeps_long_values_after_input_and_vector_reuse() -> Result<()> {
             ["13", "2056", "686", "1028", "1028"]
         ]
     );
+    Ok(())
+}
+
+#[cfg(test)]
+fn test_batch(path: &std::path::Path) -> Result<Batch> {
+    let rows: Vec<_> = (0..128)
+        .map(|i| Flight {
+            day: 12,
+            late: i % 2 == 0,
+            strings: [b"AA", b"JFK", b"ORD"],
+        })
+        .collect();
+    encode(&rows, &mut File::create(path)?, path.to_str().unwrap())
+}
+
+#[test]
+fn replacement_invalidates_only_the_changed_file() -> Result<()> {
+    use crate::scan::{Backend, Scan};
+    use std::rc::Rc;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("second.bin");
+    let batches = vec![
+        test_batch(&dir.path().join("first.bin"))?,
+        test_batch(&path)?,
+    ];
+    let mut scan = Scan::new(Backend::DuckDbCached, Rc::new(batches), Default::default());
+    let run = |scan: &mut Scan| -> Result<()> {
+        scan.reset();
+        while let Some((batch, _, _)) = scan.current()? {
+            scan.pos = batch.rows;
+        }
+        Ok(())
+    };
+    run(&mut scan)?;
+    let good = fs::read(&path)?;
+    let mut bad = good.clone();
+    bad[0] ^= 1;
+    let replacement = dir.path().join("replacement.bin");
+    fs::write(&replacement, bad)?;
+    // Matching size and mtime must not disguise a different inode.
+    #[cfg(unix)]
+    File::open(&replacement)?.set_modified(path.metadata()?.modified()?)?;
+    fs::rename(&replacement, &path)?;
+    let err = run(&mut scan).unwrap_err();
+    assert_eq!(err.to_string(), "batch digest mismatch");
+    assert_eq!(scan.times.result(0)["batch_cache_hits"], 1);
+
+    fs::write(&path, good)?;
+    run(&mut scan)?;
+    let repaired = scan.times.result(0);
+    assert_eq!(repaired["batch_cache_hits"], 1);
+    assert_eq!(repaired["input_checks"], 3);
+    assert_eq!(repaired["compilations"], 0);
+    run(&mut scan)?;
+    assert_eq!(scan.times.result(0)["batch_cache_hits"], 2);
+    fs::remove_file(&path)?;
+    assert!(run(&mut scan).is_err());
+    Ok(())
+}
+
+#[test]
+fn partial_binding_never_enters_the_cache() -> Result<()> {
+    use crate::scan::{Backend, Scan};
+    use std::rc::Rc;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("malformed.bin");
+    let mut batch = test_batch(&path)?;
+    let mut bytes = batch.read()?;
+    // Digest passes, then the third binding fails after two successful binds.
+    bytes[batch.lengths[0] + batch.lengths[1]] ^= 1;
+    batch.digest = blake3::hash(&bytes);
+    fs::write(&path, bytes)?;
+    let mut scan = Scan::new(
+        Backend::DuckDbCached,
+        Rc::new(vec![batch]),
+        Default::default(),
+    );
+    for _ in 0..2 {
+        scan.reset();
+        let err = scan.current().err().expect("malformed FSST was accepted");
+        assert_eq!(err.to_string(), "invalid FSST batch header");
+        let timing = scan.times.result(0);
+        assert_eq!(timing["batch_cache_hits"], 0);
+        assert_eq!(timing["input_checks"], 2);
+    }
     Ok(())
 }
