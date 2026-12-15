@@ -170,3 +170,59 @@ pub fn prepare() -> Result<Vec<Batch>> {
     }
     Ok(batches)
 }
+
+#[test]
+fn duckdb_keeps_long_values_after_input_and_vector_reuse() -> Result<()> {
+    use crate::{
+        db::Database,
+        scan::{Backend, Scan},
+    };
+    use std::{cell::RefCell, rc::Rc};
+    let db = Database::open()?;
+    let mut file = tempfile::NamedTempFile::new()?;
+    let path = file.path().to_str().unwrap().to_owned();
+    let mut batches = Vec::new();
+    for day in [12, 13] {
+        let rows: Vec<_> = (0..2056)
+            .map(|i| Flight {
+                day,
+                late: i % 3 == 0,
+                strings: [
+                    b"123456789012",
+                    if i % 2 == 0 { b"1234567890123" } else { b"ORD" },
+                    b"long city name spanning multiple symbols",
+                ],
+            })
+            .collect();
+        batches.push(encode(&rows, file.as_file_mut(), &path)?);
+    }
+    let scan = Rc::new(RefCell::new(Scan::new(
+        Backend::DuckDb,
+        Rc::new(batches),
+        Default::default(),
+    )));
+    db.query(
+        "CREATE TEMP TABLE persisted AS FROM flight_scan()",
+        Some(&scan),
+    )?;
+    assert_eq!(scan.borrow().times.heap_strings, 6168);
+    assert_eq!(scan.borrow().times.direct_chunks, 4);
+    drop(scan);
+    drop(file);
+    let result = db.query(
+        "SELECT day_no, count(*), count(*) FILTER (WHERE late),
+        count(*) FILTER (WHERE carrier='123456789012' AND origin='1234567890123'
+            AND dest='long city name spanning multiple symbols'),
+        count(*) FILTER (WHERE origin='ORD')
+        FROM persisted GROUP BY day_no ORDER BY day_no",
+        None,
+    )?;
+    assert_eq!(
+        result,
+        [
+            ["12", "2056", "686", "1028", "1028"],
+            ["13", "2056", "686", "1028", "1028"]
+        ]
+    );
+    Ok(())
+}

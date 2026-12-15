@@ -1525,6 +1525,7 @@ dependencies = [
  "libduckdb-sys",
  "loom-ffi",
  "serde_json",
+ "tempfile",
  "wasmtime",
 ]
 

@@ -4,6 +4,7 @@ use crate::{
     wasm::Guest,
 };
 use anyhow::{ensure, Result};
+use loom_ffi::jit::physical::duckdb::{BoundVectors, DuckDbCache};
 use loom_ffi::{interp::physical::VerifiedKernel, jit::physical::KernelCache};
 use serde_json::{json, Value};
 use std::{path::PathBuf, rc::Rc, time::Instant};
@@ -15,6 +16,7 @@ pub enum Backend {
     Wasm,
     Interp,
     Jit,
+    DuckDb,
 }
 
 #[derive(Default)]
@@ -26,6 +28,9 @@ pub struct Timings {
     guest_setup: u128,
     decode: u128,
     pub bridge: u128,
+    pub fused: u128,
+    pub direct_chunks: usize,
+    pub heap_strings: usize,
     checks: usize,
     templates: usize,
     compilations: usize,
@@ -40,17 +45,23 @@ impl Timings {
             + self.compile
             + self.guest_setup
             + self.decode
-            + self.bridge;
+            + self.bridge
+            + self.fused;
         json!({"total_ns":elapsed, "file_read_hash_ns":self.read_hash,"program_verify_ns":self.verify,
             "input_check_ns":self.bind,"compile_ns":self.compile,"guest_setup_ns":self.guest_setup,
             "decode_ns":self.decode,"bridge_ns":self.bridge,
-            "sql_and_other_ns":elapsed.saturating_sub(measured),
+            "fused_decode_write_ns":self.fused,"direct_chunks":self.direct_chunks,
+            "heap_strings":self.heap_strings,"sql_and_other_ns":elapsed.saturating_sub(measured),
             "input_checks":self.checks,"program_verifications":self.templates,
             "compilations":self.compilations,"cache_hits":self.hits})
     }
 }
 
-type BatchView<'a> = (&'a Batch, &'a [Vec<u8>; 3], usize);
+pub enum Output<'a> {
+    Buffered(&'a [Vec<u8>; 3]),
+    Direct(&'a [BoundVectors]),
+}
+type BatchView<'a> = (&'a Batch, Output<'a>, usize);
 
 pub struct Scan {
     backend: Backend,
@@ -60,6 +71,8 @@ pub struct Scan {
     guests: [Option<Module>; 3],
     templates: [Option<VerifiedKernel>; 3],
     cache: KernelCache,
+    direct_cache: DuckDbCache,
+    vectors: Vec<BoundVectors>,
     batch: usize,
     pub pos: usize,
     pub buffers: [Vec<u8>; 3],
@@ -76,6 +89,8 @@ impl Scan {
             guests: Default::default(),
             templates: Default::default(),
             cache: KernelCache::default(),
+            direct_cache: DuckDbCache::default(),
+            vectors: Vec::with_capacity(3),
             batch: 0,
             pos: 0,
             buffers: Default::default(),
@@ -98,19 +113,28 @@ impl Scan {
             self.batch += 1;
             self.pos = 0;
         }
-        Ok(Some((&self.files[self.batch - 1], &self.buffers, self.pos)))
+        let output = if self.backend == Backend::DuckDb {
+            Output::Direct(&self.vectors)
+        } else {
+            Output::Buffered(&self.buffers)
+        };
+        Ok(Some((&self.files[self.batch - 1], output, self.pos)))
     }
 
     fn decode_next(&mut self) -> Result<()> {
         let batch = &self.files[self.batch];
         let times = &mut self.times;
         let t = Instant::now();
-        let raw = batch.read()?;
+        self.vectors.clear();
+        let raw = Rc::new(batch.read()?);
+        let mut offset = 0;
         times.read_hash += t.elapsed().as_nanos();
         for (i, input) in batch.columns(&raw).into_iter().enumerate() {
             let (kind, name) = CODECS[i];
             let out = &mut self.buffers[i];
-            out.resize(batch.output[i], 0);
+            if self.backend != Backend::DuckDb {
+                out.resize(batch.output[i], 0);
+            }
             match self.backend {
                 Backend::Native => {
                     let t = Instant::now();
@@ -154,7 +178,7 @@ impl Scan {
                     }
                     times.bridge += t.elapsed().as_nanos();
                 }
-                Backend::Interp | Backend::Jit => {
+                Backend::Interp | Backend::Jit | Backend::DuckDb => {
                     if self.templates[i].is_none() {
                         let t = Instant::now();
                         self.templates[i] =
@@ -163,6 +187,30 @@ impl Scan {
                         times.templates += 1;
                     }
                     let verified = self.templates[i].as_ref().unwrap();
+                    if self.backend == Backend::DuckDb {
+                        let before = self.direct_cache.compilations();
+                        let t = Instant::now();
+                        let code = self
+                            .direct_cache
+                            .get(verified)
+                            .map_err(anyhow::Error::msg)?;
+                        if self.direct_cache.compilations() != before {
+                            times.compile += t.elapsed().as_nanos();
+                            times.compilations += 1;
+                        } else {
+                            times.hits += 1;
+                        }
+                        let t = Instant::now();
+                        let end = offset + input.len();
+                        self.vectors.push(
+                            code.bind(raw.clone(), offset..end, batch.rows)
+                                .map_err(anyhow::Error::msg)?,
+                        );
+                        times.bind += t.elapsed().as_nanos();
+                        times.checks += 1;
+                        offset = end;
+                        continue;
+                    }
                     let t = Instant::now();
                     let bound = verified
                         .bind(input, batch.rows)

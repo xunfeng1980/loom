@@ -19,12 +19,15 @@ fn query(source: &str) -> String {
 
 const REF: &str = "read_parquet('ref.parquet')";
 const ROUNDS: usize = 9;
-const MODES: [&str; 5] = [
+const BUFFERED: usize = 4;
+const DIRECT: usize = 5;
+const MODES: [&str; 6] = [
     "parquet",
     "native",
     "anyblox_wasm",
     "loom_interp",
     "loom_jit",
+    "loom_duckdb",
 ];
 
 fn median(samples: &[Value], key: &str) -> u64 {
@@ -39,6 +42,7 @@ fn main() -> Result<()> {
         args.len() == 4,
         "expected WASM_DIR FLIGHTS_CSV NEW_WORK_DIR"
     );
+    let direct_first = env::var("LOOM_DIRECT_FIRST").as_deref() == Ok("1");
     let wasm_dir = fs::canonicalize(&args[1])?;
     let csv = fs::canonicalize(&args[2])?;
     fs::create_dir(&args[3])?;
@@ -70,6 +74,7 @@ fn main() -> Result<()> {
         Backend::Wasm,
         Backend::Interp,
         Backend::Jit,
+        Backend::DuckDb,
     ] {
         scans.push(Some(Rc::new(RefCell::new(Scan::new(
             backend,
@@ -78,12 +83,18 @@ fn main() -> Result<()> {
         )))));
     }
 
-    let mut samples: [Vec<Value>; 5] = Default::default();
+    let mut samples: [Vec<Value>; MODES.len()] = Default::default();
     // Time the first execution before any correctness scans can warm LLVM.
     // Rotate warm runs to reduce sensitivity to order and clock variation.
     for round in 0..=ROUNDS {
         for k in 0..MODES.len() {
-            let i = (k + round) % MODES.len();
+            // In a separate fresh process, invert only the cold JIT order
+            // so either code generator can pay first-use LLVM initialization.
+            let i = match (round, direct_first, k) {
+                (0, true, BUFFERED) => DIRECT,
+                (0, true, DIRECT) => BUFFERED,
+                _ => (k + round) % MODES.len(),
+            };
             let handle = scans[i].as_ref();
             if let Some(h) = handle {
                 h.borrow_mut().reset();
@@ -98,7 +109,7 @@ fn main() -> Result<()> {
             } else {
                 json!({"total_ns":elapsed})
             };
-            if i == 4 {
+            if matches!(i, BUFFERED | DIRECT) {
                 let compiled = if round == 0 { 3 } else { 0 };
                 let calls = files.len() * 3;
                 ensure!(
@@ -107,6 +118,17 @@ fn main() -> Result<()> {
                         && timing["compilations"] == compiled
                         && timing["cache_hits"] == calls - compiled,
                     "unexpected cache statistics: {timing}"
+                );
+            }
+            if i == DIRECT {
+                let direct = handle.unwrap().borrow();
+                ensure!(
+                    direct.buffers.iter().all(|b| b.capacity() == 0),
+                    "unexpected decoded intermediate"
+                );
+                ensure!(
+                    timing["direct_chunks"].as_u64().unwrap() > 0 && timing["heap_strings"] == 0,
+                    "expected only inline flight codes"
                 );
             }
             samples[i].push(timing);
@@ -152,7 +174,7 @@ fn main() -> Result<()> {
         "{}",
         serde_json::to_string_pretty(&json!({
             "dataset":"nycflights13/flights","rows":336776,"duckdb":"1.5.3","threads":1,
-            "sql":query("flight_scan()"),"warm_samples":ROUNDS,
+            "first_jit":if direct_first{"loom_duckdb"}else{"loom_jit"}, "sql":query("flight_scan()"),"warm_samples":ROUNDS,
             "batches":files.iter().map(|b|json!({"file":b.file,"rows":b.rows})).collect::<Vec<_>>(),
             "parquet_bytes":fs::metadata("ref.parquet")?.len(),
             "encoded_bytes":fs::metadata("flights-0.bin")?.len()+fs::metadata("flights-1.bin")?.len(),

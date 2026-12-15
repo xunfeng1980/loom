@@ -1,8 +1,13 @@
 //! Single-threaded DuckDB C table function. Engines are thread-affine and
 //! live in the owning scan. A callback on any other thread fails closed.
-use crate::{native::word, scan::Scan};
+use crate::{
+    native::word,
+    scan::{Output, Scan},
+};
 use anyhow::{anyhow, ensure, Result};
 use libduckdb_sys::*;
+use loom_ffi::jit::physical::duckdb::{BoundVectors, InlineString};
+use std::mem::{self, MaybeUninit};
 use std::{
     cell::RefCell,
     ffi::{CStr, CString},
@@ -31,6 +36,77 @@ unsafe extern "C" fn init(info: duckdb_init_info) {
     duckdb_init_set_max_threads(info, 1);
 }
 
+// DuckDB 1.5.3 flat VARCHAR slots are 16 bytes. Probe the actual linked
+// library before publishing any inline values to the query engine.
+fn check_layout() -> Result<()> {
+    ensure!(
+        mem::align_of::<duckdb_string_t>() >= mem::align_of::<InlineString>(),
+        "bad VARCHAR alignment"
+    );
+    let slot = InlineString {
+        len: 12,
+        bytes: *b"abcdefghijkl",
+    };
+    // SAFETY: transmute checks the two sizes, and all 16 bytes are initialized.
+    unsafe {
+        let mut value = mem::transmute::<InlineString, duckdb_string_t>(slot);
+        ensure!(
+            duckdb_string_is_inlined(value) && duckdb_string_t_length(value) == 12,
+            "unsupported DuckDB string layout"
+        );
+        let data = duckdb_string_t_data(&mut value);
+        ensure!(
+            data.cast::<u8>() == ptr::addr_of!(value).cast::<u8>().add(4),
+            "unsupported inline string offset"
+        );
+    }
+    Ok(())
+}
+
+// SAFETY: bind() declares these five flat, non-nullable output columns in
+// order. The caller limits n to the current vector capacity. Pointers only
+// live during this callback and are never retained by the compiled code.
+unsafe fn direct(
+    out: duckdb_data_chunk,
+    kernels: &[BoundVectors],
+    start: usize,
+    n: usize,
+) -> Result<usize> {
+    let days = duckdb_vector_get_data(duckdb_data_chunk_get_vector(out, 0));
+    let flags = duckdb_vector_get_data(duckdb_data_chunk_get_vector(out, 1));
+    kernels[0]
+        .integers(
+            start,
+            std::slice::from_raw_parts_mut(days.cast::<MaybeUninit<i32>>(), n),
+        )
+        .map_err(anyhow::Error::msg)?;
+    kernels[1]
+        .booleans(
+            start,
+            std::slice::from_raw_parts_mut(flags.cast::<MaybeUninit<u8>>(), n),
+        )
+        .map_err(anyhow::Error::msg)?;
+    let mut heap = 0;
+    for c in 0..3 {
+        let vector = duckdb_data_chunk_get_vector(out, 2 + c as u64);
+        let cells = duckdb_vector_get_data(vector).cast::<MaybeUninit<InlineString>>();
+        let long = kernels[2]
+            .strings(c, start, std::slice::from_raw_parts_mut(cells, n))
+            .map_err(anyhow::Error::msg)?;
+        heap += long.len();
+        // The exclusive slice borrow ends before DuckDB owns the strings.
+        for (row, value) in long {
+            duckdb_vector_assign_string_element_len(
+                vector,
+                row as u64,
+                value.as_ptr().cast(),
+                value.len() as u64,
+            );
+        }
+    }
+    Ok(heap)
+}
+
 unsafe extern "C" fn scan(info: duckdb_function_info, out: duckdb_data_chunk) {
     let outcome = std::panic::catch_unwind(|| {
         ACTIVE.with(|cell| -> Result<()> {
@@ -39,12 +115,24 @@ unsafe extern "C" fn scan(info: duckdb_function_info, out: duckdb_data_chunk) {
                 .as_ref()
                 .ok_or_else(|| anyhow!("inactive flight scan"))?;
             let mut state = handle.try_borrow_mut()?;
-            let Some((batch, buffers, start)) = state.current()? else {
+            let Some((batch, output, start)) = state.current()? else {
                 duckdb_data_chunk_set_size(out, 0);
                 return Ok(());
             };
             let t = Instant::now();
             let n = (batch.rows - start).min(duckdb_vector_size() as usize);
+            let buffers = match output {
+                Output::Buffered(buffers) => buffers,
+                Output::Direct(kernels) => {
+                    let heap = direct(out, kernels, start, n)?;
+                    duckdb_data_chunk_set_size(out, n as u64);
+                    state.pos += n;
+                    state.times.fused += t.elapsed().as_nanos();
+                    state.times.direct_chunks += 1;
+                    state.times.heap_strings += heap;
+                    return Ok(());
+                }
+            };
             // DuckDB provides flat vectors of at least vector_size() elements,
             // according to the five types declared in bind(). Strings are copied.
             let days = duckdb_vector_get_data(duckdb_data_chunk_get_vector(out, 0)).cast::<u8>();
@@ -144,6 +232,7 @@ impl Database {
             duckdb_destroy_table_function(&mut f);
             ensure!(status == duckdb_state_DuckDBSuccess, "registration failed");
         }
+        check_layout()?;
         d.query("SET threads=1", None)?;
         Ok(d)
     }
