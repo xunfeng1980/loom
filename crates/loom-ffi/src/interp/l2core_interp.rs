@@ -37,6 +37,7 @@ use std::collections::HashMap;
 use arrow_data::ArrayData;
 use arrow_schema::{DataType, Field, Schema};
 
+use loom_ir_core::full_verifier::cursor_stride;
 use loom_ir_core::l2_core::{
     Capability, L2CoreProgram, L2CoreStmt, L2DataType, ScalarExpr, ScalarType, ScalarValue,
 };
@@ -70,6 +71,9 @@ pub enum InterpError {
     },
     /// The program exceeded its declared `max_steps` budget (loop guard).
     StepBudgetExceeded(u64),
+    BuilderBudgetExceeded(String),
+    TotalBuilderBudgetExceeded,
+    InvalidLoopBounds,
     /// The program executed a `FailClosed` statement.
     FailClosed(String),
     /// The program declared no output builders (nothing to decode).
@@ -107,6 +111,9 @@ impl std::fmt::Display for InterpError {
             InterpError::StepBudgetExceeded(max) => {
                 write!(f, "step budget exceeded (max_steps = {max})")
             }
+            InterpError::BuilderBudgetExceeded(id) => write!(f, "event limit exceeded for builder '{id}'"),
+            InterpError::TotalBuilderBudgetExceeded => write!(f, "total builder event limit exceeded"),
+            InterpError::InvalidLoopBounds => write!(f, "invalid loop bounds or cursor stride"),
             InterpError::FailClosed(code) => write!(f, "fail-closed: {code}"),
             InterpError::NoOutputBuilders => write!(f, "program declares no output builders"),
             InterpError::DuplicateBuilder(id) => write!(f, "duplicate output builder id '{id}'"),
@@ -157,8 +164,7 @@ pub fn interpret_l2core(
 ) -> Result<Vec<DecodedColumn>, InterpError> {
     // Initialise one output builder per OutputBuilder capability, in order.
     let mut builder_order: Vec<String> = Vec::new();
-    let mut builder_types: HashMap<String, L2DataType> = HashMap::new();
-    let mut builders: HashMap<String, OutputBuilder> = HashMap::new();
+    let mut builders = HashMap::new();
 
     for capability in &program.capabilities {
         if let Capability::OutputBuilder(b) = capability {
@@ -166,8 +172,15 @@ pub fn interpret_l2core(
                 return Err(InterpError::DuplicateBuilder(b.id.clone()));
             }
             builder_order.push(b.id.clone());
-            builder_types.insert(b.id.clone(), b.arrow_type.clone());
-            builders.insert(b.id.clone(), OutputBuilder::new(&l2_to_arrow_type(&b.arrow_type)));
+            builders.insert(
+                b.id.clone(),
+                ExecutionBuilder {
+                    output: OutputBuilder::new(&l2_to_arrow_type(&b.arrow_type)),
+                    arrow_type: b.arrow_type.clone(),
+                    remaining: b.max_events,
+                    nullable: b.nullable,
+                },
+            );
         }
     }
 
@@ -178,7 +191,8 @@ pub fn interpret_l2core(
     let mut state = ExecState {
         inputs,
         builders: &mut builders,
-        builder_types: &builder_types,
+        remaining_events: program.resource_budget.max_builder_events,
+        max_rows: program.resource_budget.max_rows,
         env: HashMap::new(),
         steps: 0,
         max_steps: program.resource_budget.max_steps,
@@ -191,8 +205,8 @@ pub fn interpret_l2core(
     let mut row_count: Option<usize> = None;
     for id in &builder_order {
         let builder = builders.remove(id).expect("builder present");
-        let arrow_type = builder_types.get(id).cloned().expect("type present");
-        let data = builder.finish();
+        let arrow_type = builder.arrow_type;
+        let data = builder.output.finish();
         match row_count {
             None => row_count = Some(data.len()),
             Some(rc) if rc != data.len() => return Err(InterpError::RaggedColumns),
@@ -232,10 +246,18 @@ pub fn schema_from_columns(columns: &[DecodedColumn]) -> Schema {
 // Execution internals
 // ---------------------------------------------------------------------------
 
+struct ExecutionBuilder {
+    output: OutputBuilder,
+    arrow_type: L2DataType,
+    remaining: u64,
+    nullable: bool,
+}
+
 struct ExecState<'a, 'b> {
     inputs: &'a InputSlices<'a>,
-    builders: &'b mut HashMap<String, OutputBuilder>,
-    builder_types: &'b HashMap<String, L2DataType>,
+    builders: &'b mut HashMap<String, ExecutionBuilder>,
+    remaining_events: u64,
+    max_rows: u64,
     env: HashMap<String, ScalarValue>,
     steps: u64,
     max_steps: u64,
@@ -243,9 +265,58 @@ struct ExecState<'a, 'b> {
 
 impl ExecState<'_, '_> {
     fn tick(&mut self) -> Result<(), InterpError> {
-        self.steps = self.steps.saturating_add(1);
-        if self.max_steps != 0 && self.steps > self.max_steps {
+        if self.steps >= self.max_steps {
             return Err(InterpError::StepBudgetExceeded(self.max_steps));
+        }
+        self.steps += 1;
+        Ok(())
+    }
+
+    fn next_event(&mut self, id: &str) -> Result<&mut ExecutionBuilder, InterpError> {
+        let builder = self
+            .builders
+            .get_mut(id)
+            .ok_or_else(|| InterpError::UnknownBuilder(id.to_owned()))?;
+        if builder.remaining == 0 {
+            return Err(InterpError::BuilderBudgetExceeded(id.to_owned()));
+        }
+        if self.remaining_events == 0 {
+            return Err(InterpError::TotalBuilderBudgetExceeded);
+        }
+        builder.remaining -= 1;
+        self.remaining_events -= 1;
+        Ok(builder)
+    }
+
+    fn run_loop(
+        &mut self,
+        index: &str,
+        start: u64,
+        end: u64,
+        step: u64,
+        body: &[L2CoreStmt],
+    ) -> Result<(), InterpError> {
+        if end < start || end - start > self.max_rows {
+            return Err(InterpError::InvalidLoopBounds);
+        }
+        if start == end || body.is_empty() {
+            return Ok(());
+        }
+        let outer = self.env.remove(index);
+        let mut i = start;
+        while i < end {
+            self.env.insert(index.to_owned(), ScalarValue::UInt64(i));
+            exec_block(body, self)?;
+            // Stepping beyond u64::MAX also crosses any representable limit.
+            let Some(next) = i.checked_add(step) else {
+                break;
+            };
+            i = next;
+        }
+        if let Some(value) = outer {
+            self.env.insert(index.to_owned(), value);
+        } else {
+            self.env.remove(index);
         }
         Ok(())
     }
@@ -267,17 +338,11 @@ fn exec_stmt(stmt: &L2CoreStmt, state: &mut ExecState) -> Result<(), InterpError
             end,
             body,
         } => {
-            let start = eval_int(start, &state.env)?;
-            let end = eval_int(end, &state.env)?;
-            let mut i = start;
-            while i < end {
-                state
-                    .env
-                    .insert(index.clone(), ScalarValue::UInt64(i as u64));
-                exec_block(body, state)?;
-                i += 1;
-            }
-            Ok(())
+            let start = u64::try_from(eval_int(start, &state.env)?)
+                .map_err(|_| InterpError::InvalidLoopBounds)?;
+            let end = u64::try_from(eval_int(end, &state.env)?)
+                .map_err(|_| InterpError::InvalidLoopBounds)?;
+            state.run_loop(index, start, end, 1, body)
         }
         L2CoreStmt::CursorLoop {
             cursor,
@@ -285,18 +350,10 @@ fn exec_stmt(stmt: &L2CoreStmt, state: &mut ExecState) -> Result<(), InterpError
             progress,
             body,
         } => {
-            // Bounded cursor: advance by `progress` (>=1) until `limit`.
-            let limit = eval_int(limit, &state.env)?;
-            let step = eval_int(progress, &state.env)?.max(1);
-            let mut c = 0i128;
-            while c < limit {
-                state
-                    .env
-                    .insert(cursor.clone(), ScalarValue::UInt64(c as u64));
-                exec_block(body, state)?;
-                c += step;
-            }
-            Ok(())
+            let limit = u64::try_from(eval_int(limit, &state.env)?)
+                .map_err(|_| InterpError::InvalidLoopBounds)?;
+            let step = cursor_stride(cursor, progress).ok_or(InterpError::InvalidLoopBounds)?;
+            state.run_loop(cursor, 0, limit, step, body)
         }
         L2CoreStmt::ReadInput {
             capability,
@@ -330,23 +387,18 @@ fn exec_stmt(stmt: &L2CoreStmt, state: &mut ExecState) -> Result<(), InterpError
         }
         L2CoreStmt::AppendValue { builder, value } => {
             let v = eval_scalar(value, &state.env)?;
-            let ty = state
-                .builder_types
-                .get(builder)
-                .cloned()
-                .ok_or_else(|| InterpError::UnknownBuilder(builder.clone()))?;
-            let b = state
-                .builders
-                .get_mut(builder)
-                .ok_or_else(|| InterpError::UnknownBuilder(builder.clone()))?;
-            append_scalar(b, &ty, &v)
+            let b = state.next_event(builder)?;
+            append_scalar(&mut b.output, &b.arrow_type, &v)
         }
         L2CoreStmt::AppendNull { builder } => {
-            let b = state
-                .builders
-                .get_mut(builder)
-                .ok_or_else(|| InterpError::UnknownBuilder(builder.clone()))?;
-            b.append_null();
+            let b = state.next_event(builder)?;
+            if !b.nullable {
+                return Err(InterpError::TypeMismatch {
+                    builder_type: b.arrow_type.clone(),
+                    detail: "null in non-nullable builder",
+                });
+            }
+            b.output.append_null();
             Ok(())
         }
         L2CoreStmt::FailClosed { code } => Err(InterpError::FailClosed(code.clone())),

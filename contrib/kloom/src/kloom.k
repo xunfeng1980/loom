@@ -584,10 +584,10 @@ module LOOMCORE
        requires N >Int 0
   rule IsMonotoneProgress(_, _, _) => false [owise]
 
-  syntax KItem ::= ExecCursorLoopLoop(Id, Int, Stmts, Map, Int, Int)
+  syntax KItem ::= ExecCursorLoopLoop(Id, Int, Int, Stmts, Map, Int, Int)
 
-  rule <k> ExecStmt(cursorLoop(Cursor:Id, LimitExpr:ScalarExpr, ProgressExpr:ScalarExpr, Body:Stmts))
-           => ExecCursorLoopLoop(Cursor, LimitVal, Body, Saved, 0, MaxR)
+  rule <k> ExecStmt(cursorLoop(Cursor:Id, LimitExpr:ScalarExpr, add(Cursor, Step:Int), Body:Stmts))
+           => ExecCursorLoopLoop(Cursor, LimitVal, Step, Body, Saved, 0, MaxR)
            ...
        </k>
        <scalars> Saved:Map </scalars>
@@ -596,16 +596,16 @@ module LOOMCORE
        requires EvalConst(LimitExpr) ==Int LimitVal
         andBool LimitVal >=Int 0
         andBool LimitVal <=Int (MaxR -Int R)
-        andBool IsMonotoneProgress(Cursor, ProgressExpr, Saved)
+        andBool Step >Int 0
 
-  rule <k> ExecCursorLoopLoop(Cursor, Remaining, Body, Saved, Count, Max)
-           => RestoreScalars(Saved) ~> SetScalar(Cursor, rowIndexTy) ~> ExecBody(Body) ~> ExecCursorLoopLoop(Cursor, Remaining -Int 1, Body, Saved, Count +Int 1, Max)
+  rule <k> ExecCursorLoopLoop(Cursor, Remaining, Step, Body, Saved, Count, Max)
+           => RestoreScalars(Saved) ~> SetScalar(Cursor, rowIndexTy) ~> ExecBody(Body) ~> ExecCursorLoopLoop(Cursor, Remaining -Int Step, Step, Body, Saved, Count +Int 1, Max)
            ...
        </k>
        requires Remaining >Int 0
         andBool Count <Int Max
 
-  rule <k> ExecCursorLoopLoop(Cursor, Remaining, Body, Saved, Count, Max) => .K ... </k>
+  rule <k> ExecCursorLoopLoop(Cursor, Remaining, Step, Body, Saved, Count, Max) => .K ... </k>
        <scalars> _ => Saved </scalars>
        requires Remaining <=Int 0
 

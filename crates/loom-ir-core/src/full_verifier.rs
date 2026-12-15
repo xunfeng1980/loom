@@ -177,7 +177,7 @@ pub fn verify_l2_core(program: &L2CoreProgram) -> FullVerificationReport {
     let mut report = FullVerificationReport::default();
     let mut state = AbstractState::from_program(program);
 
-    verify_statements(&program.body, "$.body", &mut state, &mut report);
+    verify_statements(&program.body, "$.body", 1, &mut state, &mut report);
 
     if state.constraints.iter().count() as u64 > state.resource_budget.max_constraint_count {
         report.push(
@@ -244,16 +244,21 @@ pub fn verify_l2_core_bytes(bytes: &[u8]) -> FullVerificationReport {
     }
 }
 
+// Walk each statement once. The multiplier includes only the enclosing loops.
 fn verify_statements(
     body: &[L2CoreStmt],
     path: &str,
+    executions: u64,
     state: &mut AbstractState,
     report: &mut FullVerificationReport,
 ) {
     for (idx, stmt) in body.iter().enumerate() {
         let stmt_path = format!("{path}[{idx}]");
-        state.steps_used = state.steps_used.saturating_add(1);
-        if state.steps_used > state.resource_budget.max_steps {
+        if !charge(
+            &mut state.steps_used,
+            executions,
+            state.resource_budget.max_steps,
+        ) {
             report.push(
                 FullVerificationCode::ResourceBudgetExceeded,
                 format!("{stmt_path}.steps"),
@@ -280,12 +285,7 @@ fn verify_statements(
 
                 match iterations {
                     Some(count) if count <= state.resource_budget.max_rows => {
-                        state.loop_bounds.push((index.clone(), count));
-                        state
-                            .scalar_types
-                            .insert(index.clone(), ScalarType::RowIndex);
-                        verify_statements(body, &format!("{stmt_path}.body"), state, report);
-                        state.scalar_types.remove(index);
+                        verify_loop(index, count, executions, body, &stmt_path, state, report);
                     }
                     Some(count) => report.push(
                         FullVerificationCode::ResourceBudgetExceeded,
@@ -308,42 +308,41 @@ fn verify_statements(
                 progress,
                 body,
             } => {
-                let limit_bound = const_u64(limit);
-                if !is_monotone_progress(cursor, progress) {
+                let Some(step) = cursor_stride(cursor, progress) else {
                     report.push(
                         FullVerificationCode::NonMonotoneCursorLoop,
                         format!("{stmt_path}.progress"),
                         "CursorLoop progress must advance the cursor by a positive constant",
                     );
-                } else {
-                    push_decreases_constraint(cursor, &stmt_path, state);
-                }
-
-                if let Some(limit) = limit_bound {
-                    if limit > state.resource_budget.max_rows {
-                        report.push(
-                            FullVerificationCode::ResourceBudgetExceeded,
-                            format!("{stmt_path}.limit"),
-                            format!(
-                                "CursorLoop limit {limit} exceeds row budget {}",
-                                state.resource_budget.max_rows
-                            ),
+                    continue;
+                };
+                push_decreases_constraint(cursor, &stmt_path, state);
+                match const_u64(limit) {
+                    Some(limit) if limit <= state.resource_budget.max_rows => {
+                        verify_loop(
+                            cursor,
+                            limit.div_ceil(step),
+                            executions,
+                            body,
+                            &stmt_path,
+                            state,
+                            report,
                         );
                     }
-                    state.loop_bounds.push((cursor.clone(), limit));
-                } else {
-                    report.push(
+                    Some(limit) => report.push(
+                        FullVerificationCode::ResourceBudgetExceeded,
+                        format!("{stmt_path}.limit"),
+                        format!(
+                            "CursorLoop limit {limit} exceeds row budget {}",
+                            state.resource_budget.max_rows
+                        ),
+                    ),
+                    None => report.push(
                         FullVerificationCode::InvalidLoopBounds,
                         format!("{stmt_path}.limit"),
                         "CursorLoop limit must be a finite constant",
-                    );
+                    ),
                 }
-
-                state
-                    .scalar_types
-                    .insert(cursor.clone(), ScalarType::RowIndex);
-                verify_statements(body, &format!("{stmt_path}.body"), state, report);
-                state.scalar_types.remove(cursor);
             }
             L2CoreStmt::ReadInput {
                 capability,
@@ -363,7 +362,10 @@ fn verify_statements(
                 };
                 if let (Some(offset), Some(width)) = (const_u64(offset), const_u64(width)) {
                     // ReadInput addresses the already-windowed slice, not the file.
-                    if offset.checked_add(width).is_none_or(|end| end > input.length) {
+                    if offset
+                        .checked_add(width)
+                        .is_none_or(|end| end > input.length)
+                    {
                         report.push(
                             FullVerificationCode::MissingInputCapability,
                             format!("{stmt_path}.range"),
@@ -411,9 +413,7 @@ fn verify_statements(
                     }
                 }
 
-                builder_state.emitted_events = builder_state.emitted_events.saturating_add(1);
-                state.builder_events_used = state.builder_events_used.saturating_add(1);
-                check_builder_budget(builder, &stmt_path, state, report);
+                charge_builder(builder, executions, &stmt_path, state, report);
             }
             L2CoreStmt::AppendNull { builder } => {
                 let Some(builder_state) = state.output_builders.get_mut(builder) else {
@@ -433,9 +433,7 @@ fn verify_statements(
                     );
                 }
 
-                builder_state.emitted_events = builder_state.emitted_events.saturating_add(1);
-                state.builder_events_used = state.builder_events_used.saturating_add(1);
-                check_builder_budget(builder, &stmt_path, state, report);
+                charge_builder(builder, executions, &stmt_path, state, report);
             }
             L2CoreStmt::FailClosed { .. } => {
                 report.push(
@@ -449,13 +447,39 @@ fn verify_statements(
                 then_body,
                 else_body,
             } => {
-                // The condition is evaluated each iteration; both branches are
-                // statically verified. Builder-event counts add both branches
-                // (a conservative over-count vs. the single branch taken at
-                // runtime), which is sound for the fail-closed budget check.
                 verify_expr(cond, &format!("{stmt_path}.cond"), state, report);
-                verify_statements(then_body, &format!("{stmt_path}.then"), state, report);
-                verify_statements(else_body, &format!("{stmt_path}.else"), state, report);
+                // Both paths start at the same cost. Only one executes per visit.
+                let steps = state.steps_used;
+                let events = state.builder_events_used;
+                let builders = state.output_builders.clone();
+                let types = state.scalar_types.clone();
+                verify_statements(
+                    then_body,
+                    &format!("{stmt_path}.then"),
+                    executions,
+                    state,
+                    report,
+                );
+                let then_steps = std::mem::replace(&mut state.steps_used, steps);
+                let then_events = std::mem::replace(&mut state.builder_events_used, events);
+                let then_builders = std::mem::replace(&mut state.output_builders, builders);
+                let then_types = std::mem::replace(&mut state.scalar_types, types);
+                verify_statements(
+                    else_body,
+                    &format!("{stmt_path}.else"),
+                    executions,
+                    state,
+                    report,
+                );
+                state.steps_used = state.steps_used.max(then_steps);
+                state.builder_events_used = state.builder_events_used.max(then_events);
+                for (id, builder) in &mut state.output_builders {
+                    builder.emitted_events =
+                        builder.emitted_events.max(then_builders[id].emitted_events);
+                }
+                state
+                    .scalar_types
+                    .retain(|id, ty| then_types.get(id) == Some(ty));
             }
         }
     }
@@ -507,30 +531,72 @@ fn verify_expr(
     }
 }
 
-fn check_builder_budget(
-    builder: &str,
+fn verify_loop(
+    index: &str,
+    count: u64,
+    executions: u64,
+    body: &[L2CoreStmt],
     path: &str,
     state: &mut AbstractState,
     report: &mut FullVerificationReport,
 ) {
-    if state.builder_events_used > state.resource_budget.max_builder_events {
+    let Some(visits) = executions.checked_mul(count) else {
+        report.push(
+            FullVerificationCode::ResourceBudgetExceeded,
+            path,
+            "nested loop count exceeds u64",
+        );
+        return;
+    };
+    // Verify the body even for an empty range, without exporting its bindings.
+    let before_empty = (count == 0).then(|| state.scalar_types.clone());
+    let previous = state
+        .scalar_types
+        .insert(index.to_owned(), ScalarType::RowIndex);
+    state.loop_bounds.push((index.to_owned(), count));
+    verify_statements(body, &format!("{path}.body"), visits, state, report);
+    state.loop_bounds.pop();
+    if let Some(types) = before_empty {
+        state.scalar_types = types;
+    } else if let Some(ty) = previous {
+        state.scalar_types.insert(index.to_owned(), ty);
+    } else {
+        state.scalar_types.remove(index);
+    }
+}
+
+// Saturating arithmetic would silently accept an overflow at a u64::MAX limit.
+fn charge(used: &mut u64, amount: u64, limit: u64) -> bool {
+    let Some(total) = used.checked_add(amount) else {
+        return false;
+    };
+    *used = total;
+    total <= limit
+}
+
+fn charge_builder(
+    builder: &str,
+    executions: u64,
+    path: &str,
+    state: &mut AbstractState,
+    report: &mut FullVerificationReport,
+) {
+    let limit = state.resource_budget.max_builder_events;
+    if !charge(&mut state.builder_events_used, executions, limit) {
         report.push(
             FullVerificationCode::ResourceBudgetExceeded,
             format!("{path}.builder"),
-            format!(
-                "builder events {} exceed resource budget {}",
-                state.builder_events_used, state.resource_budget.max_builder_events
-            ),
+            format!("builder events exceed resource budget {limit}"),
         );
     }
-    if let Some(builder_state) = state.output_builders.get(builder) {
-        if builder_state.emitted_events > builder_state.max_events {
+    if let Some(b) = state.output_builders.get_mut(builder) {
+        if !charge(&mut b.emitted_events, executions, b.max_events) {
             report.push(
                 FullVerificationCode::ResourceBudgetExceeded,
                 format!("{path}.builder"),
                 format!(
-                    "builder '{builder}' events {} exceed builder budget {}",
-                    builder_state.emitted_events, builder_state.max_events
+                    "builder '{builder}' events exceed builder budget {}",
+                    b.max_events
                 ),
             );
         }
@@ -675,13 +741,14 @@ fn const_u64(expr: &ScalarExpr) -> Option<u64> {
     }
 }
 
-fn is_monotone_progress(cursor: &str, expr: &ScalarExpr) -> bool {
+/// Extract the positive constant in the only verified cursor update, `cursor + stride`.
+/// The interpreter uses this same rule before entering the loop.
+pub fn cursor_stride(cursor: &str, expr: &ScalarExpr) -> Option<u64> {
     match expr {
-        ScalarExpr::Add(lhs, rhs) => {
-            matches!(lhs.as_ref(), ScalarExpr::Var(name) if name == cursor)
-                && const_u64(rhs).is_some_and(|value| value > 0)
+        ScalarExpr::Add(lhs, rhs) if matches!(lhs.as_ref(), ScalarExpr::Var(name) if name == cursor) => {
+            const_u64(rhs).filter(|step| *step > 0)
         }
-        _ => false,
+        _ => None,
     }
 }
 
