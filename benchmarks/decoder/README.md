@@ -1,5 +1,9 @@
 # Four-way physical decoder comparison
 
+For the flight SQL benchmark, cache lifecycle, and SIMD results see
+[DuckDB over real flight records](FLIGHTS.md). The historical table below
+predates cached machine code and vector lowering.
+
 One deterministic input per encoding goes to four implementations. The benchmark measures repeated, single-threaded decoding of one resident batch. It excludes file I/O, DuckDB scans, SQL and Arrow import into a host database.
 
 | Path | Code being timed |
@@ -38,7 +42,7 @@ cargo test --release --locked -p loom-ffi --test physical --no-default-features
 
 Set `MLIR_SYS_220_PREFIX` for an LLVM installation outside `/opt/homebrew/opt/llvm` and `WASM_TOOLCHAIN` to select another installed guest compiler. The harness has its own Cargo workspace and lockfile. The launcher uses the repository target directory and stores guest builds under `.tools`. The row count must be a multiple of eight from 8 through 1,000,000. Sample counts must be odd from 1 through 101.
 
-## Recorded run
+## Recorded run before SIMD and cross-batch reuse
 
 [Raw samples, input and guest hashes](results/apple-m1-200k.json) were collected on 2026-12-15 on Apple M1, macOS 26.5.2, rustc 1.92.0, LLVM 22.1.7, Wasmtime 26.0.1 with Cranelift and guest rustc 1.98.0-nightly (61d7280f3). Each cell shows **million rows per second** for 200,000 rows per batch. Higher is faster. After calibration targeting 10 ms per sample, the runner rotates the order of the four paths and reports the median of nine samples. Output verification is outside the timed interval.
 
