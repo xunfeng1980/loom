@@ -39,6 +39,13 @@ under `COUNT(*)`. Use `read_parquet` explicitly for native fallback.
 DUCKDB_CLI=/path/to/duckdb bash scripts/duckdb-physical.sh
 ```
 
+On Linux (x86-64 and ARM64), CMake downloads DuckDB v1.5.3's static libraries
+from GitHub on the first build and verifies their SHA-256 digest. The extension
+links them privately and runs without a separate `libduckdb.so`. For offline
+builds, configure `contrib/duckdb-ext/build` first with
+`-DFETCHCONTENT_SOURCE_DIR_DUCKDB_STATIC_LIBS=/absolute/path/to/extracted-archives`
+using the matching `static-libs-linux-amd64.zip` or `static-libs-linux-arm64.zip`.
+
 Use the built tools with your own file. Generation writes or replaces the adjacent
 `values.parquet.loomsidecar` and leaves the original file unchanged.
 

@@ -32,6 +32,12 @@ Sidecar 是携带在宿主数据旁的可剥离元数据：
 DUCKDB_CLI=/path/to/duckdb bash scripts/duckdb-physical.sh
 ```
 
+Linux（x86-64 和 ARM64）首次构建时，CMake 会从 GitHub 下载 DuckDB v1.5.3 的静态库并校验
+SHA-256。扩展会把所需代码链接到自身，运行时无需另装 `libduckdb.so`。
+离线构建时，请先解压对应架构的 `static-libs-linux-amd64.zip` 或 `static-libs-linux-arm64.zip`，
+然后配置 `contrib/duckdb-ext/build`，传入
+`-DFETCHCONTENT_SOURCE_DIR_DUCKDB_STATIC_LIBS=/解压目录的绝对路径`。
+
 也可以用刚才编译好的工具读取自己的文件。生成命令会写入或替换旁边的
 `values.parquet.loomsidecar`，原文件保持不变。
 

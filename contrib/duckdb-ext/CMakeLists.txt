@@ -16,6 +16,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(WORKSPACE_ROOT "${CMAKE_SOURCE_DIR}/../..")
 set(WORKSPACE_CARGO_TOML "${WORKSPACE_ROOT}/Cargo.toml")
 set(LIBLOOM_FFI "${WORKSPACE_ROOT}/target/release/libloom_ffi.a")
+set(DUCKDB_VERSION v1.5.3)
 
 # ---------------------------------------------------------------------------
 # Step 1: cargo build trigger — ensures the sidecar staticlib is fresh before link.
@@ -51,8 +52,7 @@ target_include_directories(loom_loadable_extension PRIVATE
 )
 target_compile_definitions(loom_loadable_extension PRIVATE LOOM_SIDECAR_ONLY)
 
-# Link the Rust staticlib.  Do NOT link libduckdb — DuckDB symbols are resolved
-# at dlopen time from the CLI binary.
+# Link the Rust decoder on both platforms.
 target_link_libraries(loom_loadable_extension PRIVATE
     "${LIBLOOM_FFI}"
 )
@@ -63,19 +63,44 @@ target_link_libraries(loom_loadable_extension PRIVATE
 # macOS: -undefined dynamic_lookup lets DuckDB symbols resolve from the CLI at
 #        runtime.  -exported_symbol restricts the export list to the named entry
 #        symbol.
-# Linux: -fvisibility=hidden + --exclude-libs,ALL achieves the same hiding.
+# Linux: the release CLI does not export DuckDB's C++ symbols. Resolve them
+# inside the extension and keep the linked archives private.
 # ---------------------------------------------------------------------------
 if(APPLE)
     target_link_options(loom_loadable_extension PRIVATE
         "-undefined" "dynamic_lookup"
         "-Wl,-exported_symbol,_loom_duckdb_cpp_init"
     )
-elseif(UNIX)
-    target_compile_options(loom_loadable_extension PRIVATE
-        "-fvisibility=hidden"
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
+        set(DUCKDB_ARCH amd64)
+        set(DUCKDB_SHA256 a2f17483390ed331bf7ef68e0568188b1ede28a112cc58561e49b6394198367e)
+    elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
+        set(DUCKDB_ARCH arm64)
+        set(DUCKDB_SHA256 b89b39dc12e3e6f21e598f53d9df987e36419fc0f3abf08d107689a1a4210bfb)
+    else()
+        message(FATAL_ERROR "Unsupported DuckDB Linux architecture: ${CMAKE_SYSTEM_PROCESSOR}")
+    endif()
+
+    include(FetchContent)
+    if(POLICY CMP0135)
+        cmake_policy(SET CMP0135 NEW)
+    endif()
+    FetchContent_Declare(duckdb_static_libs
+        URL "https://github.com/duckdb/duckdb/releases/download/${DUCKDB_VERSION}/static-libs-linux-${DUCKDB_ARCH}.zip"
+        URL_HASH "SHA256=${DUCKDB_SHA256}"
+        TLS_VERIFY ON
     )
+    FetchContent_MakeAvailable(duckdb_static_libs)
+    # The release archives reference each other, including the generated
+    # extension loader. Rescan until the linker has resolved all references.
+    file(GLOB duckdb_archives "${duckdb_static_libs_SOURCE_DIR}/lib*.a")
+    target_link_libraries(loom_loadable_extension PRIVATE
+        "-Wl,--start-group" ${duckdb_archives} "-Wl,--end-group" ${CMAKE_DL_LIBS}
+    )
+    target_compile_options(loom_loadable_extension PRIVATE "-fvisibility=hidden")
     target_link_options(loom_loadable_extension PRIVATE
-        "-Wl,--exclude-libs,ALL"
+        "-Wl,--exclude-libs,ALL" "-Wl,-z,defs" "-Wl,--gc-sections"
     )
 endif()
 
@@ -97,10 +122,8 @@ if(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "arm64")
     set(DUCKDB_PLATFORM "osx_arm64")
 elseif(APPLE)
     set(DUCKDB_PLATFORM "osx_amd64")
-elseif(UNIX AND CMAKE_SYSTEM_PROCESSOR MATCHES "(x86_64|amd64|AMD64)")
-    set(DUCKDB_PLATFORM "linux_amd64")
-elseif(UNIX AND CMAKE_SYSTEM_PROCESSOR MATCHES "(aarch64|arm64)")
-    set(DUCKDB_PLATFORM "linux_arm64")
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    set(DUCKDB_PLATFORM "linux_${DUCKDB_ARCH}")
 else()
     message(FATAL_ERROR "Unsupported platform for DuckDB extension: ${CMAKE_SYSTEM_NAME}/${CMAKE_SYSTEM_PROCESSOR}")
 endif()
@@ -119,9 +142,9 @@ add_custom_command(
         -DABI_TYPE=CPP
         -DEXTENSION=$<TARGET_FILE:loom_loadable_extension>
         -DPLATFORM_FILE=${CMAKE_BINARY_DIR}/duckdb_platform_out
-        -DVERSION_FIELD=v1.5.3
+        -DVERSION_FIELD=${DUCKDB_VERSION}
         -DEXTENSION_VERSION=""
         -DNULL_FILE=${CMAKE_SOURCE_DIR}/vendor/null.txt
         -P ${CMAKE_SOURCE_DIR}/vendor/append_metadata.cmake
-    COMMENT "Stamping DuckDB extension footer (version=v1.5.3, platform=${DUCKDB_PLATFORM}, abi=CPP)"
+    COMMENT "Stamping DuckDB extension footer (version=${DUCKDB_VERSION}, platform=${DUCKDB_PLATFORM}, abi=CPP)"
 )
