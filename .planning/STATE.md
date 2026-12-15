@@ -10,3 +10,4 @@ The physical integer scan is available in DuckDB. The generator rejects unsuppor
 | 261215-uvl | Four-way RLE, bitpacking and FSST decoder benchmark | 2026-12-15 | aa04478 | [Summary](quick/261215-uvl-four-way-rle-bitpacking-fsst-decoder-ben/SUMMARY.md) |
 | 261215-vdk | Physical kernel cache, separate validation, SIMD and DuckDB flight SQL | 2026-12-15 | b9f9526 | [Summary](quick/261215-vdk-reuse-verified-physical-kernels-simd-bit/SUMMARY.md) |
 | 261215-voc | Direct DuckDB vector JIT and matched SQL benchmark | 2026-12-15 | 291924a | [Summary](quick/261215-voc-duckdb-direct-vector-physical-backend-an/SUMMARY.md) |
+| 261215-w00 | Verified batch cache for direct DuckDB flight scans | 2026-12-15 | ff42677 | [Summary](quick/261215-w00-cache-verified-duckdb-physical-batches-a/261215-w00-SUMMARY.md) |

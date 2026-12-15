@@ -10,7 +10,17 @@ The [physical JIT backend](../../crates/loom-ffi/src/jit/physical/duckdb.rs) can
 
 The adapter checks the [DuckDB 1.5.3 string layout](https://github.com/duckdb/duckdb/blob/v1.5.3/src/include/duckdb.h#L423-L437) at startup. The JIT stops before writing a value longer than twelve bytes. Rust decodes that row, resumes the compiled loop on subsequent rows, then assigns the long values through DuckDB's string API after releasing its mutable slice. Only the current callback holds vector pointers.
 
-Machine code uses its own per-worker cache because the vector entry ABI differs from that of the buffer target. Each binding retains the verified immutable encoded file bytes across chunk calls. Every query reads and checks both files again. The SQL benchmark asserts that the direct path allocates none of the buffered path's three full decoded output arrays.
+Machine code uses its own per-worker cache because the vector entry ABI differs from that of the buffer target. Each binding retains the verified immutable encoded file bytes across chunk calls. Both direct paths avoid allocating the buffered path's three full decoded output arrays.
+
+## Verified batch cache
+
+The [flight scan](src/flights/scan.rs) runs two direct paths side by side. `loom_duckdb` reads and validates every batch on each query. `loom_duckdb_cached` retains one set of `BoundVectors` per batch in the scan's fixed manifest. The six entries share 5,109,738 bytes of encoded input across their bindings, plus binding metadata. Dropping the scan releases the entries. Both paths decode into DuckDB's current vectors on every query.
+
+On a miss, the scan reads the batch, checks its trusted BLAKE3 digest, validates all three inputs, and checks that the file version stayed stable before publishing the entry. The [version check](src/flights/files.rs) uses length and modification time, plus device, inode and change time on Unix. A version change evicts the affected entry on access. Replacements with different bytes fail the manifest digest check. A new dataset requires a new manifest and scan.
+
+File metadata indicates freshness only. A hit always uses the retained immutable bytes. A change invisible to the filesystem metadata could leave the scan serving the previous verified snapshot. The benchmark uses local fixtures owned by one process.
+
+`batch_cache_hits` and `batch_cache_misses` count batches. `batch_cache_ns` includes file version checks. The existing `cache_hits` counter counts machine-code lookups. A verified batch hit already owns the compiled kernels, so it needs no such lookup.
 
 ## Reproduce
 
@@ -28,11 +38,23 @@ For the SQL ownership test, set `DUCKDB_LIB_DIR` and the platform's dynamic libr
 cargo test --release --locked --manifest-path benchmarks/decoder/Cargo.toml --features sql --bin flight-sql
 ```
 
-The extra test exercises values at and beyond the inline limit across two batches and four chunks. It materializes a table, drops the scan and files, then checks the persisted values. The flight codes themselves all fit inline.
+The SQL tests cover reuse of long strings across chunks, file replacement and removal, recovery after a failed digest check, and failure of the last binding in a batch. The flight codes themselves all fit inline.
 
 The two fresh processes invert which JIT pays LLVM initialization. Both run the same [flight query and validation](FLIGHTS.md#what-runs) with nine interleaved warm samples per path. Compare first-use latency only for the backend that ran first among the JITs in its own process. This measures first use in a running DuckDB connection, without clearing the OS page cache.
 
-## Measurements on Apple M1, 2026-12-15
+## Verified batch measurements on Apple M1, 2026-12-15
+
+DuckDB 1.5.3 ran single-threaded. All seven paths matched 336,776 rows in source order and all 35 groups in each process. Times are milliseconds per query. The pooled column takes the median of 18 individual warm observations per path.
+
+| Path | [Buffered first](results/apple-m1-cache-buffered-first.json) | [Direct first](results/apple-m1-cache-direct-first.json) | Pooled warm median |
+| --- | ---: | ---: | ---: |
+| Built-in Parquet | 10.79 | 10.15 | 10.30 |
+| Direct, `loom_duckdb` | 18.79 | 18.18 | 18.31 |
+| Direct, `loom_duckdb_cached` | 13.06 | 12.88 | 12.89 |
+
+Reuse saved 5.42 ms per query (29.6%). Cached queries took 25.1% longer than the Parquet control. Each first cached query had six misses, 18 input checks and three compilations. LLVM was already initialized by another path. Each warm query had six batch hits, zero reads of encoded payloads, zero input checks and zero compilations. The median batch cache cost was 0.035 ms. Decoding and writing 166 chunks still took 2.02 ms. The uncached path spent 3.57 ms reading and hashing and 2.04 ms validating inputs.
+
+## Original direct output measurements on Apple M1, 2026-12-15
 
 DuckDB 1.5.3, one thread, macOS 26.5.2, Rust 1.92.0, LLVM 22.1.7. All six paths matched the original 336,776 rows in order and produced the same 35 aggregate groups in each process. The median of all 18 warm samples per path is computed from individual times across both runs. Times are milliseconds per query.
 

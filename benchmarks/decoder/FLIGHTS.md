@@ -1,6 +1,6 @@
 # Reusing a physical decoder across files in DuckDB
 
-The [direct DuckDB output backend](DUCKDB.md) adds a sixth scan to the comparison. The five-path measurements below record the earlier buffered implementation.
+The [direct DuckDB output backend](DUCKDB.md) adds two scans to the comparison, with and without verified batch reuse. The five-path measurements below record the earlier buffered implementation.
 
 ## Reproduce
 
@@ -25,7 +25,7 @@ The source is [nycflights13](https://nycflights13.tidyverse.org/reference/flight
 
 The [encoder](src/flights/files.rs) writes two temporary files, each containing three batches of all three encodings. The first two batches per file have 65,536 rows. The tails have 37,312 and 37,320 rows. A temporary in-memory manifest describes the ranges, buffer capacities and digests. The encoded files are benchmark fixtures, with no permanent container or external reader contract.
 
-[DuckDB's C API](src/flights/db.rs) registers a benchmark-only table function inside the Rust executable. DuckDB pulls chunks during SQL execution. Each path reads the same batch ranges, verifies their BLAKE3 digests, decodes them and writes DuckDB vectors. The Wasm host caches modules and creates fresh instances for new file metadata. It copies the guest buffers before writing DuckDB vectors. The production `loom_scan` extension and L2Core serialization are unchanged.
+[DuckDB's C API](src/flights/db.rs) registers a benchmark-only table function inside the Rust executable. DuckDB pulls chunks during SQL execution. Each custom path reads the same batch ranges and verifies their BLAKE3 digests on first use. Only [`loom_duckdb_cached`](DUCKDB.md#verified-batch-cache) reuses verified batches across queries. Each query still decodes and writes DuckDB vectors. The Wasm host caches modules and creates fresh instances for new file metadata. It copies the guest buffers before writing DuckDB vectors. The production `loom_scan` extension and L2Core serialization are unchanged.
 
 ```sql
 SELECT origin, carrier, count(*) AS n, sum(day_no) AS day_total,
