@@ -27,9 +27,39 @@ The sidecar is strippable metadata carried alongside host data:
 Engines that understand Loom take the verifiable-native fast path; engines that
 don't keep reading with their own host-native reader.
 
-## Quickstart
+## Read physical Parquet integer pages in DuckDB
 
-All commands run from the repository root. Copy-paste ready.
+Run from the repository root with Rust, CMake, a C++17 compiler and DuckDB CLI
+v1.5.3. The script builds and loads the extension, writes 10,000 temporary rows,
+compares every value and row position against DuckDB, checks a filtered aggregate
+and verifies that a stale sidecar produces a diagnostic.
+
+```bash
+DUCKDB_CLI=/path/to/duckdb bash scripts/duckdb-physical.sh
+```
+
+Use the built tools with your own file. Generation writes or replaces the adjacent
+`values.parquet.loomsidecar` and leaves the original file unchanged.
+
+```bash
+target/release/loom sidecar generate values.parquet
+duckdb -unsigned -c "
+LOAD '$(pwd)/contrib/duckdb-ext/build/loom.duckdb_extension';
+SELECT * FROM loom_scan('values.parquet') LIMIT 5;"
+```
+
+The generator accepts one nonempty row group with one V1 data page per column.
+Every column must be a flat, required, uncompressed PLAIN signed INT32 or INT64
+without a dictionary. Unsupported columns reject the whole file. The generator
+parses file and page metadata, then the interpreter reads values from slices of
+the original file. The extension currently loads the entire file and materializes
+the Arrow result at bind time.
+
+## Handwritten IR demo
+
+The separate example below runs a constant program to demonstrate Arrow output.
+The bundled `assets/data.parquet` uses compression and dictionary encoding,
+outside the physical generator's supported subset.
 
 ### 1. Build
 
@@ -69,17 +99,17 @@ Build the extension:
 cd contrib/duckdb-ext && mkdir -p build && cd build && cmake .. && make -j$(sysctl -n hw.logicalcpu) && cd ../../..
 ```
 
-Launch DuckDB (vendored CLI, no external install needed):
+Load the extension with DuckDB CLI v1.5.3.
 
 ```bash
-./contrib/duckdb-ext/vendor/duckdb-cli/duckdb -unsigned \
+duckdb -unsigned \
   -c "LOAD '$(pwd)/contrib/duckdb-ext/build/loom.duckdb_extension'; SELECT * FROM loom_scan('$(pwd)/assets/data.parquet');"
 ```
 
 The decoded data is real Arrow — any SQL works. Try complex queries:
 
 ```bash
-./contrib/duckdb-ext/vendor/duckdb-cli/duckdb -unsigned -c "
+duckdb -unsigned -c "
 LOAD '$(pwd)/contrib/duckdb-ext/build/loom.duckdb_extension';
 
 SELECT out_name, COUNT(*), MIN(out_id), MAX(out_count), AVG(out_score)
@@ -90,7 +120,7 @@ ORDER BY out_name;
 ```
 
 ```bash
-./contrib/duckdb-ext/vendor/duckdb-cli/duckdb -unsigned -c "
+duckdb -unsigned -c "
 LOAD '$(pwd)/contrib/duckdb-ext/build/loom.duckdb_extension';
 
 SELECT * FROM loom_scan('$(pwd)/assets/data.parquet')

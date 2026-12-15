@@ -20,9 +20,35 @@ Sidecar 是携带在宿主数据旁的可剥离元数据：
 
 理解 Loom 的引擎走可验证的原生快速路径；不理解的引擎继续用自己的原生 reader 读取。
 
-## 快速开始
+## 用 DuckDB 直接读取 Parquet 整数页
 
-所有命令在项目根目录执行，可直接复制粘贴。
+在仓库根目录运行下面的脚本。需要 Rust、CMake、C++17 编译器和 DuckDB CLI v1.5.3。
+脚本会在临时目录生成一万行数据，构建并加载扩展，用 DuckDB 原生读取器逐行核对
+值和顺序，检查过滤聚合结果，并验证过期的 sidecar 会触发诊断。
+
+```bash
+DUCKDB_CLI=/path/to/duckdb bash scripts/duckdb-physical.sh
+```
+
+也可以用刚才编译好的工具读取自己的文件。生成命令会写入或替换旁边的
+`values.parquet.loomsidecar`，原文件保持不变。
+
+```bash
+target/release/loom sidecar generate values.parquet
+duckdb -unsigned -c "
+LOAD '$(pwd)/contrib/duckdb-ext/build/loom.duckdb_extension';
+SELECT * FROM loom_scan('values.parquet') LIMIT 5;"
+```
+
+支持单个非空行组，每列恰好一个 V1 数据页，列必须是非嵌套、必填、无压缩、
+无字典的 PLAIN 有符号 INT32 或 INT64。任一列不满足条件，整个文件都会被拒绝。
+生成器只解析文件和页的元数据。解释器直接从原始文件的字节切片读值。
+当前扩展会在绑定时读取整份文件，并将结果完整物化到 Arrow。
+
+## 手写 IR 演示
+
+下面的独立示例运行常量程序，演示 IR 到 Arrow 的转换。`assets/data.parquet`
+包含压缩和字典编码，超出上面物理解码的支持范围。
 
 ### 1. 编译
 
@@ -62,17 +88,17 @@ cargo run --release -p loom-cli -- sidecar embed-external assets/data.parquet as
 cd contrib/duckdb-ext && mkdir -p build && cd build && cmake .. && make -j$(sysctl -n hw.logicalcpu) && cd ../../..
 ```
 
-启动 DuckDB（内置 CLI，无需额外安装）：
+使用 DuckDB CLI v1.5.3 加载扩展。
 
 ```bash
-./contrib/duckdb-ext/vendor/duckdb-cli/duckdb -unsigned \
+duckdb -unsigned \
   -c "LOAD '$(pwd)/contrib/duckdb-ext/build/loom.duckdb_extension'; SELECT * FROM loom_scan('$(pwd)/assets/data.parquet');"
 ```
 
 解码后的数据是真实 Arrow 列——任意 SQL 都可执行。尝试复杂查询：
 
 ```bash
-./contrib/duckdb-ext/vendor/duckdb-cli/duckdb -unsigned -c "
+duckdb -unsigned -c "
 LOAD '$(pwd)/contrib/duckdb-ext/build/loom.duckdb_extension';
 
 SELECT out_name, COUNT(*), MIN(out_id), MAX(out_count), AVG(out_score)
@@ -83,7 +109,7 @@ ORDER BY out_name;
 ```
 
 ```bash
-./contrib/duckdb-ext/vendor/duckdb-cli/duckdb -unsigned -c "
+duckdb -unsigned -c "
 LOAD '$(pwd)/contrib/duckdb-ext/build/loom.duckdb_extension';
 
 SELECT * FROM loom_scan('$(pwd)/assets/data.parquet')

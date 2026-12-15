@@ -40,3 +40,52 @@ cbindgen = { workspace = true }
 tempfile = { workspace = true }
 arrow-array = { workspace = true }
 arrow-schema = { workspace = true }
+
+# These integration targets import modules compiled only with the jit feature.
+[[test]]
+name = "builder"
+required-features = ["jit"]
+
+[[test]]
+name = "decode_dialect_manifest"
+required-features = ["jit"]
+
+[[test]]
+name = "jit"
+required-features = ["jit"]
+
+[[test]]
+name = "native_arrow_semantic_shape_disable"
+required-features = ["jit"]
+
+[[test]]
+name = "production_arrow_semantic_jit"
+required-features = ["jit"]
+
+[[test]]
+name = "production_arrow_semantic_route"
+required-features = ["jit"]
+
+[[test]]
+name = "production_arrow_semantic_soak"
+required-features = ["jit"]
+
+[[test]]
+name = "production_backend_contract"
+required-features = ["jit"]
+
+[[test]]
+name = "production_backend_jit"
+required-features = ["jit"]
+
+[[test]]
+name = "production_backend_pipeline"
+required-features = ["jit"]
+
+[[test]]
+name = "production_pipeline"
+required-features = ["jit"]
+
+[[test]]
+name = "toolchain"
+required-features = ["jit"]
