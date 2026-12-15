@@ -362,16 +362,14 @@ fn verify_statements(
                     continue;
                 };
                 if let (Some(offset), Some(width)) = (const_u64(offset), const_u64(width)) {
-                    if offset < input.offset
-                        || offset.saturating_add(width) > input.offset.saturating_add(input.length)
-                    {
+                    // ReadInput addresses the already-windowed slice, not the file.
+                    if offset.checked_add(width).is_none_or(|end| end > input.length) {
                         report.push(
                             FullVerificationCode::MissingInputCapability,
                             format!("{stmt_path}.range"),
                             format!(
-                                "read offset {offset} width {width} is outside input capability '{capability}' range {}..{}",
-                                input.offset,
-                                input.offset.saturating_add(input.length)
+                                "read offset {offset} width {width} is outside input capability '{capability}' range 0..{}",
+                                input.length
                             ),
                         );
                         continue;
@@ -561,8 +559,8 @@ fn push_read_constraints(
     state.constraints.push(LoomConstraint::InRange {
         id: format!("{constraint_prefix}.read-in-range"),
         value: end_term,
-        lower: ConstraintTerm::int(input.offset as i128),
-        upper_exclusive: ConstraintTerm::int((input.offset + input.length + 1) as i128),
+        lower: ConstraintTerm::int(0),
+        upper_exclusive: ConstraintTerm::int(i128::from(input.length) + 1),
     });
     state.constraints.push(LoomConstraint::FeatureImplies {
         id: format!("{constraint_prefix}.capability-declared"),
@@ -761,6 +759,33 @@ mod tests {
                 builder: "out0".to_string(),
                 value: ScalarExpr::Const(ScalarValue::Int32(42)),
             }],
+        }
+    }
+
+    #[test]
+    fn read_offsets_are_relative_to_the_input_window() {
+        let mut program = valid_program();
+        program
+            .capabilities
+            .push(Capability::InputSlice(InputSliceCapability {
+                id: "page".into(),
+                offset: 32,
+                length: 8,
+            }));
+        for (offset, valid) in [
+            (0, true),
+            (4, true),
+            (5, false),
+            (32, false),
+            (u64::MAX, false),
+        ] {
+            program.body[0] = L2CoreStmt::ReadInput {
+                capability: "page".into(),
+                offset: ScalarExpr::Const(ScalarValue::UInt64(offset)),
+                width: ScalarExpr::Const(ScalarValue::UInt64(4)),
+                bind: "value".into(),
+            };
+            assert_eq!(verify_l2_core(&program).is_ok(), valid, "offset {offset}");
         }
     }
 

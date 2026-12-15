@@ -58,6 +58,7 @@ pub enum Capability {
 #[derive(Debug, serde::Serialize, serde::Deserialize, Clone, PartialEq, Eq)]
 pub struct InputSliceCapability {
     pub id: String,
+    /// Absolute byte offset in the host. ReadInput offsets are relative to this slice.
     pub offset: u64,
     pub length: u64,
 }

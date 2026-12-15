@@ -3551,11 +3551,13 @@ dependencies = [
  "arrow-array",
  "arrow-schema",
  "base64",
+ "crc32fast",
  "loom-ffi",
  "loom-ir-core",
  "loom-source-ingress",
  "parquet",
  "tempfile",
+ "thrift",
 ]
 
 [[package]]

@@ -10,6 +10,8 @@
 //! Arrow materialization and LMC2/LMA1 emission removed from public API.
 
 pub mod decode_ir_gen;
+mod physical_layout;
+pub use physical_layout::generate_physical_sidecar;
 pub mod source_contract;
 pub mod sidecar_parquet;
 

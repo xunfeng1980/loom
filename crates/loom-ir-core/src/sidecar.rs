@@ -28,7 +28,68 @@
 
 use std::fmt;
 
+use crate::l2_core::{Capability, L2CoreProgram};
 use crate::l2core_codec;
+
+/// Every input window and the intervening layout bytes are bound to the IR.
+pub const PHYSICAL_FEATURE: &str = "l2core.physical.v1";
+
+/// Canonical, disjoint partition of the file. The gaps protect page headers,
+/// indices and footer without hashing the entire file again for each column.
+pub fn physical_ranges(
+    program: &L2CoreProgram,
+    host_len: u64,
+) -> Result<Vec<(String, std::ops::Range<u64>)>, SidecarCodecError> {
+    let mut slices: Vec<_> = program
+        .capabilities
+        .iter()
+        .filter_map(|c| match c {
+            Capability::InputSlice(s) => Some(s),
+            _ => None,
+        })
+        .collect();
+    if slices.is_empty() || slices.len() > u16::MAX as usize {
+        return Err(SidecarCodecError::Malformed(
+            "invalid physical input count".into(),
+        ));
+    }
+    slices.sort_unstable_by_key(|s| s.offset);
+    let mut ranges = Vec::new();
+    let mut start = 0;
+    let mut ids = std::collections::HashSet::new();
+    for s in slices {
+        if s.id.is_empty()
+            || s.id.len() > 255
+            || s.id.starts_with("layout.")
+            || !ids.insert(&s.id)
+            || s.length == 0
+            || s.offset < start
+        {
+            return Err(SidecarCodecError::Malformed(
+                "invalid or overlapping physical input".into(),
+            ));
+        }
+        let end = s
+            .offset
+            .checked_add(s.length)
+            .filter(|&end| end <= host_len)
+            .ok_or(SidecarCodecError::Truncated)?;
+        if start < s.offset {
+            ranges.push((format!("layout.{start}"), start..s.offset));
+        }
+        ranges.push((s.id.clone(), s.offset..end));
+        start = end;
+    }
+    if start < host_len {
+        ranges.push((format!("layout.{start}"), start..host_len));
+    }
+    if ranges.len() > u16::MAX as usize {
+        return Err(SidecarCodecError::Malformed(
+            "too many physical bindings".into(),
+        ));
+    }
+    Ok(ranges)
+}
 
 // ---------------------------------------------------------------------------
 // Types
@@ -54,7 +115,7 @@ pub struct ChunkBinding {
     pub granule_id: String,
     /// Byte range `(offset, length)` of the host data this binding covers.
     pub host_data_range: (u64, u64),
-    /// FNV-1a hash of the host data bytes, formatted as `"blake3:<hex>"`.
+    /// BLAKE3 hash of the host data bytes, formatted as `"blake3:<hex>"`.
     pub content_hash: String,
     /// The L2Core IR program hash (must match `l2core_program_hash` of the
     /// decoded `ir_bytes`).
@@ -123,7 +184,7 @@ pub fn compute_chunk_hash(data: &[u8]) -> String {
 
 /// Verify a single [`ChunkBinding`] against actual host data bytes.
 ///
-/// Recomputes the FNV-1a hash of `host_data` and compares it with
+/// Recomputes the BLAKE3 hash of `host_data` and compares it with
 /// `binding.content_hash`. Returns a [`HashVerificationResult`] with
 /// the granule id, binding, recomputed hash, and match status.
 pub fn verify_chunk_binding(
