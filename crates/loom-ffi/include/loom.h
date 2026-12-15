@@ -43,7 +43,7 @@ int32_t loom_extract(const char *file_path, uint8_t **out_bytes, uintptr_t *out_
  * Verify a sidecar overlay's L2Core IR and compute its content-hash identity.
  *
  * Decodes the overlay bytes, runs full semantic verification of the inner
- * L2Core IR program via [`verify_l2_core_bytes`], and computes the FNV-1a
+ * L2Core IR program via [`verify_l2_core_bytes`], and computes the BLAKE3
  * content-hash identity string. The hash is returned as a null-terminated
  * C string through `out_hash`. The caller must free this string via
  * `loom_free_cstr`.
@@ -135,7 +135,7 @@ int32_t loom_verify_json(const uint8_t *overlay_bytes,
  * * `1` — a required pointer argument is null.
  * * `3` — overlay/IR malformed, or the program is not materializable.
  * * `4` — internal panic caught.
- * * `6` — the L2Core IR failed semantic verification.
+ * * `6` — IR verification, feature checks or host binding validation failed.
  *
  * # Safety
  * `overlay_bytes`/`host_data` must be valid for their stated lengths;

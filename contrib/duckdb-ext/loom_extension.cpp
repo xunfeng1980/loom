@@ -3,12 +3,9 @@
 // Exports: loom_duckdb_cpp_init (via DUCKDB_CPP_EXTENSION_ENTRY macro)
 // Registers: loom_scan(VARCHAR) — table function.
 //
-// Sidecar decode path: extracts a Loom sidecar overlay from a file via
-// loom_extract, evaluates the 4-gate routing decision via
-// loom_route (with host data), and — when the file routes LoomNative —
-// decodes it through the production L2Core interpreter
-// (loom_decode_carray) and materializes the decoded columns as the
-// table function's typed result rows via the Arrow C Data Interface.
+// loom_decode_carray verifies the IR and bindings, routes, and decodes the
+// file through the L2Core interpreter. Only ask loom_route for diagnostics on
+// failure so a successful query hashes the file once.
 //
 // Files routing to HostNativeReader (or with no sidecar) yield a single
 // VARCHAR `diagnostic` column instructing the caller to use DuckDB's native
@@ -261,36 +258,22 @@ static unique_ptr<FunctionData> SidecarBind(
     const uint8_t *host_ptr = host_ok && !host.empty() ? host.data() : nullptr;
     uintptr_t host_len = host_ok ? host.size() : 0;
 
-    const char *decision_json = nullptr;
-    int32_t route_rc = loom_route(overlay_bytes, overlay_len,
-                                          host_ptr, host_len, &decision_json);
-    string decision = (route_rc == 0) ? CStringOrEmpty(decision_json) : string();
-    if (decision_json != nullptr) {
-        loom_free_cstr(const_cast<char *>(decision_json));
-    }
-
-    bool is_loom_native = decision.find("\"decision\":\"LoomNative\"") != string::npos;
-
-    if (!is_loom_native) {
-        loom_free_bytes(overlay_bytes, overlay_len);
-        fallback("loom_scan[sidecar/host-native]: routed to host-native reader. "
-                 "Use DuckDB's native reader for this file. (" + decision + ")");
-        return std::move(bind_data);
-    }
-
-    // Loom-native: decode through the interpreter and export columns as an
-    // Arrow C struct array.
     auto decoded = make_shared_ptr<DecodedArrow>();
-    int32_t decode_rc = loom_decode_carray(overlay_bytes, overlay_len,
-                                                    host_ptr, host_len,
-                                                    &decoded->schema, &decoded->array);
-    loom_free_bytes(overlay_bytes, overlay_len);
-
+    int32_t decode_rc = loom_decode_carray(overlay_bytes, overlay_len, host_ptr, host_len,
+                                         &decoded->schema, &decoded->array);
     if (decode_rc != 0 || decoded->schema.release == nullptr) {
-        fallback("loom_scan[decode/failed]: loom_decode_carray returned code " +
-                 std::to_string(static_cast<int>(decode_rc)));
+        const char *decision_json = nullptr;
+        loom_route(overlay_bytes, overlay_len, host_ptr, host_len, &decision_json);
+        string decision = CStringOrEmpty(decision_json);
+        if (decision_json != nullptr) {
+            loom_free_cstr(const_cast<char *>(decision_json));
+        }
+        loom_free_bytes(overlay_bytes, overlay_len);
+        fallback("loom_scan[decode/failed]: code " + std::to_string(static_cast<int>(decode_rc)) +
+                 ". Use DuckDB's native reader for this file. " + decision);
         return std::move(bind_data);
     }
+    loom_free_bytes(overlay_bytes, overlay_len);
 
     // The exported struct array's children are the output columns.
     int64_t n_children = decoded->schema.n_children;

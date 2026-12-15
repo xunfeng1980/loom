@@ -3,10 +3,7 @@ use std::env;
 use std::fs;
 
 use loom_ir_core::full_verifier::verify_l2_core;
-use loom_ir_core::l2_core::{
-    Capability, InputSliceCapability, L2CoreProgram, L2CoreStmt, L2DataType,
-    OutputBuilderCapability, ResourceBudget, ScalarExpr, ScalarValue,
-};
+use loom_ir_core::l2_core::L2CoreProgram;
 use loom_ir_core::l2core_codec::{decode_l2core_program, encode_l2core_program, l2core_program_hash};
 use loom_ir_core::sidecar::SidecarOverlay;
 use loom_parquet_ingress::sidecar_parquet::{
@@ -26,7 +23,7 @@ fn run() -> Result<(), String> {
 
     match command.as_str() {
         "sidecar" => {
-            let mode = args.next().ok_or_else(|| sidecar_usage())?;
+            let mode = args.next().ok_or_else(sidecar_usage)?;
             sidecar(&mode, args.collect())
         }
         "gen-ir" => {
@@ -34,8 +31,8 @@ fn run() -> Result<(), String> {
             gen_ir(&path)
         }
         "convert" => {
-            let input = args.next().ok_or_else(|| convert_usage())?;
-            let output = args.next().ok_or_else(|| convert_usage())?;
+            let input = args.next().ok_or_else(convert_usage)?;
+            let output = args.next().ok_or_else(convert_usage)?;
             convert(&input, &output)
         }
         "verify-l2core" => {
@@ -57,6 +54,7 @@ fn usage() -> String {
     let mut s = String::new();
     s.push_str("loom — Loom sidecar CLI (Phase 101)\n\n");
     s.push_str("USAGE:\n");
+    s.push_str("  loom sidecar generate <parquet_file>                 Generate physical PLAIN integer sidecar\n");
     s.push_str("  loom sidecar embed <parquet_file> [ir_file]          Embed sidecar inline (dev only)\n");
     s.push_str("  loom sidecar embed-external <parquet_file> [ir_file] Write external .loomsidecar file\n");
     s.push_str("  loom gen-ir <output.l2ir|output.ron>                 Generate L2Core IR file (binary or RON)\n");
@@ -67,17 +65,31 @@ fn usage() -> String {
 }
 
 fn sidecar_usage() -> String {
-    "USAGE: loom sidecar <embed|embed-external> <parquet_file> [ir_file]".to_string()
+    "USAGE: loom sidecar generate <parquet_file>\n       loom sidecar <embed|embed-external> <parquet_file> [ir_file]".to_string()
 }
 
 // ── sidecar ───────────────────────────────────────────────────────────────
 
 fn sidecar(mode: &str, args: Vec<String>) -> Result<(), String> {
     match mode {
+        "generate" => match args.as_slice() {
+            [path] => sidecar_generate(path),
+            _ => Err(sidecar_usage()),
+        },
         "embed" => sidecar_embed(args),
         "embed-external" => sidecar_embed_external(args),
-        _ => Err(format!("unknown sidecar command: {mode}. Use `sidecar embed` or `sidecar embed-external`.")),
+        _ => Err(sidecar_usage()),
     }
+}
+
+fn sidecar_generate(path: &str) -> Result<(), String> {
+    let file = fs::read(path).map_err(|e| format!("cannot read {path}: {e}"))?;
+    let overlay = loom_parquet_ingress::generate_physical_sidecar(&file)
+        .map_err(|e| format!("{path}: {e}"))?;
+    let out = format!("{path}.loomsidecar");
+    fs::write(&out, overlay.encode()).map_err(|e| format!("cannot write {out}: {e}"))?;
+    println!("Generated physical sidecar: {out}");
+    Ok(())
 }
 
 #[allow(deprecated)]
@@ -211,94 +223,10 @@ fn convert(input: &str, output: &str) -> Result<(), String> {
     Ok(())
 }
 
+// Keep the legacy constant-output demo separate from physical generation.
 fn default_sidecar_program() -> L2CoreProgram {
-    L2CoreProgram {
-        artifact_version: 1,
-        required_features: vec![],
-        optional_features: vec![],
-        capabilities: vec![
-            Capability::InputSlice(InputSliceCapability {
-                id: "input".to_string(),
-                offset: 0,
-                length: 1024,
-            }),
-            Capability::OutputBuilder(OutputBuilderCapability {
-                id: "out_flag".to_string(),
-                arrow_type: L2DataType::Boolean,
-                nullable: false,
-                max_events: 5,
-            }),
-            Capability::OutputBuilder(OutputBuilderCapability {
-                id: "out_id".to_string(),
-                arrow_type: L2DataType::Int32,
-                nullable: false,
-                max_events: 5,
-            }),
-            Capability::OutputBuilder(OutputBuilderCapability {
-                id: "out_count".to_string(),
-                arrow_type: L2DataType::Int64,
-                nullable: false,
-                max_events: 5,
-            }),
-            Capability::OutputBuilder(OutputBuilderCapability {
-                id: "out_ratio".to_string(),
-                arrow_type: L2DataType::Float32,
-                nullable: false,
-                max_events: 5,
-            }),
-            Capability::OutputBuilder(OutputBuilderCapability {
-                id: "out_score".to_string(),
-                arrow_type: L2DataType::Float64,
-                nullable: false,
-                max_events: 5,
-            }),
-            Capability::OutputBuilder(OutputBuilderCapability {
-                id: "out_name".to_string(),
-                arrow_type: L2DataType::Utf8,
-                nullable: false,
-                max_events: 5,
-            }),
-        ],
-        resource_budget: ResourceBudget {
-            max_steps: 256,
-            max_input_bytes_read: 1024,
-            max_scratch_bytes: 0,
-            max_builder_events: 30,
-            max_rows: 5,
-            max_constraint_count: 64,
-        },
-        body: vec![L2CoreStmt::ForRange {
-            index: "i".to_string(),
-            start: ScalarExpr::Const(ScalarValue::UInt64(0)),
-            end: ScalarExpr::Const(ScalarValue::UInt64(5)),
-            body: vec![
-                L2CoreStmt::AppendValue {
-                    builder: "out_flag".to_string(),
-                    value: ScalarExpr::Const(ScalarValue::Bool(true)),
-                },
-                L2CoreStmt::AppendValue {
-                    builder: "out_id".to_string(),
-                    value: ScalarExpr::Const(ScalarValue::Int32(42)),
-                },
-                L2CoreStmt::AppendValue {
-                    builder: "out_count".to_string(),
-                    value: ScalarExpr::Const(ScalarValue::Int64(9999)),
-                },
-                L2CoreStmt::AppendValue {
-                    builder: "out_ratio".to_string(),
-                    value: ScalarExpr::Const(ScalarValue::Float32Bits(3.14f32.to_bits())),
-                },
-                L2CoreStmt::AppendValue {
-                    builder: "out_score".to_string(),
-                    value: ScalarExpr::Const(ScalarValue::Float64Bits(2.718f64.to_bits())),
-                },
-                L2CoreStmt::AppendValue {
-                    builder: "out_name".to_string(),
-                    value: ScalarExpr::Const(ScalarValue::Bytes(b"hello".to_vec())),
-                },
-            ],
-        }],
-    }
+    ron::from_str(include_str!("../../../assets/quickstart.ron"))
+        .expect("the bundled quickstart IR must parse")
 }
 
 // ── verify-l2core ────────────────────────────────────────────────────────

@@ -1,7 +1,7 @@
 //! C ABI entry points for Loom sidecar operations — Phase 51-01.
 //!
-//! Four public `extern "C"` functions provide sidecar extract, verify, routing,
-//! and memory-free operations through a lean FFI surface.  All entry points are
+//! Public `extern "C"` functions provide sidecar extraction, verification, routing,
+//! decoding and memory release. All entry points are
 //! wrapped in `catch_unwind(AssertUnwindSafe(...))` so panics never unwind
 //! across the C ABI (T-51-02).
 //!
@@ -20,33 +20,95 @@
 //! | 3    | DecodeFailed       | Malformed, truncated, or invalid sidecar data |
 //! | 4    | Panicked           | A Rust panic was caught at the FFI boundary  |
 //! | 5    | NoSidecar          | No Loom sidecar found in the host file        |
-//! | 6    | VerificationFailed | L2Core IR program failed semantic verification|
+//! | 6    | VerificationFailed | IR verification or sidecar routing failed    |
 
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
 
-use loom_ir_core::full_verifier::verify_l2_core_bytes;
+use loom_ir_core::full_verifier::{verify_l2_core, verify_l2_core_bytes};
+use loom_ir_core::l2_core::L2CoreProgram;
 use loom_ir_core::l2core_codec;
-use loom_ir_core::sidecar::SidecarOverlay;
-use loom_ir_core::sidecar_routing::{
-    decide_sidecar_routing, SidecarRoutingDecision, SidecarRoutingInput,
+use loom_ir_core::sidecar::{
+    physical_ranges, verify_chunk_binding, SidecarOverlay, PHYSICAL_FEATURE,
 };
+use loom_ir_core::sidecar_routing::{
+    decide_sidecar_routing, HostNativeReaderReason, SidecarDiagnostic, SidecarDiagnosticCode,
+    SidecarRoutingDecision, SidecarRoutingInput,
+};
+use loom_parquet_ingress::sidecar_parquet::extract_sidecar_from_parquet_metadata;
 
 // The set of L2Core IR features supported by this runtime.
 // Gate 4 (encoding_supported) checks programs against this set.
-const SUPPORTED_FEATURES: &[&str] = &["l2core.copy.v0"];
+const SUPPORTED_FEATURES: &[&str] = &["l2core.copy.v0", PHYSICAL_FEATURE];
 
-fn check_encoding_supported(ir_bytes: &[u8]) -> bool {
-    let Ok(program) = l2core_codec::decode_l2core_program(ir_bytes) else {
-        return false;
+// All consumers, including direct C Data Interface callers, check the same
+// window/identity contract before reading any column values.
+fn route_overlay(
+    overlay: SidecarOverlay,
+    program: &L2CoreProgram,
+    host: &[u8],
+) -> SidecarRoutingDecision {
+    let mismatch = |message: &str| SidecarRoutingDecision::HostNativeReader {
+        reason: HostNativeReaderReason::HashMismatch,
+        diagnostics: vec![SidecarDiagnostic::new(
+            SidecarDiagnosticCode::HashMismatch,
+            "$.bindings",
+            message,
+        )],
     };
-    program
+    let physical = program
         .required_features
         .iter()
-        .all(|f| SUPPORTED_FEATURES.contains(&f.as_str()))
+        .any(|f| f == PHYSICAL_FEATURE);
+    let identity = program.content_hash();
+    if physical {
+        let Ok(ranges) = physical_ranges(program, host.len() as u64) else {
+            return mismatch("invalid physical input windows");
+        };
+        if ranges.len() != overlay.bindings.len()
+            || ranges
+                .iter()
+                .zip(&overlay.bindings)
+                .any(|((id, range), b)| {
+                    b.granule_id != *id
+                        || b.host_data_range != (range.start, range.end - range.start)
+                })
+        {
+            return mismatch("physical input ranges changed");
+        }
+    }
+
+    let mut results = Vec::with_capacity(overlay.bindings.len());
+    for binding in &overlay.bindings {
+        // Pre-physical demo sidecars used a zero placeholder for the IR hash.
+        const LEGACY_ID: &str =
+            "blake3:0000000000000000000000000000000000000000000000000000000000000000";
+        if binding.ir_identity != identity && (physical || binding.ir_identity != LEGACY_ID) {
+            return mismatch("IR identity changed");
+        }
+        let (start, len) = binding.host_data_range;
+        let Some(end) = start
+            .checked_add(len)
+            .filter(|&end| end <= host.len() as u64)
+        else {
+            return mismatch("binding outside host data");
+        };
+        results.push(verify_chunk_binding(
+            binding,
+            &host[start as usize..end as usize],
+        ));
+    }
+    decide_sidecar_routing(SidecarRoutingInput {
+        engine_integrated: true,
+        sidecar: Some(overlay),
+        hash_verification: results,
+        encoding_supported: program
+            .required_features
+            .iter()
+            .all(|f| SUPPORTED_FEATURES.contains(&f.as_str())),
+    })
 }
-use loom_parquet_ingress::sidecar_parquet::extract_sidecar_from_parquet_metadata;
 
 // ---------------------------------------------------------------------------
 // Error codes
@@ -169,7 +231,7 @@ pub unsafe extern "C" fn loom_extract(
 /// Verify a sidecar overlay's L2Core IR and compute its content-hash identity.
 ///
 /// Decodes the overlay bytes, runs full semantic verification of the inner
-/// L2Core IR program via [`verify_l2_core_bytes`], and computes the FNV-1a
+/// L2Core IR program via [`verify_l2_core_bytes`], and computes the BLAKE3
 /// content-hash identity string. The hash is returned as a null-terminated
 /// C string through `out_hash`. The caller must free this string via
 /// `loom_free_cstr`.
@@ -259,48 +321,15 @@ pub unsafe extern "C" fn loom_route(
         let overlay =
             SidecarOverlay::decode(bytes).map_err(|_| LoomSidecarError::DecodeFailed)?;
 
-        // Build hash verification results.  Only verify bindings whose
-        // host_data_range is within the provided host_data slice bounds.
-        let mut hash_results = Vec::with_capacity(overlay.bindings.len());
-
+        let program = l2core_codec::decode_l2core_program(&overlay.ir_bytes)
+            .map_err(|_| LoomSidecarError::DecodeFailed)?;
         let host_slice = if host_data.is_null() {
             &[][..]
         } else {
             std::slice::from_raw_parts(host_data, host_data_len)
         };
 
-        for binding in &overlay.bindings {
-            let (offset, length) = binding.host_data_range;
-            let end = offset.saturating_add(length);
-            if (end as usize) <= host_slice.len() && (offset as usize) <= host_slice.len() {
-                let chunk = &host_slice[(offset as usize)..(end as usize)];
-                let result =
-                    loom_ir_core::sidecar::verify_chunk_binding(binding, chunk);
-                hash_results.push(result);
-            } else {
-                // Binding range out of host_data bounds — create a non-matching
-                // result with the expected hash but a distinct recomputed hash.
-                let result = loom_ir_core::sidecar::HashVerificationResult {
-                    granule_id: binding.granule_id.clone(),
-                    binding: binding.clone(),
-                    recomputed_hash: "blake3:0000000000000000000000000000000000000000000000000000000000000000".to_string(),
-                    matches: false,
-                };
-                hash_results.push(result);
-            }
-        }
-
-        // Check encoding support against the runtime's supported feature set.
-        let encoding_ok = check_encoding_supported(&overlay.ir_bytes);
-
-        let input = SidecarRoutingInput {
-            engine_integrated: true,
-            sidecar: Some(overlay),
-            hash_verification: hash_results,
-            encoding_supported: encoding_ok,
-        };
-
-        let decision = decide_sidecar_routing(input);
+        let decision = route_overlay(overlay, &program, host_slice);
         let json = routing_decision_to_json(&decision)
             .map_err(|_| LoomSidecarError::DecodeFailed)?;
 
@@ -545,7 +574,7 @@ fn record_batch_to_ipc(batch: &arrow_array::RecordBatch) -> Result<Vec<u8>, Loom
 /// * `1` — a required pointer argument is null.
 /// * `3` — overlay/IR malformed, or the program is not materializable.
 /// * `4` — internal panic caught.
-/// * `6` — the L2Core IR failed semantic verification.
+/// * `6` — IR verification, feature checks or host binding validation failed.
 ///
 /// # Safety
 /// `overlay_bytes`/`host_data` must be valid for their stated lengths;
@@ -570,16 +599,19 @@ pub unsafe extern "C" fn loom_decode_carray(
                 SidecarOverlay::decode(bytes).map_err(|_| LoomSidecarError::DecodeFailed)?;
             let program = l2core_codec::decode_l2core_program(&overlay.ir_bytes)
                 .map_err(|_| LoomSidecarError::DecodeFailed)?;
-            let report = verify_l2_core_bytes(&overlay.ir_bytes);
-            if !report.is_ok() {
-                return Err(LoomSidecarError::VerificationFailed);
-            }
-
             let host_slice = if host_data.is_null() {
                 &[][..]
             } else {
                 std::slice::from_raw_parts(host_data, host_data_len)
             };
+            if !verify_l2_core(&program).is_ok()
+                || !matches!(
+                    route_overlay(overlay, &program, host_slice),
+                    SidecarRoutingDecision::LoomNative { .. }
+                )
+            {
+                return Err(LoomSidecarError::VerificationFailed);
+            }
             let batch = decode_loom_native_batch(&program, host_slice)?;
 
             // Export the whole batch as one Arrow C struct array.
@@ -669,42 +701,14 @@ pub unsafe extern "C" fn loom_decode(
         let program = l2core_codec::decode_l2core_program(&overlay.ir_bytes)
             .map_err(|_| LoomSidecarError::DecodeFailed)?;
 
-        let report = verify_l2_core_bytes(&overlay.ir_bytes);
-        let ir_hash = l2core_codec::l2core_program_hash(&program);
-        let encoding_ok = program
-            .required_features
-            .iter()
-            .all(|f| SUPPORTED_FEATURES.contains(&f.as_str()));
-
-        // Build hash verification results for routing
+        let report = verify_l2_core(&program);
+        let ir_hash = program.content_hash();
         let host_slice = if host_data.is_null() {
             &[][..]
         } else {
             std::slice::from_raw_parts(host_data, host_data_len)
         };
-        let mut hash_results = Vec::with_capacity(overlay.bindings.len());
-        for binding in &overlay.bindings {
-            let (offset, length) = binding.host_data_range;
-            let end = offset.saturating_add(length);
-            if (end as usize) <= host_slice.len() && (offset as usize) <= host_slice.len() {
-                let chunk = &host_slice[(offset as usize)..(end as usize)];
-                hash_results.push(loom_ir_core::sidecar::verify_chunk_binding(binding, chunk));
-            } else {
-                hash_results.push(loom_ir_core::sidecar::HashVerificationResult {
-                    granule_id: binding.granule_id.clone(),
-                    binding: binding.clone(),
-                    recomputed_hash: "blake3:0000000000000000000000000000000000000000000000000000000000000000".to_string(),
-                    matches: false,
-                });
-            }
-        }
-
-        let routing = decide_sidecar_routing(SidecarRoutingInput {
-            engine_integrated: true,
-            sidecar: Some(overlay),
-            hash_verification: hash_results,
-            encoding_supported: encoding_ok,
-        });
+        let routing = route_overlay(overlay, &program, host_slice);
 
         // Loom-native decode runs the general L2Core interpreter and serializes
         // its output to a bare Arrow IPC stream. On any interpreter failure we
