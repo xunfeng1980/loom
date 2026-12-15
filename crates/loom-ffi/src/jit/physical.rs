@@ -1,26 +1,76 @@
 //! Lower the closed physical instruction set to the MLIR LLVM dialect.
 //! Registers start as local stack slots. mem2reg synthesizes the loop and
 //! branch block arguments, so the generated function has no VM dispatch.
-use crate::interp::physical::{Op, Program, Width, REGISTERS};
+use crate::interp::physical::{
+    Encoding, Op, Program, Slot, VerifiedKernel, Width, REGISTERS, SLOT_COUNT,
+};
 use melior::ir::operation::OperationLike;
 use melior::{dialect::DialectRegistry, ir::Module, pass, utility, Context, ExecutionEngine};
 use std::fmt::Write;
 
-type Entry = unsafe extern "C" fn(*const u8, *mut u8);
+type Entry = unsafe extern "C" fn(*const u8, *mut u8, *const usize);
 
-pub struct Compiled<'a> {
-    _engine: ExecutionEngine,
-    entry: Entry,
-    input: &'a [u8],
-    output_len: usize,
+/// Bounded by the three closed templates. Cache ownership follows the caller
+/// (e.g. one per SQL worker). Engines and entry points are never serialized.
+#[derive(Default)]
+pub struct KernelCache {
+    kernels: std::collections::HashMap<Encoding, MachineCode>,
+    hits: usize,
 }
 
+impl KernelCache {
+    pub fn get(&mut self, kernel: &VerifiedKernel) -> Result<&MachineCode, &'static str> {
+        use std::collections::hash_map::Entry;
+        match self.kernels.entry(kernel.encoding()) {
+            Entry::Occupied(entry) => {
+                self.hits += 1;
+                Ok(entry.into_mut())
+            }
+            Entry::Vacant(entry) => Ok(entry.insert(MachineCode::compile(kernel, true)?)),
+        }
+    }
+    pub fn compilations(&self) -> usize {
+        self.kernels.len()
+    }
+    pub fn hits(&self) -> usize {
+        self.hits
+    }
+}
+
+/// Compatibility API for measuring the cost of a fresh compilation.
+pub struct Compiled<'a> {
+    code: MachineCode,
+    bound: Program<'a>,
+}
 impl<'a> Compiled<'a> {
     pub fn compile(program: &Program<'a>) -> Result<Self, &'static str> {
+        Ok(Self {
+            code: MachineCode::compile(program.kernel(), true)?,
+            bound: program.clone(),
+        })
+    }
+    pub fn decode(&self, output: &mut [u8]) -> Result<(), &'static str> {
+        self.code.decode(&self.bound, output)
+    }
+}
+
+pub struct MachineCode {
+    _engine: ExecutionEngine,
+    entry: Entry,
+    encoding: Encoding,
+}
+
+impl MachineCode {
+    /// Disable vectorization for differential testing on the same CPU.
+    pub fn scalar(kernel: &VerifiedKernel) -> Result<Self, &'static str> {
+        Self::compile(kernel, false)
+    }
+
+    fn compile(program: &VerifiedKernel, simd: bool) -> Result<Self, &'static str> {
         if !cfg!(all(target_endian = "little", target_pointer_width = "64")) {
             return Err("physical kernels require a 64-bit little-endian target");
         }
-        let text = lower(program);
+        let text = lower(program, simd);
         let context = Context::new();
         let registry = DialectRegistry::new();
         utility::register_all_dialects(&registry);
@@ -50,19 +100,25 @@ impl<'a> Compiled<'a> {
         Ok(Self {
             _engine: engine,
             entry,
-            input: program.input(),
-            output_len: program.output_len(),
+            encoding: program.encoding(),
         })
     }
 
-    pub fn decode(&self, output: &mut [u8]) -> Result<(), &'static str> {
-        if output.len() < self.output_len {
+    pub fn decode(&self, program: &Program<'_>, output: &mut [u8]) -> Result<(), &'static str> {
+        if program.kernel().encoding() != self.encoding {
+            return Err("physical template mismatch");
+        }
+        if output.len() < program.output_len() {
             return Err("short output");
         }
-        // SAFETY: the program is constructed exclusively from checked templates.
-        // The original immutable slice remains borrowed. The fresh mutable borrow
-        // cannot alias that slice, and every load/store permits byte alignment.
-        unsafe { (self.entry)(self.input.as_ptr(), output.as_mut_ptr()) };
+        let (input, operands) = program.operands();
+        for args in operands {
+            // SAFETY: only bind() constructs these operands. They describe the
+            // same immutable slice, and match the closed template of this entry.
+            // Mutable output is disjoint and sized for all stores, including
+            // speculative 8-byte FSST writes. No addresses survive this call.
+            unsafe { (self.entry)(input.as_ptr(), output.as_mut_ptr(), args.as_ptr()) };
+        }
         Ok(())
     }
 }
@@ -72,9 +128,9 @@ struct Emitter {
     next: usize,
 }
 
-fn lower(program: &Program<'_>) -> String {
+fn lower(program: &VerifiedKernel, simd: bool) -> String {
     let mut e = Emitter {
-        text: "module {\nllvm.func @loom_physical(%in: !llvm.ptr, %out: !llvm.ptr) {\n".into(),
+        text: "module {\nllvm.func @loom_physical(%in: !llvm.ptr, %out: !llvm.ptr, %args: !llvm.ptr) {\n".into(),
         next: 0,
     };
     let one = e.constant(1);
@@ -85,7 +141,22 @@ fn lower(program: &Program<'_>) -> String {
         )
         .unwrap();
     }
-    e.emit(program.instructions());
+    // Hoist all batch parameters out of the loops. Canonicalization
+    // eliminates unused slots and the zero base is always constant.
+    for i in 0..SLOT_COUNT {
+        writeln!(
+            e.text,
+            "%slot{i} = llvm.getelementptr %args[{i}] : (!llvm.ptr) -> !llvm.ptr, i64"
+        )
+        .unwrap();
+        writeln!(e.text, "%p{i} = llvm.load %slot{i} : !llvm.ptr -> i64").unwrap();
+    }
+    let ops = program.instructions();
+    if simd && program.encoding() == Encoding::PackedStatus {
+        e.packed(ops);
+    } else {
+        e.emit(ops);
+    }
     e.text.push_str("llvm.return\n}\n}\n");
     e.text
 }
@@ -109,9 +180,9 @@ impl Emitter {
     fn set(&mut self, r: usize, v: String) {
         writeln!(self.text, "llvm.store {v}, %r{r} : i64, !llvm.ptr").unwrap();
     }
-    fn address(&mut self, ptr: &str, w: Width, base: usize, idx: usize) -> String {
+    fn address(&mut self, ptr: &str, w: Width, base: Slot, idx: usize) -> String {
         let i = self.get(idx);
-        let offset = self.constant(base);
+        let offset = format!("%p{}", base as usize);
         let start = self.value(format!(
             "getelementptr %{ptr}[{offset}] : (!llvm.ptr, i64) -> !llvm.ptr, i8"
         ));
@@ -120,10 +191,86 @@ impl Emitter {
             "getelementptr {start}[{i}] : (!llvm.ptr, i64) -> !llvm.ptr, i{bits}"
         ))
     }
+    // Load 16 packed bytes only when all 128 output rows are present.
+    // Each shuffle spreads two packed bytes over two groups of eight lanes.
+    // Use the original scalar loop for the final 0..15 groups.
+    fn packed(&mut self, ops: &[Op]) {
+        let [Op::Set(group, 0), Op::Param(limit, Slot::Limit), Op::Set(pos, 0), Op::RepeatUntil(_, _, _)] =
+            ops
+        else {
+            unreachable!("verified packed template")
+        };
+        self.emit(&ops[..3]);
+        let n = self.get(*limit);
+        let mask = self.constant(15);
+        let tail = self.value(format!("and {n}, {mask} : i64"));
+        let stop = self.value(format!("sub {n}, {tail} : i64"));
+        let zero = self.constant(0);
+        let none = self.value(format!("icmp \"eq\" {stop}, {zero} : i64"));
+        let data = Slot::Data as usize;
+        writeln!(
+            self.text,
+            "%src = llvm.getelementptr %in[%p{data}] : (!llvm.ptr, i64) -> !llvm.ptr, i8"
+        )
+        .unwrap();
+        self.text.push_str("%bits = llvm.mlir.constant(dense<[1,2,4,8,16,32,64,-128,1,2,4,8,16,32,64,-128]> : vector<16xi8>) : vector<16xi8>\n");
+        for (name, val) in [("one", b'F'), ("zero", b'O')] {
+            writeln!(
+                self.text,
+                "%{name} = llvm.mlir.constant(dense<{val}> : vector<16xi8>) : vector<16xi8>"
+            )
+            .unwrap();
+        }
+        writeln!(self.text, "llvm.cond_br {none}, ^rest, ^simd\n^simd:").unwrap();
+        let g = self.get(*group);
+        let p = self.get(*pos);
+        let src = self.value(format!(
+            "getelementptr %src[{g}] : (!llvm.ptr, i64) -> !llvm.ptr, i8"
+        ));
+        let dest = self.value(format!(
+            "getelementptr %out[{p}] : (!llvm.ptr, i64) -> !llvm.ptr, i8"
+        ));
+        let v = self.value(format!(
+            "load {src} {{alignment = 1 : i64}} : !llvm.ptr -> vector<16xi8>"
+        ));
+        for pair in 0..8 {
+            let shuffle: Vec<_> = (0..16).map(|lane| pair * 2 + lane / 8).collect();
+            let broadcast = self.value(format!(
+                "shufflevector {v}, {v} {shuffle:?} : vector<16xi8>"
+            ));
+            let bits = self.value(format!("and {broadcast}, %bits : vector<16xi8>"));
+            let set = self.value(format!("icmp \"eq\" {bits}, %bits : vector<16xi8>"));
+            let result = self.value(format!(
+                "select {set}, %one, %zero : vector<16xi1>, vector<16xi8>"
+            ));
+            let dst = self.value(format!(
+                "getelementptr {dest}[{pair}] : (!llvm.ptr) -> !llvm.ptr, vector<16xi8>"
+            ));
+            writeln!(
+                self.text,
+                "llvm.store {result}, {dst} {{alignment = 1 : i64}} : vector<16xi8>, !llvm.ptr"
+            )
+            .unwrap();
+        }
+        self.emit(&[Op::Inc(*group, 16), Op::Inc(*pos, 128)]);
+        let next = self.get(*group);
+        let done = self.value(format!("icmp \"eq\" {next}, {stop} : i64"));
+        writeln!(self.text, "llvm.cond_br {done}, ^rest, ^simd\n^rest:").unwrap();
+        let empty = self.value(format!("icmp \"eq\" {tail}, {zero} : i64"));
+        writeln!(
+            self.text,
+            "llvm.cond_br {empty}, ^finish, ^scalar\n^scalar:"
+        )
+        .unwrap();
+        self.emit(&ops[3..]);
+        self.text.push_str("llvm.br ^finish\n^finish:\n");
+    }
+
     fn emit(&mut self, code: &[Op]) {
         use Op::*;
         for op in code {
             match *op {
+                Param(dst, slot) => self.set(dst, format!("%p{}", slot as usize)),
                 Set(dst, n) => {
                     let v = self.constant(n);
                     self.set(dst, v);
