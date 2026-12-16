@@ -1,4 +1,4 @@
-//! Offline projection of SafeTensors onto the existing LIX1 scan plan.
+//! Offline projection of SafeTensors onto LIX1 or a Substrait extension table.
 //! A [rows] tensor becomes a scalar column, [rows, dim] a fixed-size list.
 //! Only the header is buffered. All data, even unselected tensors, is hashed.
 
@@ -128,6 +128,16 @@ fn layout(header: &[u8], size: u64, selected: Option<&str>) -> Result<Plan, Stri
 }
 
 pub fn generate(path: &Path, selected: Option<&str>) -> Result<SidecarOverlay, String> {
+    let (plan, size, hash) = discover(path, selected)?;
+    plan.overlay(vec![(size, format!("blake3:{hash}"))])
+}
+
+pub fn generate_substrait(path: &Path, selected: Option<&str>) -> Result<Vec<u8>, String> {
+    let (plan, size, hash) = discover(path, selected)?;
+    loom_substrait_scan::encode(&plan, size, hash)
+}
+
+fn discover(path: &Path, selected: Option<&str>) -> Result<(Plan, u64, blake3::Hash), String> {
     let mut file = File::open(path).map_err(|e| e.to_string())?;
     let size = file.metadata().map_err(|e| e.to_string())?.len();
     let mut prefix = [0; 8];
@@ -145,7 +155,7 @@ pub fn generate(path: &Path, selected: Option<&str>) -> Result<SidecarOverlay, S
     if read != size - n - 8 {
         return Err("SafeTensors file changed during generation".into());
     }
-    plan.overlay(vec![(size, format!("blake3:{}", hash.finalize()))])
+    Ok((plan, size, hash.finalize()))
 }
 
 #[cfg(test)]

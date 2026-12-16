@@ -233,8 +233,99 @@ static void FillVector(Vector &vec, const LogicalType &type, const ArrowArray *c
     }
 }
 
+static shared_ptr<ScanSource> OpenSidecar(const string &path, uint64_t version, uint64_t &rows) {
+    auto lookup = version ? path + ".v" + std::to_string(version) : path;
+    uint8_t *overlay_bytes = nullptr;
+    uintptr_t overlay_len = 0;
+    int32_t extract_rc = loom_extract(lookup.c_str(), &overlay_bytes, &overlay_len);
+
+    auto release_overlay = [overlay_len](uint8_t *ptr) { loom_free_bytes(ptr, overlay_len); };
+    std::unique_ptr<uint8_t, decltype(release_overlay)> overlay(overlay_bytes, release_overlay);
+    if (extract_rc == 5) {
+        throw BinderException("loom_scan[sidecar/NoSidecar]: no Loom sidecar for '%s'. "
+                              "Use DuckDB's native reader for this file.", path);
+    }
+    if (extract_rc != 0 || !overlay || overlay_len == 0) {
+        throw BinderException("loom_scan[sidecar/extract-failed]: code %d for '%s'",
+                              extract_rc, path);
+    }
+
+    auto decoded = make_shared_ptr<ScanSource>();
+    int32_t rc = loom_index_open(path.c_str(), version, overlay_bytes, overlay_len,
+                                 &decoded->index, &rows, &decoded->schema);
+    if (rc == 0 && !decoded->index) {
+        rc = loom_scan_open(path.c_str(), overlay_bytes, overlay_len,
+                            &decoded->plan, &rows, &decoded->schema);
+    }
+    if (rc == 2) {
+        throw IOException("loom_scan[host/read-failed]: cannot read '%s'", path);
+    }
+    if (rc == 6) {
+        throw BinderException("loom_scan[verification/HashMismatch]: invalid IR or host binding for '%s'",
+                              path);
+    }
+    if (rc != 0) {
+        throw BinderException("loom_scan[plan/failed]: code %d for '%s'", rc, path);
+    }
+    if (!decoded->plan && !decoded->index) {
+        std::vector<uint8_t> host;
+        if (!ReadFileBytes(path, host)) {
+            throw IOException("loom_scan[host/read-failed]: cannot read '%s'", path);
+        }
+        const uint8_t *host_ptr = host.empty() ? nullptr : host.data();
+        uintptr_t host_len = host.size();
+
+        int32_t decode_rc = loom_decode_carray(overlay_bytes, overlay_len, host_ptr, host_len,
+                                             &decoded->schema, &decoded->array);
+        if (decode_rc != 0 || !decoded->schema.release || !decoded->array.release) {
+            const char *decision_json = nullptr;
+            loom_route(overlay_bytes, overlay_len, host_ptr, host_len, &decision_json);
+            std::unique_ptr<char, decltype(&loom_free_cstr)> decision(
+                const_cast<char *>(decision_json), &loom_free_cstr);
+            throw BinderException("loom_scan[decode/failed]: code %d for '%s'. %s",
+                                  decode_rc, path, CStringOrEmpty(decision.get()));
+        }
+
+        rows = static_cast<uint64_t>(decoded->array.length);
+    }
+    return decoded;
+}
+
+// The SQL caller supplies both paths. The extension payload cannot name a file.
+static shared_ptr<ScanSource> OpenSubstrait(ClientContext &context, const string &path,
+                                           const string &plan_path, uint64_t &rows) {
+    if (path.empty() || FileSystem::IsRemoteFile(path) || plan_path.empty() ||
+        plan_path.find('\0') != string::npos || FileSystem::IsRemoteFile(plan_path)) {
+        throw BinderException("loom_scan requires local file paths");
+    }
+    auto &fs = FileSystem::GetFileSystem(context);
+    auto host = fs.OpenFile(path, FileFlags::FILE_FLAGS_READ);
+    auto plan = fs.OpenFile(plan_path, FileFlags::FILE_FLAGS_READ);
+    if (host->GetType() != FileType::FILE_TYPE_REGULAR || plan->GetType() != FileType::FILE_TYPE_REGULAR) {
+        throw BinderException("loom_scan requires regular files");
+    }
+    const auto size = plan->GetFileSize();
+    if (!size || size > 64 * 1024) {
+        throw BinderException("loom_scan[substrait/rejected]: invalid plan size");
+    }
+    std::vector<uint8_t> bytes(size);
+    plan->Read(bytes.data(), size, 0);
+    auto decoded = make_shared_ptr<ScanSource>();
+    auto rc = loom_substrait_open(path.c_str(), bytes.data(), size, &decoded->index, &rows, &decoded->schema);
+    if (rc == 2) {
+        throw IOException("loom_scan[host/read-failed]: cannot read '%s'", path);
+    }
+    if (rc == 6) {
+        throw BinderException("loom_scan[verification/HashMismatch]: invalid host binding for '%s'", path);
+    }
+    if (rc != 0 || !decoded->index) {
+        throw BinderException("loom_scan[substrait/rejected]: invalid or unsupported plan '%s'", plan_path);
+    }
+    return decoded;
+}
+
 static unique_ptr<FunctionData> SidecarBind(
-    ClientContext & /*ctx*/,
+    ClientContext &context,
     TableFunctionBindInput &input,
     vector<LogicalType> &return_types,
     vector<string> &names)
@@ -258,60 +349,16 @@ static unique_ptr<FunctionData> SidecarBind(
             throw BinderException("loom_scan requires a positive snapshot version");
         }
     }
-    auto lookup = version ? path + ".v" + std::to_string(version) : path;
-    uint8_t *overlay_bytes = nullptr;
-    uintptr_t overlay_len = 0;
-    int32_t extract_rc = loom_extract(lookup.c_str(), &overlay_bytes, &overlay_len);
-
-    auto release_overlay = [overlay_len](uint8_t *ptr) { loom_free_bytes(ptr, overlay_len); };
-    std::unique_ptr<uint8_t, decltype(release_overlay)> overlay(overlay_bytes, release_overlay);
-    if (extract_rc == 5) {
-        throw BinderException("loom_scan[sidecar/NoSidecar]: no Loom sidecar for '%s'. "
-                              "Use DuckDB's native reader for this file.", bind_data->file_path);
-    }
-    if (extract_rc != 0 || !overlay || overlay_len == 0) {
-        throw BinderException("loom_scan[sidecar/extract-failed]: code %d for '%s'",
-                              extract_rc, bind_data->file_path);
-    }
-
-    auto decoded = make_shared_ptr<ScanSource>();
     uint64_t rows = 0;
-    int32_t rc = loom_index_open(path.c_str(), version, overlay_bytes, overlay_len,
-                                 &decoded->index, &rows, &decoded->schema);
-    if (rc == 0 && !decoded->index) {
-        rc = loom_scan_open(path.c_str(), overlay_bytes, overlay_len,
-                            &decoded->plan, &rows, &decoded->schema);
-    }
-    if (rc == 2) {
-        throw IOException("loom_scan[host/read-failed]: cannot read '%s'", bind_data->file_path);
-    }
-    if (rc == 6) {
-        throw BinderException("loom_scan[verification/HashMismatch]: invalid IR or host binding for '%s'",
-                              bind_data->file_path);
-    }
-    if (rc != 0) {
-        throw BinderException("loom_scan[plan/failed]: code %d for '%s'", rc, bind_data->file_path);
-    }
-    if (!decoded->plan && !decoded->index) {
-        std::vector<uint8_t> host;
-        if (!ReadFileBytes(bind_data->file_path, host)) {
-            throw IOException("loom_scan[host/read-failed]: cannot read '%s'", bind_data->file_path);
+    shared_ptr<ScanSource> decoded;
+    auto substrait = input.named_parameters.find("substrait");
+    if (substrait != input.named_parameters.end()) {
+        if (version || substrait->second.IsNull()) {
+            throw BinderException("loom_scan requires a non-null Substrait plan without version");
         }
-        const uint8_t *host_ptr = host.empty() ? nullptr : host.data();
-        uintptr_t host_len = host.size();
-
-        int32_t decode_rc = loom_decode_carray(overlay_bytes, overlay_len, host_ptr, host_len,
-                                             &decoded->schema, &decoded->array);
-        if (decode_rc != 0 || !decoded->schema.release || !decoded->array.release) {
-            const char *decision_json = nullptr;
-            loom_route(overlay_bytes, overlay_len, host_ptr, host_len, &decision_json);
-            std::unique_ptr<char, decltype(&loom_free_cstr)> decision(
-                const_cast<char *>(decision_json), &loom_free_cstr);
-            throw BinderException("loom_scan[decode/failed]: code %d for '%s'. %s",
-                                  decode_rc, bind_data->file_path, CStringOrEmpty(decision.get()));
-        }
-
-        rows = static_cast<uint64_t>(decoded->array.length);
+        decoded = OpenSubstrait(context, path, substrait->second.GetValue<string>(), rows);
+    } else {
+        decoded = OpenSidecar(path, version, rows);
     }
 
     // The exported struct array's children are the output columns.
@@ -409,6 +456,7 @@ static void LoadInternal(ExtensionLoader &loader) {
     TableFunction fn("loom_scan", {LogicalType::VARCHAR}, SidecarScan, SidecarBind,
                      SidecarInit, SidecarLocalInit);
     fn.projection_pushdown = true;
+    fn.named_parameters["substrait"] = LogicalType::VARCHAR;
     fn.named_parameters["version"] = LogicalType::UBIGINT;
     fn.cardinality = [](ClientContext &, const FunctionData *data) {
         return make_uniq<NodeStatistics>(data->Cast<SidecarBindData>().row_count);

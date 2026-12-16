@@ -1,0 +1,16 @@
+syntax = "proto3";
+package loom.scan.v1;
+
+// ReadRel.extension_table.detail. The host supplies the single immutable
+// file. No paths or executable code are accepted from the plan.
+message FixedWidthScan {
+  uint64 file_size = 1;
+  bytes file_blake3 = 2;
+  uint64 rows = 3;
+  // One contiguous little-endian span per base_schema field, in order.
+  repeated Column columns = 4;
+  message Column {
+    uint64 byte_offset = 1; // Absolute. Zero for an empty column.
+    uint32 dimension = 2;   // Zero for a scalar, positive for a fixed list.
+  }
+}

@@ -6,6 +6,7 @@ description = "Offline SafeTensors layout discovery for Loom"
 
 [dependencies]
 loom-ir-core = { path = "../loom-ir-core" }
+loom-substrait-scan = { path = "../loom-substrait-scan" }
 blake3 = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

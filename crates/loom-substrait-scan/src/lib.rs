@@ -1,0 +1,365 @@
+//! One Substrait 0.110.0 root reading a fixed-width extension table.
+//! Both codecs target the same validated in-memory ranges. There is no
+//! serialized LIX1 payload on this path.
+use loom_ir_core::indexed::{Field, Group, Kind, Plan as Ranges, Span, MAX_VECTOR_BYTES};
+use prost::Message;
+use prost_types::Any;
+use substrait_prost::{
+    plan_rel, r#type as ty,
+    read_rel::{ExtensionTable, ReadType},
+    rel, NamedStruct, Plan, PlanRel, ReadRel, Rel, RelRoot, Type, Version,
+};
+
+mod wire {
+    include!(concat!(env!("OUT_DIR"), "/loom.scan.v1.rs"));
+}
+use wire::{fixed_width_scan::Column, FixedWidthScan};
+
+pub const MAX_BYTES: usize = 64 * 1024;
+const TYPE_URL: &str = "type.googleapis.com/loom.scan.v1.FixedWidthScan";
+const REQUIRED: i32 = ty::Nullability::Required as i32;
+
+fn column_type(field: &Field) -> Result<Type, String> {
+    use ty::Kind as T;
+    let kind = match field.kind {
+        Kind::F32 => T::Fp32(ty::Fp32 {
+            nullability: REQUIRED,
+            ..Default::default()
+        }),
+        Kind::F64 => T::Fp64(ty::Fp64 {
+            nullability: REQUIRED,
+            ..Default::default()
+        }),
+        Kind::I32 => T::I32(ty::I32 {
+            nullability: REQUIRED,
+            ..Default::default()
+        }),
+        Kind::I64 => T::I64(ty::I64 {
+            nullability: REQUIRED,
+            ..Default::default()
+        }),
+        _ => return Err("unsupported scalar".into()),
+    };
+    let scalar = Type { kind: Some(kind) };
+    if field.dimension == 0 {
+        return Ok(scalar);
+    }
+    Ok(Type {
+        kind: Some(T::List(Box::new(ty::List {
+            r#type: Some(Box::new(scalar)),
+            nullability: REQUIRED,
+            ..Default::default()
+        }))),
+    })
+}
+
+fn envelope(fields: &[Field], payload: Vec<u8>, producer: String) -> Result<Plan, String> {
+    let schema = NamedStruct {
+        names: fields.iter().map(|f| f.name.clone()).collect(),
+        r#struct: Some(ty::Struct {
+            types: fields.iter().map(column_type).collect::<Result<_, _>>()?,
+            nullability: REQUIRED,
+            ..Default::default()
+        }),
+    };
+    let names = schema.names.clone();
+    let read = ReadRel {
+        base_schema: Some(schema),
+        read_type: Some(ReadType::ExtensionTable(ExtensionTable {
+            detail: Some(Any {
+                type_url: TYPE_URL.into(),
+                value: payload,
+            }),
+        })),
+        ..Default::default()
+    };
+    Ok(Plan {
+        version: Some(Version {
+            minor_number: 110,
+            producer,
+            ..Default::default()
+        }),
+        expected_type_urls: vec![TYPE_URL.into()],
+        relations: vec![PlanRel {
+            rel_type: Some(plan_rel::RelType::Root(RelRoot {
+                input: Some(Rel {
+                    rel_type: Some(rel::RelType::Read(Box::new(read))),
+                }),
+                names,
+            })),
+            ..Default::default()
+        }],
+        ..Default::default()
+    })
+}
+
+fn validate(ranges: &Ranges, file_size: u64) -> Result<u64, String> {
+    let rows = ranges.validate(&[file_size])?;
+    if ranges.version.is_some()
+        || ranges.groups.len() != 1
+        || ranges.fields.iter().any(|f| {
+            f.nullable
+                || f.width()
+                    .is_none_or(|w| w * rows.min(2048) > MAX_VECTOR_BYTES)
+        })
+    {
+        return Err("expected one non-null fixed-width group within the vector budget".into());
+    }
+    Ok(rows)
+}
+
+pub fn encode(ranges: &Ranges, file_size: u64, hash: blake3::Hash) -> Result<Vec<u8>, String> {
+    let rows = validate(ranges, file_size)?;
+    let mut columns = Vec::new();
+    for (field, spans) in ranges.fields.iter().zip(&ranges.groups[0].columns) {
+        let byte_offset = match spans.as_slice() {
+            [] if rows == 0 => 0,
+            [Span(Some(start), _, _, None)] => *start,
+            _ => return Err("expected contiguous fixed-width data".into()),
+        };
+        columns.push(Column {
+            byte_offset,
+            dimension: field.dimension,
+        });
+    }
+    let scan = FixedWidthScan {
+        file_size,
+        file_blake3: hash.as_bytes().to_vec(),
+        rows,
+        columns,
+    };
+    let plan = envelope(&ranges.fields, scan.encode_to_vec(), "loom".into())?;
+    if plan.encoded_len() > MAX_BYTES {
+        return Err("Substrait plan exceeds 64 KiB".into());
+    }
+    Ok(plan.encode_to_vec())
+}
+
+pub struct Projection {
+    pub ranges: Ranges,
+    pub file_size: u64,
+    pub hash: blake3::Hash,
+    pub rows: u64,
+}
+
+fn read_table(plan: &Plan) -> Option<&ReadRel> {
+    let [relation] = plan.relations.as_slice() else {
+        return None;
+    };
+    let plan_rel::RelType::Root(root) = relation.rel_type.as_ref()? else {
+        return None;
+    };
+    let rel::RelType::Read(read) = root.input.as_ref()?.rel_type.as_ref()? else {
+        return None;
+    };
+    Some(read)
+}
+
+fn scalar(ty: &Type) -> Option<Kind> {
+    use ty::Kind as T;
+    let kind = match ty.kind.as_ref()? {
+        T::List(list) => list.r#type.as_ref()?.kind.as_ref()?,
+        other => other,
+    };
+    match kind {
+        T::Fp32(_) => Some(Kind::F32),
+        T::Fp64(_) => Some(Kind::F64),
+        T::I32(_) => Some(Kind::I32),
+        T::I64(_) => Some(Kind::I64),
+        _ => None,
+    }
+}
+
+pub fn decode(bytes: &[u8]) -> Result<Projection, String> {
+    if bytes.is_empty() || bytes.len() > MAX_BYTES {
+        return Err("invalid Substrait plan size".into());
+    }
+    let plan = Plan::decode(bytes).map_err(|e| e.to_string())?;
+    let read = read_table(&plan).ok_or("expected a single root read")?;
+    let Some(ReadType::ExtensionTable(table)) = &read.read_type else {
+        return Err("expected extension_table".into());
+    };
+    let detail = table
+        .detail
+        .as_ref()
+        .filter(|a| a.type_url == TYPE_URL)
+        .ok_or("unknown scan type")?;
+    let scan = FixedWidthScan::decode(detail.value.as_slice()).map_err(|e| e.to_string())?;
+    let hash = blake3::Hash::from_slice(&scan.file_blake3).map_err(|e| e.to_string())?;
+    let schema = read.base_schema.as_ref().ok_or("missing schema")?;
+    let types = &schema.r#struct.as_ref().ok_or("missing struct")?.types;
+    if types.len() != scan.columns.len()
+        || schema.names.len() != types.len()
+        || scan.encoded_len() != detail.value.len()
+        || plan.encoded_len() != bytes.len()
+    {
+        return Err("invalid schema or unknown protobuf fields".into());
+    }
+    let mut fields = Vec::new();
+    let mut columns = Vec::new();
+    for ((name, ty), col) in schema.names.iter().zip(types).zip(scan.columns) {
+        let field = Field {
+            name: name.clone(),
+            kind: scalar(ty).ok_or("unsupported column type")?,
+            dimension: col.dimension,
+            nullable: false,
+        };
+        let width = field.width().ok_or("invalid width")?;
+        let spans = match (scan.rows, col.byte_offset) {
+            (0, 0) => vec![],
+            (0, _) => return Err("unexpected empty span offset".into()),
+            (n, start) => vec![Span(Some(start), width, n, None)],
+        };
+        fields.push(field);
+        columns.push(spans);
+    }
+    // Reconstruct the entire allowed envelope. Never silently drop filters,
+    // projections, type variations, other relations or semantic extensions.
+    let producer = plan
+        .version
+        .as_ref()
+        .ok_or("missing version")?
+        .producer
+        .clone();
+    let mut expected = envelope(&fields, detail.value.clone(), producer)?;
+    // The list of expected Any URLs is advisory. Always check the Any itself.
+    if plan.expected_type_urls.is_empty() {
+        expected.expected_type_urls.clear();
+    }
+    if plan != expected {
+        return Err("unsupported Substrait feature or inconsistent schema".into());
+    }
+    let ranges = Ranges {
+        version: None,
+        sources: vec![String::new()],
+        fields,
+        groups: vec![Group {
+            file: 0,
+            rows: scan.rows,
+            columns,
+        }],
+    };
+    let rows = validate(&ranges, scan.file_size)?;
+    Ok(Projection {
+        ranges,
+        rows,
+        file_size: scan.file_size,
+        hash,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample() -> (Field, FixedWidthScan) {
+        (
+            Field {
+                name: "weight".into(),
+                kind: Kind::F32,
+                dimension: 3,
+                nullable: false,
+            },
+            FixedWidthScan {
+                file_size: 32,
+                file_blake3: vec![7; 32],
+                rows: 2,
+                columns: vec![Column {
+                    byte_offset: 8,
+                    dimension: 3,
+                }],
+            },
+        )
+    }
+
+    fn plan(field: Field, scan: FixedWidthScan) -> Plan {
+        envelope(&[field], scan.encode_to_vec(), "external".into()).unwrap()
+    }
+
+    #[test]
+    fn reads_external_plan_and_round_trips_fixed_width_ranges() {
+        let (field, scan) = sample();
+        let mut p = plan(field, scan);
+        p.expected_type_urls.clear();
+        let projection = decode(&p.encode_to_vec()).unwrap();
+        assert_eq!(projection.rows, 2);
+        let bytes = encode(&projection.ranges, projection.file_size, projection.hash).unwrap();
+        assert_eq!(
+            Plan::decode(&bytes[..]).unwrap().expected_type_urls,
+            [TYPE_URL]
+        );
+        let check = decode(&bytes).unwrap();
+        assert_eq!(check.hash.as_bytes(), &[7; 32]);
+        assert_eq!(check.ranges.fields[0].name, "weight");
+        assert!(matches!(
+            check.ranges.groups[0].columns[0].as_slice(),
+            [Span(Some(8), 12, 2, None)]
+        ));
+    }
+
+    #[test]
+    fn rejects_wrong_type_filters_extra_roots_and_bad_wire_data() {
+        let (field, scan) = sample();
+        let original = plan(field, scan);
+        let mut p = original.clone();
+        p.version.as_mut().unwrap().minor_number -= 1;
+        assert!(decode(&p.encode_to_vec()).is_err());
+        p = original.clone();
+        p.relations.push(p.relations[0].clone());
+        assert!(decode(&p.encode_to_vec()).is_err());
+        for filter in [true, false] {
+            p = original.clone();
+            let Some(plan_rel::RelType::Root(root)) = &mut p.relations[0].rel_type else {
+                panic!()
+            };
+            let Some(rel::RelType::Read(read)) = &mut root.input.as_mut().unwrap().rel_type else {
+                panic!()
+            };
+            let Some(ReadType::ExtensionTable(t)) = &mut read.read_type else {
+                panic!()
+            };
+            if filter {
+                read.filter = Some(Default::default());
+            } else {
+                t.detail.as_mut().unwrap().type_url.push('!');
+            }
+            assert!(decode(&p.encode_to_vec()).is_err());
+        }
+        let mut bytes = original.encode_to_vec();
+        assert!(decode(&bytes[..bytes.len() - 1]).is_err());
+        bytes.extend([0xf8, 0x07, 0x01]); // unknown field 127
+        assert!(decode(&bytes).is_err());
+        assert!(decode(&vec![0; MAX_BYTES + 1]).is_err());
+    }
+
+    #[test]
+    fn rejects_invalid_spans_schema_and_vector_budget() {
+        let (field, scan) = sample();
+        let reject = |s| assert!(decode(&plan(field.clone(), s).encode_to_vec()).is_err());
+        let mut s = scan.clone();
+        s.file_blake3.pop();
+        reject(s);
+        for offset in [9, u64::MAX] {
+            let mut s = scan.clone();
+            s.columns[0].byte_offset = offset;
+            reject(s);
+        }
+        let mut s = scan.clone();
+        s.columns[0].dimension = 0; // schema still declares a list
+        reject(s);
+        let mut s = scan.clone();
+        s.rows = u64::MAX;
+        reject(s);
+        let mut s = scan.clone();
+        s.columns.clear();
+        reject(s);
+        let mut s = scan;
+        s.rows = 2048;
+        s.columns[0].dimension = 8193;
+        s.file_size = 8 + 2048 * 8193 * 4;
+        assert!(decode(&plan(field, s).encode_to_vec())
+            .err()
+            .unwrap()
+            .contains("budget"));
+    }
+}

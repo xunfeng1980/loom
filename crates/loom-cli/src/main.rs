@@ -67,7 +67,7 @@ fn usage() -> String {
     s.push_str(execute::USAGE);
     s.push_str("\n      Grant the first N input bytes and emit JSON lines.\n");
     s.push_str("  loom sidecar generate <file.parquet|file.lance|dataset.lance> [--version N]\n");
-    s.push_str("  loom sidecar generate <file.safetensors> [--tensor NAME]\n");
+    s.push_str("  loom sidecar generate <file.safetensors> [--tensor NAME] [--format substrait]\n");
     s.push_str("  loom sidecar embed <parquet_file> [ir_file]          Embed sidecar inline (dev only)\n");
     s.push_str("  loom sidecar embed-external <parquet_file> [ir_file] Write external .loomsidecar file\n");
     s.push_str("  loom gen-ir <output.l2ir|output.ron>                 Generate L2Core IR file (binary or RON)\n");
@@ -78,7 +78,7 @@ fn usage() -> String {
 }
 
 fn sidecar_usage() -> String {
-    "USAGE: loom sidecar generate <file.parquet|file.lance|dataset.lance> [--version N]\n       loom sidecar generate <file.safetensors> [--tensor NAME]\n       loom sidecar <embed|embed-external> <parquet_file> [ir_file]".to_string()
+    "USAGE: loom sidecar generate <file.parquet|file.lance|dataset.lance> [--version N]\n       loom sidecar generate <file.safetensors> [--tensor NAME] [--format substrait]\n       loom sidecar <embed|embed-external> <parquet_file> [ir_file]".to_string()
 }
 
 // ── sidecar ───────────────────────────────────────────────────────────────
@@ -87,6 +87,17 @@ fn sidecar(mode: &str, args: Vec<String>) -> Result<(), String> {
     match mode {
         "generate" => match args.as_slice() {
             [path] => sidecar_generate(path, None, None),
+            [path, flag, format] if flag == "--format" && format == "substrait" => {
+                generate_substrait(path, None)
+            }
+            [path, t, tensor, f, format] if t == "--tensor" && !tensor.is_empty()
+                && f == "--format" && format == "substrait" => {
+                generate_substrait(path, Some(tensor))
+            }
+            [path, f, format, t, tensor] if t == "--tensor" && !tensor.is_empty()
+                && f == "--format" && format == "substrait" => {
+                generate_substrait(path, Some(tensor))
+            }
             [path, flag, tensor] if flag == "--tensor" && !tensor.is_empty() => {
                 sidecar_generate(path, None, Some(tensor))
             }
@@ -100,6 +111,18 @@ fn sidecar(mode: &str, args: Vec<String>) -> Result<(), String> {
         "embed-external" => sidecar_embed_external(args),
         _ => Err(sidecar_usage()),
     }
+}
+
+fn generate_substrait(path: &str, tensor: Option<&str>) -> Result<(), String> {
+    let root = Path::new(path);
+    if !root.is_file() || !root.extension().is_some_and(|s| s.eq_ignore_ascii_case("safetensors")) {
+        return Err("--format substrait requires a SafeTensors file".into());
+    }
+    let plan = loom_safetensors_layout::generate_substrait(root, tensor)?;
+    let out = format!("{path}.substrait");
+    fs::write(&out, plan).map_err(|e| format!("cannot write {out}: {e}"))?;
+    println!("Generated Substrait plan: {out}");
+    Ok(())
 }
 
 fn sidecar_generate(path: &str, version: Option<u64>, tensor: Option<&str>) -> Result<(), String> {

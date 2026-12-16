@@ -333,6 +333,19 @@ int32_t loom_scan_read(const struct LoomScanPlan *plan,
 void loom_scan_close(struct LoomScanPlan *plan);
 
 /**
+ * Open a fixed-width Substrait extension table on a host-supplied local file.
+ * # Safety
+ * Provide a valid C string, readable bytes and disjoint writable outputs.
+ * Release the Arrow schema and the returned LoomIndex independently.
+ */
+int32_t loom_substrait_open(const char *path,
+                            const uint8_t *bytes,
+                            uintptr_t len,
+                            struct LoomIndex **out,
+                            uint64_t *rows,
+                            void *schema);
+
+/**
  * Open an indexed plan for a local host. Version zero selects the head.
  * A successful null plan delegates a non-indexed single file to L2Core.
  * # Safety

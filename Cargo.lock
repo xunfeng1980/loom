@@ -3612,6 +3612,7 @@ dependencies = [
  "hyper-util",
  "loom-ir-core",
  "loom-parquet-ingress",
+ "loom-substrait-scan",
  "melior",
  "parquet",
  "prost",
@@ -3701,6 +3702,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "loom-ir-core",
+ "loom-substrait-scan",
  "safetensors",
  "serde",
  "serde_json",
@@ -3722,6 +3724,19 @@ dependencies = [
 [[package]]
 name = "loom-source-ingress"
 version = "0.1.0"
+
+[[package]]
+name = "loom-substrait-scan"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "loom-ir-core",
+ "prost",
+ "prost-build",
+ "prost-types",
+ "protox",
+ "substrait-prost",
+]
 
 [[package]]
 name = "loom-vortex-ingress"

@@ -12,6 +12,7 @@ members = [
     "crates/loom-lance-ingress/layout",
     "crates/loom-parquet-ingress",
     "crates/loom-safetensors-layout",
+    "crates/loom-substrait-scan",
     "contrib/interp",
 ]
 

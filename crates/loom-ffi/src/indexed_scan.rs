@@ -111,14 +111,29 @@ fn latest(root: &Path) -> Result<u64> {
 impl LoomIndex {
     fn open(path: &Path, version: u64, overlay: SidecarOverlay) -> Result<(Self, Schema)> {
         let (plan, rows) = Plan::verified(&overlay).map_err(|_| VerificationFailed)?;
+        let bindings = overlay
+            .bindings
+            .into_iter()
+            .map(|b| (b.host_data_range.1, b.content_hash));
+        Self::open_verified(path, version, plan, rows, bindings)
+    }
+
+    fn open_verified(
+        path: &Path,
+        version: u64,
+        plan: Plan,
+        rows: u64,
+        bindings: impl ExactSizeIterator<Item = (u64, String)>,
+    ) -> Result<(Self, Schema)> {
         let root = path.canonicalize().map_err(|_| IoError)?;
-        if plan.version.is_some() != root.is_dir()
+        if bindings.len() != plan.sources.len()
+            || plan.version.is_some() != root.is_dir()
             || (version != 0 && plan.version != Some(version))
         {
             return Err(VerificationFailed);
         }
         let mut files = vec![];
-        for (name, binding) in plan.sources.iter().zip(overlay.bindings) {
+        for (name, (size, hash)) in plan.sources.iter().zip(bindings) {
             let input = if name.is_empty() {
                 root.clone()
             } else {
@@ -131,12 +146,12 @@ impl LoomIndex {
             }
             let mut file = File::open(input).map_err(|_| IoError)?;
             let stamp = file.metadata().map_err(|_| IoError)?;
-            if !stamp.is_file() || stamp.len() != binding.host_data_range.1 {
+            if !stamp.is_file() || stamp.len() != size {
                 return Err(VerificationFailed);
             }
             let mut hasher = blake3::Hasher::new();
             std::io::copy(&mut file, &mut hasher).map_err(|_| IoError)?;
-            if binding.content_hash != format!("blake3:{}", hasher.finalize()) {
+            if hash != format!("blake3:{}", hasher.finalize()) {
                 return Err(VerificationFailed);
             }
             check_snapshot(&file, &stamp)?;
@@ -337,6 +352,44 @@ impl LoomIndex {
         let (file, stamp) = &self.files[id];
         check_snapshot(file, stamp)
     }
+}
+
+/// Open a fixed-width Substrait extension table on a host-supplied local file.
+/// # Safety
+/// Provide a valid C string, readable bytes and disjoint writable outputs.
+/// Release the Arrow schema and the returned LoomIndex independently.
+#[no_mangle]
+pub unsafe extern "C" fn loom_substrait_open(
+    path: *const c_char,
+    bytes: *const u8,
+    len: usize,
+    out: *mut *mut LoomIndex,
+    rows: *mut u64,
+    schema: *mut c_void,
+) -> i32 {
+    status(|| {
+        if path.is_null() || bytes.is_null() || out.is_null() || rows.is_null() || schema.is_null()
+        {
+            return Err(NullPointer);
+        }
+        out.write(std::ptr::null_mut());
+        let path = Path::new(CStr::from_ptr(path).to_str().map_err(|_| IoError)?);
+        let projection = loom_substrait_scan::decode(std::slice::from_raw_parts(bytes, len))
+            .map_err(|_| DecodeFailed)?;
+        let binding = (projection.file_size, format!("blake3:{}", projection.hash));
+        let (index, fields) = LoomIndex::open_verified(
+            path,
+            0,
+            projection.ranges,
+            projection.rows,
+            std::iter::once(binding),
+        )?;
+        let arrow = FFI_ArrowSchema::try_from(&fields).map_err(|_| DecodeFailed)?;
+        schema.cast::<FFI_ArrowSchema>().write(arrow);
+        rows.write(index.rows);
+        out.write(Box::into_raw(Box::new(index)));
+        Ok(())
+    })
 }
 
 /// Open an indexed plan for a local host. Version zero selects the head.

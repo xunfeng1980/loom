@@ -1,0 +1,16 @@
+[package]
+name = "loom-substrait-scan"
+version = "0.1.0"
+edition = "2021"
+description = "Bounded Substrait ExtensionTable for single-file fixed-width projections"
+
+[dependencies]
+loom-ir-core = { path = "../loom-ir-core" }
+blake3 = { workspace = true }
+prost = "0.14"
+prost-types = "0.14"
+substrait-prost = { version = "=0.110.0", features = ["protox"] }
+
+[build-dependencies]
+prost-build = "0.14"
+protox = "0.10"

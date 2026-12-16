@@ -25,6 +25,7 @@ hyper-util = { version = "=0.1.20", features = ["tokio"] }
 tokio = { workspace = true, features = ["net", "time", "sync"] }
 blake3 = { workspace = true }
 loom-ir-core = { path = "../loom-ir-core" }
+loom-substrait-scan = { path = "../loom-substrait-scan" }
 loom-parquet-ingress = { path = "../loom-parquet-ingress" }
 arrow         = { workspace = true }
 arrow-array   = { workspace = true }
