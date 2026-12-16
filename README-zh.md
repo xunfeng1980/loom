@@ -129,6 +129,15 @@ SELECT * FROM loom_scan('model.safetensors', substrait := 'model.safetensors.sub
 同时省略 CLI 的 `--format substrait` 和 SQL 的 `substrait` 参数即可沿用 LIX1。
 [完整示例](docs/duckdb-safetensors.md)包含模型下载、SQL 近邻查询、SDK 逐字节校验和两条路径的性能对照。
 
+## 在 DuckDB 启动后加载新的解码算法
+
+启用 LLVM 的新版扩展能把 Substrait 扩展表中的整数解码程序编译成机器码。
+[FooZip 实验](docs/duckdb-foozip.md)先加载扩展再生成文件和三份计划。同一个 DuckDB 进程读取相同的 7 字节，只换计划就能改变解码结果。
+
+```sql
+SELECT * FROM loom_scan('assets/foozip/sample.bin', substrait := 'assets/foozip/foozip.substrait');
+```
+
 ## 用 IR 对 DuckDB 的列做计算
 
 加载扩展后，可以在任意 `BIGINT` 列上调用 `loom_apply('assets/udf/double.l2ir', amount)`。

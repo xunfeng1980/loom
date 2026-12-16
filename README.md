@@ -166,6 +166,17 @@ Omit both `--format substrait` and the SQL option for the original LIX1 path.
 The [worked example](docs/duckdb-safetensors.md) includes model download,
 SQL nearest neighbors, SDK byte checks and timings for both paths.
 
+## Load a new decoder after DuckDB starts
+
+The LLVM build of `loom_scan` accepts a bounded integer stream program in
+a Substrait extension table. In the [FooZip experiment](docs/duckdb-foozip.md),
+one process loads the extension before the producer writes the input and
+three plans. Switching the plan changes how the same seven bytes decode.
+
+```sql
+SELECT * FROM loom_scan('assets/foozip/sample.bin', substrait := 'assets/foozip/foozip.substrait');
+```
+
 ## Apply an IR function to a DuckDB column
 
 After loading the extension, use `loom_apply('assets/udf/double.l2ir', amount)`
