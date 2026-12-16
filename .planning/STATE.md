@@ -2,7 +2,7 @@
 
 DuckDB reads local Lance snapshots, Parquet and Lance columns including FSST, and SafeTensors matrices through the existing indexed reader. CI checks nine fixed-width files with the current and frozen DuckDB consumers. The Lean and K jobs use a shared Rust corpus for reads and loops. The indexed Lean model covers FSST row and output bounds.
 
-On 2026-12-16, quick task 261216-ty1 added verified BIGINT scalar functions in DuckDB and compared them with handwritten C++ UDFs and SQL.
+On 2026-12-16, quick task 261216-uln added an optional LLVM ORC JIT for verified BIGINT scalar functions in DuckDB. The default extension still runs without LLVM.
 
 ### Quick Tasks Completed
 
@@ -31,3 +31,4 @@ On 2026-12-16, quick task 261216-ty1 added verified BIGINT scalar functions in D
 | 261216-sx6 | Live MCP operation registry, scoped provider tokens and in-flight revocation | 2026-12-16 | 068ba55 | [Summary](quick/261216-sx6-register-read-only-http-operations-at-ru/261216-sx6-SUMMARY.md) |
 | 261216-tpf | Bounded exploration and replay of 20 MCP revocation schedules | 2026-12-16 | cbb5697 | [Summary](quick/261216-tpf-explore-deterministic-mcp-revocation/261216-tpf-SUMMARY.md) |
 | 261216-ty1 | Verified vector UDFs in DuckDB and native baselines | 2026-12-16 | ebad88a | [Summary](quick/261216-ty1-duckdb-verified-vector-udf-mvp/261216-ty1-SUMMARY.md) |
+| 261216-uln | Fused LLVM scalar UDFs and cached DuckDB performance | 2026-12-16 | 058f348 | [Summary](quick/261216-uln-jit-fused-duckdb-scalar-udf-benchmark/261216-uln-SUMMARY.md) |
