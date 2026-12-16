@@ -1,6 +1,6 @@
 # Project state
 
-DuckDB reads local Lance snapshots and typed columns from Parquet and Lance, including Lance FSST text and binary. CI checks nine fixed-width files with the current and frozen DuckDB consumers. The Lean and K jobs use a shared Rust corpus for reads and loops. The indexed Lean model covers FSST row and output bounds.
+DuckDB reads local Lance snapshots, Parquet and Lance columns including FSST, and SafeTensors matrices through the existing indexed reader. CI checks nine fixed-width files with the current and frozen DuckDB consumers. The Lean and K jobs use a shared Rust corpus for reads and loops. The indexed Lean model covers FSST row and output bounds.
 
 ### Quick Tasks Completed
 
@@ -16,3 +16,4 @@ DuckDB reads local Lance snapshots and typed columns from Parquet and Lance, inc
 | 261216-dg0 | Verified parallel DuckDB scans across Parquet and Lance versions | 2026-12-16 | 76d3b3a | [Summary](quick/261216-dg0-ship-streaming-parallel-duckdb-physical-/261216-dg0-SUMMARY.md) |
 | 261216-e2h | Frozen consumer, Lance snapshots, nullable AI columns and FSST | 2026-12-16 | 7b4c2f8 | [Summary](quick/261216-e2h-frozen-duckdb-ci-and-lance-snapshots-wit/261216-e2h-SUMMARY.md) |
 | 261216-gfx | Slice-relative addressing, shared verification corpus and FSST bounds | 2026-12-16 | 392ae06 | [Summary](quick/261216-gfx-align-lean-k-rust-and-prove-indexed-fsst/261216-gfx-SUMMARY.md) |
+| 261216-guu | SafeTensors and MiniLM in DuckDB | 2026-12-16 | c31dfca | [Summary](quick/261216-guu-read-safetensors-weights-via-unchanged-d/261216-guu-SUMMARY.md) |
