@@ -3632,6 +3632,7 @@ dependencies = [
  "fnv",
  "prost",
  "prost-build",
+ "prost-reflect",
  "prost-types",
  "protox",
  "serde",

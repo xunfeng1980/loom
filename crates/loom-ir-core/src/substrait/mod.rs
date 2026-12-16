@@ -17,6 +17,7 @@ mod wire {
 }
 mod index;
 mod kernel;
+pub mod plan;
 pub(crate) use index::{decode_indexed, encode_indexed};
 #[cfg(test)]
 mod tests;

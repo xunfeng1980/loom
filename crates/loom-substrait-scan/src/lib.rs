@@ -164,6 +164,47 @@ pub fn decode(bytes: &[u8]) -> Result<Projection, String> {
     })
 }
 
+/// Check all relational branches, including physical programs in unselected
+/// roots. The binder still checks live files and their digests when opened.
+pub fn compile_plan(
+    bytes: &[u8],
+    tables: &[String],
+    input: Option<&str>,
+    root: usize,
+) -> Result<String, String> {
+    loom_ir_core::substrait::plan::compile(bytes, tables, input, root, verify_leaf)
+}
+
+fn verify_leaf(bytes: &[u8]) -> Result<(), String> {
+    use loom_ir_core::{full_verifier, indexed, sidecar, substrait};
+    if !substrait::is_bound(bytes) {
+        let plan = parse(bytes)?;
+        let read = read_table(&plan).ok_or("missing physical read")?;
+        if detail(read, TYPE_URL).is_ok() {
+            decode(bytes)?;
+        } else {
+            program::verify(bytes)?;
+        }
+        return Ok(());
+    }
+    let overlay =
+        sidecar::SidecarOverlay::decode(bytes).map_err(|e| format!("invalid binding: {e:?}"))?;
+    if substrait::is_indexed(&overlay.ir_bytes) {
+        indexed::Plan::verified(&overlay)?;
+    } else {
+        let program = substrait::decode_l2core_program(&overlay.ir_bytes)?;
+        if !full_verifier::verify_l2_core(&program).is_ok() {
+            return Err("Kernel verifier rejected physical read".into());
+        }
+        let identity = overlay.plan_hash();
+        if overlay.bindings.is_empty() || overlay.bindings.iter().any(|b| b.ir_identity != identity)
+        {
+            return Err("invalid Kernel identity".into());
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

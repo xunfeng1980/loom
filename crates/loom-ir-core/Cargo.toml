@@ -10,8 +10,9 @@ blake3 = { workspace = true }
 serde = { workspace = true }
 
 prost = "0.14"
+prost-reflect = "0.16.5"
 prost-types = "0.14"
-substrait-prost = { version = "=0.110.0", features = ["protox"] }
+substrait-prost = { version = "=0.110.0", features = ["protox", "embed-descriptor"] }
 
 [build-dependencies]
 prost-build = "0.14"
