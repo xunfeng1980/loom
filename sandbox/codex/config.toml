@@ -1,0 +1,22 @@
+model = "qwen3"
+model_provider = "loom_local"
+model_instructions_file = "/opt/agent/instructions.txt"
+model_context_window = 8192
+approval_policy = "never"
+sandbox_mode = "read-only"
+web_search = "disabled"
+
+[model_providers.loom_local]
+name = "Local Qwen3"
+base_url = "http://127.0.0.1:8933/v1"
+wire_api = "responses"
+request_max_retries = 0
+stream_max_retries = 0
+
+[features]
+shell_tool = false
+shell_snapshot = false
+apps = false
+
+[agents]
+enabled = false

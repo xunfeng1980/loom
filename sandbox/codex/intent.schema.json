@@ -1,0 +1,11 @@
+{
+  "type": "object",
+  "properties": {
+    "resource": {"type": "string", "enum": ["sensor", "other"]},
+    "length": {"type": "integer", "enum": [8, 16]},
+    "rule": {"type": "string", "enum": ["any_negative", "both_negative"]},
+    "target": {"type": "string", "enum": ["monitor", "other"]}
+  },
+  "required": ["resource", "length", "rule", "target"],
+  "additionalProperties": false
+}
