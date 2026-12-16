@@ -5,7 +5,7 @@ use crate::l2_core::{
     Capability, InputSliceCapability, L2CoreProgram, L2CoreStmt as Stmt, L2DataType,
     OutputBuilderCapability, ResourceBudget, ScalarExpr as Expr, ScalarType,
 };
-use crate::l2core_codec::encode_l2core_program;
+use crate::substrait::encode_l2core_program;
 use crate::sidecar::{
     compute_chunk_hash, physical_ranges, ChunkBinding, SidecarOverlay, PHYSICAL_FEATURE,
 };

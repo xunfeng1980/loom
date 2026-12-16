@@ -304,7 +304,7 @@ mod tests {
             .unwrap();
         let file = std::fs::read(path).unwrap();
         let overlay = generate(&file).unwrap();
-        let p = loom_ir_core::l2core_codec::decode_l2core_program(&overlay.ir_bytes).unwrap();
+        let p = loom_ir_core::substrait::decode_l2core_program(&overlay.ir_bytes).unwrap();
         let columns = fixed_width::recognize(&p).unwrap();
         assert_eq!(columns.len(), 4);
         assert_eq!(p.resource_budget.max_rows, 3);

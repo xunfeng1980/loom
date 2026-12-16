@@ -270,7 +270,7 @@ mod tests {
 
     fn make_sidecar() -> SidecarOverlay {
         SidecarOverlay {
-            ir_bytes: vec![0x4C, 0x32, 0x49, 0x52, 0x01, 0x00], // L2IR magic + v1
+            ir_bytes: include_bytes!("../../../assets/quickstart.substrait").to_vec(),
             bindings: vec![],
         }
     }

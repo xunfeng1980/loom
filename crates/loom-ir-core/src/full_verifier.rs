@@ -227,27 +227,17 @@ pub fn verify_l2_core(program: &L2CoreProgram) -> FullVerificationReport {
     report
 }
 
-/// Fail-closed verifier entry point that consumes IR **parsed from its own wire form**.
-///
-/// 1. Attempts to decode `bytes` as an independent L2Core IR artifact.
-/// 2. If decoding fails, returns a [`FullVerificationReport`] with a single
-///    `FullVerificationCode::ExplicitFailClosed` diagnostic (the wire form is
-///    malformed / truncated / has a bad discriminant).
-/// 3. If decoding succeeds, runs the ordinary [`verify_l2_core`] on the decoded
-///    program and returns that report.
-///
-/// This is the **fail-closed parse-and-verify gate** required by Phase 49:
-/// the verifier never accepts bytes it cannot parse, and the parsed program
-/// is byte-identical to the distributed artifact (because encoding is canonical).
+/// Parse a Substrait Kernel Plan before verifying its internal program.
+/// A malformed or unsupported plan fails closed at the decode boundary.
 pub fn verify_l2_core_bytes(bytes: &[u8]) -> FullVerificationReport {
-    match crate::l2core_codec::decode_l2core_program(bytes) {
+    match crate::substrait::decode_l2core_program(bytes) {
         Ok(program) => verify_l2_core(&program),
         Err(err) => {
             let mut report = FullVerificationReport::default();
             report.push(
                 FullVerificationCode::ExplicitFailClosed,
                 "$.decode",
-                format!("L2Core IR wire-form rejected: {err}"),
+                format!("Substrait Kernel rejected: {err}"),
             );
             report
         }
@@ -941,7 +931,6 @@ fn sanitize_path(path: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::io::Write;
 
     use super::*;
     use crate::l2_core::{
@@ -999,7 +988,7 @@ mod tests {
     #[test]
     fn verify_bytes_accept_valid_program() {
         let program = valid_program();
-        let bytes = crate::l2core_codec::encode_l2core_program(&program);
+        let bytes = crate::substrait::encode_l2core_program(&program);
         let report = verify_l2_core_bytes(&bytes);
         assert!(report.is_ok(), "valid program bytes must be accepted: {:?}", report.diagnostics());
         assert!(report.facts().is_some());
@@ -1007,7 +996,7 @@ mod tests {
 
     #[test]
     fn verify_bytes_reject_malformed_input() {
-        let bad = b"NOT_L2IR";
+        let bad = b"L2IR\x01\x00";
         let report = verify_l2_core_bytes(bad);
         assert!(!report.is_ok(), "malformed bytes must be rejected");
         assert_eq!(
@@ -1019,8 +1008,8 @@ mod tests {
     #[test]
     fn verify_bytes_reject_truncated() {
         let program = valid_program();
-        let mut bytes = crate::l2core_codec::encode_l2core_program(&program);
-        bytes.truncate(8); // magic + version only, no payload
+        let mut bytes = crate::substrait::encode_l2core_program(&program);
+        bytes.truncate(8); // incomplete Plan
         let report = verify_l2_core_bytes(&bytes);
         assert!(!report.is_ok(), "truncated bytes must be rejected");
         assert_eq!(
@@ -1030,17 +1019,11 @@ mod tests {
     }
 
     #[test]
-    fn verify_bytes_reject_bad_discriminant() {
-        let mut bad = Vec::new();
-        bad.write_all(crate::l2core_codec::L2CORE_IR_MAGIC).unwrap();
-        crate::l2core_codec::write_u16(&mut bad, crate::l2core_codec::L2CORE_IR_VERSION);
-        crate::l2core_codec::write_u16(&mut bad, 1); // artifact_version
-        crate::l2core_codec::write_u32(&mut bad, 0); // required_features len
-        crate::l2core_codec::write_u32(&mut bad, 0); // optional_features len
-        crate::l2core_codec::write_u32(&mut bad, 1); // capabilities len
-        crate::l2core_codec::write_u8(&mut bad, 99); // bad Capability discriminant
+    fn verify_bytes_reject_unknown_protobuf_field() {
+        let mut bad = crate::substrait::encode_l2core_program(&valid_program());
+        bad.extend_from_slice(&[0xf8, 0x07, 1]); // unsupported field 127
         let report = verify_l2_core_bytes(&bad);
-        assert!(!report.is_ok(), "bad discriminant must be rejected");
+        assert!(!report.is_ok(), "unknown field must be rejected");
         assert_eq!(
             report.first_error().map(|d| d.code),
             Some(FullVerificationCode::ExplicitFailClosed)
@@ -1050,7 +1033,7 @@ mod tests {
     #[test]
     fn verify_bytes_produces_same_facts_as_in_memory() {
         let program = valid_program();
-        let bytes = crate::l2core_codec::encode_l2core_program(&program);
+        let bytes = crate::substrait::encode_l2core_program(&program);
         let report_from_bytes = verify_l2_core_bytes(&bytes);
         let report_from_mem = verify_l2_core(&program);
         assert_eq!(

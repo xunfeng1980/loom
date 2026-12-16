@@ -240,8 +240,9 @@ mod tests {
             loom_udf_compile(bytes.as_ptr(), bytes.len(), slots.as_mut_ptr())
         };
         assert_eq!(bind(CLIP), 4);
+        assert_eq!(bind(b"L2IR\x01\x00"), -1);
         assert_eq!(
-            bind(include_bytes!("../../../../assets/quickstart.l2ir")),
+            bind(include_bytes!("../../../../assets/quickstart.substrait")),
             -1
         );
         let mut p = fixture();

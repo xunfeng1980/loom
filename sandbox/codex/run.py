@@ -117,7 +117,14 @@ def submit(intent, policy):
     with tempfile.TemporaryDirectory() as tmp:
         task = Path(tmp) / "task.json"
         task.write_text(json.dumps(plan))
-        (task.parent / "detect.ron").write_text(program)
+        source = task.parent / "detect.ron"
+        source.write_text(program)
+        subprocess.run(
+            [CLI, "convert", source, task.parent / "detect.substrait"],
+            stdout=subprocess.DEVNULL,
+            check=True,
+            timeout=12,
+        )
         proc = subprocess.run(
             [CLI, "execute", "--sandbox", "--plan", task, "--policy", policy],
             capture_output=True,

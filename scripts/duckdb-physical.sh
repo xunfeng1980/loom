@@ -19,24 +19,28 @@ cmake -S contrib/duckdb-ext -B "$build" -DCMAKE_BUILD_TYPE=Release
 cmake --build "$build"
 cargo run --release --locked --no-default-features -p loom-parquet-ingress --example write_plain -- "$data"
 target/release/loom sidecar generate "$data"
+cp "$data.substrait" "$work/explicit.substrait"
 cp "$data" "$work/stale.parquet"
-cp "$data.loomsidecar" "$work/stale.parquet.loomsidecar"
+cp "$data.substrait" "$work/stale.parquet.substrait"
 printf 'X' >> "$work/stale.parquet"
 cp "$data" "$work/missing.parquet"
 cp "$data" "$work/corrupt.parquet"
-printf 'broken' > "$work/corrupt.parquet.loomsidecar"
-cp "$data.loomsidecar" "$work/no-host.parquet.loomsidecar"
+printf 'broken' > "$work/corrupt.parquet.substrait"
+cp "$data.substrait" "$work/no-host.parquet.substrait"
 
 # WITH ORDINALITY makes duplicate counts and scan order part of the comparison.
 "$duckdb" -unsigned -bail -c "
 LOAD '$PWD/$build/loom.duckdb_extension';
 CREATE TEMP TABLE ref AS FROM read_parquet('$data') WITH ORDINALITY;
 CREATE TEMP TABLE got AS FROM loom_scan('$data') WITH ORDINALITY;
+CREATE TEMP TABLE explicit_scan AS FROM loom_scan('$data', substrait := '$work/explicit.substrait') WITH ORDINALITY;
 SELECT id, amount FROM got ORDER BY ordinality LIMIT 5;
 SELECT count(*) AS loom_rows, min(id) AS min_id, max(id) AS max_id, sum(amount) AS total FROM got;
 SELECT CASE WHEN
     (SELECT count(*) FROM got) = 10000 AND
     (SELECT typeof(id) = 'INTEGER' AND typeof(amount) = 'BIGINT' FROM got LIMIT 1) AND
+    NOT EXISTS (FROM ref EXCEPT ALL FROM explicit_scan) AND
+    NOT EXISTS (FROM explicit_scan EXCEPT ALL FROM ref) AND
     NOT EXISTS (FROM ref EXCEPT ALL FROM got) AND
     NOT EXISTS (FROM got EXCEPT ALL FROM ref)
     THEN 'PASS' ELSE error('row, order or type mismatch') END AS exact_match;
@@ -62,5 +66,5 @@ expect_scan_error() {
 }
 expect_scan_error stale HashMismatch
 expect_scan_error missing NoSidecar
-expect_scan_error corrupt "sidecar/extract-failed"
+expect_scan_error corrupt "substrait/rejected"
 expect_scan_error no-host "host/read-failed"

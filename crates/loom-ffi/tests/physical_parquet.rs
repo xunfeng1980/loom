@@ -7,7 +7,7 @@ use arrow_array::{Int32Array, Int64Array, RecordBatch, StructArray};
 use arrow_ipc::reader::StreamReader;
 use arrow_schema::{DataType, Field, Schema};
 use loom_ffi::ffi::{loom_decode, loom_decode_carray, loom_free_bytes, loom_free_cstr};
-use loom_ir_core::l2core_codec::{decode_l2core_program, encode_l2core_program};
+use loom_ir_core::substrait::{decode_l2core_program, encode_l2core_program};
 use loom_ir_core::sidecar::{compute_chunk_hash, SidecarOverlay};
 use loom_parquet_ingress::generate_physical_sidecar;
 use parquet::arrow::ArrowWriter;
@@ -44,7 +44,7 @@ fn parquet(batch: &RecordBatch, props: WriterPropertiesBuilder) -> Vec<u8> {
 }
 
 fn carray(file: &[u8], sidecar: &SidecarOverlay) -> Result<RecordBatch, i32> {
-    let bytes = sidecar.encode();
+    let bytes = sidecar.encode().unwrap();
     let mut schema = FFI_ArrowSchema::empty();
     let mut array = FFI_ArrowArray::empty();
     let rc = unsafe {
@@ -65,7 +65,7 @@ fn carray(file: &[u8], sidecar: &SidecarOverlay) -> Result<RecordBatch, i32> {
 }
 
 fn ipc(file: &[u8], sidecar: &SidecarOverlay) -> (String, Vec<u8>) {
-    let bytes = sidecar.encode();
+    let bytes = sidecar.encode().unwrap();
     let mut json = std::ptr::null();
     let mut out = std::ptr::null_mut();
     let mut len = 0;
@@ -219,7 +219,7 @@ fn streaming_ffi_reads_across_pages_and_rejects_an_invalid_range_or_changed_host
     use std::io::Write;
 
     let file = parquet(&batch(), plain().set_max_row_group_row_count(Some(2)));
-    let bytes = generate_physical_sidecar(&file).unwrap().encode();
+    let bytes = generate_physical_sidecar(&file).unwrap().encode().unwrap();
     let mut host = tempfile::NamedTempFile::new().unwrap();
     host.write_all(&file).unwrap();
     let path = CString::new(host.path().to_str().unwrap()).unwrap();

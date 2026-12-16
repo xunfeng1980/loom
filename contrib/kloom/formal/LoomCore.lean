@@ -705,6 +705,51 @@ theorem accepted_program_safe (p : Program) :
     · simpa using s.bounded
     · simpa using s.perBuilder
 
+
+/-- Project the decoded Kernel's builders into Substrait base_schema order.
+    Each field carries its name, modeled scalar type and nullable flag.
+    Wire parsing and conversion from Substrait types are outside this model. -/
+abbrev KernelField := String × L2Ty × Bool
+
+def kernelSchema : List Capability → List KernelField
+  | [] => []
+  | .outputBuilder name ty nullable _ :: rest =>
+      (name, ty, nullable) :: kernelSchema rest
+  | _ :: rest => kernelSchema rest
+
+def schemaField? (fields : List KernelField) (name : String) : Option (L2Ty × Bool) :=
+  fields.findSome? fun f => if f.1 == name then some f.2 else none
+
+theorem kernel_schema_lookup (caps : List Capability) (name : String) :
+    schemaField? (kernelSchema caps) name = builderInfo? caps name := by
+  induction caps with
+  | nil => rfl
+  | cons c rest ih =>
+    unfold schemaField? builderInfo? at ih
+    cases c <;> simp only [schemaField?, kernelSchema, builderInfo?, List.findSome?, ih]
+
+def matchesSchema (fields : List KernelField) : ModeledEvent → Bool
+  | .appendValue name ty =>
+    match schemaField? fields name with
+    | some (expected, _) => expected == ty
+    | none => false
+  | .appendNull name ty =>
+    match schemaField? fields name with
+    | some (expected, nullable) => nullable && expected == ty
+    | none => false
+
+/-- When the decoded base_schema agrees with the program, each emitted
+    value has the advertised type and nulls require a nullable field. -/
+theorem accepted_kernel_output_safe (p : Program) (fields : List KernelField)
+    (verified : Verified p) (agrees : fields = kernelSchema p.capabilities) :
+    (execProgram p).events.all (matchesSchema fields) = true := by
+  subst fields
+  have same : matchesSchema (kernelSchema p.capabilities) = eventWellTyped p.capabilities := by
+    funext e
+    cases e <;> simp [matchesSchema, eventWellTyped, kernel_schema_lookup]
+  rw [same]
+  exact (accepted_program_safe p verified).2.2.1
+
 theorem verified_program_finishes (p : Program) (h : Verified p) :
     (execProgram p).status = .finished :=
   (accepted_program_safe p h).1

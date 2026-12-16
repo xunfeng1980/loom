@@ -238,7 +238,7 @@ async def run(work, fixtures):
         await exercise(small, work, report, cases)
 
         stale = work / f"stale.{ext}"
-        shutil.copyfile(f"{path}.loomsidecar", f"{stale}.loomsidecar")
+        shutil.copyfile(f"{path}.substrait", f"{stale}.substrait")
         data = bytearray(path.read_bytes())
         data[len(data) // 2] ^= 1
         stale.write_bytes(data)

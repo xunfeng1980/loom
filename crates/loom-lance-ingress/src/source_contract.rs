@@ -107,9 +107,10 @@ pub async fn extract_sidecar_bytes_from_lance_path(
         ))
     })?;
 
-    match crate::sidecar_lance::extract_sidecar_from_lance_dataset() {
-        Ok(Some(overlay)) => Ok(Some(overlay.encode())),
-        Ok(None) => Ok(None),
+    match crate::sidecar_lance::extract_sidecar_from_lance_dataset()
+        .and_then(|overlay| overlay.map(|plan| plan.encode()).transpose())
+    {
+        Ok(bytes) => Ok(bytes),
         Err(err) => Err(rejected_report(
             path,
             SourceDiagnostic::new(

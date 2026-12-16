@@ -1,11 +1,5 @@
-//! Tiny `L2Core` language model for the Phase 13 full-verifier foundation.
-//!
-//! This module is intentionally a data model first. The executable verifier in
-//! later Phase 13 plans will type-check and abstract-interpret these values.
-//!
-//! This is the Arrow-independent copy used by `loom-ir-core`. The `L2DataType`
-//! enum replaces `arrow_schema::DataType` so that the IR layer has zero Arrow
-//! dependencies.
+//! Internal model checked by the verifier after Substrait lowering.
+//! L2DataType keeps the verifier independent of Arrow.
 
 pub mod constraints;
 
@@ -39,11 +33,9 @@ pub struct L2CoreProgram {
 impl L2CoreProgram {
     /// Compute the canonical content-hash identity of this program.
     ///
-    /// The hash is taken over the independent L2Core IR codec bytes (including
-    /// the `L2IR` magic and version header), so the same program always yields
-    /// the same digest. See [`crate::l2core_codec::l2core_program_hash`].
+    /// The hash is taken over the canonical unbound Substrait Plan. See [`crate::substrait::l2core_program_hash`].
     pub fn content_hash(&self) -> String {
-        crate::l2core_codec::l2core_program_hash(self)
+        crate::substrait::l2core_program_hash(self)
     }
 }
 
@@ -78,6 +70,11 @@ pub struct OutputBuilderCapability {
 }
 
 /// Conservative per-artifact resource limits.
+/// Public Arrow and Substrait field name for a kernel output capability.
+pub fn output_name(builder_id: &str) -> &str {
+    builder_id.strip_prefix("output_").unwrap_or(builder_id)
+}
+
 #[derive(Debug, serde::Serialize, serde::Deserialize, Clone, PartialEq, Eq)]
 pub struct ResourceBudget {
     pub max_steps: u64,

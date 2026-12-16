@@ -90,7 +90,7 @@ pub mod http;
 pub use loom_ir_core::error;
 pub use loom_ir_core::full_verifier;
 pub use loom_ir_core::l2_core;
-pub use loom_ir_core::l2core_codec;
+pub use loom_ir_core::substrait;
 pub use loom_ir_core::sidecar;
 pub use loom_ir_core::sidecar_routing;
 

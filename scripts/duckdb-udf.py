@@ -115,7 +115,7 @@ def check(bench, function, fixtures):
         proto = (ASSETS / "clip.substrait").read_bytes()
         bad.write_bytes(proto.replace(b"ERROR", b"WRONG"))
         query(f"SELECT {function}({quote(bad)},1);", "rejected IR")
-        query(f"SELECT {function}('assets/quickstart.l2ir',1);", "rejected IR")
+        query(f"SELECT {function}('assets/quickstart.substrait',1);", "rejected IR")
         query(
             f"SELECT {function}(p,i) FROM (VALUES ('assets/udf/double.substrait',1)) t(p,i);",
             "constant IR path",

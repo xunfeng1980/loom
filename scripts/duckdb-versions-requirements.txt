@@ -2,3 +2,5 @@ numpy==2.5.5
 pyarrow==22.0.0
 pylance==7.0.0
 safetensors==0.6.2
+substrait-protobuf==0.110.0
+blake3==1.0.12

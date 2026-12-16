@@ -11,7 +11,7 @@ mod operation;
 use operation::Operation;
 
 pub const USAGE: &str = "loom run [--ir] PROGRAM --allow-bytes N [--op OPERATION] [--dry-run]
-      PROGRAM: a .ron or .l2ir file, or - to read RON from stdin
+      PROGRAM: a .substrait Kernel or .ron source, or - to read either from stdin
       OPERATION: stdin (default) | file PATH | text STRING | hex HEX
                  http-status URL (HEAD status prefix) | http-get URL (response body)
       --input FILE|- remains available in place of --op.
@@ -51,8 +51,6 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
         "-" if matches!(operation, Operation::Stdin) => {
             return Err("IR and input cannot both use stdin".into());
         }
-        "-" => ron::de::from_reader(io::stdin().lock())
-            .map_err(|e| format!("RON parse error in stdin: {e}"))?,
         path => super::read_program(path)?,
     };
     super::verify_program(&program)?;
@@ -110,7 +108,7 @@ pub(crate) fn authorize(
     for cap in &program.capabilities {
         if let Capability::OutputBuilder(b) = cap {
             // Mirror schema_from_columns before performing any input operation.
-            let key = b.id.strip_prefix("output_").unwrap_or(&b.id);
+            let key = loom_ir_core::l2_core::output_name(&b.id);
             if !names.insert(key) {
                 return Err(format!("duplicate output name: {key}"));
             }

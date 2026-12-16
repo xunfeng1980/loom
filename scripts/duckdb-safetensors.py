@@ -29,7 +29,7 @@ DUCKDB = os.environ.get("DUCKDB_CLI") or (
 )
 DUCKDB = Path(shutil.which(str(DUCKDB)) or DUCKDB).resolve()
 WEIGHT = "embeddings.word_embeddings.weight"
-MODES = ("substrait", "lix1")
+MODES = ("fixed_width", "indexed")
 THREADS = 4
 DUCK_ARGS = [DUCKDB, "-no-init", "-batch", "-bail", "-csv", "-noheader"]
 
@@ -64,12 +64,13 @@ def query(sql, cwd=None, error=None, native=False):
 
 
 def descriptor(path, mode):
-    return Path(f"{path}.substrait" if mode == "substrait" else f"{path}.loomsidecar")
+    suffix = ".fixed-width" if mode == "fixed_width" else ""
+    return Path(f"{path}{suffix}.substrait")
 
 
 def scan_sql(path, mode):
     option = (
-        f", substrait := {q(descriptor(path, mode))}" if mode == "substrait" else ""
+        f", substrait := {q(descriptor(path, mode))}" if mode == "fixed_width" else ""
     )
     return f"loom_scan({q(path)}{option})"
 
@@ -78,8 +79,8 @@ def generate(path, mode, tensor=None, error=None):
     args = [CLI, "sidecar", "generate", path]
     if tensor is not None:
         args.extend(["--tensor", tensor])
-    if mode == "substrait":
-        args.extend(["--format", mode])
+    if mode == "fixed_width":
+        args.extend(["--format", "fixed-width"])
     run(args, error=error)
 
 
@@ -146,8 +147,8 @@ def fixtures(work):
     native_control(path)
     for mode in MODES:
         compare(path, work, mode)
-        if mode == "substrait":
-            assert not descriptor(path, "lix1").exists()
+        if mode == "fixed_width":
+            assert not descriptor(path, "indexed").exists()
         assert (
             query(
                 f"SELECT typeof(embedding),count(*) FROM {scan_sql(path, mode)} WHERE id>=32768 GROUP BY ALL"
@@ -155,14 +156,26 @@ def fixtures(work):
             == "FLOAT[32],1009"
         )
 
-    # With a good LIX1 sibling, a bad explicit plan must still fail closed.
-    plan = descriptor(path, "substrait")
-    sql = f"SELECT count(*) FROM {scan_sql(path, 'substrait')}"
+    # Both profiles support an explicit path. A bad explicit plan must never
+    # fall back to the valid, automatically discovered IndexedScan sibling.
+    indexed = descriptor(path, "indexed")
+    moved = indexed.rename(work / "explicit-indexed.substrait")
+    explicit = f"SELECT count(*) FROM loom_scan({q(path)}, substrait := {q(moved)})"
+    assert query(explicit) == str(n)
+    query("SET enable_external_access=false; " + explicit, error="disabled")
+    plan = descriptor(path, "fixed_width")
+    shutil.copyfile(plan, indexed)
+    implicit = f"SELECT count(*) FROM loom_scan({q(path)})"
+    assert query(implicit) == str(n)
+    query("SET enable_external_access=false; " + implicit, error="disabled")
+    moved.replace(indexed)
+    sql = f"SELECT count(*) FROM {scan_sql(path, 'fixed_width')}"
     query("SET enable_external_access=false; " + sql, error="disabled")
     query(sql[:-1] + ", version := 1)", error="without version")
     for bad in [
         plan.read_bytes()[:-1],
-        descriptor(path, "lix1").read_bytes(),
+        indexed.read_bytes()[:-1],
+        b'\x06\x00\x00\x00LIX1{}\x00\x00',  # retired length-prefixed JSON overlay
         bytes(65537),
     ]:
         plan.write_bytes(bad)
@@ -288,13 +301,13 @@ def benchmark(directory, queries, reference):
     for prepared in (False, True):
         profile_top5(directory, queries, reference, results, prepared)
     summary = {}
-    for stage in results["lix1"]:
+    for stage in results["indexed"]:
         medians = {m: statistics.median(results[m][stage]) for m in MODES}
-        delta = 100 * (medians["substrait"] / medians["lix1"] - 1)
+        delta = 100 * (medians["fixed_width"] / medians["indexed"] - 1)
         summary[stage] = medians
         print(
-            f"{stage:18} n={len(results['lix1'][stage]):2} median ms "
-            f"LIX1={medians['lix1']:.4f} Substrait={medians['substrait']:.4f} delta={delta:+.2f}%"
+            f"{stage:18} n={len(results['indexed'][stage]):2} median ms "
+            f"IndexedScan={medians['indexed']:.4f} FixedWidthScan={medians['fixed_width']:.4f} delta={delta:+.2f}%"
         )
     return {
         "duckdb": run([DUCKDB, "-version"]),
@@ -324,13 +337,13 @@ def minilm(directory, work):
             == "FLOAT[384]"
         )
         queries[mode] = sql.replace(
-            scan_sql(path.name, "lix1"), scan_sql(path.name, mode)
+            scan_sql(path.name, "indexed"), scan_sql(path.name, mode)
         )
         actual = query(queries[mode], cwd=directory)
         if baseline is None:
             baseline = actual
         assert actual == baseline
-    assert queries["lix1"] != queries["substrait"]
+    assert queries["indexed"] != queries["fixed_width"]
     result = list(csv.reader(baseline.splitlines()))
     with safe_open(path, framework="np") as f:
         w = f.get_tensor(WEIGHT).astype(np.float64)

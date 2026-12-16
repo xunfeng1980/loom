@@ -4,7 +4,7 @@
 // Registers loom_scan, loom_apply, the SQL service controls and optionally loom_apply_jit.
 //
 // A verified physical plan streams projected windows into DuckDB vectors.
-// Older nonphysical IR is decoded through the Arrow interpreter at bind time.
+// Nonphysical Kernel plans use the Arrow interpreter at bind time.
 //
 // Failed binds raise SQL errors. A diagnostic must never be counted as data.
 // The optional scalar JIT links LLVM separately from the Rust scan runtime.
@@ -54,7 +54,7 @@ static bool ReadFileBytes(const string &path, std::vector<uint8_t> &out) {
     return static_cast<bool>(in.read(reinterpret_cast<char *>(out.data()), size));
 }
 
-// Physical scans own an Arrow C schema and immutable plan. Legacy scans
+// Physical scans own an Arrow C schema and immutable plan. Nonphysical Kernels
 // instead own the schema and a materialized Arrow array.
 struct ScanSource {
     LoomScanPlan *plan = nullptr;
@@ -236,23 +236,11 @@ static void FillVector(Vector &vec, const LogicalType &type, const ArrowArray *c
     }
 }
 
-static shared_ptr<ScanSource> OpenSidecar(const string &path, uint64_t version, uint64_t &rows) {
-    auto lookup = version ? path + ".v" + std::to_string(version) : path;
-    uint8_t *overlay_bytes = nullptr;
-    uintptr_t overlay_len = 0;
-    int32_t extract_rc = loom_extract(lookup.c_str(), &overlay_bytes, &overlay_len);
-
-    auto release_overlay = [overlay_len](uint8_t *ptr) { loom_free_bytes(ptr, overlay_len); };
-    std::unique_ptr<uint8_t, decltype(release_overlay)> overlay(overlay_bytes, release_overlay);
-    if (extract_rc == 5) {
-        throw BinderException("loom_scan[sidecar/NoSidecar]: no Loom sidecar for '%s'. "
-                              "Use DuckDB's native reader for this file.", path);
-    }
-    if (extract_rc != 0 || !overlay || overlay_len == 0) {
-        throw BinderException("loom_scan[sidecar/extract-failed]: code %d for '%s'",
-                              extract_rc, path);
-    }
-
+// A bound Kernel or IndexedScan uses the same validation and execution path
+// whether the caller supplied its location or DuckDB discovered it.
+static shared_ptr<ScanSource> OpenBoundPlan(const string &path, uint64_t version,
+                                            const uint8_t *overlay_bytes, uintptr_t overlay_len,
+                                            uint64_t &rows) {
     auto decoded = make_shared_ptr<ScanSource>();
     int32_t rc = loom_index_open(path.c_str(), version, overlay_bytes, overlay_len,
                                  &decoded->index, &rows, &decoded->schema);
@@ -294,25 +282,65 @@ static shared_ptr<ScanSource> OpenSidecar(const string &path, uint64_t version, 
     return decoded;
 }
 
-// The SQL caller supplies both paths. The extension payload cannot name a file.
-static shared_ptr<ScanSource> OpenSubstrait(ClientContext &context, const string &path,
-                                           const string &plan_path, uint64_t &rows) {
+static shared_ptr<ScanSource> OpenEmbedded(const string &path, uint64_t &rows) {
+    uint8_t *bytes = nullptr;
+    uintptr_t len = 0;
+    int32_t rc = loom_extract(path.c_str(), &bytes, &len);
+    auto release = [len](uint8_t *ptr) { loom_free_bytes(ptr, len); };
+    std::unique_ptr<uint8_t, decltype(release)> owned(bytes, release);
+    if (rc == 5) {
+        throw BinderException("loom_scan[sidecar/NoSidecar]: no Substrait plan for '%s'. "
+                              "Use DuckDB's native reader for this file.", path);
+    }
+    if (rc != 0 || !owned || !len) {
+        throw BinderException("loom_scan[sidecar/extract-failed]: code %d for '%s'", rc, path);
+    }
+    return OpenBoundPlan(path, 0, bytes, len, rows);
+}
+
+static shared_ptr<ScanSource> OpenSubstrait(ClientContext &context, const string &path, uint64_t version,
+                                           const string &plan_path, bool explicit_path, uint64_t &rows) {
     if (path.empty() || FileSystem::IsRemoteFile(path) || plan_path.empty() ||
         plan_path.find('\0') != string::npos || FileSystem::IsRemoteFile(plan_path)) {
         throw BinderException("loom_scan requires local file paths");
     }
+    // Enforce DuckDB access policy on the plan and host for both lookup modes.
     auto &fs = FileSystem::GetFileSystem(context);
-    auto host = fs.OpenFile(path, FileFlags::FILE_FLAGS_READ);
-    auto plan = fs.OpenFile(plan_path, FileFlags::FILE_FLAGS_READ);
-    if (host->GetType() != FileType::FILE_TYPE_REGULAR || plan->GetType() != FileType::FILE_TYPE_REGULAR) {
-        throw BinderException("loom_scan requires regular files");
+    const bool dataset = fs.DirectoryExists(path);
+    const auto optional_read = FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_NULL_IF_NOT_EXISTS;
+    auto host = dataset ? nullptr : fs.OpenFile(path, optional_read);
+    if (!dataset && !host) {
+        throw IOException("loom_scan[host/read-failed]: cannot read '%s'", path);
+    }
+    if (host && host->GetType() != FileType::FILE_TYPE_REGULAR) {
+        throw BinderException("loom_scan requires a regular file or Lance dataset");
+    }
+    auto plan = fs.OpenFile(plan_path, explicit_path ? FileFlags::FILE_FLAGS_READ : optional_read);
+    if (!plan) {
+        // Missing implicit paths alone permit probing Parquet metadata.
+        if (explicit_path || dataset || version) {
+            throw BinderException("loom_scan[sidecar/NoSidecar]: no Substrait plan at '%s'", plan_path);
+        }
+        return OpenEmbedded(path, rows);
+    }
+    if (plan->GetType() != FileType::FILE_TYPE_REGULAR) {
+        throw BinderException("loom_scan requires a regular plan file");
     }
     const auto size = plan->GetFileSize();
-    if (!size || size > 64 * 1024) {
+    if (!size || size > 128 * 1024 * 1024) {
         throw BinderException("loom_scan[substrait/rejected]: invalid plan size");
     }
     std::vector<uint8_t> bytes(size);
     plan->Read(bytes.data(), size, 0);
+    if (loom_substrait_is_bound(bytes.data(), size)) {
+        return OpenBoundPlan(path, version, bytes.data(), size, rows);
+    }
+    if (version || dataset) {
+        throw BinderException("loom_scan requires a file without version for this Substrait profile");
+    }
+    if (size > 64 * 1024) {
+        throw BinderException("loom_scan[substrait/rejected]: compact plan exceeds 64 KiB");
+    }
     auto decoded = make_shared_ptr<ScanSource>();
     auto rc = loom_substrait_open(path.c_str(), bytes.data(), size, &decoded->index, &rows, &decoded->schema);
     // Only a schema/profile rejection can select the other typed reader.
@@ -375,16 +403,14 @@ static unique_ptr<FunctionData> SidecarBind(
         }
     }
     uint64_t rows = 0;
-    shared_ptr<ScanSource> decoded;
     auto substrait = input.named_parameters.find("substrait");
-    if (substrait != input.named_parameters.end()) {
-        if (version || substrait->second.IsNull()) {
-            throw BinderException("loom_scan requires a non-null Substrait plan without version");
-        }
-        decoded = OpenSubstrait(context, path, substrait->second.GetValue<string>(), rows);
-    } else {
-        decoded = OpenSidecar(path, version, rows);
+    bool explicit_path = substrait != input.named_parameters.end();
+    if (explicit_path && substrait->second.IsNull()) {
+        throw BinderException("loom_scan requires a non-null Substrait plan");
     }
+    auto plan_path = explicit_path ? substrait->second.GetValue<string>()
+                                   : path + (version ? ".v" + std::to_string(version) : "") + ".substrait";
+    auto decoded = OpenSubstrait(context, path, version, plan_path, explicit_path, rows);
 
 #ifdef LOOM_UDF_JIT
     if (decoded->decode) {

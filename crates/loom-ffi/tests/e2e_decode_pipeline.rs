@@ -114,7 +114,7 @@ fn e2e_sidecar_external_file_read_verify() {
         Capability, InputSliceCapability, L2CoreProgram, L2DataType,
         OutputBuilderCapability, ResourceBudget, ScalarExpr, ScalarValue, L2CoreStmt,
     };
-    use loom_ir_core::l2core_codec::encode_l2core_program;
+    use loom_ir_core::substrait::encode_l2core_program;
     use loom_ir_core::sidecar::{ChunkBinding, SidecarOverlay};
     use loom_ir_core::full_verifier::verify_l2_core_bytes;
 
@@ -153,7 +153,7 @@ fn e2e_sidecar_external_file_read_verify() {
         granule_id: "output".to_string(),
         host_data_range: (0, 100),
         content_hash: loom_ir_core::sidecar::compute_chunk_hash(&[0u8; 100]),
-        ir_identity: loom_ir_core::l2core_codec::l2core_program_hash(&program),
+        ir_identity: loom_ir_core::substrait::l2core_program_hash(&program),
     };
 
     let overlay = SidecarOverlay {
@@ -163,8 +163,8 @@ fn e2e_sidecar_external_file_read_verify() {
 
     // Write sidecar to a temp file, then read it back.
     let tmpdir = tempfile::tempdir().expect("tempdir");
-    let sidecar_path = tmpdir.path().join("test.loomsidecar");
-    std::fs::write(&sidecar_path, overlay.encode()).expect("write sidecar");
+    let sidecar_path = tmpdir.path().join("test.substrait");
+    std::fs::write(&sidecar_path, overlay.encode().unwrap()).expect("write sidecar");
 
     let raw = std::fs::read(&sidecar_path).expect("read sidecar");
     let decoded = SidecarOverlay::decode(&raw).expect("decode overlay");

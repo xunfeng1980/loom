@@ -1,4 +1,4 @@
-//! Offline projection of SafeTensors onto LIX1 or a Substrait extension table.
+//! Offline projection of SafeTensors onto IndexedScan or FixedWidthScan Substrait extension tables.
 //! A [rows] tensor becomes a scalar column, [rows, dim] a fixed-size list.
 //! Only the header is buffered. All data, even unselected tensors, is hashed.
 

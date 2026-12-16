@@ -1,4 +1,4 @@
--- Run in a directory containing the MiniLM checkpoint, sidecar and vocab.txt.
+-- Run in a directory containing the MiniLM checkpoint, Substrait plan and vocab.txt.
 -- Vocab line 1 describes tensor row 0. DuckDB ordinality starts at 1 for both.
 WITH weights AS MATERIALIZED (
     SELECT ordinality, "embeddings.word_embeddings.weight" AS vec

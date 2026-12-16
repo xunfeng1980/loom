@@ -1,21 +1,24 @@
-//! One corpus of L2Core programs. The two CI jobs translate the same Rust
-//! AST to Lean and K, and both check against independent expected offsets.
+//! Each case crosses the Substrait Kernel boundary before Rust, Lean and K
+//! compare the lowered program with independent expected read offsets.
 use arrow_array::{Array, Int32Array};
 use loom_ffi::{
     kloom_harness::{kloom_trace_for_program, KOracleOutcome},
     l2core_interp::{interpret_l2core, InputSlices},
 };
 use loom_ir_core::{
-    full_verifier::verify_l2_core,
+    full_verifier::{verify_l2_core, verify_l2_core_bytes},
     l2_core::{
         Capability, InputSliceCapability, L2CoreProgram, L2CoreStmt as S, L2DataType,
         OutputBuilderCapability, ResourceBudget, ScalarExpr as E, ScalarValue,
     },
+    substrait::{decode_l2core_program, encode_l2core_program, read_table},
 };
+use prost::Message;
 use std::{
     io::Write,
     process::{Command, Stdio},
 };
+use substrait_prost::{r#type as ty, Plan};
 
 fn copy(offset: E) -> Vec<S> {
     vec![
@@ -190,7 +193,22 @@ fn lean_body(stmts: &[S]) -> String {
     format!("[{}]", code.join(", "))
 }
 
-fn lean_check(name: &str, p: &L2CoreProgram, expected: Option<&[usize]>) -> String {
+// Obtain the public schema independently of the Kernel capability decoder.
+// The corpus projects exactly one required Int32 field.
+fn output_name(plan: &Plan) -> &str {
+    let schema = read_table(plan).unwrap().base_schema.as_ref().unwrap();
+    let [field] = schema.r#struct.as_ref().unwrap().types.as_slice() else {
+        panic!("expected one output column")
+    };
+    let Some(ty::Kind::I32(t)) = &field.kind else {
+        panic!("expected an i32 output")
+    };
+    assert_eq!(t.nullability, ty::Nullability::Required as i32);
+    assert_eq!(schema.names, ["out"]);
+    &schema.names[0]
+}
+
+fn lean_check(name: &str, p: &L2CoreProgram, field: &str, expected: Option<&[usize]>) -> String {
     let [Capability::InputSlice(input), Capability::OutputBuilder(output)] =
         p.capabilities.as_slice()
     else {
@@ -205,9 +223,12 @@ def parity_{name} : Program := {{
     if let Some(offsets) = expected {
         text.push_str(&format!(
             "
-example : Verified parity_{name} := by
+theorem verified_{name} : Verified parity_{name} := by
   unfold Verified StaticVerified finite_bounds builder_events_typed no_ambient_authority
   native_decide
+example : (execProgram parity_{name}).events.all
+    (matchesSchema [({field:?}, .int32, false)]) = true :=
+  accepted_kernel_output_safe parity_{name} _ verified_{name} rfl
 example : (execProgram parity_{name}).reads.map (·.offset) = {offsets:?} ∧
           (execProgram parity_{name}).events.length = {} := by native_decide
 ",
@@ -227,7 +248,7 @@ fn shared_read_and_loop_semantics() {
     assert!(matches!(mode.as_str(), "lean" | "k" | "rust"));
     let mut lean = String::new();
     for Case(name, len, rows, body, expected) in cases() {
-        let p = L2CoreProgram {
+        let source = L2CoreProgram {
             artifact_version: 1,
             required_features: vec![],
             optional_features: vec![],
@@ -247,9 +268,19 @@ fn shared_read_and_loop_semantics() {
             resource_budget: ResourceBudget::bounded_rows(rows),
             body,
         };
+        let encoded = encode_l2core_program(&source);
+        let plan = Plan::decode(encoded.as_slice()).unwrap();
+        let field = output_name(&plan);
+        let p = decode_l2core_program(&encoded).unwrap();
+        assert_eq!(p, source, "{name}: changed during lowering");
         let bytes: Vec<_> = (0..len as u8).collect();
         let data = InputSlices::from([("src".to_owned(), bytes.as_slice())]);
-        let report = verify_l2_core(&p);
+        let report = verify_l2_core_bytes(&encoded);
+        assert_eq!(
+            report,
+            verify_l2_core(&source),
+            "{name}: verification drift"
+        );
         assert_eq!(
             report.is_ok(),
             expected.is_some(),
@@ -269,7 +300,7 @@ fn shared_read_and_loop_semantics() {
             assert!(actual.is_err(), "{name} interpreter unexpectedly accepted");
         }
         if mode == "lean" {
-            lean.push_str(&lean_check(name, &p, expected));
+            lean.push_str(&lean_check(name, &p, field, expected));
         }
         if mode == "k" {
             let KOracleOutcome::ProducedTrace(trace) = kloom_trace_for_program(&p).unwrap() else {
@@ -279,7 +310,7 @@ fn shared_read_and_loop_semantics() {
                 let mut events = Vec::new();
                 for &off in offsets {
                     events.push(format!("read:src:{off}:4:\"true\""));
-                    events.push("append-value:out:int32".into());
+                    events.push(format!("append-value:{field}:int32"));
                 }
                 events.push("terminal:finished".into());
                 assert_eq!(trace, events, "{name}");

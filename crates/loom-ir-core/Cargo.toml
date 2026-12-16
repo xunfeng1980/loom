@@ -2,11 +2,17 @@
 name = "loom-ir-core"
 version = "0.1.0"
 edition = "2021"
-description = "Independent Loom decode IR — L2Core codec, verifier, sidecar overlay, and runtime ABI — zero container or Arrow-builder dependencies"
+description = "Independent Loom decode IR — Substrait physical extensions, verifier, sidecar overlay, and runtime ABI — zero container or Arrow-builder dependencies"
 
 [dependencies]
 fnv = { workspace = true }
 blake3 = { workspace = true }
 serde = { workspace = true }
 
-serde_json = { workspace = true }
+prost = "0.14"
+prost-types = "0.14"
+substrait-prost = { version = "=0.110.0", features = ["protox"] }
+
+[build-dependencies]
+prost-build = "0.14"
+protox = "0.10"

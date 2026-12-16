@@ -93,7 +93,7 @@ def check(load, backend, port, samples):
         ("CALL loom_serve('0.0.0.0',0);", "127.0.0.1"),
         ("CALL loom_serve('127.0.0.1',65536);", "invalid Loom service port"),
         ("CALL loom_register('bad/path','missing');", "expected a service name"),
-        ("CALL loom_register('bad','assets/quickstart.l2ir');", "rejected IR"),
+        ("CALL loom_register('bad','assets/quickstart.substrait');", "rejected IR"),
         (REGISTER * 2, "already registered"),
         (
             "".join(REGISTER.replace("'score'", f"'score{i}'") for i in range(33)),

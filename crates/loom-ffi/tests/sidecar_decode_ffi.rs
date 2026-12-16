@@ -17,7 +17,7 @@ use loom_ir_core::l2_core::{
     Capability, InputSliceCapability, L2CoreProgram, L2CoreStmt, L2DataType,
     OutputBuilderCapability, ResourceBudget, ScalarExpr, ScalarValue,
 };
-use loom_ir_core::l2core_codec::{encode_l2core_program, l2core_program_hash};
+use loom_ir_core::substrait::{encode_l2core_program, l2core_program_hash};
 use loom_ir_core::sidecar::{compute_chunk_hash, ChunkBinding, SidecarOverlay};
 
 /// A verifier-accepted program that appends a constant i32 ten times. It needs
@@ -70,7 +70,7 @@ fn loom_native_decode_returns_readable_ipc() {
         ir_bytes,
         bindings: vec![binding],
     };
-    let overlay_bytes = overlay.encode();
+    let overlay_bytes = overlay.encode().unwrap();
 
     let mut out_json: *const c_char = std::ptr::null();
     let mut out_ipc: *mut u8 = std::ptr::null_mut();
@@ -165,7 +165,7 @@ fn loom_native_decode_carray_roundtrips_via_c_data_interface() {
         ir_bytes,
         bindings: vec![binding],
     };
-    let overlay_bytes = overlay.encode();
+    let overlay_bytes = overlay.encode().unwrap();
 
     // Caller-allocated empty C structs.
     let mut ffi_schema = FFI_ArrowSchema::empty();

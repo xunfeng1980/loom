@@ -61,7 +61,13 @@ def cases(work, server, sandbox=False):
             rule(grants)
         task.write_text(json.dumps(plan))
         policy.write_text(json.dumps(grants))
-        (agent / "detect.ron").write_text(ir)
+        source = work / "detect.ron"
+        source.write_text(ir)
+        subprocess.run(
+            [CLI, "convert", source, agent / "detect.substrait"],
+            stdout=subprocess.DEVNULL,
+            check=True,
+        )
         server.reply = reply
         before = len(server.received)
         data = struct.pack("<ii", *readings) + SENTINEL

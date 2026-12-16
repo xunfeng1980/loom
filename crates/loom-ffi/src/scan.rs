@@ -7,7 +7,7 @@ use arrow_schema::{Field, Schema};
 use loom_ir_core::{
     fixed_width,
     full_verifier::verify_l2_core,
-    l2core_codec::decode_l2core_program,
+    substrait::decode_l2core_program,
     sidecar::{physical_ranges, SidecarOverlay, PHYSICAL_FEATURE},
 };
 use std::{
@@ -58,7 +58,7 @@ impl LoomScanPlan {
         if !snapshot.is_file() {
             return Err(IoError);
         }
-        let identity = program.content_hash();
+        let identity = overlay.plan_hash();
         let ranges = physical_ranges(&program, snapshot.len()).map_err(|_| VerificationFailed)?;
         if ranges.len() != overlay.bindings.len() {
             return Err(VerificationFailed);

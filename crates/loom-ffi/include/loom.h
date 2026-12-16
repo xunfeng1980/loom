@@ -83,7 +83,7 @@ typedef struct LoomHttpEndpoint {
  * Extract the sidecar overlay from a host file.
  *
  * Tries in order:
- * 1. External sidecar file at `<file_path>.loomsidecar` (production path).
+ * 1. External sidecar file at `<file_path>.substrait` (production path).
  * 2. Embedded `"loom.sidecar.v1"` KeyValue metadata in Parquet metadata.
  *
  * On success, the encoded overlay bytes are boxed and returned through
@@ -106,10 +106,10 @@ typedef struct LoomHttpEndpoint {
 int32_t loom_extract(const char *file_path, uint8_t **out_bytes, uintptr_t *out_len);
 
 /**
- * Verify a sidecar overlay's L2Core IR and compute its content-hash identity.
+ * Verify a bound Substrait Kernel and compute its content-hash identity.
  *
  * Decodes the overlay bytes, runs full semantic verification of the inner
- * L2Core IR program via [`verify_l2_core_bytes`], and computes the BLAKE3
+ * program via [`verify_l2_core`], and computes the BLAKE3
  * content-hash identity string. The hash is returned as a null-terminated
  * C string through `out_hash`. The caller must free this string via
  * `loom_free_cstr`.
@@ -154,7 +154,7 @@ int32_t loom_route(const uint8_t *overlay_bytes,
                    const char **out_decision);
 
 /**
- * Verify a sidecar overlay's L2Core IR and return structured facts and
+ * Verify a bound Substrait Kernel and return structured facts and
  * diagnostics as a JSON string.
  *
  * Decodes the overlay, runs full semantic verification via
@@ -366,6 +366,14 @@ int32_t loom_substrait_open(const char *path,
                             struct LoomIndex **out,
                             uint64_t *rows,
                             void *schema);
+
+/**
+ * Dispatch a bound Substrait read to the verified physical scan path.
+ * This only classifies the envelope. Callers must still open and verify it.
+ * # Safety
+ * A non-null pointer must be readable for len bytes.
+ */
+bool loom_substrait_is_bound(const uint8_t *bytes, uintptr_t len);
 
 /**
  * Open an indexed plan for a local host. Version zero selects the head.

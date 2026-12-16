@@ -58,7 +58,7 @@ echo ""
 echo "--- Step 4: CLI sidecar embed-external (P2-1) ---"
 if [ -f "$TEST_PARQUET" ]; then
     $CLI sidecar embed-external "$TEST_PARQUET" 2>&1
-    SIDECAR="${TEST_PARQUET}.loomsidecar"
+    SIDECAR="${TEST_PARQUET}.substrait"
     if [ -f "$SIDECAR" ]; then
         pass "external sidecar created: $SIDECAR ($(wc -c < "$SIDECAR") bytes)"
     else
@@ -202,6 +202,6 @@ echo "  P1-1: verify_json returns facts          ✓"
 echo "  P1-2: BLAKE3 hash (tamper-resistant)     ✓"
 echo "  P1-3: decode execution loop              ✓"
 echo "  P1-4: README JIT downgrade               ✓"
-echo "  P2-1: External .loomsidecar files         ✓"
+echo "  P2-1: External .substrait files         ✓"
 echo "  P2-2: Corpus matrix (5 schemas)          ✓"
 echo "  P2-3: Auto IR generation from schema     ✓"

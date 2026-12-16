@@ -1,14 +1,10 @@
 //! Single-root Substrait 0.110.0 extension tables for fixed-width ranges
 //! and bounded integer stream programs.
 use loom_ir_core::indexed::{Field, Group, Kind, Plan as Ranges, Span, MAX_VECTOR_BYTES};
+use loom_ir_core::substrait::{detail, envelope, read_table};
 use prost::Message;
 use prost_types::Any;
-use substrait_prost::{
-    plan_rel, r#type as ty,
-    read_rel::{ExtensionTable, ReadType},
-    rel, NamedStruct, Plan, PlanRel, ReadRel, Rel, RelRoot, Type, Version,
-};
-
+use substrait_prost::{r#type as ty, Plan, Type};
 mod wire {
     include!(concat!(env!("OUT_DIR"), "/loom.scan.v1.rs"));
 }
@@ -17,87 +13,6 @@ pub mod program;
 
 pub const MAX_BYTES: usize = 64 * 1024;
 const TYPE_URL: &str = "type.googleapis.com/loom.scan.v1.FixedWidthScan";
-const REQUIRED: i32 = ty::Nullability::Required as i32;
-
-fn column_type(field: &Field) -> Result<Type, String> {
-    use ty::Kind as T;
-    let kind = match field.kind {
-        Kind::F32 => T::Fp32(ty::Fp32 {
-            nullability: REQUIRED,
-            ..Default::default()
-        }),
-        Kind::F64 => T::Fp64(ty::Fp64 {
-            nullability: REQUIRED,
-            ..Default::default()
-        }),
-        Kind::I32 => T::I32(ty::I32 {
-            nullability: REQUIRED,
-            ..Default::default()
-        }),
-        Kind::I64 => T::I64(ty::I64 {
-            nullability: REQUIRED,
-            ..Default::default()
-        }),
-        _ => return Err("unsupported scalar".into()),
-    };
-    let scalar = Type { kind: Some(kind) };
-    if field.dimension == 0 {
-        return Ok(scalar);
-    }
-    Ok(Type {
-        kind: Some(T::List(Box::new(ty::List {
-            r#type: Some(Box::new(scalar)),
-            nullability: REQUIRED,
-            ..Default::default()
-        }))),
-    })
-}
-
-fn envelope(
-    fields: &[Field],
-    payload: Vec<u8>,
-    producer: String,
-    url: &str,
-) -> Result<Plan, String> {
-    let schema = NamedStruct {
-        names: fields.iter().map(|f| f.name.clone()).collect(),
-        r#struct: Some(ty::Struct {
-            types: fields.iter().map(column_type).collect::<Result<_, _>>()?,
-            nullability: REQUIRED,
-            ..Default::default()
-        }),
-    };
-    let names = schema.names.clone();
-    let read = ReadRel {
-        base_schema: Some(schema),
-        read_type: Some(ReadType::ExtensionTable(ExtensionTable {
-            detail: Some(Any {
-                type_url: url.into(),
-                value: payload,
-            }),
-        })),
-        ..Default::default()
-    };
-    Ok(Plan {
-        version: Some(Version {
-            minor_number: 110,
-            producer,
-            ..Default::default()
-        }),
-        expected_type_urls: vec![url.into()],
-        relations: vec![PlanRel {
-            rel_type: Some(plan_rel::RelType::Root(RelRoot {
-                input: Some(Rel {
-                    rel_type: Some(rel::RelType::Read(Box::new(read))),
-                }),
-                names,
-            })),
-            ..Default::default()
-        }],
-        ..Default::default()
-    })
-}
-
 fn validate(ranges: &Ranges, file_size: u64) -> Result<u64, String> {
     let rows = ranges.validate(&[file_size])?;
     if ranges.version.is_some()
@@ -138,7 +53,7 @@ pub fn encode(ranges: &Ranges, file_size: u64, hash: blake3::Hash) -> Result<Vec
         scan.encode_to_vec(),
         "loom".into(),
         TYPE_URL,
-    )?;
+    );
     if plan.encoded_len() > MAX_BYTES {
         return Err("Substrait plan exceeds 64 KiB".into());
     }
@@ -150,19 +65,6 @@ pub struct Projection {
     pub file_size: u64,
     pub hash: blake3::Hash,
     pub rows: u64,
-}
-
-fn read_table(plan: &Plan) -> Option<&ReadRel> {
-    let [relation] = plan.relations.as_slice() else {
-        return None;
-    };
-    let plan_rel::RelType::Root(root) = relation.rel_type.as_ref()? else {
-        return None;
-    };
-    let rel::RelType::Read(read) = root.input.as_ref()?.rel_type.as_ref()? else {
-        return None;
-    };
-    Some(read)
 }
 
 fn scalar(ty: &Type) -> Option<Kind> {
@@ -191,17 +93,6 @@ fn parse(bytes: &[u8]) -> Result<Plan, String> {
     Ok(plan)
 }
 
-fn detail<'a>(read: &'a ReadRel, url: &str) -> Result<&'a Any, String> {
-    let Some(ReadType::ExtensionTable(table)) = &read.read_type else {
-        return Err("expected extension_table".into());
-    };
-    table
-        .detail
-        .as_ref()
-        .filter(|a| a.type_url == url)
-        .ok_or_else(|| "unknown scan type".into())
-}
-
 // Rebuild the complete profile so filters, projections, variations and
 // semantic extensions cannot be silently discarded by either reader.
 fn check_envelope(plan: &Plan, fields: &[Field], detail: &Any) -> Result<(), String> {
@@ -211,7 +102,7 @@ fn check_envelope(plan: &Plan, fields: &[Field], detail: &Any) -> Result<(), Str
         .ok_or("missing version")?
         .producer
         .clone();
-    let mut expected = envelope(fields, detail.value.clone(), producer, &detail.type_url)?;
+    let mut expected = envelope(fields, detail.value.clone(), producer, &detail.type_url);
     if plan.expected_type_urls.is_empty() {
         expected.expected_type_urls.clear();
     }
@@ -276,6 +167,7 @@ pub fn decode(bytes: &[u8]) -> Result<Projection, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use substrait_prost::{plan_rel, read_rel::ReadType, rel};
 
     fn sample() -> (Field, FixedWidthScan) {
         (
@@ -298,7 +190,7 @@ mod tests {
     }
 
     fn plan(field: Field, scan: FixedWidthScan) -> Plan {
-        envelope(&[field], scan.encode_to_vec(), "external".into(), TYPE_URL).unwrap()
+        envelope(&[field], scan.encode_to_vec(), "external".into(), TYPE_URL)
     }
 
     #[test]

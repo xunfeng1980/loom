@@ -7,7 +7,7 @@ use arrow::ffi::{FFI_ArrowArray, FFI_ArrowSchema};
 use arrow_buffer::{Buffer, NullBuffer};
 use arrow_data::ArrayData;
 use arrow_schema::{DataType, Field, Schema};
-use loom_ir_core::indexed::{Extra, Kind, Plan, Span, FSST_TABLE_SIZE, MAGIC, MAX_VECTOR_BYTES};
+use loom_ir_core::indexed::{Extra, Kind, Plan, Span, FSST_TABLE_SIZE, MAX_VECTOR_BYTES};
 use loom_ir_core::sidecar::SidecarOverlay;
 use std::{
     collections::HashMap,
@@ -392,6 +392,19 @@ pub unsafe extern "C" fn loom_substrait_open(
     })
 }
 
+/// Dispatch a bound Substrait read to the verified physical scan path.
+/// This only classifies the envelope. Callers must still open and verify it.
+/// # Safety
+/// A non-null pointer must be readable for len bytes.
+#[no_mangle]
+pub unsafe extern "C" fn loom_substrait_is_bound(bytes: *const u8, len: usize) -> bool {
+    !bytes.is_null()
+        && std::panic::catch_unwind(|| {
+            loom_ir_core::substrait::is_bound(std::slice::from_raw_parts(bytes, len))
+        })
+        .unwrap_or(false)
+}
+
 /// Open an indexed plan for a local host. Version zero selects the head.
 /// A successful null plan delegates a non-indexed single file to L2Core.
 /// # Safety
@@ -415,14 +428,14 @@ pub unsafe extern "C" fn loom_index_open(
         out.write(std::ptr::null_mut());
         let bytes = std::slice::from_raw_parts(bytes, len);
         let path = Path::new(CStr::from_ptr(path).to_str().map_err(|_| IoError)?);
-        if bytes.get(4..8) != Some(MAGIC) {
+        let overlay = SidecarOverlay::decode(bytes).map_err(|_| DecodeFailed)?;
+        if !loom_ir_core::substrait::is_indexed(&overlay.ir_bytes) {
             return if version != 0 || path.is_dir() {
                 Err(VerificationFailed)
             } else {
                 Ok(())
             };
         }
-        let overlay = SidecarOverlay::decode(bytes).map_err(|_| DecodeFailed)?;
         let (index, fields) = LoomIndex::open(path, version, overlay)?;
         let arrow = FFI_ArrowSchema::try_from(&fields).map_err(|_| DecodeFailed)?;
         schema.cast::<FFI_ArrowSchema>().write(arrow);
@@ -563,7 +576,9 @@ mod tests {
                 let overlay = plan
                     .overlay(vec![(size, compute_chunk_hash(&bytes))])
                     .unwrap();
-                let (index, _) = LoomIndex::open(host.path(), 0, overlay).unwrap();
+                let bytes = overlay.encode().unwrap();
+                let bound = SidecarOverlay::decode(&bytes).unwrap();
+                let (index, _) = LoomIndex::open(host.path(), 0, bound).unwrap();
                 index.read(0, 0, rows).ok().map(|array| {
                     let binary = BinaryArray::from(array);
                     (0..rows as usize)

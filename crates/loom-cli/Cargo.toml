@@ -2,7 +2,7 @@
 name = "loom-cli"
 version = "0.1.0"
 edition = "2021"
-description = "Verify and run L2Core programs and generate Loom sidecars"
+description = "Verify and run Substrait Kernels and generate bound physical plans"
 
 [[bin]]
 name = "loom"

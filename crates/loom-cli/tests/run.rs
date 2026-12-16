@@ -61,7 +61,7 @@ fn binary_file_uses_slice_relative_offsets() {
     fs::write(path.join("input"), b"__HTTP/1.1 404 Not Found").unwrap();
     let result = loom()
         .current_dir(path)
-        .args(["convert", "status.ron", "status.l2ir"])
+        .args(["convert", "status.ron", "status.substrait"])
         .output()
         .unwrap();
     assert!(result.status.success(), "{result:?}");
@@ -70,7 +70,7 @@ fn binary_file_uses_slice_relative_offsets() {
             .current_dir(path)
             .args([
                 "run",
-                "status.l2ir",
+                "status.substrait",
                 "--input",
                 "input",
                 "--allow-bytes",
@@ -261,5 +261,123 @@ fn http_operations_select_status_or_body_without_following_redirects() {
             assert_eq!(result.stdout, expected.as_bytes());
         }
         handler.join().unwrap();
+    }
+}
+
+#[test]
+fn substrait_stdin_matches_source_and_rejects_retired_formats() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let invoke = |bytes: &[u8]| {
+        let mut child = loom()
+            .args([
+                "run",
+                "--ir",
+                "-",
+                "--op",
+                "text",
+                "HTTP/1.1 403",
+                "--allow-bytes",
+                "12",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(bytes).unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let program = ron::from_str(STATUS).unwrap();
+    let bytes = loom_ir_core::substrait::encode_l2core_program(&program);
+    let result = invoke(&bytes);
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(result.stdout, b"{\"status_code\":\"403\"}\n");
+    assert_eq!(result.stdout, invoke(STATUS.as_bytes()).stdout);
+    for retired in [b"L2IR\x01\x00", b"LIX1{}"] {
+        reject(invoke(retired), "Substrait Kernel decode error");
+    }
+
+    fs::write(path.join("renamed.substrait"), STATUS).unwrap();
+    reject(
+        loom()
+            .current_dir(path)
+            .args(["verify-l2core", "renamed.substrait"])
+            .output()
+            .unwrap(),
+        "Substrait Kernel decode error",
+    );
+    for filename in ["old.l2ir", "old.loomsidecar"] {
+        reject(
+            loom()
+                .current_dir(path)
+                .args(["gen-ir", filename])
+                .output()
+                .unwrap(),
+            "expected .substrait",
+        );
+        assert!(!path.join(filename).exists());
+    }
+}
+
+#[test]
+fn external_parquet_plan_binds_the_program_and_keeps_the_source_intact() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let original = include_bytes!("../../../assets/data.parquet");
+    fs::write(root.join("input.parquet"), original).unwrap();
+    let result = loom()
+        .current_dir(root)
+        .args(["sidecar", "embed-external", "input.parquet"])
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(
+        fs::read(root.join("input.parquet")).unwrap(),
+        original.as_slice()
+    );
+    let bytes = fs::read(root.join("input.parquet.substrait")).unwrap();
+    assert_eq!(
+        bytes,
+        include_bytes!("../../../assets/data.parquet.substrait").as_slice()
+    );
+    let plan = loom_ir_core::sidecar::SidecarOverlay::decode(&bytes).unwrap();
+    let program = loom_ir_core::substrait::decode_l2core_program(&plan.ir_bytes).unwrap();
+    let hash = program.content_hash();
+    assert!(!plan.bindings.is_empty());
+    assert!(plan.bindings.iter().all(|b| b.ir_identity == hash));
+}
+
+#[test]
+fn sensor_task_requires_a_substrait_program_before_accessing_data() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let task = include_str!("../../../assets/sensor-report/task.json");
+    let source = include_str!("../../../assets/sensor-report/detect.ron");
+    fs::write(
+        root.join("policy.json"),
+        include_str!("../../../assets/sensor-report/policy.json"),
+    )
+    .unwrap();
+    for (name, expected) in [
+        ("detect.ron", "program_path"),
+        ("detect.substrait", "invalid_ir"),
+    ] {
+        fs::write(root.join(name), source).unwrap();
+        fs::write(
+            root.join("task.json"),
+            task.replace("detect.substrait", name),
+        )
+        .unwrap();
+        let result = loom()
+            .current_dir(root)
+            .args(["execute", "--plan", "task.json", "--policy", "policy.json"])
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+        let audit: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(audit["violations"], serde_json::json!([expected]));
+        assert_eq!(audit["file_bytes_read"], 0);
+        assert_eq!(audit["network_requests"], 0);
     }
 }

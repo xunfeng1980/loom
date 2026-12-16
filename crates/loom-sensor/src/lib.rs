@@ -1,10 +1,10 @@
 //! One task per pipe. Input is eight snapshot bytes followed by one canonical
-//! L2IR program through EOF. No names, URLs, access tokens or host policy.
+//! Substrait Kernel plan through EOF. No names, URLs, access tokens or host policy.
 use arrow_array::{Array, StringArray};
 use loom_interp::l2core_interp::{interpret_l2core, InputSlices};
 use loom_ir_core::full_verifier::verify_l2_core;
 use loom_ir_core::l2_core::{Capability, L2CoreProgram, L2DataType};
-use loom_ir_core::l2core_codec::{decode_l2core_program, encode_l2core_program};
+use loom_ir_core::substrait::{decode_l2core_program, encode_l2core_program};
 use serde::{Deserialize, Serialize};
 
 pub const SIZE: usize = 8;
@@ -171,6 +171,9 @@ mod tests {
         assert_eq!(process(&frame), Ok(b'O'));
         frame[7] = 0x80;
         assert_eq!(process(&frame), Ok(b'A'));
+        let mut old_frame = [0; SIZE].to_vec();
+        old_frame.extend_from_slice(b"L2IR\x01\x00");
+        assert_eq!(process(&old_frame), Err("sandbox_ir"));
         frame.push(0);
         assert_eq!(process(&frame), Err("sandbox_ir"));
         assert!(process(&frame[..7]).is_err());

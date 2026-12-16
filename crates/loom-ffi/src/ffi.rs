@@ -28,7 +28,7 @@ use std::path::Path;
 
 use loom_ir_core::full_verifier::{verify_l2_core, verify_l2_core_bytes};
 use loom_ir_core::l2_core::L2CoreProgram;
-use loom_ir_core::l2core_codec;
+use loom_ir_core::substrait;
 use loom_ir_core::sidecar::{
     physical_ranges, verify_chunk_binding, SidecarOverlay, PHYSICAL_FEATURE,
 };
@@ -61,7 +61,7 @@ fn route_overlay(
         .required_features
         .iter()
         .any(|f| f == PHYSICAL_FEATURE);
-    let identity = program.content_hash();
+    let identity = overlay.plan_hash();
     if physical {
         let Ok(ranges) = physical_ranges(program, host.len() as u64) else {
             return mismatch("invalid physical input windows");
@@ -81,10 +81,7 @@ fn route_overlay(
 
     let mut results = Vec::with_capacity(overlay.bindings.len());
     for binding in &overlay.bindings {
-        // Pre-physical demo sidecars used a zero placeholder for the IR hash.
-        const LEGACY_ID: &str =
-            "blake3:0000000000000000000000000000000000000000000000000000000000000000";
-        if binding.ir_identity != identity && (physical || binding.ir_identity != LEGACY_ID) {
+        if binding.ir_identity != identity {
             return mismatch("IR identity changed");
         }
         let (start, len) = binding.host_data_range;
@@ -143,7 +140,7 @@ impl LoomSidecarError {
 /// Extract the sidecar overlay from a host file.
 ///
 /// Tries in order:
-/// 1. External sidecar file at `<file_path>.loomsidecar` (production path).
+/// 1. External sidecar file at `<file_path>.substrait` (production path).
 /// 2. Embedded `"loom.sidecar.v1"` KeyValue metadata in Parquet metadata.
 ///
 /// On success, the encoded overlay bytes are boxed and returned through
@@ -178,7 +175,7 @@ pub unsafe extern "C" fn loom_extract(
         let path = Path::new(path_str.as_ref());
 
         // P2-1: Try external sidecar file first (production path).
-        let external_path_str = format!("{}.loomsidecar", path.display());
+        let external_path_str = format!("{}.substrait", path.display());
         let external = Path::new(&external_path_str);
         if external.exists() {
             let raw = std::fs::read(external)
@@ -209,7 +206,7 @@ pub unsafe extern "C" fn loom_extract(
         match overlay {
             None => Err(LoomSidecarError::NoSidecar),
             Some(sidecar) => {
-                let encoded = sidecar.encode();
+                let encoded = sidecar.encode().map_err(|_| LoomSidecarError::DecodeFailed)?;
                 let boxed = encoded.into_boxed_slice();
                 let (ptr, len) = (boxed.as_ptr(), boxed.len());
                 std::mem::forget(boxed);
@@ -232,10 +229,10 @@ pub unsafe extern "C" fn loom_extract(
 // loom_verify
 // ---------------------------------------------------------------------------
 
-/// Verify a sidecar overlay's L2Core IR and compute its content-hash identity.
+/// Verify a bound Substrait Kernel and compute its content-hash identity.
 ///
 /// Decodes the overlay bytes, runs full semantic verification of the inner
-/// L2Core IR program via [`verify_l2_core_bytes`], and computes the BLAKE3
+/// program via [`verify_l2_core`], and computes the BLAKE3
 /// content-hash identity string. The hash is returned as a null-terminated
 /// C string through `out_hash`. The caller must free this string via
 /// `loom_free_cstr`.
@@ -267,17 +264,17 @@ pub unsafe extern "C" fn loom_verify(
         let overlay =
             SidecarOverlay::decode(bytes).map_err(|_| LoomSidecarError::DecodeFailed)?;
 
-        // Decode the inner L2Core IR program, then run full semantic
+        // Lower the Kernel extension, then run full semantic
         // verification and compute the content-hash identity.
-        let program = l2core_codec::decode_l2core_program(&overlay.ir_bytes)
+        let program = substrait::decode_l2core_program(&overlay.ir_bytes)
             .map_err(|_| LoomSidecarError::DecodeFailed)?;
 
-        let report = verify_l2_core_bytes(&overlay.ir_bytes);
+        let report = verify_l2_core(&program);
         if !report.is_ok() {
             return Err(LoomSidecarError::VerificationFailed);
         }
 
-        let hash = l2core_codec::l2core_program_hash(&program);
+        let hash = overlay.plan_hash();
 
         let cstr =
             CString::new(hash).map_err(|_| LoomSidecarError::DecodeFailed)?;
@@ -333,7 +330,7 @@ pub unsafe extern "C" fn loom_route(
         let overlay =
             SidecarOverlay::decode(bytes).map_err(|_| LoomSidecarError::DecodeFailed)?;
 
-        let program = l2core_codec::decode_l2core_program(&overlay.ir_bytes)
+        let program = substrait::decode_l2core_program(&overlay.ir_bytes)
             .map_err(|_| LoomSidecarError::DecodeFailed)?;
         let host_slice = if host_data.is_null() {
             &[][..]
@@ -364,7 +361,7 @@ pub unsafe extern "C" fn loom_route(
 // loom_verify_json (P1-1: structured facts/diagnostics)
 // ---------------------------------------------------------------------------
 
-/// Verify a sidecar overlay's L2Core IR and return structured facts and
+/// Verify a bound Substrait Kernel and return structured facts and
 /// diagnostics as a JSON string.
 ///
 /// Decodes the overlay, runs full semantic verification via
@@ -420,9 +417,9 @@ pub unsafe extern "C" fn loom_verify_json(
 
         // Compute hash from successfully decoded program (or empty if
         // decode failed — fail-closed: no hash on malformed input).
-        let ir_hash = l2core_codec::decode_l2core_program(&overlay.ir_bytes)
+        let ir_hash = substrait::decode_l2core_program(&overlay.ir_bytes)
             .as_ref()
-            .map(l2core_codec::l2core_program_hash)
+            .map(|_| overlay.plan_hash())
             .unwrap_or_default();
 
         let facts = report.facts();
@@ -613,7 +610,7 @@ pub unsafe extern "C" fn loom_decode_carray(
             let bytes = std::slice::from_raw_parts(overlay_bytes, overlay_len);
             let overlay =
                 SidecarOverlay::decode(bytes).map_err(|_| LoomSidecarError::DecodeFailed)?;
-            let program = l2core_codec::decode_l2core_program(&overlay.ir_bytes)
+            let program = substrait::decode_l2core_program(&overlay.ir_bytes)
                 .map_err(|_| LoomSidecarError::DecodeFailed)?;
             let host_slice = if host_data.is_null() {
                 &[][..]
@@ -718,11 +715,11 @@ pub unsafe extern "C" fn loom_decode(
         let overlay =
             SidecarOverlay::decode(bytes).map_err(|_| LoomSidecarError::DecodeFailed)?;
 
-        let program = l2core_codec::decode_l2core_program(&overlay.ir_bytes)
+        let program = substrait::decode_l2core_program(&overlay.ir_bytes)
             .map_err(|_| LoomSidecarError::DecodeFailed)?;
 
         let report = verify_l2_core(&program);
-        let ir_hash = program.content_hash();
+        let ir_hash = overlay.plan_hash();
         let host_slice = if host_data.is_null() {
             &[][..]
         } else {

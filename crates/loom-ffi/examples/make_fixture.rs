@@ -4,7 +4,7 @@
 //!
 //! Writes:
 //!   <host_path>            — 100 bytes of host data
-//!   <host_path>.loomsidecar — sidecar overlay (const-append i32 program +
+//!   <host_path>.substrait — sidecar overlay (const-append i32 program +
 //!                             a content-hash binding matching the host bytes)
 //!
 //! Then: loom_scan('<host_path>') routes LoomNative and decodes 10 rows x 1 col.
@@ -13,7 +13,7 @@ use loom_ir_core::l2_core::{
     Capability, InputSliceCapability, L2CoreProgram, L2CoreStmt, L2DataType,
     OutputBuilderCapability, ResourceBudget, ScalarExpr, ScalarValue,
 };
-use loom_ir_core::l2core_codec::{encode_l2core_program, l2core_program_hash};
+use loom_ir_core::substrait::{encode_l2core_program, l2core_program_hash};
 use loom_ir_core::sidecar::{compute_chunk_hash, ChunkBinding, SidecarOverlay};
 
 fn main() {
@@ -67,7 +67,7 @@ fn main() {
     };
 
     std::fs::write(&host_path, &host).expect("write host");
-    std::fs::write(format!("{host_path}.loomsidecar"), overlay.encode()).expect("write sidecar");
+    std::fs::write(format!("{host_path}.substrait"), overlay.encode().unwrap()).expect("write sidecar");
 
-    println!("wrote {host_path} ({} bytes) + {host_path}.loomsidecar", host.len());
+    println!("wrote {host_path} ({} bytes) + {host_path}.substrait", host.len());
 }

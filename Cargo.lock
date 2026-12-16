@@ -3637,8 +3637,12 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "fnv",
+ "prost",
+ "prost-build",
+ "prost-types",
+ "protox",
  "serde",
- "serde_json",
+ "substrait-prost",
 ]
 
 [[package]]

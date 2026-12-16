@@ -19,7 +19,7 @@ pub struct Host {
     /// Absolute path to the host-built loom.duckdb_extension.
     #[arg(long)]
     extension: PathBuf,
-    /// Local, immutable Parquet or Lance data file with a trusted .loomsidecar.
+    /// Local, immutable Parquet or Lance data file with a trusted .substrait.
     #[arg(long)]
     orders: PathBuf,
     /// Minimum distinct customers required in every released group.

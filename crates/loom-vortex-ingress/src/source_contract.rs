@@ -68,9 +68,10 @@ pub fn extract_sidecar_bytes_from_vortex_buffer(
     bytes: &[u8],
 ) -> Result<Option<Vec<u8>>, SourceIngressReport> {
     let _ = opened_buffer_or_report(bytes).map_err(source_report_from_vortex_ingress_report)?;
-    match sidecar_vortex::extract_sidecar_from_vortex_buffer(bytes) {
-        Ok(Some(overlay)) => Ok(Some(overlay.encode())),
-        Ok(None) => Ok(None),
+    match sidecar_vortex::extract_sidecar_from_vortex_buffer(bytes)
+        .and_then(|overlay| overlay.map(|plan| plan.encode()).transpose())
+    {
+        Ok(bytes) => Ok(bytes),
         Err(err) => Err(SourceIngressReport::rejected(
             SourceIdentity::new("vortex", "external-source"),
             SourceDiagnostic::new(

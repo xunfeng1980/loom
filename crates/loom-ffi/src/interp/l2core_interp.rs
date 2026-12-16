@@ -131,6 +131,7 @@ impl std::error::Error for InterpError {}
 #[derive(Debug, Clone)]
 pub struct DecodedColumn {
     pub builder_id: String,
+    pub nullable: bool,
     pub arrow_type: L2DataType,
     pub data: ArrayData,
 }
@@ -225,6 +226,7 @@ pub fn interpret_l2core(
         }
         columns.push(DecodedColumn {
             builder_id: id.clone(),
+            nullable: builder.nullable,
             arrow_type,
             data,
         });
@@ -233,21 +235,13 @@ pub fn interpret_l2core(
     Ok(columns)
 }
 
-/// Build an Arrow [`Schema`] from decoded columns. Field name == builder id with
-/// a leading `output_` stripped (the convention emitted by `decode_ir_gen`);
-/// nullability is taken from the finished array's null count being permitted.
+/// Preserve the Substrait schema even for a batch with no null values.
 pub fn schema_from_columns(columns: &[DecodedColumn]) -> Schema {
     let fields: Vec<Field> = columns
         .iter()
         .map(|c| {
-            let name = c
-                .builder_id
-                .strip_prefix("output_")
-                .unwrap_or(&c.builder_id)
-                .to_string();
-            // Arrow array may carry nulls; mark field nullable if so.
-            let nullable = c.data.null_count() > 0;
-            Field::new(name, l2_to_arrow_type(&c.arrow_type), nullable)
+            let name = loom_ir_core::l2_core::output_name(&c.builder_id);
+            Field::new(name, l2_to_arrow_type(&c.arrow_type), c.nullable)
         })
         .collect();
     Schema::new(fields)
@@ -769,6 +763,33 @@ mod tests {
 
         // Both engines agree on the i32 copy semantics.
         assert_eq!(interp_out, legacy_out);
+    }
+
+    #[test]
+    fn arrow_matches_substrait_even_without_observed_nulls() {
+        use loom_ir_core::substrait::{encode_l2core_program, read_table};
+        use prost::Message;
+        use substrait_prost::{r#type as ty, Plan};
+
+        let mut program = i32_copy_program("src", "output_id", 1);
+        let Capability::OutputBuilder(builder) = &mut program.capabilities[1] else {
+            unreachable!()
+        };
+        builder.nullable = true;
+        let payload = encode_l2core_program(&program);
+        let plan = Plan::decode(payload.as_slice()).unwrap();
+        let schema = read_table(&plan).unwrap().base_schema.as_ref().unwrap();
+        assert_eq!(schema.names, ["id"]);
+        let Some(ty::Kind::I32(t)) = &schema.r#struct.as_ref().unwrap().types[0].kind else {
+            unreachable!()
+        };
+        assert_eq!(t.nullability, ty::Nullability::Nullable as i32);
+        let data = 42i32.to_le_bytes();
+        let inputs = InputSlices::from([("src".into(), data.as_slice())]);
+        let columns = interpret_l2core(&program, &inputs).unwrap();
+        let arrow = schema_from_columns(&columns);
+        assert_eq!(arrow.field(0).name(), &schema.names[0]);
+        assert!(arrow.field(0).is_nullable());
     }
 
     /// Build an i32-copy program: for i in 0..n { v = read(input, i*4, 4); append(out, v) }.

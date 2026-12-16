@@ -180,13 +180,15 @@ pub(super) fn verify(plan_path: &Path, policy_path: &Path) -> Check<Verified> {
         return Err("report_target");
     }
 
-    // Only sibling RON documents in the staged plan directory are programs.
+    // Only sibling Substrait Kernel plans are executable here.
     let name = Path::new(program);
-    if name.file_name() != Some(name.as_os_str()) || name.extension().is_none_or(|e| e != "ron") {
+    if name.file_name() != Some(name.as_os_str())
+        || name.extension().is_none_or(|e| e != "substrait")
+    {
         return Err("program_path");
     }
     let ir = control_file(&plan_path.with_file_name(name))?;
-    let program: L2CoreProgram = ron::de::from_bytes(&ir).map_err(|_| "invalid_ir")?;
+    let program = loom_ir_core::substrait::decode_l2core_program(&ir).map_err(|_| "invalid_ir")?;
     loom_sensor::verify(&program, policy.compute.max_steps, policy.compute.max_rows)?;
     Ok(Verified {
         program,

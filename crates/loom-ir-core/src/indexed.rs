@@ -1,11 +1,10 @@
-//! Indexed physical copies. An LIX1 program names immutable inputs, projected
+//! Indexed physical copies. An IndexedScan names immutable inputs, projected
 //! fields and runs of byte slices in logical row order. No value bytes, file
 //! handles, arbitrary expressions or format-specific readers are serialized.
 use crate::sidecar::{compute_chunk_hash, ChunkBinding, SidecarOverlay};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
-pub const MAGIC: &[u8] = b"LIX1";
 pub const MAX_VECTOR_BYTES: u64 = 64 << 20;
 pub const MAX_DIM: u32 = 16384;
 
@@ -214,11 +213,7 @@ impl Plan {
 
     pub fn overlay(&self, inputs: Vec<(u64, String)>) -> Result<SidecarOverlay, String> {
         self.validate(&inputs.iter().map(|i| i.0).collect::<Vec<_>>())?;
-        let mut ir_bytes = MAGIC.to_vec();
-        serde_json::to_writer(&mut ir_bytes, self).map_err(|e| e.to_string())?;
-        if ir_bytes.len() > u32::MAX as usize {
-            return Err("indexed plan too large".into());
-        }
+        let ir_bytes = crate::substrait::encode_indexed(self)?;
         let identity = compute_chunk_hash(&ir_bytes);
         let bindings = inputs
             .into_iter()
@@ -234,12 +229,8 @@ impl Plan {
     }
 
     pub fn verified(overlay: &SidecarOverlay) -> Result<(Self, u64), String> {
-        let payload = overlay
-            .ir_bytes
-            .strip_prefix(MAGIC)
-            .ok_or("bad indexed magic")?;
-        let plan: Self = serde_json::from_slice(payload).map_err(|e| e.to_string())?;
-        let identity = compute_chunk_hash(&overlay.ir_bytes);
+        let plan = crate::substrait::decode_indexed(&overlay.ir_bytes)?;
+        let identity = overlay.plan_hash();
         let mut sizes = Vec::new();
         for (i, b) in overlay.bindings.iter().enumerate() {
             if b.granule_id != format!("input.{i}")

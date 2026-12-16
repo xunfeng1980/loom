@@ -101,9 +101,7 @@ mod tests {
     }
 
     fn bytes(scan: DecodeScan) -> Vec<u8> {
-        envelope(&[field()], scan.encode_to_vec(), "fixture".into(), URL)
-            .unwrap()
-            .encode_to_vec()
+        envelope(&[field()], scan.encode_to_vec(), "fixture".into(), URL).encode_to_vec()
     }
 
     #[test]

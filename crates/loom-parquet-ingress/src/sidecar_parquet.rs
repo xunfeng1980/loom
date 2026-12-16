@@ -75,14 +75,14 @@ pub fn extract_sidecar_from_parquet_metadata(
 pub fn embed_sidecar_into_key_value_metadata(
     kv_metadata: &mut Vec<KeyValue>,
     overlay: &SidecarOverlay,
-) {
+) -> Result<(), SidecarCodecError> {
+    let encoded = overlay.encode()?;
     // Remove any existing loom sidecar entries (idempotent re-embed).
     kv_metadata.retain(|kv| {
         kv.key != SIDECAR_KEY && !kv.key.starts_with(HASH_KEY_PREFIX)
     });
 
     // Encode and base64-wrap the overlay.
-    let encoded = overlay.encode();
     let b64 = base64::engine::general_purpose::STANDARD.encode(&encoded);
 
     kv_metadata.push(KeyValue::new(
@@ -97,6 +97,7 @@ pub fn embed_sidecar_into_key_value_metadata(
             Some(binding.content_hash.clone()),
         ));
     }
+    Ok(())
 }
 
 /// Embed a sidecar overlay into an existing Parquet file on disk.
@@ -107,7 +108,7 @@ pub fn embed_sidecar_into_key_value_metadata(
 /// not preserved.  Use [`embed_sidecar_into_key_value_metadata`] with a
 /// metadata-only rewrite path for production deployments.
 ///
-/// **Prefer the external sidecar model** (separate `.loom` sidecar file
+/// **Prefer the external sidecar model** (separate `.substrait` sidecar file
 /// distributed alongside the host data file) for production so data pages
 /// are never touched.
 ///
@@ -145,7 +146,7 @@ pub fn embed_sidecar_into_parquet_file(
         .map(|kv_list| kv_list.to_vec())
         .unwrap_or_default();
 
-    embed_sidecar_into_key_value_metadata(&mut kv_metadata, overlay);
+    embed_sidecar_into_key_value_metadata(&mut kv_metadata, overlay)?;
 
     // Read all batches
     let reader_file = File::open(path).map_err(|e| {
@@ -223,7 +224,7 @@ pub fn embed_sidecar_into_parquet_file(
 /// Generate per-column [`ChunkBinding`]s with real content hashes from a
 /// Parquet file's raw bytes.
 ///
-/// Reads the entire file and produces one binding whose content hash covers
+/// Reads the entire file and produces per-field bindings whose hashes cover
 /// the full file. This ensures the hash can be verified by a consumer that
 /// also has access to the raw file bytes (e.g. the DuckDB extension).
 ///
@@ -231,6 +232,7 @@ pub fn embed_sidecar_into_parquet_file(
 /// metadata for fine-grained verification.
 pub fn chunk_bindings_from_parquet(
     path: &Path,
+    ir_identity: &str,
 ) -> Result<Vec<ChunkBinding>, SidecarCodecError> {
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
     use std::fs::File;
@@ -256,7 +258,7 @@ pub fn chunk_bindings_from_parquet(
             granule_id: field.name().clone(),
             host_data_range: (0, raw_bytes.len() as u64),
             content_hash: content_hash.clone(),
-            ir_identity: "blake3:0000000000000000000000000000000000000000000000000000000000000000".to_string(),
+            ir_identity: ir_identity.to_owned(),
         });
     }
 
@@ -274,7 +276,7 @@ mod tests {
 
     fn make_overlay() -> SidecarOverlay {
         SidecarOverlay {
-            ir_bytes: vec![0x01, 0x02, 0x03],
+            ir_bytes: include_bytes!("../../../assets/quickstart.substrait").to_vec(),
             bindings: vec![
                 ChunkBinding {
                     granule_id: "col_a".to_string(),
@@ -358,7 +360,7 @@ mod tests {
     fn embed_extract_roundtrip() {
         let overlay = make_overlay();
         let mut kv_metadata = Vec::new();
-        embed_sidecar_into_key_value_metadata(&mut kv_metadata, &overlay);
+        embed_sidecar_into_key_value_metadata(&mut kv_metadata, &overlay).unwrap();
 
         let metadata = write_parquet_and_read_metadata(Some(kv_metadata));
         let extracted = extract_sidecar_from_parquet_metadata(&metadata)
@@ -375,7 +377,7 @@ mod tests {
             KeyValue::new("writer".to_string(), Some("my-writer".to_string())),
         ];
         let overlay = make_overlay();
-        embed_sidecar_into_key_value_metadata(&mut kv_metadata, &overlay);
+        embed_sidecar_into_key_value_metadata(&mut kv_metadata, &overlay).unwrap();
 
         let metadata = write_parquet_and_read_metadata(Some(kv_metadata));
         let kv_list = metadata.file_metadata().key_value_metadata().unwrap();
@@ -400,11 +402,11 @@ mod tests {
         let mut kv_metadata = Vec::new();
 
         // First embed
-        embed_sidecar_into_key_value_metadata(&mut kv_metadata, &overlay);
+        embed_sidecar_into_key_value_metadata(&mut kv_metadata, &overlay).unwrap();
         let count_after_first = kv_metadata.len();
 
         // Second embed (should be idempotent — remove old, add new)
-        embed_sidecar_into_key_value_metadata(&mut kv_metadata, &overlay);
+        embed_sidecar_into_key_value_metadata(&mut kv_metadata, &overlay).unwrap();
         assert_eq!(kv_metadata.len(), count_after_first);
 
         let metadata = write_parquet_and_read_metadata(Some(kv_metadata));
