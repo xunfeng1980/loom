@@ -36,13 +36,18 @@ add_custom_target(loom_ffi_build ALL
 
 # ---------------------------------------------------------------------------
 # Step 2: The DuckDB extension shared library.
-# Source: single C++ file.
+# The UDF lowering and the existing scan share one Rust static library.
 # Includes: duckdb.hpp (amalgam) and loom.h (sidecar FFI header).
 # Phase 101: LOOM_SIDECAR_ONLY is always defined — the only code path.
 # ---------------------------------------------------------------------------
 add_library(loom_loadable_extension SHARED
     "${CMAKE_SOURCE_DIR}/loom_extension.cpp"
+    "${CMAKE_SOURCE_DIR}/loom_udf.cpp"
 )
+option(LOOM_UDF_BENCHMARK "Register the native C++ benchmark controls" OFF)
+if(LOOM_UDF_BENCHMARK)
+    target_compile_definitions(loom_loadable_extension PRIVATE LOOM_UDF_BENCHMARK)
+endif()
 
 add_dependencies(loom_loadable_extension loom_ffi_build)
 

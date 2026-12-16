@@ -82,6 +82,7 @@ pub use jit::toolchain;
 pub mod ffi;
 pub mod scan;
 pub mod indexed_scan;
+pub mod udf;
 
 // --- Re-export loom-ir-core modules ---
 pub use loom_ir_core::error;

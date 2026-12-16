@@ -64,6 +64,8 @@ pub enum L2CoreCodecError {
     BadDiscriminant { context: String, value: u8 },
     /// A string is not valid UTF-8.
     InvalidUtf8,
+    /// The caller's limit on nested statements and expressions was exceeded.
+    NestingLimitExceeded,
     /// An [`L2DataType`] variant is not supported by this codec slice.
     UnsupportedDataType,
     /// A `ScalarValue` variant is not supported.
@@ -84,6 +86,7 @@ impl std::fmt::Display for L2CoreCodecError {
                 write!(f, "bad discriminant {value} in {context}")
             }
             L2CoreCodecError::InvalidUtf8 => write!(f, "invalid UTF-8"),
+            L2CoreCodecError::NestingLimitExceeded => write!(f, "IR nesting limit exceeded"),
             L2CoreCodecError::UnsupportedDataType => write!(f, "unsupported L2DataType"),
             L2CoreCodecError::UnsupportedScalarValue => write!(f, "unsupported ScalarValue"),
             L2CoreCodecError::IoError(msg) => write!(f, "io error: {msg}"),
@@ -119,6 +122,14 @@ pub fn encode_l2core_program(program: &L2CoreProgram) -> Vec<u8> {
 /// Validates magic, version, and every enum discriminant. Returns a typed error
 /// on any malformed or truncated input — this is the fail-closed parse gate.
 pub fn decode_l2core_program(bytes: &[u8]) -> Result<L2CoreProgram, L2CoreCodecError> {
+    decode_l2core_program_with_depth_limit(bytes, usize::MAX)
+}
+
+/// Limit nesting before allocating the recursive AST on a host thread.
+pub fn decode_l2core_program_with_depth_limit(
+    bytes: &[u8],
+    depth: usize,
+) -> Result<L2CoreProgram, L2CoreCodecError> {
     let mut cur = Cursor::new(bytes);
 
     let mut magic = [0u8; 4];
@@ -132,7 +143,7 @@ pub fn decode_l2core_program(bytes: &[u8]) -> Result<L2CoreProgram, L2CoreCodecE
         return Err(L2CoreCodecError::UnsupportedVersion { found: version });
     }
 
-    read_program(&mut cur)
+    read_program(&mut cur, depth)
 }
 
 /// Compute the BLAKE3-256 content-hash identity of a program.
@@ -221,7 +232,12 @@ fn read_vec<T>(
     mut read_item: impl FnMut(&mut Cursor<&[u8]>) -> Result<T, L2CoreCodecError>,
 ) -> Result<Vec<T>, L2CoreCodecError> {
     let len = read_u32(cur)? as usize;
-    let mut out = Vec::with_capacity(len);
+    // Every element consumes at least one byte. Never reserve based on an
+    // unchecked count from a wire artifact.
+    if len > cur.get_ref().len() - cur.position() as usize {
+        return Err(L2CoreCodecError::BufferTooShort);
+    }
+    let mut out = Vec::with_capacity(len.min(64));
     for _ in 0..len {
         out.push(read_item(cur)?);
     }
@@ -241,14 +257,14 @@ fn write_program(buf: &mut Vec<u8>, program: &L2CoreProgram) {
     write_vec(buf, &program.body, write_stmt);
 }
 
-fn read_program(cur: &mut Cursor<&[u8]>) -> Result<L2CoreProgram, L2CoreCodecError> {
+fn read_program(cur: &mut Cursor<&[u8]>, depth: usize) -> Result<L2CoreProgram, L2CoreCodecError> {
     Ok(L2CoreProgram {
         artifact_version: read_u16(cur)?,
         required_features: read_vec(cur, read_string)?,
         optional_features: read_vec(cur, read_string)?,
         capabilities: read_vec(cur, read_capability)?,
         resource_budget: read_resource_budget(cur)?,
-        body: read_vec(cur, read_stmt)?,
+        body: read_vec(cur, |cur| read_stmt(cur, depth))?,
     })
 }
 
@@ -565,23 +581,25 @@ fn write_scalar_expr(buf: &mut Vec<u8>, expr: &ScalarExpr) {
     }
 }
 
-fn read_scalar_expr(cur: &mut Cursor<&[u8]>) -> Result<ScalarExpr, L2CoreCodecError> {
+fn read_scalar_expr(cur: &mut Cursor<&[u8]>, depth: usize) -> Result<ScalarExpr, L2CoreCodecError> {
+    let depth = depth.checked_sub(1).ok_or(L2CoreCodecError::NestingLimitExceeded)?;
+    let child = |cur: &mut Cursor<&[u8]>| read_scalar_expr(cur, depth).map(Box::new);
     Ok(match read_u8(cur)? {
         0 => ScalarExpr::Const(read_scalar_value(cur)?),
         1 => ScalarExpr::Var(read_string(cur)?),
-        2 => ScalarExpr::Add(Box::new(read_scalar_expr(cur)?), Box::new(read_scalar_expr(cur)?)),
-        3 => ScalarExpr::Sub(Box::new(read_scalar_expr(cur)?), Box::new(read_scalar_expr(cur)?)),
-        4 => ScalarExpr::Mul(Box::new(read_scalar_expr(cur)?), Box::new(read_scalar_expr(cur)?)),
-        5 => ScalarExpr::Min(Box::new(read_scalar_expr(cur)?), Box::new(read_scalar_expr(cur)?)),
-        6 => ScalarExpr::Max(Box::new(read_scalar_expr(cur)?), Box::new(read_scalar_expr(cur)?)),
-        7 => ScalarExpr::Eq(Box::new(read_scalar_expr(cur)?), Box::new(read_scalar_expr(cur)?)),
-        8 => ScalarExpr::Lt(Box::new(read_scalar_expr(cur)?), Box::new(read_scalar_expr(cur)?)),
-        9 => ScalarExpr::Le(Box::new(read_scalar_expr(cur)?), Box::new(read_scalar_expr(cur)?)),
+        2 => ScalarExpr::Add(child(cur)?, child(cur)?),
+        3 => ScalarExpr::Sub(child(cur)?, child(cur)?),
+        4 => ScalarExpr::Mul(child(cur)?, child(cur)?),
+        5 => ScalarExpr::Min(child(cur)?, child(cur)?),
+        6 => ScalarExpr::Max(child(cur)?, child(cur)?),
+        7 => ScalarExpr::Eq(child(cur)?, child(cur)?),
+        8 => ScalarExpr::Lt(child(cur)?, child(cur)?),
+        9 => ScalarExpr::Le(child(cur)?, child(cur)?),
         10 => {
             let target = read_scalar_type(cur)?;
             ScalarExpr::Bitcast {
                 target,
-                value: Box::new(read_scalar_expr(cur)?),
+                value: child(cur)?,
             }
         }
         v => {
@@ -645,33 +663,34 @@ fn write_stmt(buf: &mut Vec<u8>, stmt: &L2CoreStmt) {
     }
 }
 
-fn read_stmt(cur: &mut Cursor<&[u8]>) -> Result<L2CoreStmt, L2CoreCodecError> {
+fn read_stmt(cur: &mut Cursor<&[u8]>, depth: usize) -> Result<L2CoreStmt, L2CoreCodecError> {
+    let depth = depth.checked_sub(1).ok_or(L2CoreCodecError::NestingLimitExceeded)?;
     Ok(match read_u8(cur)? {
         0 => L2CoreStmt::ForRange {
             index: read_string(cur)?,
-            start: read_scalar_expr(cur)?,
-            end: read_scalar_expr(cur)?,
-            body: read_vec(cur, read_stmt)?,
+            start: read_scalar_expr(cur, depth)?,
+            end: read_scalar_expr(cur, depth)?,
+            body: read_vec(cur, |cur| read_stmt(cur, depth))?,
         },
         1 => L2CoreStmt::CursorLoop {
             cursor: read_string(cur)?,
-            limit: read_scalar_expr(cur)?,
-            progress: read_scalar_expr(cur)?,
-            body: read_vec(cur, read_stmt)?,
+            limit: read_scalar_expr(cur, depth)?,
+            progress: read_scalar_expr(cur, depth)?,
+            body: read_vec(cur, |cur| read_stmt(cur, depth))?,
         },
         2 => L2CoreStmt::ReadInput {
             capability: read_string(cur)?,
-            offset: read_scalar_expr(cur)?,
-            width: read_scalar_expr(cur)?,
+            offset: read_scalar_expr(cur, depth)?,
+            width: read_scalar_expr(cur, depth)?,
             bind: read_string(cur)?,
         },
         3 => L2CoreStmt::LetScalar {
             name: read_string(cur)?,
-            expr: read_scalar_expr(cur)?,
+            expr: read_scalar_expr(cur, depth)?,
         },
         4 => L2CoreStmt::AppendValue {
             builder: read_string(cur)?,
-            value: read_scalar_expr(cur)?,
+            value: read_scalar_expr(cur, depth)?,
         },
         5 => L2CoreStmt::AppendNull {
             builder: read_string(cur)?,
@@ -680,9 +699,9 @@ fn read_stmt(cur: &mut Cursor<&[u8]>) -> Result<L2CoreStmt, L2CoreCodecError> {
             code: read_string(cur)?,
         },
         7 => L2CoreStmt::If {
-            cond: read_scalar_expr(cur)?,
-            then_body: read_vec(cur, read_stmt)?,
-            else_body: read_vec(cur, read_stmt)?,
+            cond: read_scalar_expr(cur, depth)?,
+            then_body: read_vec(cur, |cur| read_stmt(cur, depth))?,
+            else_body: read_vec(cur, |cur| read_stmt(cur, depth))?,
         },
         v => {
             return Err(L2CoreCodecError::BadDiscriminant {

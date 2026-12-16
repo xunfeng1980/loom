@@ -1,7 +1,7 @@
 // loom_extension.cpp — Loom DuckDB extension
 //
 // Exports: loom_duckdb_cpp_init (via DUCKDB_CPP_EXTENSION_ENTRY macro)
-// Registers: loom_scan(VARCHAR) — table function.
+// Registers loom_scan(VARCHAR) and loom_apply(VARCHAR, BIGINT).
 //
 // A verified physical plan streams projected windows into DuckDB vectors.
 // Older nonphysical IR is decoded through the Arrow interpreter at bind time.
@@ -9,8 +9,7 @@
 // Failed binds raise SQL errors. A diagnostic must never be counted as data.
 // Links only libloom_ffi.a (JIT/LLVM excluded — see CMakeLists.txt).
 //
-// Thread-safety: each query creates fresh bind+global state; no shared mutable
-// state is used in this extension.
+// Scans own their bind and global state. Scalar UDF plans are immutable.
 
 #define DUCKDB_EXTENSION_MAIN
 #include "vendor/duckdb-src/duckdb.hpp"  // DuckDB v1.5.3 amalgamated header
@@ -401,7 +400,10 @@ static void SidecarScan(ClientContext &, TableFunctionInput &data, DataChunk &ou
     local.pos += n;
 }
 
+void RegisterLoomUdf(ExtensionLoader &loader);
+
 static void LoadInternal(ExtensionLoader &loader) {
+    RegisterLoomUdf(loader);
     TableFunction fn("loom_scan", {LogicalType::VARCHAR}, SidecarScan, SidecarBind,
                      SidecarInit, SidecarLocalInit);
     fn.projection_pushdown = true;

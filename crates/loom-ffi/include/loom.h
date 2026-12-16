@@ -13,11 +13,34 @@
 
 #define EXPECTED_MLIR_MAJOR 22
 
+#define LOOM_UDF_MAX_BYTES 4096
+
+#define LOOM_UDF_MAX_OPS 16
+
+typedef enum LoomUdfOp {
+  LoomUdfAdd,
+  LoomUdfSub,
+  LoomUdfMul,
+  LoomUdfMin,
+  LoomUdfMax,
+} LoomUdfOp;
+
 typedef struct LoomIndex LoomIndex;
 
 typedef struct LoomScanPlan LoomScanPlan;
 
 typedef struct RuntimeAbiVersion RuntimeAbiVersion;
+
+/**
+ * Operands are 0 for the input, 1..N for earlier results, -1 for the
+ * immediate. At least one operand always depends on the input.
+ */
+typedef struct LoomUdfStep {
+  enum LoomUdfOp op;
+  int32_t left;
+  int32_t right;
+  int64_t immediate;
+} LoomUdfStep;
 
 
 
@@ -327,5 +350,15 @@ int32_t loom_index_read(const struct LoomIndex *index,
  * Pass null or a unique live index after all reads complete.
  */
 void loom_index_close(struct LoomIndex *index);
+
+/**
+ * Validate a canonical L2IR scalar artifact and write its vector program.
+ * Returns the instruction count (zero for identity), or -1 on rejection.
+ *
+ * # Safety
+ * Supply len readable bytes and space for LOOM_UDF_MAX_OPS output steps.
+ * The output must not overlap the input.
+ */
+int32_t loom_udf_compile(const uint8_t *bytes, uintptr_t len, struct LoomUdfStep *out);
 
 #endif  /* LOOM_SIDECAR_H */
