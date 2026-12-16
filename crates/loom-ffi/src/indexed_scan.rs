@@ -443,4 +443,110 @@ mod tests {
             assert!(Symbols::parse(bytes).is_err());
         }
     }
+
+    #[test]
+    fn rust_and_lean_fsst_windows() {
+        use arrow_array::BinaryArray;
+        use loom_ir_core::indexed::{Field as PlanField, Group};
+        use loom_ir_core::sidecar::compute_chunk_hash;
+        use std::{
+            io::Write,
+            process::{Command, Stdio},
+        };
+
+        // Run the real plan validator, binding and Arrow projection. The
+        // Lean process below receives exactly these table positions, row
+        // endpoints, codes and observed results, all numeric test data.
+        let mut checks = String::new();
+        for (codes, ends, rows, table_at, expected) in [
+            (
+                vec![0, 255, 255, 255, 0],
+                vec![0, 1, 5],
+                3,
+                0,
+                Some(vec![vec![], b"ab".to_vec(), vec![255, 0]]),
+            ),
+            (vec![], vec![0, 0], 2, 0, Some(vec![vec![], vec![]])),
+            (vec![1], vec![1], 1, 0, None),         // no such symbol
+            (vec![255], vec![1], 1, 0, None),       // incomplete escape
+            (vec![255, 0], vec![1, 2], 2, 0, None), // cannot cross a row
+            (vec![0, 0], vec![2, 1, 2], 3, 0, None),
+            (vec![0], vec![0], 1, 0, None), // unclaimed code byte
+            (vec![0], vec![1], 2, 0, None), // wrong row count
+            (vec![0], vec![1], 1, 2, None), // truncated table
+            (vec![0], vec![1], 1, u64::MAX, None), // overflowing table
+        ] {
+            let mut bytes = table().to_vec();
+            bytes.extend_from_slice(&codes);
+            let size = bytes.len() as u64;
+            let host = tempfile::NamedTempFile::new().unwrap();
+            fs::write(host.path(), &bytes).unwrap();
+            let width = codes.len() as u64;
+            let plan = Plan {
+                version: None,
+                sources: vec![String::new()],
+                fields: vec![PlanField {
+                    name: "s".into(),
+                    kind: Kind::Binary,
+                    nullable: false,
+                    dimension: 0,
+                }],
+                groups: vec![Group {
+                    file: 0,
+                    rows,
+                    columns: vec![vec![Span(
+                        Some(FSST_TABLE_SIZE),
+                        width,
+                        rows,
+                        Some(Extra::Fsst {
+                            table: table_at,
+                            ends: ends.clone(),
+                        }),
+                    )]],
+                }],
+            };
+            let accepted = plan.validate(&[size]).is_ok();
+            let observed = if accepted {
+                let overlay = plan
+                    .overlay(vec![(size, compute_chunk_hash(&bytes))])
+                    .unwrap();
+                let (index, _) = LoomIndex::open(host.path(), 0, overlay).unwrap();
+                index.read(0, 0, rows).ok().map(|array| {
+                    let binary = BinaryArray::from(array);
+                    (0..rows as usize)
+                        .map(|i| {
+                            let single = BinaryArray::from(index.read(0, i as u64, 1).unwrap());
+                            assert_eq!(single.value(0), binary.value(i));
+                            binary.value(i).to_vec()
+                        })
+                        .collect::<Vec<_>>()
+                })
+            } else {
+                None
+            };
+            assert_eq!(observed, expected, "codes={codes:?} ends={ends:?}");
+            let run = format!("({{data := ⟨{FSST_TABLE_SIZE}, {width}⟩, table := {table_at}, rows := {rows}, ends := {ends:?}}} : Indexed.Run)");
+            let result = observed.map_or("none".to_owned(), |v| format!("some {v:?}"));
+            checks.push_str(&format!("\n#guard Indexed.Run.valid {run} {size} == {accepted}\n#guard Indexed.decodeRun {run} {size} [[97,98]] {codes:?} 0 == {result}\n"));
+        }
+        let symbols = Symbols::parse(table()).unwrap();
+        let mut full = vec![0; MAX_VECTOR_BYTES as usize - 1];
+        assert!(symbols.append(&[0], &mut full).is_err());
+        assert_eq!(full.len(), MAX_VECTOR_BYTES as usize - 1);
+        if std::env::var("LOOM_PARITY").as_deref() == Ok("lean") {
+            let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+            let model = fs::read_to_string(root.join("contrib/kloom/formal/Indexed.lean")).unwrap();
+            let mut child = Command::new("lean")
+                .args(["-DwarningAsError=true", "--stdin"])
+                .current_dir(root)
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap();
+            write!(child.stdin.take().unwrap(),"{model}\n#guard Indexed.maxBytes == {MAX_VECTOR_BYTES}\n#guard Indexed.tableBytes == {FSST_TABLE_SIZE}\n{checks}").unwrap();
+            assert!(
+                child.wait().unwrap().success(),
+                "Lean indexed model disagrees with Rust"
+            );
+        }
+    }
 }
