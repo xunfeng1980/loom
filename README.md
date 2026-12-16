@@ -184,59 +184,23 @@ loom_free_bytes    → free returned byte buffers
 
 ## Correctness Model
 
-**Three-layer differential verification** with a clear offline/online boundary.
+The offline gates share [17 L2Core programs](crates/loom-ffi/tests/semantic_parity.rs).
+Each job uses the same Rust AST, expected slice offsets and acceptance decisions.
 
-```
-                     ── OFFLINE (build/CI, fixed corpus) ──
+| Check | Evidence |
+| --- | --- |
+| Lean | Proofs for modeled reads, loop effects, typed append events and budgets. Separate proofs cover indexed ranges and FSST output bounds. |
+| K Framework | 14 standalone cases plus the shared programs. The shared checks compare terminal status and the ordered read and append trace of accepted programs. |
+| Rust | Verifier decisions and interpreter results on actual bytes. Ten indexed FSST examples compare the Rust validator and Arrow output with Lean. |
+| DuckDB | SQL tests compare rows and types with native readers, including Lance snapshots and Parquet files. |
 
- L2Core IR program
-    │
-    ├──→ kloom (K formal semantics engine)
-    │      → krun → parse <events> → K trace (spec baseline)
-    │
-    ├──→ Rust interp (fast implementation of K spec)
-    │      → TracedBuilder → native trace
-    │
-    └──→ compare (offline gate)
-           K trace == interp trace          → per-event diff
-           interp output == K output        → final RecordBatch diff
-           mismatch → interp bug, CI fails
+At query time Rust validates each plan against the bound files. Fixed-width
+L2Core loops use `loom_scan_open`, richer indexed plans use `loom_index_open`,
+and general L2Core examples use the interpreter. Lean and K run offline.
+The proofs apply to the models. The Rust implementation, native code,
+Arrow ABI and file-format readers remain outside the proof boundary.
 
- L2Core IR program + fixed test corpus
-    │
-    ├──→ Rust interp → reference output
-    ├──→ JIT (melior/LLVM) → native output
-    │
-    └──→ compare (offline gate)
-           JIT trace == interp trace        → per-event diff
-           JIT output == interp output      → RecordBatch diff
-           mismatch → JIT bug, CI fails
-
-
-                     ── ONLINE (production query) ──
-
- Host data + sidecar
-    │
-    ├──→ Verified fixed-width copy loops (loom_scan_open)
-    │      → projected windows → DuckDB vectors (loom_scan_read)
-    └──→ L2Core interpreter  (loom_decode)
-           extract → verify → 4-gate route → interpret
-           → Arrow RecordBatch (IPC + C Data Interface)
-           → DuckDB / Spark / Arrow consumer
-```
-
-- **kloom** (offline) — K framework formal semantics, 14 spec tests (14/14 passing)
-- **Rust interp** (production decoder) — the general L2Core interpreter
-  (`interp/l2core_interp.rs`) wired into `loom_decode`; verified against
-  kloom in CI. Decodes i32/i64/f32/f64/bool, nullable, and Utf8 columns from
-  auto-generated IR and emits real Arrow (`StreamWriter` IPC +
-  `arrow::ffi` C Data Interface), materialized into typed rows by the DuckDB
-  `loom_scan` table function.
-- **JIT** (offline-verified, not yet wired to the production FFI) — melior/LLVM
-  native codegen, validated against the interpreter in CI. The decode-chain
-  work made the interpreter the production runtime; routing the sidecar FFI to
-  the JIT is future work.
-- **Lean** (offline, planned) — formal classification of IR programs
+See [semantics and reproduction](contrib/kloom/docs/SEMANTICS.md).
 
 ## 4-Gate Routing
 

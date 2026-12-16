@@ -1,87 +1,75 @@
-# kloom Semantic Design Notes
+# L2Core and indexed scan verification
 
-## 1. Alignment with Lean `LoomCore.lean`
+## Reproduce the gates
 
-kloom is a **direct operational-semantics rendering** of the Lean model in K
-rewriting rules.  Every K cell has a corresponding Lean `ModeledState` field:
+Run from the repository root with Rust and Lean from the checked-in toolchain
+files and K Framework with the Haskell backend available on PATH.
 
-| K Cell | Lean Field | Purpose |
-|--------|-----------|---------|
-| `<caps>` | `caps : List Capability` | Declared input columns and output builders |
-| `<scalars>` | `scalars : List (String × L2Ty)` | Variable environment |
-| `<events>` | `events : List ModeledEvent` | Builder-event trace (the oracle output) |
-| `<reads>` | `reads : List ModeledRead` | Input read log |
-| `<rows>` | `rowsUsed : Nat` | Events emitted so far (budget counter) |
-| `<maxRows>` | `maxRows : Nat` | Budget from `Program` structure |
-| `<status>` | `status : ExecutionStatus` | `running` / `finished` / `failClosed` |
-
-## 2. Design Decisions
-
-### 2.1 `maxRows` as event budget in v0, loop bound in v1+
-
-In Lean, `maxRows` bounds **loop iterations** (`forRange`, `cursorLoop`).  In
-kloom v0 (pure-append only) there were no loops, so `maxRows` was interpreted as
-the **builder-event budget**.  kloom v4 reverts to the Lean semantics:
-`maxRows` bounds loop iterations, while the event budget is implicit in the
-builder rules' `requires R <Int MaxR` check.
-
-### 2.2 `input` and `builder` capabilities share the same `<caps>` map
-
-In Lean, `Capability` is a single inductive type with `inputSlice` and
-`outputBuilder` constructors.  kloom mirrors this: both declarations are stored
-in `<caps>` under the same Id key.  `appendValue`/`appendNull` lookup only
-matches `builder(_,_)` patterns, so an `input` declaration does not interfere
-with builder lookup.
-
-If a program declares the **same Id** as both `input` and `builder`, the last
-declaration wins (standard Map overwrite).  This matches Lean's list-of-caps
-semantics where later declarations shadow earlier ones.
-
-### 2.3 Trace format alignment
-
-kloom `TraceEvent` syntax is designed to be **byte-for-byte compatible** with
-`TracedOutputBuilder` output:
-
-```
-K:    append-value : col0 : int32
-Rust: append-value:col0:id:int32
+```sh
+bash scripts/full-verifier-test.sh
+bash contrib/kloom/scripts/kloom-diff.sh
+bash scripts/duckdb-smoke-test.sh
 ```
 
-The Rust format includes the field name (`:id:`) in the builder Id
-(`col0:id`).  kloom uses the same Id token, so if the kloom program declares
-`builder col0:id:int32`, the trace line is identical.
+The first two scripts set `LOOM_PARITY` to `lean` and `k` respectively for
+[the same Rust test](../../../crates/loom-ffi/tests/semantic_parity.rs).
+Each case supplies one L2Core AST and an independent expectation of rejection
+or the exact sequence of byte offsets for 4-byte reads. Both jobs execute
+the production Rust verifier and interpreter. Rust decodes distinct bytes
+into an Int32 array. Lean evaluates the translated AST and checks the read
+offsets, event count and acceptance. K executes its translation and checks
+the interleaved reads, widths, builder events and terminal status. Rejected
+runs must fail closed. Partial traces on failure are diagnostic only. A
+missing oracle or stuck K configuration fails its job.
 
-### 2.4 fail-closed semantics
+The 14 standalone K tests also compare the status and number of appends with
+[expected.txt](../tests/semantics/expected.txt). The separate stride test
+compares K with the interpreter. These jobs run without LLVM or a JIT.
 
-Every divergence from the declared capability schema or budget produces
-`<status>failClosed</status>` and **stops emitting events**.  This mirrors
-Lean's `modeledFailClosed` behavior.
+## Address and budget rules
 
-## 3. Coverage Matrix (v4)
+- The host uses the capability's base to select an input slice. Every
+  `readInput` offset is relative to that slice. For a slice at file byte 32
+  with length 8 and width 4, offsets 0 and 4 work. Offsets 5 and 32 fail.
+- The shared subset uses checked unsigned 64-bit address arithmetic.
+  `forRange` iterates over a half-open interval. A cursor starts at zero and
+  advances by its positive constant stride while below the limit.
+- The Rust verifier computes conservative intervals over induction variables,
+  tracking nonzero starts, the last reachable cursor value and let bindings.
+  It can reject safe expressions when interval arithmetic loses correlations.
+  The interpreter checks the supplied buffer and declared length independently
+  of the static result. Generated UTF-8 uses a distinct data-dependent pattern
+  with two loaded i32 offsets. The interpreter checks both endpoints on the
+  actual input. This bitcast pattern lies outside the shared AST subset.
+- K checks loop limits separately from appends. In the shared cases a single
+  builder uses the same limit as the global event budget and maxRows. Lean
+  also accounts for steps and per-builder limits. A loop body that appends
+  four times uses four events. A zero-trip loop emits no events.
 
-| Feature | Lean | kloom v4 | Notes |
-|---------|------|----------|-------|
-| `appendValue` / `appendNull` | ✅ | ✅ | Builder existence + type + nullable checked |
-| `readInput` | ✅ | ✅ | In-bounds / out-of-bounds / unknown-constants rules per type |
-| `letScalar` | ✅ | ✅ | TypeOf-driven scalar environment update |
-| `forRange` | ✅ | ✅ | Constant bounds, row budget pre-check, body iteration |
-| `cursorLoop` | ✅ | ✅ | Monotone progress check (`cursor + N`), limit budget |
-| `failClosed` | ✅ | ✅ | Explicit user-code fail-closed |
-| Scalar expressions (add/sub/mul/eq/lt/le) | ✅ | ✅ | `EvalConst` for constants; `TypeOf` for type derivation |
-| Float/bool scalar values | ✅ | ✅ | Bit-pattern integers for float; `true`/`false` for bool |
-| `Min` / `Max` | ✅ | ✅ | `EvalConst` selects the bound; `TypeOf` propagates operand type |
-| `Bytes` constants | ✅ | ✅ | `bytes` builder type + `bytesConst("<hex>")` literal; content irrelevant to trace |
-| `UInt32` / `UInt64` / `RowIndex` | ✅ | ⚠️ | Syntax declared; rule coverage partial |
+## Proof boundary
 
-## 4. Trust Boundary
+[LoomCore.lean](../formal/LoomCore.lean) has a structural pass and a bounded
+preflight execution. Dynamic reads have to resolve before a read event
+can be constructed. The `accepted_program_safe` theorem applies to programs
+passing both passes in Lean. It proves slice containment, event typing and
+resource bounds for the resulting trace. `loop_effects` gives the exact
+visit and event totals when each iteration has fixed cost. The model tracks
+types, address values and effects. It does not materialize arbitrary Arrow
+payloads.
 
-kloom is **outside the production TCB**:
-- It does not run in the user-facing decode path.
-- It does not touch `loom-core`, `loom-ffi`, or DuckDB extension code.
-- It lives in `contrib/kloom/`, a clearly demarcated boundary.
+[Indexed.lean](../formal/Indexed.lean) covers fixed-width windows, split
+embeddings, FSST table and row ranges, symbol slots, escapes, and the
+64 MiB column-window budget. The decoder takes an already bound compressed
+span and the active symbols in table order. Theorems bound the output of
+one row by eight times the encoded size and the output of a run by the
+remaining window budget. Escape state is local to a row.
+[Ten examples](../../../crates/loom-ffi/src/indexed_scan.rs) use Rust's
+actual plan validator, local file binding and binary Arrow projection.
+The Lean gate checks their acceptance and decoded bytes too.
 
-The only trust assumption added by kloom is:
-> **K rewriting rules faithfully encode the L2Core operational semantics intent.**
-
-This assumption is **independent** of the Rust implementation assumption, giving
-the differential gate its statistical value.
+No claim of equivalence for every Rust program follows from these examples.
+The full LIX1 parser, dictionary extraction, producer's choice of ranges,
+manifest visibility, filesystem, UTF-8 validation, FFI, Arrow buffers, JIT
+and DuckDB execution are beyond the model. For independent reader tests,
+see the [DuckDB file matrix](../../../docs/duckdb-file-versions.md) and
+[snapshot and FSST suite](../../../docs/duckdb-ai.md).

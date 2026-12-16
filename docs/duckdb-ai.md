@@ -78,8 +78,10 @@ The [nine-file matrix](duckdb-file-versions.md) exercises fixed-width L2Core
 copy loops. A separately built older extension can read these sidecars.
 Snapshots and richer columns use an indexed plan tagged `LIX1` and require
 the current DuckDB extension. Its Rust validator checks input names, version,
-types, counts, bounds, offsets and plan identity. The L2Core formal verifier
-does not cover this plan format.
+types, counts, bounds, offsets and plan identity. A [separate Lean model](../contrib/kloom/formal/Indexed.lean) checks
+range and resource properties for indexed projections and FSST. The file
+parser, provenance of the plan and the Rust implementation remain outside
+that proof.
 
 Use trusted producers and keep inputs immutable. At bind the extension
 opens the local inputs and checks their BLAKE3 digests, including the

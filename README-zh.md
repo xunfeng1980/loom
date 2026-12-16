@@ -166,55 +166,19 @@ loom_free_bytes    → 释放返回的字节缓冲
 
 ## 正确性模型
 
-**三层差分验证**，离线/在线边界清晰。
+离线检查共用 [17 个 L2Core 程序](crates/loom-ffi/tests/semantic_parity.rs)。两个 CI 任务使用同一份 Rust 语法树、预期切片偏移和接受或拒绝的结果。
 
-```
-                     ── 离线（构建/CI，固定语料） ──
+| 检查 | 覆盖范围 |
+| --- | --- |
+| Lean | 模型内的读边界、循环执行次数、写入事件类型和资源预算。另有索引区间和 FSST 输出上限证明。 |
+| K Framework | 14 个独立用例和共享程序。共享用例对照终止状态，并对通过的程序逐项核对读取偏移、宽度和写入事件。 |
+| Rust | 验证器判定和解释器实际读取的字节。另用 10 组索引窗口对照 Rust 与 Lean 的校验结果和 FSST 解码输出。 |
+| DuckDB | SQL 结果与原生读取器逐行比对，覆盖 Lance 快照和 Parquet 文件。 |
 
- L2Core IR 程序
-    │
-    ├──→ kloom（K 形式化语义引擎）
-    │      → krun → 解析 <events> → K trace（规范基准）
-    │
-    ├──→ Rust 解释器（K 规范的快速实现）
-    │      → TracedBuilder → native trace
-    │
-    └──→ 对比（离线关）
-           K trace == 解释器 trace          → 逐事件比对
-           解释器输出 == K 输出              → RecordBatch 比对
-           不一致 → 解释器 bug，CI 失败
+查询时 Rust 负责验证计划和输入文件。定宽 L2Core 复制循环走 `loom_scan_open`，索引计划走 `loom_index_open`，通用 L2Core 示例由解释器执行。
+Lean 和 K 在离线运行。证明范围限于模型，Rust 实现、原生代码、Arrow ABI 和文件解析器仍需依靠独立测试。
 
- L2Core IR 程序 + 固定测试语料
-    │
-    ├──→ Rust 解释器 → 参考输出
-    ├──→ JIT（melior/LLVM）→ 原生输出
-    │
-    └──→ 对比（离线关）
-           JIT trace == 解释器 trace        → 逐事件比对
-           JIT 输出 == 解释器输出            → RecordBatch 比对
-           不一致 → JIT bug，CI 失败
-
-
-                     ── 在线（生产查询） ──
-
- 宿主数据 + sidecar
-    │
-    ├──→ 已验证的定宽复制循环（loom_scan_open）
-    │      → 所需列的字节区间 → DuckDB 向量（loom_scan_read）
-    └──→ L2Core 解释器（loom_decode）
-           extract → verify → 4 门路由 → 解释执行
-           → Arrow RecordBatch（IPC + C Data Interface）
-           → DuckDB / Spark / Arrow 消费
-```
-
-- **kloom**（离线）— K 框架形式化语义，14 个规范测试（14/14 通过）
-- **Rust 解释器**（生产解码器）— 通用 L2Core 解释器（`interp/l2core_interp.rs`）
-  接进 `loom_decode`，CI 中经 kloom 验证。从自动生成的 IR 解码
-  i32/i64/f32/f64/bool、可空、Utf8 列，产出真实 Arrow（`StreamWriter` IPC +
-  `arrow::ffi` C Data Interface），由 DuckDB `loom_scan` 表函数物化为 typed 行。
-- **JIT**（离线验证，尚未接入生产 FFI）— melior/LLVM 原生代码生成，CI 中经解释器
-  对比验证。decode-chain 工作让解释器成为生产运行时；把 sidecar FFI 路由到 JIT 是后续工作。
-- **Lean**（离线，计划中）— IR 程序的形式化分类证明
+详见[语义范围和复现命令](contrib/kloom/docs/SEMANTICS.md)。
 
 ## 4 关路由
 

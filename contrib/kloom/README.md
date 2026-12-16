@@ -5,26 +5,12 @@ Independent executable semantics for Loom's L2Core language, serving as a
 
 ## Position in Loom Architecture
 
-```
-Production path (default): native (MLIR/LLVM/JIT) — fast, unchanged
-                                │  emits builder-event trace via TracedOutputBuilder
-           ┌─────────────────────┼─────────────────────┐  differential validation
-           ▼                     ▼                     ▼
-Spec oracle: kloom (K)         Impl oracle: native output
-(krun executable)              (TracedOutputBuilder)
-```
+K executes a bounded subset of L2Core offline. CI checks the standalone K
+examples, then runs the same read and loop corpus as the Lean verifier job.
+The production interpreter runs without K. See [semantics and verification
+scope](docs/SEMANTICS.md) for the precise comparison and remaining limits.
 
-- **kloom** is the **specification baseline**. It defines L2Core semantics via K
-  rewriting rules — the semantics *is* the interpreter.
-- **Native** is the **system under test**. Its output is compared against kloom's
-  reference trace per builder event (mirror reconciliation).
-- Any divergence → fail-closed for that run, and the divergent shape's native
-  route is disabled for the process lifetime (interpreter fallback).
-
-## Scope (v4)
-
-kloom v4 covers the full L2Core surface exercised by the verifier and the
-native codegen path:
+## Supported vocabulary
 
 - **Types**: `int32`, `int64`, `float32`, `float64`, `bool`, `bytes`
 - **Capabilities**: `input` columns, `output` builders (with nullable flag)
