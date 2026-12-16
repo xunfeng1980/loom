@@ -52,9 +52,10 @@ SELECT * FROM loom_scan('values.parquet') LIMIT 5;"
 `loom_scan` 扩展。[跨版本加载测试](docs/duckdb-file-versions.md) 用九个文件逐行核对原生读取器的输出，
 并复现了旧版 PyLance 无法加载所测 Lance 2.1 和 2.2 文件的情况。
 
-- Parquet 支持多行组、多页和 V1/V2 数据页。列必须为必填、无压缩、无字典的 PLAIN 编码。
-- Lance 支持 2.0 的连续定宽列和 2.1、2.2 的全有效定宽小块。输入为单个数据文件，不处理数据集目录。
-- 两种格式均支持 32 位和 64 位有符号整数、单精度和双精度浮点数。任一列超出范围，生成器就会拒绝整个文件。
+- Parquet 支持多行组和无压缩、无字典的 V1/V2 PLAIN 数据页。Lance 支持 2.0、2.1、2.2 的部分布局。
+- 两种格式均支持可空的 32/64 位有符号整数、单精度和双精度浮点数、UTF-8、二进制和定长数值向量。新版扩展也能解码 Lance 的 FSST 文本和二进制页，已在 2.1 和 2.2 上验证。
+- 需要应用删除记录并按片段顺序读取时，传入 Lance 数据集目录。生成时用 `--version 1`、查询时用 `version=1` 可以固定快照。
+  [使用说明](docs/duckdb-ai.md)列出了离线生成所需的 PyLance 环境和两类 sidecar 的兼容范围。
 
 生成器离线读取原文件，写出相邻的 sidecar。绑定查询时，扩展验证 IR，并分块读取完整文件核对 BLAKE3。
 执行时只读取所需列，按行区间并行写入 DuckDB 向量。扫描期间请保持本地文件不变。
@@ -156,6 +157,9 @@ loom_decode_carray → 验证后输出 Arrow C Data Interface 数组
 loom_scan_open     → 验证物理扫描计划，返回 Arrow 模式
 loom_scan_read     → 将指定列的行区间写入定宽向量
 loom_scan_close    → 释放扫描计划和文件描述符
+loom_index_open    → 验证索引计划并绑定本地输入文件
+loom_index_read    → 返回所选列指定行范围内的 Arrow 数组
+loom_index_close   → 释放索引计划和文件描述符
 loom_free_cstr     → 释放返回的字符串
 loom_free_bytes    → 释放返回的字节缓冲
 ```
@@ -284,7 +288,7 @@ Decode IR 是契约：写入时验证一次，读取时重放。sidecar 可剥�
 | `crates/loom-ffi` | 生产核心 + C ABI — `interp/` Rust 解码器（kloom 验证）、`jit/` melior/LLVM 加速、7 函数 FFI |
 | `crates/loom-parquet-ingress` | Parquet 适配器 — sidecar 提取/嵌入、解码 IR 自动生成、chunk binding 计算 |
 | `crates/loom-vortex-ingress` | Vortex 适配器 — 真实 Vortex 文件入口 |
-| `crates/loom-lance-ingress` | Lance 适配器 — 入口边界（sidecar 暂缓） |
+| `crates/loom-lance-ingress` | Lance 适配器、离线文件布局分析和快照解析 |
 | `crates/loom-source-ingress` | 共享的源无关合约类型 |
 | `crates/loom-cli` | 命令行 — `sidecar embed`、`sidecar embed-external`、`verify-l2core` |
 | `contrib/duckdb-ext` | C++ DuckDB 扩展（链接 `libloom_ffi.a`） |

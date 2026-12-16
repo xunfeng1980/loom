@@ -61,17 +61,20 @@ The same commands accept a standalone `values.lance` data file. Use one
 compares nine files against their native readers and includes an older reader
 that cannot load the tested Lance 2.1 and 2.2 files.
 
-- Parquet supports multiple row groups and V1/V2 PLAIN pages, required,
-  uncompressed and without dictionaries.
-- Lance supports flat buffers in 2.0 and all-valid flat mini-blocks in 2.1
-  and 2.2. Supply an individual data file from the dataset.
-- All columns must be signed 32/64-bit integers or 32/64-bit floats.
-  Unsupported layouts reject the whole file.
+- Parquet supports multiple row groups and uncompressed V1/V2 PLAIN pages
+  without dictionaries. Lance supports selected 2.0, 2.1 and 2.2 layouts.
+- Both support nullable signed 32/64-bit integers, floats of either width,
+  UTF-8, binary and fixed-size numeric vectors. The current reader also
+  decodes Lance FSST text and binary pages tested on 2.1 and 2.2.
+- Pass a Lance dataset directory to honor deletions and fragment order.
+  Use `--version 1` at generation and `version=1` in SQL to pin a snapshot.
+  See [setup and layout coverage](docs/duckdb-ai.md) for the offline PyLance
+  dependency and the distinction between L2Core and indexed sidecars.
 
 Generation reads the original file offline and writes an adjacent sidecar.
 At bind, the extension verifies the IR and streams through all byte ranges
-to check their BLAKE3 hashes. Execution reads projected columns directly
-into DuckDB vectors in parallel. Keep the local file immutable during use.
+to check their BLAKE3 hashes. Execution reads projected columns in parallel.
+Keep the local files immutable during use.
 
 ## Handwritten IR demo
 
@@ -172,6 +175,9 @@ loom_decode_carray → verified Arrow C Data Interface output
 loom_scan_open     → verify a physical scan plan and expose its Arrow schema
 loom_scan_read     → fill one fixed-width vector from a projected column
 loom_scan_close    → release the plan and file descriptor
+loom_index_open    → validate an indexed plan and bind its local inputs
+loom_index_read    → return a projected Arrow column window
+loom_index_close   → release the indexed plan and its files
 loom_free_cstr     → free returned strings
 loom_free_bytes    → free returned byte buffers
 ```
@@ -305,7 +311,7 @@ own native reader seamlessly.
 | `crates/loom-ffi` | Production core + C ABI — `interp/` Rust decoder (kloom-verified), `jit/` melior/LLVM acceleration, 7-function FFI surface |
 | `crates/loom-parquet-ingress` | Parquet adapter — sidecar extract/embed, decode IR auto-generation, chunk binding computation |
 | `crates/loom-vortex-ingress` | Vortex adapter — ingress boundary for real Vortex files |
-| `crates/loom-lance-ingress` | Lance adapter — ingress boundary (sidecar deferred) |
+| `crates/loom-lance-ingress` | Lance adapter and offline file and snapshot layout discovery |
 | `crates/loom-source-ingress` | Shared source-neutral contract types |
 | `crates/loom-cli` | CLI — `sidecar embed`, `sidecar embed-external`, `verify-l2core` |
 | `contrib/duckdb-ext` | C++ DuckDB extension (links `libloom_ffi.a`) |
