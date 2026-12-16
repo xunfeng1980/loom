@@ -11,7 +11,8 @@
 
 pub mod decode_ir_gen;
 mod physical_layout;
-pub use physical_layout::generate_physical_sidecar;
+pub use physical_layout::{generate_physical_sidecar, plain_scan_columns};
+pub mod vector_encoder;
 pub mod source_contract;
 pub mod sidecar_parquet;
 

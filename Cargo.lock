@@ -3552,6 +3552,7 @@ dependencies = [
  "arrow-schema",
  "base64",
  "crc32fast",
+ "fsst-rs",
  "loom-ffi",
  "loom-ir-core",
  "loom-source-ingress",

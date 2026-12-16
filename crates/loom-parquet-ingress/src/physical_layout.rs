@@ -241,3 +241,38 @@ fn integer_program(rows: u64, pages: Vec<PhysicalPage>) -> L2CoreProgram {
         },
     }
 }
+
+/// Specialize only the precise copy loops emitted above. A declaration of the
+/// physical feature alone must never authorize skipping arbitrary L2Core code.
+pub fn plain_scan_columns(program: &L2CoreProgram) -> Option<Vec<(String, u64, usize)>> {
+    let rows = program.resource_budget.max_rows;
+    let n = program.capabilities.len() / 2;
+    if n == 0 || n > u16::MAX as usize || rows == 0 || rows > i32::MAX as u64 {
+        return None;
+    }
+    let mut columns = Vec::new();
+    let mut pages = Vec::new();
+    for pair in program.capabilities.chunks_exact(2) {
+        let [Capability::InputSlice(s), Capability::OutputBuilder(b)] = pair else {
+            return None;
+        };
+        let width = match b.arrow_type {
+            L2DataType::Int32 => 4,
+            L2DataType::Int64 => 8,
+            _ => return None,
+        };
+        let name = b.id.strip_prefix("output_")?;
+        if name.is_empty() || name.contains('\0') || s.length != rows * width {
+            return None;
+        }
+        pages.push(PhysicalPage {
+            name: name.to_owned(),
+            ty: b.arrow_type.clone(),
+            width,
+            offset: s.offset,
+            length: s.length,
+        });
+        columns.push((name.to_owned(), s.offset, width as usize));
+    }
+    (integer_program(rows, pages) == *program).then_some(columns)
+}

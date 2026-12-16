@@ -31,6 +31,8 @@ use std::fmt;
 use crate::l2_core::{Capability, L2CoreProgram};
 use crate::l2core_codec;
 
+pub mod vectors;
+
 /// Every input window and the intervening layout bytes are bound to the IR.
 pub const PHYSICAL_FEATURE: &str = "l2core.physical.v1";
 
@@ -100,8 +102,7 @@ pub fn physical_ranges(
 /// bindings that tie host data ranges to the IR identity.
 #[derive(Debug, serde::Serialize, serde::Deserialize, Clone, PartialEq, Eq)]
 pub struct SidecarOverlay {
-    /// Encoded L2Core IR bytes (including L2IR magic + version header, as
-    /// produced by `l2core_codec::encode_l2core_program`).
+    /// Versioned IR payload, either L2IR or the closed L2PV vector plan.
     pub ir_bytes: Vec<u8>,
     /// Per-granule content-hash bindings tying host data ranges to the IR.
     pub bindings: Vec<ChunkBinding>,
