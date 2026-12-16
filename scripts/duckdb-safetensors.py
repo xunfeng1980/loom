@@ -3,6 +3,7 @@
 import argparse
 import csv
 import hashlib
+import json
 import os
 from pathlib import Path
 import shutil
@@ -28,6 +29,9 @@ DUCKDB = os.environ.get("DUCKDB_CLI") or (
 )
 DUCKDB = Path(shutil.which(str(DUCKDB)) or DUCKDB).resolve()
 WEIGHT = "embeddings.word_embeddings.weight"
+MODES = ("substrait", "lix1")
+THREADS = 4
+DUCK_ARGS = [DUCKDB, "-no-init", "-batch", "-bail", "-csv", "-noheader"]
 
 
 def digest(path):
@@ -37,6 +41,9 @@ def digest(path):
 
 def q(path):
     return "'" + str(path).replace("'", "''") + "'"
+
+
+LOAD = f"LOAD {q(EXT)}; SET threads={THREADS}; "
 
 
 def run(args, cwd=None, error=None):
@@ -49,17 +56,30 @@ def run(args, cwd=None, error=None):
 
 
 def query(sql, cwd=None, error=None, native=False):
-    args = [DUCKDB, "-bail", "-csv", "-noheader"]
+    args = DUCK_ARGS.copy()
     if not native:
         args.append("-unsigned")
-        sql = f"LOAD {q(EXT)}; SET threads=4; " + sql
+        sql = LOAD + sql
     return run([*args, "-c", sql], cwd=cwd, error=error)
 
 
-def generate(path, tensor=None, error=None):
+def descriptor(path, mode):
+    return Path(f"{path}.substrait" if mode == "substrait" else f"{path}.loomsidecar")
+
+
+def scan_sql(path, mode):
+    option = (
+        f", substrait := {q(descriptor(path, mode))}" if mode == "substrait" else ""
+    )
+    return f"loom_scan({q(path)}{option})"
+
+
+def generate(path, mode, tensor=None, error=None):
     args = [CLI, "sidecar", "generate", path]
     if tensor is not None:
         args.extend(["--tensor", tensor])
+    if mode == "substrait":
+        args.extend(["--format", mode])
     run(args, error=error)
 
 
@@ -73,14 +93,12 @@ def native_control(path):
     print(f"PASS stock DuckDB rejected {path.name} by path and by read_safetensors")
 
 
-def compare(path, work, selected=None):
+def compare(path, work, mode, selected=None):
     before = digest(path)
-    start = time.perf_counter()
-    generate(path, selected)
-    gen_ms = (time.perf_counter() - start) * 1000
+    generate(path, mode, selected)
     assert before == digest(path)
-    sidecar = Path(f"{path}.loomsidecar")
-    scan = f"loom_scan({q(path)})"
+    sidecar = descriptor(path, mode)
+    scan = scan_sql(path, mode)
     # Only export the SQL result. DuckDB reads the checkpoint in place.
     out = work / "observed.parquet"
     query(
@@ -107,7 +125,7 @@ def compare(path, work, selected=None):
             assert observed.tobytes() == wanted.tobytes(), name
             total += wanted.size
     print(
-        f"PASS {path.name} rows={len(got)} exact_values={total} host={path.stat().st_size} sidecar={sidecar.stat().st_size} generate_ms={gen_ms:.2f}"
+        f"PASS {mode} {path.name} rows={len(got)} exact_values={total} host={path.stat().st_size} descriptor={sidecar.stat().st_size}"
     )
 
 
@@ -126,62 +144,193 @@ def fixtures(work):
         metadata={"source": "loom test"},
     )
     native_control(path)
-    compare(path, work)
-    assert (
-        query(
-            f"SELECT typeof(embedding),count(*) FROM loom_scan({q(path)}) WHERE id>=32768 GROUP BY ALL"
+    for mode in MODES:
+        compare(path, work, mode)
+        if mode == "substrait":
+            assert not descriptor(path, "lix1").exists()
+        assert (
+            query(
+                f"SELECT typeof(embedding),count(*) FROM {scan_sql(path, mode)} WHERE id>=32768 GROUP BY ALL"
+            )
+            == "FLOAT[32],1009"
         )
-        == "FLOAT[32],1009"
-    )
-    # Bind the whole original file, even when only one tensor is requested.
-    generate(path, "embedding")
+
+    # With a good LIX1 sibling, a bad explicit plan must still fail closed.
+    plan = descriptor(path, "substrait")
+    sql = f"SELECT count(*) FROM {scan_sql(path, 'substrait')}"
+    query("SET enable_external_access=false; " + sql, error="disabled")
+    query(sql[:-1] + ", version := 1)", error="without version")
+    for bad in [
+        plan.read_bytes()[:-1],
+        descriptor(path, "lix1").read_bytes(),
+        bytes(65537),
+    ]:
+        plan.write_bytes(bad)
+        query(sql, error="substrait/rejected")
+
+    # Bind the whole file, including bytes of an unselected tensor.
     original = path.read_bytes()
+    header_len = int.from_bytes(original[:8], "little")
+    start = 8 + header_len
+    id_offset = start + json.loads(original[8:start])["id"]["data_offsets"][0]
     altered = bytearray(original)
-    altered[-1] ^= 1
-    path.write_bytes(altered)
-    query(f"SELECT count(*) FROM loom_scan({q(path)})", error="HashMismatch")
-    path.write_bytes(original)
+    altered[id_offset] ^= 1
+    for mode in MODES:
+        generate(path, mode, "embedding")
+        path.write_bytes(altered)
+        query(f"SELECT count(*) FROM {scan_sql(path, mode)}", error="HashMismatch")
+        path.write_bytes(original)
+
     checkpoint = work / "mixed.safetensors"
     save_file(
         {"b": np.zeros(3, dtype=np.float32), "W": np.eye(5, dtype=np.float32)},
         checkpoint,
     )
-    generate(checkpoint, error="row counts differ")
-    generate(checkpoint, "absent", error="unknown tensor")
-    assert not Path(f"{checkpoint}.loomsidecar").exists()
-    compare(checkpoint, work, "W")
-    Path(f"{checkpoint}.loomsidecar").write_bytes(
-        Path(f"{path}.loomsidecar").read_bytes()
-    )
-    query(f"SELECT count(*) FROM loom_scan({q(checkpoint)})", error="HashMismatch")
     broken = work / "broken.safetensors"
     broken.write_bytes(b"\xff" * 8)
-    generate(broken, error="header length")
-    assert not Path(f"{broken}.loomsidecar").exists()
+    empty = work / "empty.safetensors"
+    save_file({"v": np.empty((0, 3), dtype=np.float32)}, empty)
+    for mode in MODES:
+        generate(checkpoint, mode, error="row counts differ")
+        generate(checkpoint, mode, "absent", error="unknown tensor")
+        assert not descriptor(checkpoint, mode).exists()
+        compare(checkpoint, work, mode, "W")
+        descriptor(checkpoint, mode).write_bytes(descriptor(path, mode).read_bytes())
+        query(
+            f"SELECT count(*) FROM {scan_sql(checkpoint, mode)}", error="HashMismatch"
+        )
+        generate(broken, mode, error="header length")
+        assert not descriptor(broken, mode).exists()
+        generate(empty, mode)
+        assert query(f"SELECT count(*) FROM {scan_sql(empty, mode)}") == "0"
     print(
-        "PASS selection, projection, malformed header, changed bytes and swapped sidecar"
+        "PASS selection, projection, empty tensors, malformed inputs, changed bytes and swapped plans"
     )
+
+
+def paired(n):
+    # Alternate AB and BA to balance process startup and thermal drift.
+    for i in range(n):
+        yield from (MODES if i % 2 == 0 else reversed(MODES))
+
+
+def profiles(raw):
+    decoder = json.JSONDecoder()
+    raw = raw.strip()
+    while raw:
+        profile, end = decoder.raw_decode(raw)
+        yield profile
+        raw = raw[end:].strip()
+
+
+def scan_nodes(node):
+    if node.get("operator_name") == "LOOM_SCAN":
+        yield node
+    for child in node["children"]:
+        yield from scan_nodes(child)
+
+
+def profile_top5(directory, queries, reference, results, prepared):
+    statements = [LOAD]
+    if prepared:
+        # read_csv causes DuckDB to rebind even on EXECUTE. Cache only the
+        # vocabulary so the prepared scan still reads all the original weights.
+        for mode, sql in queries.items():
+            tokens = sql.split("tokens AS MATERIALIZED (")[1].split("), query AS (")[0]
+            if mode == MODES[0]:
+                statements.append(f"CREATE TEMP TABLE vocab_cache AS {tokens};")
+            cached = sql.replace(tokens, "SELECT * FROM vocab_cache")
+            statements.append(f"PREPARE p_{mode} AS {cached}")
+        queries = {mode: f"EXECUTE p_{mode};" for mode in MODES}
+    statements += [
+        "PRAGMA profiling_mode='detailed';",
+        "PRAGMA enable_profiling='json';",
+    ]
+    order = list(paired(34 if prepared else 18))
+    statements.extend(queries[m] for m in order)
+    p = subprocess.run(
+        [*DUCK_ARGS, "-unsigned"],
+        input="\n".join(statements) + "\n",
+        cwd=directory,
+        text=True,
+        capture_output=True,
+    )
+    assert p.returncode == 0, p.stderr
+    assert p.stdout.splitlines() == reference.splitlines() * len(order)
+    stage = "prepared" if prepared else "adhoc"
+    for i, (mode, profile) in enumerate(zip(order, profiles(p.stderr), strict=True)):
+        if i < 4:  # Two warm-up runs per mode.
+            continue
+        (scan,) = scan_nodes(profile)
+        assert scan["operator_cardinality"] == 30522
+        for metric, seconds in (
+            ("top5", profile["latency"]),
+            ("bind", profile["planner_binding"]),
+            ("scan", scan["operator_timing"]),
+        ):
+            results[mode].setdefault(f"{stage}_{metric}", []).append(seconds * 1000)
+
+
+def benchmark(directory, queries, reference):
+    path = directory / "model.safetensors"
+    results = {m: {} for m in MODES}
+    for stage in ("generate", "fresh_cli_top5"):
+        for mode in paired(16):
+            start = time.perf_counter_ns()
+            if stage == "generate":
+                generate(path, mode, WEIGHT)
+            else:
+                actual = query(queries[mode], cwd=directory)
+            ms = (time.perf_counter_ns() - start) / 1e6
+            if stage == "fresh_cli_top5":
+                assert actual == reference
+            results[mode].setdefault(stage, []).append(ms)
+    for prepared in (False, True):
+        profile_top5(directory, queries, reference, results, prepared)
+    summary = {}
+    for stage in results["lix1"]:
+        medians = {m: statistics.median(results[m][stage]) for m in MODES}
+        delta = 100 * (medians["substrait"] / medians["lix1"] - 1)
+        summary[stage] = medians
+        print(
+            f"{stage:18} n={len(results['lix1'][stage]):2} median ms "
+            f"LIX1={medians['lix1']:.4f} Substrait={medians['substrait']:.4f} delta={delta:+.2f}%"
+        )
+    return {
+        "duckdb": run([DUCKDB, "-version"]),
+        "extension_sha256": digest(EXT),
+        "model_sha256": digest(path),
+        "vocab_sha256": digest(directory / "vocab.txt"),
+        "tensor": WEIGHT,
+        "threads": THREADS,
+        "top5": list(csv.reader(reference.splitlines())),
+        "descriptor_bytes": {m: descriptor(path, m).stat().st_size for m in MODES},
+        "median_ms": summary,
+        "samples_ms": results,
+    }
 
 
 def minilm(directory, work):
     path = directory / "model.safetensors"
     vocab = (directory / "vocab.txt").read_text().splitlines()
     native_control(path)
-    compare(path, work, WEIGHT)
-    assert (
-        query(f'SELECT typeof("{WEIGHT}") FROM loom_scan({q(path)}) LIMIT 1')
-        == "FLOAT[384]"
-    )
     sql = (ROOT / "scripts/duckdb-minilm.sql").read_text()
-    # The byte comparison already warmed the filesystem cache. Each measured
-    # query still starts a new DuckDB process and binds the original file.
-    baseline = query(sql, cwd=directory)
-    elapsed = []
-    for _ in range(7):
-        start = time.perf_counter()
-        actual = query(sql, cwd=directory)
-        elapsed.append((time.perf_counter() - start) * 1000)
+    queries = {}
+    baseline = None
+    for mode in MODES:
+        compare(path, work, mode, WEIGHT)
+        assert (
+            query(f'SELECT typeof("{WEIGHT}") FROM {scan_sql(path, mode)} LIMIT 1')
+            == "FLOAT[384]"
+        )
+        queries[mode] = sql.replace(
+            scan_sql(path.name, "lix1"), scan_sql(path.name, mode)
+        )
+        actual = query(queries[mode], cwd=directory)
+        if baseline is None:
+            baseline = actual
         assert actual == baseline
+    assert queries["lix1"] != queries["substrait"]
     result = list(csv.reader(baseline.splitlines()))
     with safe_open(path, framework="np") as f:
         w = f.get_tensor(WEIGHT).astype(np.float64)
@@ -196,12 +345,10 @@ def minilm(directory, work):
     np.testing.assert_allclose(
         [float(row[2]) for row in result], scores[best], atol=2e-6, rtol=0
     )
-    print(
-        f"PASS MiniLM token neighbors for paris, 7 CLI runs including LOAD and bind, "
-        f"median {statistics.median(elapsed):.2f} ms (range {min(elapsed):.2f}–{max(elapsed):.2f})"
-    )
+    print("PASS MiniLM token neighbors for paris")
     for row in result:
         print(*row)
+    return benchmark(directory, queries, baseline)
 
 
 if __name__ == "__main__":
@@ -209,13 +356,18 @@ if __name__ == "__main__":
     parser.add_argument(
         "--minilm",
         type=Path,
-        help="directory with model.safetensors and vocab.txt, writes the adjacent sidecar",
+        help="directory with model.safetensors and vocab.txt, writes both adjacent plans",
     )
+    parser.add_argument("--json", type=Path, help="write raw MiniLM benchmark samples")
     args = parser.parse_args()
+    if args.json and not args.minilm:
+        parser.error("--json requires --minilm")
     extension = digest(EXT)
     print("DuckDB", run([DUCKDB, "-version"]), "extension SHA-256", extension)
     with tempfile.TemporaryDirectory(prefix="loom-safetensors-") as d:
         fixtures(Path(d))
         if args.minilm:
-            minilm(args.minilm.resolve(), Path(d))
+            report = minilm(args.minilm.resolve(), Path(d))
+            if args.json:
+                args.json.write_text(json.dumps(report, indent=2) + "\n")
     assert digest(EXT) == extension
