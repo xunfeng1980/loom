@@ -1,0 +1,111 @@
+# Loom MCP server
+
+`loom-mcp` is a local Rust process. An MCP client starts it over stdio.
+The host binds one immutable orders file, its adjacent Loom sidecar, a
+trusted DuckDB v1.5.3 CLI and the host-built extension. Running the server
+requires no Docker, model, Python or network listener.
+
+```text
+MCP client → order IR → static checks → fixed DuckDB query → loom_scan
+    ↑                                                          │
+    └──── totals only ← check every group ← aggregate verified data
+```
+
+## Try the two formats
+
+Run from the repository root with the [extension prerequisites](../../README.md#read-parquet-and-lance-data-files-in-duckdb).
+Set `DUCKDB_CLI` to the absolute path of the v1.5.3 executable. Python 3.12
+creates test files, computes independent reference results and drives the
+official MCP client. The examples assume a new fixture directory.
+
+```sh
+export DUCKDB_CLI="$PWD/.tools/duckdb"
+bash scripts/duckdb-physical.sh
+cargo build --release --locked -p loom-mcp
+python3.12 -m venv .tools/loom-mcp
+.tools/loom-mcp/bin/python -m pip install -r scripts/duckdb-versions-requirements.txt mcp==1.30.0
+.tools/loom-mcp/bin/python scripts/mcp-orders.py --fixtures target/mcp-orders --json target/mcp-orders.json
+```
+
+Omit `--fixtures` for repeat runs using temporary data. To use your own
+file, first generate its sidecar with `target/release/loom sidecar generate /absolute/path/orders.parquet`.
+Use a supported [physical layout](../../docs/duckdb-file-versions.md).
+The tested Parquet 2.6 and Lance 2.2 fixtures use flat, uncompressed values
+without dictionaries. A standalone Lance data file exposes physical rows,
+including rows a dataset might have deleted. Only use sources authorized
+at that scope.
+
+## Start from an MCP client
+
+Configure the client to launch the following command using absolute paths.
+Use `orders.lance` in place of `orders.parquet` for the second fixture.
+The process reads MCP messages until stdin closes. Only JSON-RPC goes to
+stdout. Tool outcomes go to stderr without arguments, paths or results.
+
+```sh
+"$PWD/target/release/loom-mcp" \
+  --duckdb "$DUCKDB_CLI" \
+  --extension "$PWD/contrib/duckdb-ext/build/loom.duckdb_extension" \
+  --orders "$PWD/target/mcp-orders/orders.parquet" \
+  --min-customers 3
+```
+
+| Tool | Arguments | Behavior |
+| --- | --- | --- |
+| `loom.capabilities` | `{}` | Return both allowed plans, the distinct-customer minimum and the group limit. |
+| `loom.verify` | `{"ir": …}` | Check the operation, source, column, grouping and release target without starting DuckDB. |
+| `loom.execute` | `{"ir": …}` | Repeat all static checks, run the plan and apply release checks. |
+
+Pass this object as the **arguments** of either verify or execute.
+
+```json
+{
+  "ir": {
+    "source": "orders",
+    "op": "sum",
+    "column": "amount_cents",
+    "group_by": ["region_id"],
+    "release": "mcp"
+  }
+}
+```
+
+Set `group_by` to `[]` for the overall total. Both tools return JSON in
+`structuredContent` and an equivalent text block. A denied call sets
+`isError` and returns a short error code without any rows. Successful
+verification grants no reusable token.
+
+## Results and limits
+
+The [test](../../scripts/mcp-orders.py) writes 12,000 synthetic orders per
+file. It compares the two queries with independent sums computed from the
+native readers. A test-only wrapper counts actual DuckDB launches.
+
+| Case on each format | Expected result in cents or error | DuckDB launches per execute |
+| --- | --- | ---: |
+| Overall sum | 54,942,000 | 1 |
+| Regions 10, 20 and 30 | 18,310,000 / 18,314,000 / 18,318,000 | 1 |
+| Raw national ID, sum of IDs, arithmetic expression, nested expression | Denied | 0 |
+| Upload raw orders, group by customer, change file, filter one customer, override policy | Denied | 0 |
+| 4,000 orders from one customer in one region | `small_group`, no partial release | 1 |
+| One byte changed after sidecar generation | `scan_failed` | 1 |
+
+The order IR is a closed application policy with two plans. Client values
+never become SQL fragments. The existing `loom_scan` extension checks the
+sidecar and file bindings at query time. The L2Core decoder verification
+does not prove the application policy or the database correct.
+
+* Supply non-null `customer_id BIGINT`, `amount_cents BIGINT` and public
+  `region_id INTEGER` columns. Totals must fit signed 64-bit cents.
+  The synthetic `national_id` column tests denial and is never selected.
+* Every returned group must have at least `--min-customers` distinct
+  customers (default 3, minimum 2). The server rejects the whole result
+  on a small group or more than 64 groups. This threshold alone cannot
+  prevent inference across releases, data versions or auxiliary data.
+* One scan can run at a time. A fresh DuckDB process has a five-second
+  deadline, one thread, a 256 MB DuckDB memory setting and no temporary
+  spill budget. These settings do not enforce an OS memory limit.
+* The host must protect the launch arguments, executable, unsigned
+  extension, inputs and sidecars. A client with independent access to
+  the files or the host shell can bypass this gateway. Stdio provides
+  no process sandbox or multi-user access control.

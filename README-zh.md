@@ -39,6 +39,14 @@ target/release/loom run --ir - --op http-status https://www.baidu.com/ --allow-b
 
 宿主应自行选择文件、URL 和授权范围。HTTP 操作限 HTTP(S)，超时 10 秒，不跟随重定向。字节授权约束 IR 可见的范围，网络传输量可能更大。状态码样例读取偏移 9 的三个字节。改为 10 会越界，扩大切片至 13 字节会超出授权。偏移 0 合法却会读出 `HTT`，业务语义仍由调用者校验。
 
+## 通过 MCP 查询订单
+
+[独立的 Rust MCP Server](crates/loom-mcp/README.md) 通过标准输入输出提供
+`loom.capabilities`、`loom.verify` 和 `loom.execute`，无需 Docker。
+宿主指定 Parquet 或 Lance 文件，服务验证订单 IR，调用 DuckDB 的
+`loom_scan`，仅返回通过检查的总金额或地区汇总。
+[26 个用例](scripts/mcp-orders.py) 使用独立的 MCP 客户端验证两种格式。
+
 ## 实验：验证传感器读取、计算和上报
 
 Agent 提交[执行计划](assets/sensor-report/task.json)和[检测 IR](assets/sensor-report/detect.ron)，宿主独立提供[策略](assets/sensor-report/policy.json)。实验在本机启动临时 HTTP 服务，生成两个有符号读数和 24 字节模拟敏感数据。只允许读取前 8 字节。任一读数为负就上报 `ALERT`，否则上报 `OK`。

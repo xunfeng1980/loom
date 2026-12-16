@@ -59,6 +59,14 @@ exceeds the host grant. Offset 0 is in bounds and returns `HTT`, so the caller
 still needs to validate HTTP semantics. The prefix grant covers one data
 source. Process isolation and resource quotas remain the host's responsibility.
 
+## Query orders over MCP
+
+The [standalone Rust MCP server](crates/loom-mcp/README.md) exposes
+`loom.capabilities`, `loom.verify` and `loom.execute` over stdio. It uses
+DuckDB and `loom_scan` to return approved totals for a host-selected
+Parquet or Lance file. The [26-case test](scripts/mcp-orders.py) checks
+both formats with an independent MCP client. No Docker is required.
+
 ## Sensor report experiment
 
 An agent supplies a [plan](assets/sensor-report/task.json) and
