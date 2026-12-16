@@ -13,6 +13,8 @@
 
 #define EXPECTED_MLIR_MAJOR 22
 
+#define LOOM_PLAN_MAX_BYTES 1048576
+
 #define LOOM_DECODE_MAX_OPS 16
 
 #define LOOM_UDF_MAX_BYTES 4096
@@ -320,6 +322,24 @@ int32_t loom_free_bytes(uint8_t *ptr,
  * A non-null pointer must identify a live C string returned by Loom. Free it only once.
  */
 int32_t loom_free_cstr(char *ptr);
+
+/**
+ * Compile a Substrait Plan with host-granted table names and optional input.
+ * Returns 0 with one SELECT, 3 with a diagnostic, 1 on null arguments or
+ * 4 on panic. Free any non-null output with loom_free_cstr.
+ *
+ * # Safety
+ * bytes must be readable for len bytes. tables must point to table_count
+ * C string pointers (may be null for zero tables). Non-null strings must be
+ * NUL-terminated. out must be writable and disjoint from all inputs.
+ */
+int32_t loom_plan_compile(const uint8_t *bytes,
+                          uintptr_t len,
+                          const char *const *tables,
+                          uintptr_t table_count,
+                          const char *input,
+                          uintptr_t root,
+                          char **out);
 
 /**
  * Return an immutable physical plan, row count and Arrow C schema. Success

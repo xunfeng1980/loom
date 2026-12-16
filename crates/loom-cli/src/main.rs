@@ -44,6 +44,7 @@ fn run() -> Result<(), String> {
             let output = args.next().ok_or_else(convert_usage)?;
             convert(&input, &output)
         }
+        "verify-plan" => verify_plan(args),
         "verify-l2core" => {
             let mode = args.next().ok_or_else(usage)?;
             if args.next().is_some() {
@@ -75,9 +76,44 @@ fn usage() -> String {
     s.push_str("  loom sidecar embed-external <parquet_file> [program.substrait] Write external .substrait file\n");
     s.push_str("  loom gen-ir <output.substrait|output.ron>                 Generate a Substrait Kernel or its RON source\n");
     s.push_str("  loom convert <input> <output>                         Convert between a Substrait Kernel and RON source\n");
+    s.push_str("  loom verify-plan <plan.substrait> [--table NAME]... [--input FILE] [--root N]\n");
     s.push_str("  loom verify-l2core <program.ron|program.substrait|--sample>  Verify a Substrait Kernel or RON source\n");
     s.push_str("  loom help                                            Print this message\n");
     s
+}
+
+fn verify_plan(mut args: impl Iterator<Item = String>) -> Result<(), String> {
+    let path = args.next().ok_or_else(usage)?;
+    let mut tables = Vec::new();
+    let mut input = None;
+    let mut root = None;
+    while let Some(flag) = args.next() {
+        let value = args.next().ok_or_else(usage)?;
+        match flag.as_str() {
+            "--input" if input.is_none() => input = Some(value),
+            "--table" => tables.push(value),
+            "--root" if root.is_none() => {
+                root = Some(
+                    value
+                        .parse::<usize>()
+                        .map_err(|_| "expected nonnegative root index")?,
+                )
+            }
+            _ => return Err(usage()),
+        }
+    }
+    let file = fs::File::open(path).map_err(|e| e.to_string())?;
+    if !file.metadata().map_err(|e| e.to_string())?.is_file() {
+        return Err("expected a regular plan file".into());
+    }
+    let mut bytes = Vec::new();
+    file.take(loom_ffi::plan::LOOM_PLAN_MAX_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    let root = root.unwrap_or(0);
+    loom_ffi::plan::compile_plan(&bytes, &tables, input.as_deref(), root)?;
+    println!("Validated Substrait Plan (root {root}). Catalog, file access and content checks occur in DuckDB.");
+    Ok(())
 }
 
 fn sidecar_usage() -> String {

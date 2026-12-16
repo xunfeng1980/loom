@@ -19,6 +19,13 @@ cmake -S contrib/duckdb-ext -B "$build" -DCMAKE_BUILD_TYPE=Release
 cmake --build "$build"
 cargo run --release --locked --no-default-features -p loom-parquet-ingress --example write_plain -- "$data"
 target/release/loom sidecar generate "$data"
+target/release/loom verify-plan "$data.substrait" --input "$data"
+target/release/loom verify-plan assets/plans/orders.substrait --table orders --table customers
+if target/release/loom verify-plan assets/plans/orders.substrait --table orders >"$work/denied.log" 2>&1; then
+    echo "Unexpectedly accepted a join without a grant for its right input" >&2
+    exit 1
+fi
+grep -Fq 'denied: named table' "$work/denied.log"
 cp "$data.substrait" "$work/explicit.substrait"
 cp "$data" "$work/stale.parquet"
 cp "$data.substrait" "$work/stale.parquet.substrait"
@@ -32,6 +39,9 @@ cp "$data.substrait" "$work/no-host.parquet.substrait"
 "$duckdb" -unsigned -bail -c "
 LOAD '$PWD/$build/loom.duckdb_extension';
 CREATE TEMP TABLE ref AS FROM read_parquet('$data') WITH ORDINALITY;
+CREATE TEMP TABLE planned AS
+    SELECT *, row_number() OVER () AS ordinality
+    FROM loom_plan('$data.substrait', input := '$data');
 CREATE TEMP TABLE got AS FROM loom_scan('$data') WITH ORDINALITY;
 CREATE TEMP TABLE explicit_scan AS FROM loom_scan('$data', substrait := '$work/explicit.substrait') WITH ORDINALITY;
 SELECT id, amount FROM got ORDER BY ordinality LIMIT 5;
@@ -39,6 +49,8 @@ SELECT count(*) AS loom_rows, min(id) AS min_id, max(id) AS max_id, sum(amount) 
 SELECT CASE WHEN
     (SELECT count(*) FROM got) = 10000 AND
     (SELECT typeof(id) = 'INTEGER' AND typeof(amount) = 'BIGINT' FROM got LIMIT 1) AND
+    NOT EXISTS (FROM ref EXCEPT ALL FROM planned) AND
+    NOT EXISTS (FROM planned EXCEPT ALL FROM ref) AND
     NOT EXISTS (FROM ref EXCEPT ALL FROM explicit_scan) AND
     NOT EXISTS (FROM explicit_scan EXCEPT ALL FROM ref) AND
     NOT EXISTS (FROM ref EXCEPT ALL FROM got) AND

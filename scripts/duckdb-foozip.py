@@ -201,6 +201,62 @@ def run_after_load(proc, ext, work, op):
     )
 
 
+def filtered_total(leaf):
+    """One portable Plan containing DecodeScan, a predicate and a measure."""
+    from substrait.algebra_pb2 import AGGREGATION_PHASE_INITIAL_TO_RESULT, Expression, Rel
+    from substrait.plan_pb2 import ExecutionBehavior
+
+    plan = Plan.FromString(leaf.read_bytes())
+    plan.execution_behavior.variable_eval_mode = ExecutionBehavior.VARIABLE_EVALUATION_MODE_PER_PLAN
+    for index, (library, name) in enumerate(
+        [("comparison", "gt:any_any"), ("arithmetic", "sum:i32")]
+    ):
+        plan.extension_urns.add(
+            extension_urn_anchor=index, urn=f"extension:io.substrait:functions_{library}"
+        )
+        fn = plan.extensions.add().extension_function
+        fn.extension_urn_reference = fn.function_anchor = index
+        fn.name = name
+    root = plan.relations[0].root
+    root.names[0] = "total"
+    value = Expression()
+    value.selection.root_reference.SetInParent()
+    value.selection.direct_reference.struct_field.field = 0
+    filtered = Rel()
+    filtered.filter.input.CopyFrom(root.input)
+    test = filtered.filter.condition.scalar_function
+    test.function_reference = 0
+    test.output_type.bool.nullability = Type.NULLABILITY_REQUIRED
+    test.arguments.add().value.CopyFrom(value)
+    test.arguments.add().value.literal.i32 = 103
+    agg = root.input.aggregate
+    agg.input.CopyFrom(filtered)
+    measure = agg.measures.add().measure
+    measure.function_reference = 1
+    measure.phase = AGGREGATION_PHASE_INITIAL_TO_RESULT
+    measure.arguments.add().value.CopyFrom(value)
+    measure.output_type.i64.nullability = Type.NULLABILITY_NULLABLE
+    return plan.SerializeToString(deterministic=True)
+
+
+def check_full_plan(ext, work):
+    plan = work / "filtered-total.substrait"
+    plan.write_bytes(filtered_total(work / "foozip.substrait"))
+    assert plan.read_bytes() == (ROOT / "assets/foozip" / plan.name).read_bytes()
+    data = work / "sample.bin"
+
+    def sql(source):
+        return f"SELECT total FROM loom_plan({quote(plan)}, input := {quote(source)});"
+
+    assert query(ext, sql(data)).strip() == "214"
+    changed = work / "changed.bin"
+    changed.write_bytes(data.read_bytes()[:-1] + b"X")
+    query(ext, sql(changed), "HashMismatch")
+    query(ext, f"FROM loom_plan({quote(plan)});", "requires explicit input")
+    query(ext, "SET enable_external_access=false; " + sql(data), "disabled")
+    print("PASS complete DecodeScan → Filter → Aggregate plan, result 214 and host checks")
+
+
 def rejection_checks(ext, work, op):
     first = [op.READ_I32_LE]
     add = [op.PREVIOUS, op.READ_I8, op.ADD]
@@ -277,6 +333,7 @@ def verify(args, work):
     assert "Decoder: LLVM JIT" in explain, explain
     (work / "explain.txt").write_text(explain)
     print("PASS EXPLAIN ANALYZE shows LLVM JIT")
+    check_full_plan(ext, work)
     rejection_checks(ext, work, op)
     if args.before:
         query(args.before, f"SELECT value FROM {example};", "substrait/rejected")

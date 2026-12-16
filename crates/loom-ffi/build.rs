@@ -15,6 +15,7 @@
 fn main() {
     // Re-run this build script only when the FFI source or config changes.
     println!("cargo:rerun-if-changed=src/ffi.rs");
+    println!("cargo:rerun-if-changed=src/plan.rs");
     println!("cargo:rerun-if-changed=src/scan.rs");
     println!("cargo:rerun-if-changed=src/indexed_scan.rs");
     println!("cargo:rerun-if-changed=src/decode_program.rs");

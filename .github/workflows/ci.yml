@@ -74,6 +74,9 @@ jobs:
       - name: Run interpreter tests and DuckDB SQL regression checks
         run: bash scripts/duckdb-smoke-test.sh
 
+      - name: Compare whole Substrait plans with native DuckDB SQL
+        run: python scripts/duckdb-plan.py
+
       - name: Compare LLVM scalar UDFs with C++ and SQL
         run: |
           sudo apt-get install -y llvm-dev
@@ -82,6 +85,9 @@ jobs:
           cmake --build target/udf-jit --parallel 2
           python scripts/duckdb-udf.py --jit --bench --rows 100000 --rounds 2
           python scripts/duckdb-serve.py --jit
+
+      - name: Check whole plans on the LLVM build
+        run: python scripts/duckdb-plan.py --extension target/udf-jit/loom.duckdb_extension
 
       - name: Load the JIT extension before generating Substrait decode programs
         run: python scripts/duckdb-foozip.py --no-jit contrib/duckdb-ext/build/loom.duckdb_extension

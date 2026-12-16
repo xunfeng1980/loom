@@ -74,6 +74,7 @@ pub use jit::toolchain;
 
 // --- C ABI surface ---
 pub mod ffi;
+pub mod plan;
 pub mod scan;
 pub mod indexed_scan;
 pub mod decode_program;

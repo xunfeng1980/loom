@@ -1,7 +1,7 @@
 // loom_extension.cpp — Loom DuckDB extension
 //
 // Exports: loom_duckdb_cpp_init (via DUCKDB_CPP_EXTENSION_ENTRY macro)
-// Registers loom_scan, loom_apply, the SQL service controls and optionally loom_apply_jit.
+// Registers loom_plan, loom_scan, loom_apply, the SQL service controls and optionally loom_apply_jit.
 //
 // A verified physical plan streams projected windows into DuckDB vectors.
 // Nonphysical Kernel plans use the Arrow interpreter at bind time.
@@ -13,6 +13,7 @@
 
 #define DUCKDB_EXTENSION_MAIN
 #include "vendor/duckdb-src/duckdb.hpp"  // DuckDB v1.5.3 amalgamated header
+#include "vendor/duckdb-src/table_function_catalog_entry.hpp"
 #ifdef LOOM_UDF_JIT
 #include "loom_decode_jit.hpp"
 #endif
@@ -34,6 +35,74 @@ using namespace duckdb;
 
 static string CStringOrEmpty(const char *value) {
     return value == nullptr ? string() : string(value);
+}
+
+static bool IsLocalPath(const string &path) {
+    return !path.empty() && path.find('\0') == string::npos && !FileSystem::IsRemoteFile(path);
+}
+
+// Replace the table function in the active binder. DuckDB's system query()
+// callback parses exactly one SELECT, preserving the caller's transaction,
+// temporary catalog and permissions without executing a nested query.
+static unique_ptr<TableRef> PlanBindReplace(ClientContext &context, TableFunctionBindInput &input) {
+    if (input.inputs.empty() || input.inputs[0].IsNull() || !IsLocalPath(StringValue::Get(input.inputs[0]))) {
+        throw BinderException("loom_plan requires a local plan path");
+    }
+    vector<const char *> tables;
+    const char *host = nullptr;
+    uint64_t root = 0;
+    for (auto &arg : input.named_parameters) {
+        if (arg.second.IsNull()) {
+            throw BinderException("loom_plan requires a non-null %s", arg.first);
+        }
+        if (StringUtil::CIEquals(arg.first, "tables")) {
+            for (auto &name : ListValue::GetChildren(arg.second)) {
+                if (name.IsNull() || StringValue::Get(name).empty() ||
+                    StringValue::Get(name).find('\0') != string::npos) {
+                    throw BinderException("loom_plan requires non-empty table names without NULs");
+                }
+                tables.push_back(StringValue::Get(name).c_str());
+            }
+        } else if (StringUtil::CIEquals(arg.first, "input")) {
+            // The actual read, if present, goes through loom_scan's host checks.
+            if (!IsLocalPath(StringValue::Get(arg.second))) {
+                throw BinderException("loom_plan requires a local input path");
+            }
+            host = StringValue::Get(arg.second).c_str();
+        } else if (StringUtil::CIEquals(arg.first, "root")) {
+            root = arg.second.GetValue<uint64_t>();
+        }
+    }
+    auto &fs = FileSystem::GetFileSystem(context);
+    auto file = fs.OpenFile(StringValue::Get(input.inputs[0]), FileFlags::FILE_FLAGS_READ);
+    if (file->GetType() != FileType::FILE_TYPE_REGULAR) {
+        throw BinderException("loom_plan requires a regular plan file");
+    }
+    const auto size = file->GetFileSize();
+    if (!size || size > LOOM_PLAN_MAX_BYTES) {
+        throw BinderException("loom_plan requires a non-empty plan of at most 1 MiB");
+    }
+    vector<uint8_t> bytes(size);
+    file->Read(bytes.data(), size, 0);
+    char *text = nullptr;
+    auto rc = loom_plan_compile(bytes.data(), size, tables.data(), tables.size(), host, root, &text);
+    std::unique_ptr<char, decltype(&loom_free_cstr)> result(text, &loom_free_cstr);
+    if (rc || !result) {
+        throw BinderException("loom_plan rejected the plan (code %d): %s", rc, CStringOrEmpty(text));
+    }
+
+    auto &catalog = Catalog::GetSystemCatalog(context);
+    auto &query = catalog.GetEntry<TableFunctionCatalogEntry>(context, DEFAULT_SCHEMA, "query");
+    for (auto &fn : query.functions.functions) {
+        if (fn.bind_replace && fn.arguments.size() == 1 && fn.arguments[0] == LogicalType::VARCHAR) {
+            vector<Value> values {Value(text)};
+            named_parameter_map_t named;
+            TableFunctionBindInput replacement(values, named, input.input_table_types, input.input_table_names,
+                                               fn.function_info, input.binder, fn, input.ref);
+            return fn.bind_replace(context, replacement);
+        }
+    }
+    throw BinderException("loom_plan requires DuckDB's built-in query(VARCHAR) binder");
 }
 
 // Read an entire file into a byte buffer. Returns false on failure.
@@ -299,9 +368,9 @@ static shared_ptr<ScanSource> OpenEmbedded(const string &path, uint64_t &rows) {
 }
 
 static shared_ptr<ScanSource> OpenSubstrait(ClientContext &context, const string &path, uint64_t version,
-                                           const string &plan_path, bool explicit_path, uint64_t &rows) {
-    if (path.empty() || FileSystem::IsRemoteFile(path) || plan_path.empty() ||
-        plan_path.find('\0') != string::npos || FileSystem::IsRemoteFile(plan_path)) {
+                                           const string &plan_path, bool explicit_path,
+                                           const string *plan_bytes, uint64_t &rows) {
+    if (!IsLocalPath(path) || (!plan_bytes && !IsLocalPath(plan_path))) {
         throw BinderException("loom_scan requires local file paths");
     }
     // Enforce DuckDB access policy on the plan and host for both lookup modes.
@@ -315,25 +384,34 @@ static shared_ptr<ScanSource> OpenSubstrait(ClientContext &context, const string
     if (host && host->GetType() != FileType::FILE_TYPE_REGULAR) {
         throw BinderException("loom_scan requires a regular file or Lance dataset");
     }
-    auto plan = fs.OpenFile(plan_path, explicit_path ? FileFlags::FILE_FLAGS_READ : optional_read);
-    if (!plan) {
-        // Missing implicit paths alone permit probing Parquet metadata.
-        if (explicit_path || dataset || version) {
-            throw BinderException("loom_scan[sidecar/NoSidecar]: no Substrait plan at '%s'", plan_path);
+    // A BLOB supplies the same wire bytes as a sidecar. It never triggers
+    // discovery and does not bypass host, schema, digest or version checks.
+    unique_ptr<FileHandle> plan;
+    if (!plan_bytes) {
+        plan = fs.OpenFile(plan_path, explicit_path ? FileFlags::FILE_FLAGS_READ : optional_read);
+        if (!plan) {
+            // Missing implicit paths alone permit probing Parquet metadata.
+            if (explicit_path || dataset || version) {
+                throw BinderException("loom_scan[sidecar/NoSidecar]: no Substrait plan at '%s'", plan_path);
+            }
+            return OpenEmbedded(path, rows);
         }
-        return OpenEmbedded(path, rows);
+        if (plan->GetType() != FileType::FILE_TYPE_REGULAR) {
+            throw BinderException("loom_scan requires a regular plan file");
+        }
     }
-    if (plan->GetType() != FileType::FILE_TYPE_REGULAR) {
-        throw BinderException("loom_scan requires a regular plan file");
-    }
-    const auto size = plan->GetFileSize();
+    const auto size = plan_bytes ? plan_bytes->size() : plan->GetFileSize();
     if (!size || size > 128 * 1024 * 1024) {
         throw BinderException("loom_scan[substrait/rejected]: invalid plan size");
     }
-    std::vector<uint8_t> bytes(size);
-    plan->Read(bytes.data(), size, 0);
-    if (loom_substrait_is_bound(bytes.data(), size)) {
-        return OpenBoundPlan(path, version, bytes.data(), size, rows);
+    std::vector<uint8_t> buffer;
+    if (plan) {
+        buffer.resize(size);
+        plan->Read(buffer.data(), size, 0);
+    }
+    const auto *bytes = plan_bytes ? reinterpret_cast<const uint8_t *>(plan_bytes->data()) : buffer.data();
+    if (loom_substrait_is_bound(bytes, size)) {
+        return OpenBoundPlan(path, version, bytes, size, rows);
     }
     if (version || dataset) {
         throw BinderException("loom_scan requires a file without version for this Substrait profile");
@@ -342,12 +420,12 @@ static shared_ptr<ScanSource> OpenSubstrait(ClientContext &context, const string
         throw BinderException("loom_scan[substrait/rejected]: compact plan exceeds 64 KiB");
     }
     auto decoded = make_shared_ptr<ScanSource>();
-    auto rc = loom_substrait_open(path.c_str(), bytes.data(), size, &decoded->index, &rows, &decoded->schema);
+    auto rc = loom_substrait_open(path.c_str(), bytes, size, &decoded->index, &rows, &decoded->schema);
     // Only a schema/profile rejection can select the other typed reader.
     // Host failures never fall through to an alternate execution path.
     if (rc == 3) {
         LoomDecodeProgram program {};
-        if (loom_decode_verify(bytes.data(), size, &program) == 0) {
+        if (loom_decode_verify(bytes, size, &program) == 0) {
 #ifdef LOOM_UDF_JIT
             if (host->GetFileSize() != program.size) {
                 throw BinderException("loom_scan[verification/size]: compressed input length mismatch");
@@ -389,9 +467,6 @@ static unique_ptr<FunctionData> SidecarBind(
 
     auto bind_data = make_uniq<SidecarBindData>();
     bind_data->file_path = input.inputs[0].GetValue<string>();
-    if (bind_data->file_path.find('\0') != string::npos) {
-        throw BinderException("loom_scan requires a path without embedded NULs");
-    }
 
     auto &path = bind_data->file_path;
     while (path.size() > 1 && path.back() == '/') path.pop_back();
@@ -404,13 +479,20 @@ static unique_ptr<FunctionData> SidecarBind(
     }
     uint64_t rows = 0;
     auto substrait = input.named_parameters.find("substrait");
+    auto blob = input.named_parameters.find("substrait_bytes");
     bool explicit_path = substrait != input.named_parameters.end();
-    if (explicit_path && substrait->second.IsNull()) {
+    bool explicit_bytes = blob != input.named_parameters.end();
+    if (explicit_path && explicit_bytes) {
+        throw BinderException("loom_scan cannot combine substrait and substrait_bytes");
+    }
+    if ((explicit_path && substrait->second.IsNull()) || (explicit_bytes && blob->second.IsNull())) {
         throw BinderException("loom_scan requires a non-null Substrait plan");
     }
     auto plan_path = explicit_path ? substrait->second.GetValue<string>()
                                    : path + (version ? ".v" + std::to_string(version) : "") + ".substrait";
-    auto decoded = OpenSubstrait(context, path, version, plan_path, explicit_path, rows);
+    auto plan_bytes = explicit_bytes ? &StringValue::Get(blob->second) : nullptr;
+    auto decoded = OpenSubstrait(context, path, version, explicit_bytes ? "<BLOB>" : plan_path,
+                                 explicit_path, plan_bytes, rows);
 
 #ifdef LOOM_UDF_JIT
     if (decoded->decode) {
@@ -536,10 +618,17 @@ void RegisterLoomService(ExtensionLoader &loader);
 static void LoadInternal(ExtensionLoader &loader) {
     RegisterLoomUdf(loader);
     RegisterLoomService(loader);
+    TableFunction plan("loom_plan", {LogicalType::VARCHAR}, nullptr);
+    plan.named_parameters["tables"] = LogicalType::LIST(LogicalType::VARCHAR);
+    plan.named_parameters["input"] = LogicalType::VARCHAR;
+    plan.named_parameters["root"] = LogicalType::UBIGINT;
+    plan.bind_replace = PlanBindReplace;
+    loader.RegisterFunction(plan);
     TableFunction fn("loom_scan", {LogicalType::VARCHAR}, SidecarScan, SidecarBind,
                      SidecarInit, SidecarLocalInit);
     fn.projection_pushdown = true;
     fn.named_parameters["substrait"] = LogicalType::VARCHAR;
+    fn.named_parameters["substrait_bytes"] = LogicalType::BLOB;
     fn.named_parameters["version"] = LogicalType::UBIGINT;
 #ifdef LOOM_UDF_JIT
     fn.to_string = [](TableFunctionToStringInput &input) {
