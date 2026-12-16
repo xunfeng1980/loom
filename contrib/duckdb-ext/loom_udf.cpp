@@ -2,21 +2,27 @@
 // No IR decoding, file I/O or foreign-function calls in the execution loop.
 #include "duckdb.hpp"
 #include <algorithm>
+#include <type_traits>
 extern "C" {
 #include "loom.h"
 }
+#ifdef LOOM_UDF_JIT
+#include "loom_udf_jit.hpp"
+#endif
 
 using namespace duckdb;
 
 namespace {
 using Plan = vector<LoomUdfStep>;
 
+template <class T>
 struct PlanCache : ClientContextState {
     mutex lock;
-    unordered_map<string, shared_ptr<const Plan>> entries;
+    unordered_map<string, shared_ptr<const T>> entries;
 };
 
-shared_ptr<const Plan> LoadPlan(ClientContext &context, const string &path) {
+template <class T>
+shared_ptr<const T> LoadPlan(ClientContext &context, const string &path) {
     if (path.empty() || path.find('\0') != string::npos || FileSystem::IsRemoteFile(path)) {
         throw BinderException("loom_apply requires a local IR file");
     }
@@ -32,7 +38,8 @@ shared_ptr<const Plan> LoadPlan(ClientContext &context, const string &path) {
     string bytes(size, '\0');
     file->Read(bytes.data(), size, 0);
 
-    auto cache = context.registered_state->GetOrCreate<PlanCache>("loom.udf.i64.v1");
+    const char *key = std::is_same_v<T, Plan> ? "loom.udf.i64.v1" : "loom.udf.i64.v1.jit";
+    auto cache = context.registered_state->GetOrCreate<PlanCache<T>>(key);
     lock_guard<mutex> guard(cache->lock);
     // Exact canonical bytes distinguish edits at the same path and share copies.
     auto hit = cache->entries.find(bytes);
@@ -44,7 +51,7 @@ shared_ptr<const Plan> LoadPlan(ClientContext &context, const string &path) {
     if (n < 0 || n > LOOM_UDF_MAX_OPS) {
         throw BinderException("loom_apply rejected IR: expected verified loom.udf.i64.v1");
     }
-    auto plan = make_shared_ptr<Plan>(steps, steps + n);
+    auto plan = make_shared_ptr<T>(steps, steps + n);
     if (cache->entries.size() >= 32) {
         cache->entries.clear();
     }
@@ -107,6 +114,49 @@ void Apply(const Plan &plan, Vector &input, Vector &result, idx_t count) {
     }
 }
 
+#ifdef LOOM_UDF_JIT
+void Apply(const LoomUdfJit &plan, Vector &input, Vector &result, idx_t count) {
+    auto run = [&](const int64_t *src, int64_t *dst, idx_t n) {
+        if (plan.entry(src, dst, n)) {
+            throw OutOfRangeException("loom_apply_jit BIGINT overflow");
+        }
+    };
+    if (input.GetVectorType() == VectorType::CONSTANT_VECTOR) {
+        result.SetVectorType(VectorType::CONSTANT_VECTOR);
+        const bool is_null = ConstantVector::IsNull(input);
+        ConstantVector::SetNull(result, is_null);
+        if (!is_null) {
+            run(ConstantVector::GetData<int64_t>(input), ConstantVector::GetData<int64_t>(result), 1);
+        }
+        return;
+    }
+    if (input.GetVectorType() != VectorType::FLAT_VECTOR) {
+        // Materialize only selected rows. An unselected value may overflow.
+        Vector flat(input);
+        flat.Flatten(count);
+        Apply(plan, flat, result, count);
+        return;
+    }
+    result.SetVectorType(VectorType::FLAT_VECTOR);
+    auto src = FlatVector::GetData<int64_t>(input);
+    auto dst = FlatVector::GetData<int64_t>(result);
+    const auto &validity = FlatVector::Validity(input);
+    FlatVector::Validity(result).Initialize(validity);
+    if (validity.AllValid()) {
+        run(src, dst, count);
+        return;
+    }
+    // Never evaluate undefined data underneath a NULL, even for intermediate overflow.
+    for (idx_t i = 0; i < count;) {
+        while (i < count && !validity.RowIsValid(i)) ++i;
+        auto start = i;
+        while (i < count && validity.RowIsValid(i)) ++i;
+        if (i != start) run(src + start, dst + start, i - start);
+    }
+}
+#endif
+
+template <class T>
 unique_ptr<FunctionData> BindApply(ClientContext &context, ScalarFunction &fn,
                                    vector<unique_ptr<Expression>> &args) {
     if (!args[0]->IsFoldable()) {
@@ -116,7 +166,7 @@ unique_ptr<FunctionData> BindApply(ClientContext &context, ScalarFunction &fn,
     if (path.IsNull()) {
         throw BinderException("loom_apply requires a non-null IR path");
     }
-    auto plan = LoadPlan(context, path.GetValue<string>());
+    auto plan = LoadPlan<T>(context, path.GetValue<string>());
     fn.SetFunctionCallback([plan](DataChunk &args, ExpressionState &, Vector &out) {
         Apply(*plan, args.data[1], out, args.size());
     });
@@ -125,12 +175,18 @@ unique_ptr<FunctionData> BindApply(ClientContext &context, ScalarFunction &fn,
 } // namespace
 
 void RegisterLoomUdf(ExtensionLoader &loader) {
-    ScalarFunction apply("loom_apply", {LogicalType::VARCHAR, LogicalType::BIGINT}, LogicalType::BIGINT,
-                         [](DataChunk &, ExpressionState &, Vector &) {
-                             throw InternalException("unbound loom_apply");
-                         }, BindApply);
-    apply.SetFallible();
-    loader.RegisterFunction(apply);
+    auto register_apply = [&](const char *name, bind_scalar_function_t bind) {
+        ScalarFunction apply(name, {LogicalType::VARCHAR, LogicalType::BIGINT}, LogicalType::BIGINT,
+                             [](DataChunk &, ExpressionState &, Vector &) {
+                                 throw InternalException("unbound loom_apply");
+                             }, bind);
+        apply.SetFallible();
+        loader.RegisterFunction(apply);
+    };
+    register_apply("loom_apply", BindApply<Plan>);
+#ifdef LOOM_UDF_JIT
+    register_apply("loom_apply_jit", BindApply<LoomUdfJit>);
+#endif
 
 #ifdef LOOM_UDF_BENCHMARK
     // Handwritten, fused C++ UDFs. Same DuckDB executor and overflow semantics.

@@ -1,13 +1,13 @@
 // loom_extension.cpp — Loom DuckDB extension
 //
 // Exports: loom_duckdb_cpp_init (via DUCKDB_CPP_EXTENSION_ENTRY macro)
-// Registers loom_scan(VARCHAR) and loom_apply(VARCHAR, BIGINT).
+// Registers loom_scan(VARCHAR), loom_apply(VARCHAR, BIGINT) and optionally loom_apply_jit.
 //
 // A verified physical plan streams projected windows into DuckDB vectors.
 // Older nonphysical IR is decoded through the Arrow interpreter at bind time.
 //
 // Failed binds raise SQL errors. A diagnostic must never be counted as data.
-// Links only libloom_ffi.a (JIT/LLVM excluded — see CMakeLists.txt).
+// The optional scalar JIT links LLVM separately from the Rust scan runtime.
 //
 // Scans own their bind and global state. Scalar UDF plans are immutable.
 
