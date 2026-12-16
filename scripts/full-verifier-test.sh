@@ -14,6 +14,7 @@ cargo test --locked --release --no-default-features -p loom-ir-core
 cargo test --locked --release --no-default-features -p loom-ffi --test verified_loops
 cargo test --locked --release --no-default-features -p loom-cli --test run
 cargo build --locked --release --no-default-features -p loom-cli
+python3 scripts/sensor-report.py
 cli=target/release/loom
 "$cli" verify-l2core --sample
 "$cli" convert assets/quickstart.ron "$work/good.l2ir"

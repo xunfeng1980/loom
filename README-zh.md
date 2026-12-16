@@ -39,6 +39,20 @@ target/release/loom run --ir - --op http-status https://www.baidu.com/ --allow-b
 
 宿主应自行选择文件、URL 和授权范围。HTTP 操作限 HTTP(S)，超时 10 秒，不跟随重定向。字节授权约束 IR 可见的范围，网络传输量可能更大。状态码样例读取偏移 9 的三个字节。改为 10 会越界，扩大切片至 13 字节会超出授权。偏移 0 合法却会读出 `HTT`，业务语义仍由调用者校验。
 
+## 实验：验证传感器读取、计算和上报
+
+Agent 提交[执行计划](assets/sensor-report/task.json)和[检测 IR](assets/sensor-report/detect.ron)，宿主独立提供[策略](assets/sensor-report/policy.json)。实验在本机启动临时 HTTP 服务，生成两个有符号读数和 24 字节模拟敏感数据。只允许读取前 8 字节。任一读数为负就上报 `ALERT`，否则上报 `OK`。
+
+```sh
+cargo build --release --locked -p loom-cli
+target/release/loom verify --plan assets/sensor-report/task.json --policy assets/sensor-report/policy.json
+python3 scripts/sensor-report.py --json target/sensor-audit.json
+```
+
+`verify` 只读取控制文件。`execute` 会重新验证整个计划，使用同一份输入独立复算结果，再由宿主构造只含 `status` 的 JSON。脚本对照 CLI 审计和本地服务实际收到的请求，包含 25 个用例。
+
+目前只支持这条三步流程，每次执行最多向指定的本机服务发送一次 POST。宿主需控制策略和执行入口，单独限制 Agent 的文件、网络和命令行权限。[实验说明与限制](assets/sensor-report/README.md)
+
 ## 集成模型：Sidecar Overlay
 
 Sidecar 是携带在宿主数据旁的可剥离元数据：

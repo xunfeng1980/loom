@@ -59,6 +59,24 @@ exceeds the host grant. Offset 0 is in bounds and returns `HTT`, so the caller
 still needs to validate HTTP semantics. The prefix grant covers one data
 source. Process isolation and resource quotas remain the host's responsibility.
 
+## Sensor report experiment
+
+An agent supplies a [plan](assets/sensor-report/task.json) and
+[detector IR](assets/sensor-report/detect.ron). The host supplies a separate
+[policy](assets/sensor-report/policy.json). Read two signed integers, check
+whether either is negative, and send only the approved status to a loopback
+monitor. Run the 25 cases with Python 3.10+ and the Rust CLI.
+
+```sh
+cargo build --release --locked -p loom-cli
+target/release/loom verify --plan assets/sensor-report/task.json --policy assets/sensor-report/policy.json
+python3 scripts/sensor-report.py --json target/sensor-audit.json
+```
+
+This experiment supports one three-step workflow. The host must control
+the policy and restrict the agent's other access to files, commands and
+the network. See [execution, audit fields and limits](assets/sensor-report/README.md).
+
 ## Integration Model: Sidecar Overlay
 
 The sidecar is strippable metadata carried alongside host data:
