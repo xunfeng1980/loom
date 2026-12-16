@@ -2,6 +2,7 @@
 mod duckdb;
 mod gateway;
 mod http;
+mod registry;
 
 use clap::Parser;
 
@@ -25,6 +26,8 @@ struct Cli {
 enum Command {
     /// Read the status of one host-granted order from a local HTTP service.
     Http(http::Config),
+    /// Accept live read-only operation registrations on a separate loopback port.
+    Registry(registry::Config),
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -32,6 +35,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     match cli.command {
         Some(Command::Http(config)) => gateway::serve(config.connect()?).await,
+        Some(Command::Registry(config)) => registry::serve(config).await,
         #[cfg(feature = "duckdb")]
         None => {
             let host = cli.duckdb.ok_or("missing DuckDB settings")?;

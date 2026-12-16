@@ -2,7 +2,7 @@
 use crate::gateway::Backend;
 use reqwest::{Client, StatusCode};
 use rmcp::schemars;
-use serde::{Deserialize, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::time::Duration;
 
@@ -20,22 +20,71 @@ pub struct Config {
 }
 
 pub struct Orders {
-    config: Config,
-    client: Client,
+    order_id: u64,
+    api: LocalApi,
 }
 
 impl Config {
     pub fn connect(self) -> Result<Orders, reqwest::Error> {
+        Ok(Orders {
+            order_id: self.order_id,
+            api: LocalApi::new(self.port, INVALID, UNAVAILABLE)?,
+        })
+    }
+}
+
+/// Both HTTP backends bind the authority at startup and only supply a verified path.
+pub(crate) struct LocalApi {
+    port: u16,
+    client: Client,
+    invalid: &'static str,
+    unavailable: &'static str,
+}
+
+impl LocalApi {
+    pub fn new(
+        port: u16,
+        invalid: &'static str,
+        unavailable: &'static str,
+    ) -> Result<Self, reqwest::Error> {
         let client = Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
             .timeout(Duration::from_secs(2))
             .build()?;
-        Ok(Orders {
-            config: self,
+        Ok(Self {
+            port,
             client,
+            invalid,
+            unavailable,
         })
+    }
+
+    pub async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T, &'static str> {
+        let url = format!("http://127.0.0.1:{}{path}", self.port);
+        let mut response = self
+            .client
+            .get(url)
+            .send()
+            .await
+            .map_err(|_| self.unavailable)?;
+        match response.status() {
+            StatusCode::OK => (),
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => return Err("access_denied"),
+            _ => return Err(self.unavailable),
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|_| self.unavailable)? {
+            if chunk.len() > 4096 - body.len() {
+                return Err(self.invalid);
+            }
+            body.extend_from_slice(&chunk);
+        }
+        if !body.trim_ascii_start().starts_with(b"{") {
+            return Err(self.invalid);
+        }
+        serde_json::from_slice(&body).map_err(|_| self.invalid)
     }
 }
 
@@ -70,39 +119,22 @@ impl Backend for Orders {
     const DESCRIPTION: &'static str = "Verify and read the status of the granted order.";
 
     fn capabilities(&self) -> Value {
-        json!({"plans":[{"ir":{"op":"order.status", "order_id":self.config.order_id}}]})
+        json!({"plans":[{"ir":{"op":"order.status", "order_id":self.order_id}}]})
     }
 
     fn verify(&self, ir: Lookup) -> Result<VerifiedOrder, &'static str> {
         if ir.op != "order.status" {
             return Err("operation_denied");
         }
-        if ir.order_id != self.config.order_id {
+        if ir.order_id != self.order_id {
             return Err("order_denied");
         }
         Ok(VerifiedOrder(ir.order_id))
     }
 
     async fn execute(&self, VerifiedOrder(id): VerifiedOrder) -> Result<Value, &'static str> {
-        let url = format!("http://127.0.0.1:{}/orders/{id}", self.config.port);
-        let mut response = self.client.get(url).send().await.map_err(|_| UNAVAILABLE)?;
-        match response.status() {
-            StatusCode::OK => (),
-            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => return Err("access_denied"),
-            _ => return Err(UNAVAILABLE),
-        }
-        let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|_| UNAVAILABLE)? {
-            if chunk.len() > 4096 - body.len() {
-                return Err(INVALID);
-            }
-            body.extend_from_slice(&chunk);
-        }
         // Project only the requested ID and a known status. Never relay raw API data.
-        if !body.trim_ascii_start().starts_with(b"{") {
-            return Err(INVALID);
-        }
-        let reply: Reply = serde_json::from_slice(&body).map_err(|_| INVALID)?;
+        let reply: Reply = self.api.get(&format!("/orders/{id}")).await?;
         if reply.order_id != id {
             return Err(INVALID);
         }
