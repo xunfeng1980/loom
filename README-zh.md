@@ -10,6 +10,27 @@ Loom 是 [AnyBlox](https://gienieczko.com/anyblox-paper) 论文（VLDB 2025 最�
 
 Loom 实现了**自解码数据集**愿景：将经过验证的微型解码器与数据绑定，任何引擎无需学习源格式即可读取。Decode IR 足够小、可形式化验证，足够总函数以保证终止，输出 Arrow 形状使宿主引擎无需格式特定逻辑即可消费。
 
+## 用独立 CLI 执行 L2Core
+
+在仓库根目录运行以下命令，只需 Rust 工具链。这个例子从 HTTP/1.1 状态行提取三位状态码。
+
+```sh
+cargo build --release --locked -p loom-cli
+printf 'HTTP/1.1 200 OK\r\n' | target/release/loom run assets/http-status.ron --allow-bytes 12
+# {"status_code":"200"}
+```
+
+`loom run` 接受文本 `.ron` 或二进制 `.l2ir`。CLI 在打开数据源之前验证程序，并检查每个输入切片的绝对范围是否落在宿主授权的前 12 个字节内。切片内的读取使用相对偏移。默认从标准输入读取，指定 `--input 文件路径` 可读取本地文件。解释器将 Arrow 结果按行输出为 JSON。运行这个例子无需 DuckDB、扩展或 sidecar。
+
+可以让 curl 负责网络请求，把 HTTP 响应头交给同一份 IR。
+
+```sh
+curl -sS --http1.1 --suppress-connect-headers --max-time 10 -D - -o /dev/null http://www.baidu.com/ |
+  target/release/loom run assets/http-status.ron --allow-bytes 12
+```
+
+样例只提取第一行中偏移 9 的三个字节。偏移改为 10 会越界，程序自行将切片扩大到 13 字节也会被宿主拒绝。偏移改为 0 则会合法读出 `HTT`，应用仍需判断结果是否符合 HTTP 语义。`--allow-bytes` 只限制单个数据源的可见前缀，不能替代进程隔离或资源配额。
+
 ## 集成模型：Sidecar Overlay
 
 Sidecar 是携带在宿主数据旁的可剥离元数据：

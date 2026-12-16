@@ -1,0 +1,21 @@
+(
+    artifact_version: 1,
+    required_features: [],
+    optional_features: [],
+    capabilities: [
+        InputSlice((id: "prefix", offset: 0, length: 12)),
+        OutputBuilder((id: "status_code", arrow_type: Utf8, nullable: false, max_events: 1)),
+    ],
+    resource_budget: (
+        max_steps: 8,
+        max_input_bytes_read: 12,
+        max_scratch_bytes: 0,
+        max_builder_events: 1,
+        max_rows: 1,
+        max_constraint_count: 16,
+    ),
+    body: [
+        ReadInput(capability: "prefix", offset: Const(UInt64(9)), width: Const(UInt64(3)), bind: "code"),
+        AppendValue(builder: "status_code", value: Var("code")),
+    ],
+)

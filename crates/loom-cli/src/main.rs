@@ -1,4 +1,6 @@
 #![allow(deprecated)]
+mod execute;
+
 use std::env;
 use std::fs;
 use std::path::Path;
@@ -23,6 +25,7 @@ fn run() -> Result<(), String> {
     let command = args.next().ok_or_else(usage)?;
 
     match command.as_str() {
+        "run" => execute::run(args),
         "sidecar" => {
             let mode = args.next().ok_or_else(sidecar_usage)?;
             sidecar(&mode, args.collect())
@@ -53,15 +56,18 @@ fn run() -> Result<(), String> {
 
 fn usage() -> String {
     let mut s = String::new();
-    s.push_str("loom — Loom sidecar CLI (Phase 101)\n\n");
+    s.push_str("loom — L2Core and sidecar CLI\n\n");
     s.push_str("USAGE:\n");
+    s.push_str("  ");
+    s.push_str(execute::USAGE);
+    s.push_str("\n      Read stdin by default. Grant the first N input bytes and emit JSON lines.\n");
     s.push_str("  loom sidecar generate <file.parquet|file.lance|dataset.lance> [--version N]\n");
     s.push_str("  loom sidecar generate <file.safetensors> [--tensor NAME]\n");
     s.push_str("  loom sidecar embed <parquet_file> [ir_file]          Embed sidecar inline (dev only)\n");
     s.push_str("  loom sidecar embed-external <parquet_file> [ir_file] Write external .loomsidecar file\n");
     s.push_str("  loom gen-ir <output.l2ir|output.ron>                 Generate L2Core IR file (binary or RON)\n");
     s.push_str("  loom convert <input> <output>                         Convert between .l2ir and .ron\n");
-    s.push_str("  loom verify-l2core <mode>                            Verify an L2Core IR program\n");
+    s.push_str("  loom verify-l2core <program.ron|program.l2ir|--sample>  Verify an L2Core IR program\n");
     s.push_str("  loom help                                            Print this message\n");
     s
 }
@@ -267,20 +273,23 @@ fn convert_usage() -> String {
     "USAGE: loom convert <input> <output>\n  input/output extensions: .l2ir (binary) or .ron (text)".to_string()
 }
 
-/// Convert between .l2ir and .ron formats.
-fn convert(input: &str, output: &str) -> Result<(), String> {
-    let program = if input.ends_with(".ron") {
+fn read_program(input: &str) -> Result<L2CoreProgram, String> {
+    if input.ends_with(".ron") {
         let text = fs::read_to_string(input)
             .map_err(|e| format!("read {input}: {e}"))?;
         ron::from_str(&text)
-            .map_err(|e| format!("RON parse error in {input}: {e}"))?
+            .map_err(|e| format!("RON parse error in {input}: {e}"))
     } else {
         let bytes = fs::read(input)
             .map_err(|e| format!("read {input}: {e}"))?;
         decode_l2core_program(&bytes)
-            .map_err(|e| format!("L2Core decode error in {input}: {e}"))?
-    };
+            .map_err(|e| format!("L2Core decode error in {input}: {e}"))
+    }
+}
 
+/// Convert between .l2ir and .ron formats.
+fn convert(input: &str, output: &str) -> Result<(), String> {
+    let program = read_program(input)?;
     if output.ends_with(".ron") {
         let text = ron::ser::to_string_pretty(&program, ron::ser::PrettyConfig::default())
             .map_err(|e| format!("RON serialization: {e}"))?;
@@ -308,15 +317,18 @@ fn verify_l2core_cmd(mode: &str) -> Result<(), String> {
     let program = match mode {
         "--sample" => default_sidecar_program(),
         path => {
-            let bytes =
-                fs::read(path).map_err(|e| format!("failed to read IR file {path}: {e}"))?;
-            let program = decode_l2core_program(&bytes)
-                .map_err(|e| format!("failed to decode L2Core program: {e}"))?;
+            let program = read_program(path)?;
             println!("L2Core program hash: {}", l2core_program_hash(&program));
             program
         }
     };
-    let result = verify_l2_core(&program);
+    verify_program(&program)?;
+    println!("Verification: passed");
+    Ok(())
+}
+
+fn verify_program(program: &L2CoreProgram) -> Result<(), String> {
+    let result = verify_l2_core(program);
     if !result.is_ok() {
         let mut error = String::from("Verification: failed");
         for diag in result.diagnostics() {
@@ -324,6 +336,5 @@ fn verify_l2core_cmd(mode: &str) -> Result<(), String> {
         }
         return Err(error);
     }
-    println!("Verification: passed");
     Ok(())
 }

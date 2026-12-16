@@ -3487,6 +3487,8 @@ dependencies = [
 name = "loom-cli"
 version = "0.1.0"
 dependencies = [
+ "arrow",
+ "loom-interp",
  "loom-ir-core",
  "loom-lance-layout",
  "loom-parquet-ingress",
@@ -3495,6 +3497,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tempfile",
 ]
 
 [[package]]

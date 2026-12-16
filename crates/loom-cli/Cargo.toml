@@ -2,13 +2,15 @@
 name = "loom-cli"
 version = "0.1.0"
 edition = "2021"
-description = "Reviewer CLI for inspecting and decoding Loom payloads — sidecar-only mode (Phase 101)"
+description = "Verify and run L2Core programs and generate Loom sidecars"
 
 [[bin]]
 name = "loom"
 path = "src/main.rs"
 
 [dependencies]
+arrow = { workspace = true }
+loom-interp = { path = "../../contrib/interp" }
 loom-ir-core = { path = "../loom-ir-core" }
 loom-parquet-ingress = { path = "../loom-parquet-ingress" }
 loom-lance-layout = { path = "../loom-lance-ingress/layout" }
@@ -18,3 +20,6 @@ serde = { workspace = true }
 
 serde_json = { workspace = true }
 sha2 = "0.10.9"
+
+[dev-dependencies]
+tempfile = { workspace = true }

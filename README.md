@@ -16,6 +16,36 @@ format. The Decode IR is small enough to formally verify, total enough to
 guarantee termination, and Arrow-shaped so host engines consume the result
 without format-specific logic.
 
+## Run L2Core with the standalone CLI
+
+From the repository root, use the Rust toolchain to extract the three status
+digits from an HTTP/1.1 status line. This requires no DuckDB, extension or sidecar.
+
+```sh
+cargo build --release --locked -p loom-cli
+printf 'HTTP/1.1 200 OK\r\n' | target/release/loom run assets/http-status.ron --allow-bytes 12
+# {"status_code":"200"}
+```
+
+`loom run` accepts a text `.ron` or binary `.l2ir` program. Before opening
+the data source, it verifies the program and checks each absolute input
+slice against the host's grant of the first 12 bytes. Reads within a slice
+use relative offsets. The CLI reads stdin by default or a local file with
+`--input PATH`. It emits the interpreter's Arrow result as JSON lines.
+
+For a live response, let curl fetch the headers and pipe them into the same IR.
+
+```sh
+curl -sS --http1.1 --suppress-connect-headers --max-time 10 -D - -o /dev/null http://www.baidu.com/ |
+  target/release/loom run assets/http-status.ron --allow-bytes 12
+```
+
+The example extracts three bytes at offset 9 of the first status line. Moving
+the read to offset 10 fails verification. Widening the slice to 13 bytes
+exceeds the host grant. Offset 0 is in bounds and returns `HTT`, so the caller
+still needs to validate HTTP semantics. The prefix grant covers one data
+source. Process isolation and resource quotas remain the host's responsibility.
+
 ## Integration Model: Sidecar Overlay
 
 The sidecar is strippable metadata carried alongside host data:

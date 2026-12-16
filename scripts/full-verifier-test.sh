@@ -12,6 +12,7 @@ LOOM_PARITY=lean cargo test --locked --release --no-default-features -p loom-ffi
 LOOM_PARITY=lean cargo test --locked --release --no-default-features -p loom-ffi --lib indexed_scan::tests
 cargo test --locked --release --no-default-features -p loom-ir-core
 cargo test --locked --release --no-default-features -p loom-ffi --test verified_loops
+cargo test --locked --release --no-default-features -p loom-cli --test run
 cargo build --locked --release --no-default-features -p loom-cli
 cli=target/release/loom
 "$cli" verify-l2core --sample
