@@ -1,0 +1,74 @@
+# Read Parquet and Lance with DuckDB
+
+## Build and test
+
+Use the [pinned Rust toolchain](../rust-toolchain.toml), CMake, a C++17
+compiler and DuckDB CLI v1.5.3. Run from the repository root. Set
+`DUCKDB_CLI` to the executable if it is outside PATH and `.tools`.
+
+```sh
+bash scripts/duckdb-physical.sh
+```
+
+The script builds the CLI and extension, generates 10,000 temporary Parquet
+rows and compares their values, order, types and a filtered aggregate with
+DuckDB's native reader. It checks that invalid, missing or stale plans cause
+a SQL error even under `COUNT(*)`. Use `read_parquet` for the native reader.
+
+On Linux x86-64 and ARM64, CMake downloads DuckDB v1.5.3 static libraries
+from GitHub and verifies their SHA-256 digest. The extension links them
+privately. For offline builds, extract the matching `static-libs-linux-amd64.zip`
+or `static-libs-linux-arm64.zip` and configure `contrib/duckdb-ext/build`
+first with `-DFETCHCONTENT_SOURCE_DIR_DUCKDB_STATIC_LIBS=/absolute/path/to/extracted-archives`.
+
+## Read your own file
+
+The producer writes or replaces `values.parquet.substrait` beside the
+original file. It leaves the data unchanged. The following example assumes
+`duckdb` is on PATH.
+
+```sh
+target/release/loom sidecar generate values.parquet
+duckdb -unsigned -c "
+LOAD '$(pwd)/contrib/duckdb-ext/build/loom.duckdb_extension';
+SELECT * FROM loom_scan('values.parquet') LIMIT 5;"
+```
+
+At bind time Loom checks the plan and the BLAKE3 hashes of its bound
+ranges. Execution reads projected columns in parallel. Use a trusted
+producer and keep the files immutable during the scan. To select a plan
+explicitly, use `loom_scan('values.parquet', substrait := 'plans/values.substrait')`.
+
+## Supported layouts
+
+- **Parquet** supports multiple row groups and uncompressed V1/V2 PLAIN
+  pages without dictionaries.
+- **Lance** supports selected 2.0, 2.1 and 2.2 layouts. Substitute a
+  standalone `values.lance` file above to read physical rows. To honor
+  deletions and fragment order, use a dataset directory. See the
+  [Lance setup](duckdb-ai.md) for the offline PyLance dependency, FSST
+  coverage and version pinning.
+- **Both** support nullable signed 32/64-bit integers, 32/64-bit floats,
+  UTF-8, binary and fixed-size numeric vectors in the tested layouts.
+  The [version matrix](duckdb-file-versions.md) compares nine files with
+  their reference readers.
+
+## Try a handwritten plan
+
+The bundled [example](../assets/quickstart.ron) emits five rows of constants
+to demonstrate Arrow output. The bundled Parquet file uses compression and
+dictionary encoding outside the generator's supported subset. The example
+uses that file only to demonstrate binding a plan.
+
+```sh
+target/release/loom convert assets/quickstart.ron target/quickstart.substrait
+target/release/loom verify-l2core target/quickstart.substrait
+cp assets/data.parquet target/quickstart.parquet
+target/release/loom sidecar embed-external target/quickstart.parquet target/quickstart.substrait
+duckdb -unsigned -c "
+LOAD '$(pwd)/contrib/duckdb-ext/build/loom.duckdb_extension';
+SELECT out_name, count(*), min(out_id)
+FROM loom_scan('target/quickstart.parquet') GROUP BY out_name;"
+```
+
+Expect one group, `hello`, with five rows and a minimum ID of 42.

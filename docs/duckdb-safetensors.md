@@ -45,8 +45,11 @@ to the whole immutable file.
 
 ## Reproduce the SQL query
 
-Start at the repository root with the DuckDB v1.5.3 CLI on PATH.
-Build the current CLI and extension, then fetch the pinned model and vocabulary.
+### Run the README example
+
+Start at the repository root with the [build prerequisites](duckdb.md#build-and-test)
+and DuckDB v1.5.3 on PATH. The following commands build Loom, download the
+pinned model and vocabulary, verify both files and generate the compact plan.
 
 ```sh
 bash scripts/duckdb-physical.sh
@@ -60,6 +63,24 @@ curl -fLsS "$base/vocab.txt" -o "$dest/vocab.txt"
   echo "53aa51172d142c89d9012cce15ae4d6cc0ca6895895114379cacb4fab128d9db  model.safetensors" | shasum -a 256 -c -
   echo "07eced375cec144d27c900241f3e339478dec958f92fddbc551f295c992038a3  vocab.txt" | shasum -a 256 -c -
   "$root/target/release/loom" sidecar generate model.safetensors --tensor embeddings.word_embeddings.weight --format fixed-width
+)
+```
+
+Start DuckDB in the model directory, paste the [README query](../README.md#query-a-model-file-in-duckdb)
+and use `.quit` to return to this shell.
+
+```sh
+(cd "$dest" && duckdb -unsigned -cmd "LOAD '$root/contrib/duckdb-ext/build/loom.duckdb_extension';")
+```
+
+### Find the nearest tokens to `paris`
+
+In the same shell, compare the explicit compact plan with the automatically
+discovered indexed plan. Both queries use the original model file.
+
+```sh
+(
+  cd "$dest"
   sql=$(sed "s/loom_scan('model.safetensors')/loom_scan('model.safetensors', substrait := 'model.safetensors.fixed-width.substrait')/" "$root/scripts/duckdb-minilm.sql")
   duckdb -unsigned -bail -c "LOAD '$root/contrib/duckdb-ext/build/loom.duckdb_extension';
     SET threads=4;

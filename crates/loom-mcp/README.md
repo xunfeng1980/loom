@@ -205,7 +205,7 @@ MCP client → order IR → static checks → fixed DuckDB query → loom_scan
 
 ### Try the two formats
 
-Run from the repository root with the [extension prerequisites](../../README.md#read-parquet-and-lance-data-files-in-duckdb).
+Run from the repository root with the [extension prerequisites](../../docs/duckdb.md#build-and-test).
 Set `DUCKDB_CLI` to the absolute path of the v1.5.3 executable. Python 3.12
 creates test files, computes independent reference results and drives the
 official MCP client. The examples assume a new fixture directory.
