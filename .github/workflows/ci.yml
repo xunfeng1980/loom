@@ -24,7 +24,7 @@ jobs:
           rustup show active-toolchain
           rustup component add clippy
           sudo apt-get update -y
-          sudo apt-get install -y cmake protobuf-compiler
+          sudo apt-get install -y cmake protobuf-compiler ripgrep
 
       - name: Cache Cargo artefacts
         uses: actions/cache@v4
