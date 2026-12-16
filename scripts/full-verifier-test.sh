@@ -6,7 +6,10 @@ export CARGO_TARGET_DIR="$PWD/target"
 work=$(mktemp -d "${TMPDIR:-/tmp}/loom-verifier.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 
-lean contrib/kloom/formal/LoomCore.lean
+lean -DwarningAsError=true contrib/kloom/formal/LoomCore.lean
+lean -DwarningAsError=true contrib/kloom/formal/Indexed.lean
+LOOM_PARITY=lean cargo test --locked --release --no-default-features -p loom-ffi --test semantic_parity
+LOOM_PARITY=lean cargo test --locked --release --no-default-features -p loom-ffi --lib indexed_scan::tests
 cargo test --locked --release --no-default-features -p loom-ir-core
 cargo test --locked --release --no-default-features -p loom-ffi --test verified_loops
 cargo build --locked --release --no-default-features -p loom-cli

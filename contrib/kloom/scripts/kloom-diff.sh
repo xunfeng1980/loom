@@ -100,4 +100,5 @@ ok "K corpus status and append counts"
 # ---------------------------------------------------------------------------
 cargo test --release --locked --no-default-features -p loom-ffi --lib kloom_harness
 cargo test --release --locked --no-default-features -p loom-ffi --test verified_loops -- --include-ignored
+LOOM_PARITY=k cargo test --locked --release --no-default-features -p loom-ffi --test semantic_parity
 ok "kloom differential gate completed"
