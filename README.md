@@ -166,7 +166,10 @@ SQL nearest neighbors and a byte-for-byte comparison with the reference reader.
 After loading the extension, use `loom_apply('assets/udf/double.l2ir', amount)`
 on any `BIGINT` column. DuckDB binds the verified program once and executes it
 on vectors. The optional `loom_apply_jit` compiles the same IR into one
-checked loop using LLVM ORC. See the [scalar UDF example and C++ comparison](docs/duckdb-udf.md)
+checked loop using LLVM ORC. Both accept a binary Substrait 0.110.0
+`ExtendedExpression` directly, for example
+`loom_apply_jit('assets/udf/clip.substrait', amount)`.
+See the [scalar UDF example and C++ comparison](docs/duckdb-udf.md)
 for build instructions, supported operations and benchmark commands.
 
 ## Serve a verified function from DuckDB

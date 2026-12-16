@@ -1,4 +1,4 @@
-# DuckDB scalar functions from Loom IR
+# DuckDB scalar functions from Substrait or Loom IR
 
 `loom_apply(ir_path, x)` applies a verified expression to one `BIGINT` column.
 Change the IR to change the computation without rebuilding the extension.
@@ -41,15 +41,52 @@ target/release/loom convert assets/udf/double.ron target/double.l2ir
 cmp target/double.l2ir assets/udf/double.l2ir
 ```
 
+## Direct Substrait input
+
+The [366-byte fixture](../assets/udf/clip.substrait) is a binary Substrait
+[ExtendedExpression](https://substrait.io/expressions/extended_expression/).
+Both entry points load the file directly. With the [LLVM build](#optional-llvm-jit)
+in a new DuckDB session, run the following query.
+
+```sql
+LOAD 'target/udf-jit/loom.duckdb_extension';
+SELECT x, loom_apply_jit('assets/udf/clip.substrait', x) AS score
+FROM (VALUES (-5::BIGINT), (3), (100), (NULL)) AS t(x);
+```
+
+The scores are `0, 16, 100, NULL`. The [generator](../scripts/substrait-clip.py)
+uses the official Python bindings. Run `uv run scripts/substrait-clip.py`
+to reproduce the fixture. The extension uses the Rust bindings and has
+no Python runtime dependency.
+
+The [Substrait validator](../crates/loom-ffi/src/udf/substrait.rs) accepts
+a narrow subset of release 0.110.0. It resolves function signatures and
+URN anchors locally and emits vector instructions directly without creating
+an L2IR file or invoking SQL.
+
+- One required input struct with a single named nullable `i64` field,
+  selected at root ordinal 0, and one named nullable `i64` scalar output.
+- Signed `i64` literals and binary calls. Each call must depend on the input.
+  [Arithmetic](https://github.com/substrait-io/substrait/blob/v0.110.0/extensions/functions_arithmetic.yaml)
+  allows `add`, `subtract` and `multiply` with `i64_i64` signatures and
+  the sole option `overflow=ERROR`.
+  [Comparison](https://github.com/substrait-io/substrait/blob/v0.110.0/extensions/functions_comparison.yaml)
+  allows `least:any` and `greatest:any` with two arguments, propagating NULL.
+- At most 4,096 bytes and 16 binary operations. The binder rejects other
+  versions, ambiguous anchors, unsupported options, casts, aggregates,
+  detached trees and relational plans. It accepts only minimal protobuf
+  encodings for this subset. Legacy URI-based Arrow exports are outside it.
+
 ## What DuckDB runs
 
 1. At bind time, DuckDB evaluates a constant local path and reads a regular
    file through its file system. Each new bind checks file permissions and
    reads the bytes, including cache hits. The connection caches up to 32
    programs by exact contents and clears the cache when full.
-2. On a cache miss, [Rust](../crates/loom-ffi/src/udf.rs) checks the bounded
-   canonical L2IR encoding and profile, runs the L2Core verifier and lowers
-   the expression into an immutable sequence of vector instructions.
+2. On a cache miss, [Rust](../crates/loom-ffi/src/udf.rs) dispatches by content.
+   The L2IR magic selects canonical decoding, profile checks and the L2Core
+   verifier. Other bytes must pass the Substrait validator. Both paths emit
+   the same immutable instruction format, with identical steps for `clip`.
    A prepared query keeps its bound program. A new bind sees changed bytes.
 3. [DuckDB](../contrib/duckdb-ext/loom_udf.cpp) runs one vector kernel per
    operation with temporary vectors for intermediate results. The hot loop
@@ -117,7 +154,7 @@ CREATE TEMP MACRO score_jit(x) AS loom_apply_jit('assets/udf/clip.l2ir', x);
 SELECT i, score_jit(i) FROM range(-3, 4) t(i);
 ```
 
-Both entry points call the same Rust verifier. On a cache miss the
+Both entry points share the Rust validation and lowering code. On a cache miss the
 [JIT backend](../contrib/duckdb-ext/loom_udf_jit.cpp) translates the
 validated instruction sequence into LLVM IR using IRBuilder, verifies the
 module and compiles it with ORC. The generated loop checks overflow at each
@@ -132,7 +169,48 @@ The adapter materializes selected rows before evaluating a dictionary vector.
 Those cases have different costs from the dense benchmark. The JIT follows
 the same arithmetic contract and has no independent formal equivalence proof.
 
-### JIT results against the two baselines
+### Substrait clip vs handwritten C++
+
+On Apple M1, macOS 26.5.2, DuckDB v1.5.3 (14eca11bd9) and LLVM 22.1.7,
+the checked `min(max(3*x + 7, 0), 100)` produced `sum = 428727193` for
+all four implementations in every run. The SQL correctness check also
+matched 400,002 filtered rows including 36,364 NULLs. Separate cases
+triggered multiplication and addition overflow before the clamp.
+
+| Threads | Substrait JIT | Native C++ | L2IR JIT | Substrait vector |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 22.32 ms | 24.50 ms | 21.92 ms | 28.13 ms |
+| 4 | 8.43 ms | 8.48 ms | 7.97 ms | 10.65 ms |
+
+These are warm query times for `SUM(f(x))` over 10 million non-null values
+from `(hash(i) % 201)::BIGINT - 100`, including scan and aggregation. Each
+cell is the median of five independent process medians, with two warmups
+and 24 prepared executions per implementation in rotating order. Substrait
+JIT took 8.9% less time than C++ at one thread in the aggregate and won
+all five trials. At four threads its per-trial difference ranged from
+3.1% less to 7.2% more time. Treat that result as a tie. The two IRs
+produce the same four steps and neither parser runs during prepared execution.
+
+| Threads | First Substrait JIT query | First C++ query | JIT first bind | JIT rebind |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 27.32 ms | 24.44 ms | 3.28 ms | 0.15 ms |
+| 4 | 14.73 ms | 11.06 ms | 3.47 ms | 0.15 ms |
+
+The first query includes binding. Substrait runs first, so its bind includes
+LLVM initialization, file I/O, validation and compilation. Rebinding rereads
+the file and hits the code cache. DuckDB startup, extension loading and
+table creation are excluded. Reproduce with the benchmark-enabled LLVM build.
+
+```sh
+for trial in 1 2 3 4 5; do
+  for threads in 1 4; do
+    python3 scripts/duckdb-udf.py --jit --bench --substrait --threads "$threads" \
+      --rounds 24 --json "target/substrait-$threads-$trial.json"
+  done
+done
+```
+
+### L2IR JIT results against the two baselines
 
 The same process loaded all four implementations for each trial. Run from
 the repository root with the benchmark build above.
@@ -196,7 +274,7 @@ python3 scripts/duckdb-udf.py --bench --threads 1 --json target/udf-1.json
 python3 scripts/duckdb-udf.py --bench --threads 4 --json target/udf-4.json
 ```
 
-The [runner](../scripts/duckdb-udf.py) compares four IR functions with SQL
+The [runner](../scripts/duckdb-udf.py) compares both IR formats with SQL
 on 400,002 filtered, nullable rows and includes the C++ controls in the
 benchmark build. It also tests malformed IR, access restrictions, file
 replacement after preparation and arithmetic overflow.

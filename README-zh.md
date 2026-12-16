@@ -129,6 +129,8 @@ target/release/loom sidecar generate model.safetensors --tensor embeddings.word_
 加载扩展后，可以在任意 `BIGINT` 列上调用 `loom_apply('assets/udf/double.l2ir', amount)`。
 DuckDB 在绑定时验证程序，执行时直接处理向量。更换 IR 文件即可更换计算逻辑。
 可选的 `loom_apply_jit` 通过 LLVM ORC 把同一份 IR 编译为一次循环，保留每一步的溢出检查。
+两个入口都能直接读取 Substrait 0.110.0 的 `ExtendedExpression` 标量子集。
+例如 `loom_apply_jit('assets/udf/clip.substrait', amount)` 将 `3 * amount + 7` 限制在 0 到 100 之间。
 [标量 UDF 示例与性能对照](docs/duckdb-udf.md)列出了支持的运算和原生 C++ UDF 的复测命令。
 
 ## 在 DuckDB 里启动本地 HTTP 服务

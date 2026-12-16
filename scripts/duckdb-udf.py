@@ -62,19 +62,18 @@ def check(bench, function):
         )
         identity = build_case(work, "identity", 'Var("x")')
         # Filtered, nullable values, multiple chunks, tail and two different branches.
+        clip_sql = "CASE WHEN x IS NOT NULL THEN " + SQL["clip"] + " END"
         checks = [
             (f"{function}('assets/udf/double.l2ir', x)", "x * 2"),
-            (
-                f"{function}('assets/udf/clip.l2ir', x)",
-                "CASE WHEN x IS NOT NULL THEN " + SQL["clip"] + " END",
-            ),
+            (f"{function}('assets/udf/clip.l2ir', x)", clip_sql),
+            (f"{function}('assets/udf/clip.substrait', x)", clip_sql),
             ("branch_score(x)", "x*x-(20-x)"),
             (f"{function}({identity}, x)", "x"),
         ]
         if bench:
             checks += [
                 ("loom_native_double(x)", checks[0][1]),
-                ("loom_native_clip(x)", checks[1][1]),
+                ("loom_native_clip(x)", clip_sql),
             ]
         comparisons = " OR ".join(
             f"({lhs} IS DISTINCT FROM ({rhs}))" for lhs, rhs in checks
@@ -84,14 +83,15 @@ def check(bench, function):
             CREATE TEMP MACRO branch_score(v) AS {function}({branch}, v);
             CREATE TEMP TABLE vals AS SELECT i, CASE WHEN i%11<>0 THEN i%201-100 END AS x
               FROM range(500003) t(i);
-            SELECT count(*), count(*) FILTER (WHERE {comparisons}) FROM vals WHERE i%5<>0;
+            SELECT count(*), count(*) - count(x), count(*) FILTER (WHERE {comparisons})
+              FROM vals WHERE i%5<>0;
             SELECT {function}('assets/udf/double.l2ir',-12),
                    {function}('assets/udf/clip.l2ir',NULL::BIGINT) IS NULL,
                    {function}('assets/udf/double.l2ir',-4611686018427387904::BIGINT);
         """)
-        assert rows == ["400002,0", "-24,true,-9223372036854775808"], rows
+        assert rows == ["400002,36364,0", "-24,true,-9223372036854775808"], rows
         print(
-            "PASS 400002 filtered rows per expression, macro, NULLs, signed limits and constants"
+            "PASS L2IR and Substrait, 400002 filtered rows, 36364 NULLs, macro, limits and constants"
         )
 
         swap = quote(Path(work, "swap.l2ir"))
@@ -111,6 +111,10 @@ def check(bench, function):
         bad = Path(work, "bad.l2ir")
         bad.write_bytes((ASSETS / "double.l2ir").read_bytes() + b"junk")
         query(f"SELECT {function}({quote(bad)},1);", "rejected IR")
+        bad = Path(work, "bad.substrait")
+        proto = (ASSETS / "clip.substrait").read_bytes()
+        bad.write_bytes(proto.replace(b"ERROR", b"WRONG"))
+        query(f"SELECT {function}({quote(bad)},1);", "rejected IR")
         query(f"SELECT {function}('assets/quickstart.l2ir',1);", "rejected IR")
         query(
             f"SELECT {function}(p,i) FROM (VALUES ('assets/udf/double.l2ir',1)) t(p,i);",
@@ -120,10 +124,13 @@ def check(bench, function):
             f"SELECT {function}('assets/udf/double.l2ir',i) FROM (VALUES (9223372036854775807::BIGINT)) t(i);",
             "BIGINT overflow",
         )
-        query(
-            f"SELECT {function}('assets/udf/clip.l2ir',9223372036854775807::BIGINT);",
-            "BIGINT overflow",
-        )
+        for ext in ("l2ir", "substrait"):
+            # The second input fits the multiply but overflows on the add.
+            for x in (9223372036854775807, 3074457345618258602):
+                query(
+                    f"SELECT {function}('assets/udf/clip.{ext}',{x}::BIGINT);",
+                    "BIGINT overflow",
+                )
         query(
             f"""SELECT {function}('assets/udf/double.l2ir',1);
               SET enable_external_access=false;
@@ -187,20 +194,30 @@ def projection(node):
     return sum(projection(child) for child in node["children"])
 
 
-def benchmark(args, version):
-    queries = {}
+def benchmark_cases(args):
+    if args.substrait:
+        # Initialize LLVM on the Substrait path in this fresh CLI process.
+        return {
+            "clip_substrait_jit": "loom_apply_jit('assets/udf/clip.substrait',x)",
+            "clip_cpp": "loom_native_clip(x)",
+            "clip_l2ir_jit": "loom_apply_jit('assets/udf/clip.l2ir',x)",
+            "clip_substrait_vec": "loom_apply('assets/udf/clip.substrait',x)",
+        }
+    cases = {}
     for name, expr in SQL.items():
-        implementations = [
-            ("loom", f"loom_apply('assets/udf/{name}.l2ir',x)"),
-            ("cpp", f"loom_native_{name}(x)"),
-            ("sql", expr),
-        ]
+        cases[f"{name}_loom"] = f"loom_apply('assets/udf/{name}.l2ir',x)"
         if args.jit:
-            implementations.insert(
-                1, ("jit", f"loom_apply_jit('assets/udf/{name}.l2ir',x)")
-            )
-        for kind, body in implementations:
-            queries[f"{name}_{kind}"] = f"SELECT sum({body}) FROM amounts"
+            cases[f"{name}_jit"] = f"loom_apply_jit('assets/udf/{name}.l2ir',x)"
+        cases[f"{name}_cpp"] = f"loom_native_{name}(x)"
+        cases[f"{name}_sql"] = expr
+    return cases
+
+
+def benchmark(args, version):
+    queries = {
+        key: f"SELECT sum({body}) FROM amounts"
+        for key, body in benchmark_cases(args).items()
+    }
     commands = [
         f"SET threads={args.threads};",
         f"CREATE TEMP TABLE amounts AS SELECT (hash(i)%201)::BIGINT-100 x FROM range({args.rows}) t(i);",
@@ -294,11 +311,18 @@ if __name__ == "__main__":
     parser.add_argument(
         "--jit", action="store_true", help="exercise the LLVM build in target/udf-jit"
     )
+    parser.add_argument(
+        "--substrait",
+        action="store_true",
+        help="time clip only, comparing Substrait, L2IR JIT and native C++",
+    )
     parser.add_argument("--rows", type=int, default=10_000_000)
     parser.add_argument("--threads", type=int, default=1)
     parser.add_argument("--rounds", type=int, default=18)
     parser.add_argument("--json", type=Path)
     args = parser.parse_args()
+    if args.substrait and not (args.jit and args.bench):
+        parser.error("--substrait requires --jit --bench")
     if min(args.rows, args.threads, args.rounds) < 1:
         parser.error("rows, threads and rounds must be positive")
     if args.jit:
