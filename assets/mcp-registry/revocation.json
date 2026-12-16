@@ -1,0 +1,13 @@
+{
+  "ir": {"op": "order.summary", "order_id": 1001},
+  "initial_fields": ["order_id", "item_count", "status"],
+  "replacement_fields": ["order_id", "item_count"],
+  "after": {
+    "verify": [],
+    "execute": ["verify"],
+    "reply": ["execute"],
+    "remove": [],
+    "register": ["remove"]
+  },
+  "replies": ["ok", "wrong_id", "forbidden"]
+}

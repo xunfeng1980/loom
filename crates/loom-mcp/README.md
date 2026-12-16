@@ -152,6 +152,44 @@ credentials. The host must trust their read semantics and isolate credentials
 and local services from clients with independent file or network access.
 There is no per-user identity service or general-purpose sandbox.
 
+### Explore revocation schedules
+
+The [scenario](../../assets/mcp-registry/revocation.json) uses the same
+`order.summary` IR throughout. The initial registration releases status and
+item count for order 1001. Its same-name replacement drops status. One actor
+verifies, starts a read and receives a reply. Another removes and re-registers
+the operation. The [runner](../../scripts/mcp-schedules.py) explores every
+ordering that preserves each actor's dependencies.
+
+```sh
+.tools/loom-mcp/bin/python scripts/mcp-schedules.py --json target/mcp-schedules.json
+.tools/loom-mcp/bin/python scripts/mcp-schedules.py --replay verify.execute.remove.register.ok
+```
+
+Each schedule starts a fresh Rust process. The runner waits for an actual
+GET or a completed denial, holds the mock reply until its scheduled turn,
+and waits for each management acknowledgement. It compares verification,
+the number of requests and the entire MCP result with a Python reference
+model. The JSON trace excludes credentials, ephemeral ports and wall time.
+The runner also simulates two weaker release rules in Python only.
+
+| Event order after initial registration | Expected result for a valid reply |
+| --- | --- |
+| Verify, execute, reply, remove, register | Original fields |
+| Verify, remove, execute, register | Denied before GET |
+| Verify, execute, remove, register, reply | Old reply withheld despite the same name |
+| Verify, remove, register, execute, reply | New fields only |
+
+Six orders reach the API and each gets three response variants (valid,
+wrong order, HTTP 403). Two more fail before dispatch and have no reply,
+giving 20 distinct paths. Verification confers no persistent rights. The
+current registration at dispatch governs a new call, and the same registration
+must still exist when releasing its data.
+
+This is a bounded exploration of observable events. Replay reruns the
+specified order against the current binary and fixture. It does not replay
+CPU instructions, virtualize time or control every internal thread schedule.
+
 ## Order aggregates with DuckDB
 
 The default build also supports the original file arguments. Rebuild

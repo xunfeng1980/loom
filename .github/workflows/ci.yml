@@ -57,6 +57,7 @@ jobs:
           python -m pip install mcp==1.30.0
           python scripts/mcp-http.py
           python scripts/mcp-registry.py
+          python scripts/mcp-schedules.py
 
       - name: Download DuckDB CLI (linux-amd64)
         run: |
