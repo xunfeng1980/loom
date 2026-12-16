@@ -27,7 +27,8 @@ for name in loom_extract loom_verify loom_route loom_decode_carray loom_free_byt
             loom_scan_open loom_scan_read loom_scan_close loom_udf_compile \
             loom_http_start loom_http_stop \
             loom_index_open loom_index_read loom_index_close; do
-    grep -Fq " $name(" "$header"
+    # cbindgen attaches the pointer star to the function for handle returns.
+    grep -Eq "^[[:alpha:]][[:alnum:]_ ]*[ *]${name}[(]" "$header"
     grep -Eq "[[:space:]]T[[:space:]]_?$name$" "$work/symbols"
 done
 if grep -Eq '[[:space:]][TDB][[:space:]]_?((je_|mi_|tc_)?(malloc|free|calloc|realloc)|jemalloc)$' "$work/symbols"; then
