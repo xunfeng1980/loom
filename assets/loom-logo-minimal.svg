@@ -3,9 +3,9 @@
   <desc id="desc">A minimal Loom weave mark leading into an Apache Arrow inspired triple chevron.</desc>
   <rect width="256" height="256" rx="28" fill="#fbfaf7"/>
 
-  <g fill="none" stroke="#1f2933" stroke-width="20" stroke-linecap="butt" stroke-linejoin="miter">
-    <path d="M40 80L130 176L178 128L130 80L40 176"/>
-    <path d="M162 80L210 128L162 176"/>
-    <path d="M194 80L242 128L194 176"/>
+  <g fill="none" stroke="#1f2933" stroke-width="17" stroke-linecap="butt" stroke-linejoin="miter">
+    <path d="M28 84L116 172L160 128L116 84L28 172"/>
+    <path d="M147 84L191 128L147 172"/>
+    <path d="M178 84L222 128L178 172"/>
   </g>
 </svg>
