@@ -33,6 +33,8 @@ arrow-schema  = { workspace = true }
 arrow-data    = { workspace = true }
 arrow-ipc     = { workspace = true }
 parquet       = { workspace = true }
+prost         = "0.14"
+substrait-prost = { version = "=0.110.0", features = ["protox"] }
 fsst          = { workspace = true }
 ron           = { workspace = true }
 serde         = { workspace = true }

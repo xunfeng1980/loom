@@ -1,0 +1,301 @@
+//! Closed Substrait scalar subset. Only the verified steps cross the C ABI.
+use super::{emit, LoomUdfOp, LoomUdfStep, Operand, LOOM_UDF_MAX_OPS};
+use prost::Message;
+use std::collections::HashMap;
+use substrait_prost::{
+    expression::{
+        field_reference::{ReferenceType::DirectReference, RootType::RootReference},
+        literal::LiteralType,
+        reference_segment::ReferenceType::StructField,
+        RexType,
+    },
+    expression_reference::ExprType,
+    extensions::simple_extension_declaration::MappingType,
+    function_argument::ArgType,
+    r#type::{Kind, Nullability},
+    Expression, ExtendedExpression, FunctionArgument, Type,
+};
+
+const ARITHMETIC: &str = "extension:io.substrait:functions_arithmetic";
+const COMPARISON: &str = "extension:io.substrait:functions_comparison";
+
+// Resolve anchors locally. URNs are identifiers, never locations to fetch.
+fn functions(program: &ExtendedExpression) -> Option<HashMap<u32, LoomUdfOp>> {
+    use LoomUdfOp::*;
+    let mut libraries = HashMap::new();
+    for ext in &program.extension_urns {
+        let name = ext.urn.as_str();
+        if !matches!(name, ARITHMETIC | COMPARISON)
+            || libraries.insert(ext.extension_urn_anchor, name).is_some()
+        {
+            return None;
+        }
+    }
+    let mut functions = HashMap::new();
+    for decl in &program.extensions {
+        let MappingType::ExtensionFunction(f) = decl.mapping_type.as_ref()? else {
+            return None;
+        };
+        let library = *libraries.get(&f.extension_urn_reference)?;
+        let op = match (library, f.name.as_str()) {
+            (ARITHMETIC, "add:i64_i64") => LoomUdfAdd,
+            (ARITHMETIC, "subtract:i64_i64") => LoomUdfSub,
+            (ARITHMETIC, "multiply:i64_i64") => LoomUdfMul,
+            (COMPARISON, "least:any") => LoomUdfMin,
+            (COMPARISON, "greatest:any") => LoomUdfMax,
+            _ => return None,
+        };
+        if functions.insert(f.function_anchor, op).is_some() {
+            return None;
+        }
+    }
+    Some(functions)
+}
+
+fn nullable_i64(ty: &Type) -> bool {
+    matches!(&ty.kind, Some(Kind::I64(t)) if t.type_variation_reference == 0
+        && t.nullability == Nullability::Nullable as i32)
+}
+
+fn value(arg: &FunctionArgument) -> Option<&Expression> {
+    match arg.arg_type.as_ref()? {
+        ArgType::Value(expr) => Some(expr),
+        _ => None,
+    }
+}
+
+fn lower(
+    expr: &Expression,
+    functions: &HashMap<u32, LoomUdfOp>,
+    steps: &mut Vec<LoomUdfStep>,
+    depth: usize,
+) -> Option<Operand> {
+    match expr.rex_type.as_ref()? {
+        RexType::Selection(field) if matches!(field.root_type, Some(RootReference(_))) => {
+            let DirectReference(segment) = field.reference_type.as_ref()? else {
+                return None;
+            };
+            let StructField(s) = segment.reference_type.as_ref()? else {
+                return None;
+            };
+            (s.field == 0 && s.child.is_none()).then_some(Operand::Slot(0))
+        }
+        RexType::Literal(lit) if lit.type_variation_reference == 0 => {
+            let LiteralType::I64(n) = lit.literal_type.as_ref()? else {
+                return None;
+            };
+            Some(Operand::Literal(*n))
+        }
+        RexType::ScalarFunction(call) if depth < LOOM_UDF_MAX_OPS => {
+            let op = *functions.get(&call.function_reference)?;
+            let [left, right] = call.arguments.as_slice() else {
+                return None;
+            };
+            // Every accepted call depends on nullable input 0. Both kernels
+            // propagate NULL and trap arithmetic overflow even before a clamp.
+            let options_ok = match op {
+                LoomUdfOp::LoomUdfMin | LoomUdfOp::LoomUdfMax => call.options.is_empty(),
+                _ => matches!(call.options.as_slice(), [opt] if opt.name == "overflow"
+                    && opt.preference == ["ERROR"]),
+            };
+            if !options_ok || !nullable_i64(call.output_type.as_ref()?) {
+                return None;
+            }
+            let lhs = lower(value(left)?, functions, steps, depth + 1)?;
+            let rhs = lower(value(right)?, functions, steps, depth + 1)?;
+            emit(op, lhs, rhs, steps)
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn compile(bytes: &[u8]) -> Option<Vec<LoomUdfStep>> {
+    let program = ExtendedExpression::decode(bytes).ok()?;
+    let version = program.version.as_ref()?;
+    // Prost discards unknown fields. Require minimal wire size for this
+    // subset, allowing different protobuf field orders across producers.
+    if program.encoded_len() != bytes.len()
+        || (
+            version.major_number,
+            version.minor_number,
+            version.patch_number,
+        ) != (0, 110, 0)
+        || !version.git_hash.is_empty()
+        || program.advanced_extensions.is_some()
+        || !program.expected_type_urls.is_empty()
+        || !program.detached_expressions.is_empty()
+        || !program.detached_rels.is_empty()
+    {
+        return None;
+    }
+    let schema = program.base_schema.as_ref()?;
+    let row = schema.r#struct.as_ref()?;
+    let [input] = row.types.as_slice() else {
+        return None;
+    };
+    let [projection] = program.referred_expr.as_slice() else {
+        return None;
+    };
+    if schema.names.len() != 1
+        || row.type_variation_reference != 0
+        || row.nullability != Nullability::Required as i32
+        || !nullable_i64(input)
+        || projection.output_names.len() != 1
+    {
+        return None;
+    }
+    let ExprType::Expression(root) = projection.expr_type.as_ref()? else {
+        return None;
+    };
+    let mut steps = Vec::new();
+    let Operand::Slot(_) = lower(root, &functions(&program)?, &mut steps, 0)? else {
+        return None;
+    };
+    Some(steps)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::udf::compile;
+    use substrait_prost::{
+        expression::ScalarFunction, extensions::simple_extension_declaration::ExtensionFunction,
+    };
+
+    const CLIP: &[u8] = include_bytes!("../../../../assets/udf/clip.substrait");
+
+    fn fixture() -> ExtendedExpression {
+        ExtendedExpression::decode(CLIP).unwrap()
+    }
+
+    fn declaration(p: &mut ExtendedExpression, i: usize) -> &mut ExtensionFunction {
+        match p.extensions[i].mapping_type.as_mut().unwrap() {
+            MappingType::ExtensionFunction(f) => f,
+            _ => unreachable!(),
+        }
+    }
+
+    // Follow the first argument of the clip fixture down to a given node.
+    fn node(p: &mut ExtendedExpression, depth: usize) -> &mut RexType {
+        let Some(ExprType::Expression(mut_expr)) = &mut p.referred_expr[0].expr_type else {
+            unreachable!()
+        };
+        let mut expr = mut_expr;
+        for _ in 0..depth {
+            let Some(RexType::ScalarFunction(f)) = &mut expr.rex_type else {
+                unreachable!()
+            };
+            let Some(ArgType::Value(arg)) = &mut f.arguments[0].arg_type else {
+                unreachable!()
+            };
+            expr = arg;
+        }
+        expr.rex_type.as_mut().unwrap()
+    }
+
+    fn call(p: &mut ExtendedExpression, depth: usize) -> &mut ScalarFunction {
+        match node(p, depth) {
+            RexType::ScalarFunction(f) => f,
+            _ => unreachable!(),
+        }
+    }
+
+    fn rejects(change: impl FnOnce(&mut ExtendedExpression)) {
+        let mut p = fixture();
+        change(&mut p);
+        assert!(compile(&p.encode_to_vec()).is_none());
+    }
+
+    #[test]
+    fn independent_producers_lower_to_identical_steps() {
+        let legacy = include_bytes!("../../../../assets/udf/clip.l2ir");
+        let steps = compile(CLIP).unwrap();
+        assert_eq!(steps.len(), 4);
+        assert_eq!(steps, compile(legacy).unwrap());
+        let mut p = fixture();
+        p.extensions.reverse();
+        p.extension_urns.reverse();
+        declaration(&mut p, 0).function_anchor = 0;
+        call(&mut p, 0).function_reference = 0;
+        assert_eq!(steps, compile(&p.encode_to_vec()).unwrap());
+
+        // Vary both the opcode and argument order. No clip-specific dispatch.
+        declaration(&mut p, 2).name = "subtract:i64_i64".into();
+        call(&mut p, 2).arguments.reverse();
+        let step = compile(&p.encode_to_vec()).unwrap()[1];
+        assert_eq!(step.op, LoomUdfOp::LoomUdfSub);
+        assert_eq!((step.left, step.right, step.immediate), (-1, 1, 7));
+    }
+
+    #[test]
+    fn reject_unknown_fields_versions_and_untrusted_bindings() {
+        for n in 0..CLIP.len() {
+            assert!(compile(&CLIP[..n]).is_none());
+        }
+        // Unknown protobuf field 100, varint 1.
+        assert!(compile(&[CLIP, &[0xa0, 0x06, 1]].concat()).is_none());
+        rejects(|p| p.version.as_mut().unwrap().minor_number += 1);
+        rejects(|p| p.advanced_extensions = Some(Default::default()));
+        rejects(|p| p.detached_expressions.push(Default::default()));
+        rejects(|p| p.referred_expr.push(p.referred_expr[0].clone()));
+        rejects(|p| p.extension_urns[0].urn = "extension:other:functions_arithmetic".into());
+        rejects(|p| p.extension_urns.push(p.extension_urns[0].clone()));
+        rejects(|p| p.extensions.push(p.extensions[0].clone()));
+        rejects(|p| declaration(p, 0).extension_urn_reference = 2);
+        rejects(|p| declaration(p, 3).name = "least_skip_null:any".into());
+        rejects(|p| call(p, 0).function_reference = 999);
+    }
+
+    #[test]
+    fn reject_incompatible_types_arguments_and_overflow_options() {
+        rejects(|p| {
+            p.base_schema
+                .as_mut()
+                .unwrap()
+                .r#struct
+                .as_mut()
+                .unwrap()
+                .types
+                .clear()
+        });
+        rejects(|p| call(p, 1).output_type = None);
+        rejects(|p| call(p, 0).arguments.truncate(1));
+        rejects(|p| call(p, 0).options.push(Default::default()));
+        rejects(|p| call(p, 3).options.clear());
+        rejects(|p| call(p, 2).options[0].preference[0] = "SILENT".into());
+        rejects(|p| call(p, 2).options[0].preference.push("SATURATE".into()));
+        rejects(|p| {
+            let RexType::Selection(s) = node(p, 4) else {
+                unreachable!()
+            };
+            let Some(DirectReference(r)) = &mut s.reference_type else {
+                unreachable!()
+            };
+            let Some(StructField(f)) = &mut r.reference_type else {
+                unreachable!()
+            };
+            f.field = 1;
+        });
+        rejects(|p| {
+            let f = call(p, 3);
+            f.arguments[0] = f.arguments[1].clone();
+        });
+    }
+
+    #[test]
+    fn enforce_depth_limit_before_emitting_steps() {
+        let mut p = fixture();
+        let template = call(&mut p, 0).clone();
+        for count in 5..=LOOM_UDF_MAX_OPS + 1 {
+            let mut layer = template.clone();
+            let Some(ArgType::Value(arg)) = &mut layer.arguments[0].arg_type else {
+                unreachable!()
+            };
+            std::mem::swap(node(&mut p, 0), arg.rex_type.as_mut().unwrap());
+            *node(&mut p, 0) = RexType::ScalarFunction(layer);
+            let bytes = p.encode_to_vec();
+            assert!(bytes.len() < crate::udf::LOOM_UDF_MAX_BYTES);
+            assert_eq!(compile(&bytes).is_some(), count <= LOOM_UDF_MAX_OPS);
+        }
+    }
+}

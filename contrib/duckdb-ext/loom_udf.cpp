@@ -50,7 +50,7 @@ shared_ptr<const T> LoadPlan(ClientContext &context, const string &path) {
     LoomUdfStep steps[LOOM_UDF_MAX_OPS];
     int32_t n = loom_udf_compile(reinterpret_cast<const uint8_t *>(bytes.data()), size, steps);
     if (n < 0 || n > LOOM_UDF_MAX_OPS) {
-        throw BinderException("loom_apply rejected IR: expected verified loom.udf.i64.v1");
+        throw BinderException("loom_apply rejected IR: expected loom.udf.i64.v1 or a supported Substrait BIGINT expression");
     }
     auto plan = make_shared_ptr<T>(steps, steps + n);
     if (cache->entries.size() >= 32) {

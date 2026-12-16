@@ -7,11 +7,13 @@ use loom_ir_core::{
 };
 use std::panic::catch_unwind;
 
+mod substrait;
+
 pub const LOOM_UDF_MAX_BYTES: usize = 4096;
 pub const LOOM_UDF_MAX_OPS: usize = 16;
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LoomUdfOp {
     LoomUdfAdd,
     LoomUdfSub,
@@ -23,7 +25,7 @@ pub enum LoomUdfOp {
 /// Operands are 0 for the input, 1..N for earlier results, -1 for the
 /// immediate. At least one operand always depends on the input.
 #[repr(C)]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LoomUdfStep {
     pub op: LoomUdfOp,
     pub left: i32,
@@ -50,7 +52,19 @@ fn lower(expr: &ScalarExpr, input: &str, steps: &mut Vec<LoomUdfStep>) -> Option
         Max(a, b) => (LoomUdfMax, a, b),
         _ => return None,
     };
-    let (left, right, immediate) = match (lower(lhs, input, steps)?, lower(rhs, input, steps)?) {
+    let left = lower(lhs, input, steps)?;
+    let right = lower(rhs, input, steps)?;
+    emit(op, left, right, steps)
+}
+
+fn emit(
+    op: LoomUdfOp,
+    lhs: Operand,
+    rhs: Operand,
+    steps: &mut Vec<LoomUdfStep>,
+) -> Option<Operand> {
+    use Operand::*;
+    let (left, right, immediate) = match (lhs, rhs) {
         (Slot(l), Slot(r)) => (l, r, 0),
         (Slot(l), Literal(k)) => (l, -1, k),
         (Literal(k), Slot(r)) => (-1, r, k),
@@ -73,6 +87,9 @@ fn compile(bytes: &[u8]) -> Option<Vec<LoomUdfStep>> {
     use ScalarValue::UInt64;
     if bytes.len() > LOOM_UDF_MAX_BYTES {
         return None;
+    }
+    if !bytes.starts_with(b"L2IR") {
+        return substrait::compile(bytes);
     }
     let p = decode_l2core_program_with_depth_limit(bytes, LOOM_UDF_MAX_OPS + 2).ok()?;
     if p.artifact_version != 1
@@ -123,7 +140,7 @@ fn compile(bytes: &[u8]) -> Option<Vec<LoomUdfStep>> {
     Some(steps)
 }
 
-/// Validate a canonical L2IR scalar artifact and write its vector program.
+/// Validate a scalar L2IR or Substrait ExtendedExpression and write its vector program.
 /// Returns the instruction count (zero for identity), or -1 on rejection.
 ///
 /// # Safety

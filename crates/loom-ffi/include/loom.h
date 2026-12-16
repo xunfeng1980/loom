@@ -365,7 +365,7 @@ int32_t loom_index_read(const struct LoomIndex *index,
 void loom_index_close(struct LoomIndex *index);
 
 /**
- * Validate a canonical L2IR scalar artifact and write its vector program.
+ * Validate a scalar L2IR or Substrait ExtendedExpression and write its vector program.
  * Returns the instruction count (zero for identity), or -1 on rejection.
  *
  * # Safety
