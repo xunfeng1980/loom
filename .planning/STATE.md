@@ -4,7 +4,12 @@ Loom accepts Substrait 0.110.0 Protobuf for physical reads and scalar expression
 Physical plans use typed read extensions. The verified internal Kernel model,
 interpreter, LLVM paths and scoped Lean and K checks remain in place.
 
-On 2026-12-17, quick task 261217-09b refined the original Loom logo and
+On 2026-12-17, quick task 261217-0e2 consolidated the Rust workspace,
+removed unused source and retired helpers, and moved shared version fixtures
+to [assets/versions](../assets/versions/README.md). See the [runtime guide](../docs/runtime.md)
+for Rust migration notes, directory roles and checks.
+
+Quick task 261217-09b refined the original Loom logo and
 shortened both READMEs around the MiniLM query. The [guides](../docs/README.md)
 cover the CLI, DuckDB, plan format and runtime.
 
@@ -46,3 +51,4 @@ scalar wire format. Regenerate old artifacts using the [producer guide](../docs/
 | 261216-vxi | Substrait-only scalar functions | 2026-12-16 | bf25be7 | [Summary](quick/261216-vxi-use-only-substrait-for-scalar-udfs-and-r/261216-vxi-SUMMARY.md) |
 | 261216-wy6 | Typed physical plans, file bindings, verification and DuckDB | 2026-12-17 | 17a726d, e8f30fe | [Summary](quick/261216-wy6-unify-loom-public-wire-formats-on-substr/261216-wy6-SUMMARY.md) |
 | 261217-09b | Original logo refinement and short bilingual READMEs | 2026-12-17 | 68ed8d1, 02c91a3 | [Summary](quick/261217-09b-redesign-loom-logo-and-streamline-biling/261217-09b-SUMMARY.md) |
+| 261217-0e2 | Remove obsolete code and docs, simplify Rust package and fixture layout | 2026-12-17 | 1704cc7, 6266369, aefe3b0, 07665d4, 7c4b7ae, 13e442f | [Summary](quick/261217-0e2-clean-obsolete-loom-docs-and-code-and-re/261217-0e2-SUMMARY.md) |
