@@ -1,6 +1,5 @@
-//! One Substrait 0.110.0 root reading a fixed-width extension table.
-//! Both codecs target the same validated in-memory ranges. There is no
-//! serialized LIX1 payload on this path.
+//! Single-root Substrait 0.110.0 extension tables for fixed-width ranges
+//! and bounded integer stream programs.
 use loom_ir_core::indexed::{Field, Group, Kind, Plan as Ranges, Span, MAX_VECTOR_BYTES};
 use prost::Message;
 use prost_types::Any;
@@ -14,6 +13,7 @@ mod wire {
     include!(concat!(env!("OUT_DIR"), "/loom.scan.v1.rs"));
 }
 use wire::{fixed_width_scan::Column, FixedWidthScan};
+pub mod program;
 
 pub const MAX_BYTES: usize = 64 * 1024;
 const TYPE_URL: &str = "type.googleapis.com/loom.scan.v1.FixedWidthScan";
@@ -53,7 +53,12 @@ fn column_type(field: &Field) -> Result<Type, String> {
     })
 }
 
-fn envelope(fields: &[Field], payload: Vec<u8>, producer: String) -> Result<Plan, String> {
+fn envelope(
+    fields: &[Field],
+    payload: Vec<u8>,
+    producer: String,
+    url: &str,
+) -> Result<Plan, String> {
     let schema = NamedStruct {
         names: fields.iter().map(|f| f.name.clone()).collect(),
         r#struct: Some(ty::Struct {
@@ -67,7 +72,7 @@ fn envelope(fields: &[Field], payload: Vec<u8>, producer: String) -> Result<Plan
         base_schema: Some(schema),
         read_type: Some(ReadType::ExtensionTable(ExtensionTable {
             detail: Some(Any {
-                type_url: TYPE_URL.into(),
+                type_url: url.into(),
                 value: payload,
             }),
         })),
@@ -79,7 +84,7 @@ fn envelope(fields: &[Field], payload: Vec<u8>, producer: String) -> Result<Plan
             producer,
             ..Default::default()
         }),
-        expected_type_urls: vec![TYPE_URL.into()],
+        expected_type_urls: vec![url.into()],
         relations: vec![PlanRel {
             rel_type: Some(plan_rel::RelType::Root(RelRoot {
                 input: Some(Rel {
@@ -128,7 +133,12 @@ pub fn encode(ranges: &Ranges, file_size: u64, hash: blake3::Hash) -> Result<Vec
         rows,
         columns,
     };
-    let plan = envelope(&ranges.fields, scan.encode_to_vec(), "loom".into())?;
+    let plan = envelope(
+        &ranges.fields,
+        scan.encode_to_vec(),
+        "loom".into(),
+        TYPE_URL,
+    )?;
     if plan.encoded_len() > MAX_BYTES {
         return Err("Substrait plan exceeds 64 KiB".into());
     }
@@ -170,20 +180,51 @@ fn scalar(ty: &Type) -> Option<Kind> {
     }
 }
 
-pub fn decode(bytes: &[u8]) -> Result<Projection, String> {
+fn parse(bytes: &[u8]) -> Result<Plan, String> {
     if bytes.is_empty() || bytes.len() > MAX_BYTES {
         return Err("invalid Substrait plan size".into());
     }
     let plan = Plan::decode(bytes).map_err(|e| e.to_string())?;
-    let read = read_table(&plan).ok_or("expected a single root read")?;
+    if plan.encoded_len() != bytes.len() {
+        return Err("noncanonical or unknown protobuf fields".into());
+    }
+    Ok(plan)
+}
+
+fn detail<'a>(read: &'a ReadRel, url: &str) -> Result<&'a Any, String> {
     let Some(ReadType::ExtensionTable(table)) = &read.read_type else {
         return Err("expected extension_table".into());
     };
-    let detail = table
+    table
         .detail
         .as_ref()
-        .filter(|a| a.type_url == TYPE_URL)
-        .ok_or("unknown scan type")?;
+        .filter(|a| a.type_url == url)
+        .ok_or_else(|| "unknown scan type".into())
+}
+
+// Rebuild the complete profile so filters, projections, variations and
+// semantic extensions cannot be silently discarded by either reader.
+fn check_envelope(plan: &Plan, fields: &[Field], detail: &Any) -> Result<(), String> {
+    let producer = plan
+        .version
+        .as_ref()
+        .ok_or("missing version")?
+        .producer
+        .clone();
+    let mut expected = envelope(fields, detail.value.clone(), producer, &detail.type_url)?;
+    if plan.expected_type_urls.is_empty() {
+        expected.expected_type_urls.clear();
+    }
+    if *plan != expected {
+        return Err("unsupported Substrait feature or inconsistent schema".into());
+    }
+    Ok(())
+}
+
+pub fn decode(bytes: &[u8]) -> Result<Projection, String> {
+    let plan = parse(bytes)?;
+    let read = read_table(&plan).ok_or("expected a single root read")?;
+    let detail = detail(read, TYPE_URL)?;
     let scan = FixedWidthScan::decode(detail.value.as_slice()).map_err(|e| e.to_string())?;
     let hash = blake3::Hash::from_slice(&scan.file_blake3).map_err(|e| e.to_string())?;
     let schema = read.base_schema.as_ref().ok_or("missing schema")?;
@@ -191,7 +232,6 @@ pub fn decode(bytes: &[u8]) -> Result<Projection, String> {
     if types.len() != scan.columns.len()
         || schema.names.len() != types.len()
         || scan.encoded_len() != detail.value.len()
-        || plan.encoded_len() != bytes.len()
     {
         return Err("invalid schema or unknown protobuf fields".into());
     }
@@ -213,22 +253,7 @@ pub fn decode(bytes: &[u8]) -> Result<Projection, String> {
         fields.push(field);
         columns.push(spans);
     }
-    // Reconstruct the entire allowed envelope. Never silently drop filters,
-    // projections, type variations, other relations or semantic extensions.
-    let producer = plan
-        .version
-        .as_ref()
-        .ok_or("missing version")?
-        .producer
-        .clone();
-    let mut expected = envelope(&fields, detail.value.clone(), producer)?;
-    // The list of expected Any URLs is advisory. Always check the Any itself.
-    if plan.expected_type_urls.is_empty() {
-        expected.expected_type_urls.clear();
-    }
-    if plan != expected {
-        return Err("unsupported Substrait feature or inconsistent schema".into());
-    }
+    check_envelope(&plan, &fields, detail)?;
     let ranges = Ranges {
         version: None,
         sources: vec![String::new()],
@@ -273,7 +298,7 @@ mod tests {
     }
 
     fn plan(field: Field, scan: FixedWidthScan) -> Plan {
-        envelope(&[field], scan.encode_to_vec(), "external".into()).unwrap()
+        envelope(&[field], scan.encode_to_vec(), "external".into(), TYPE_URL).unwrap()
     }
 
     #[test]

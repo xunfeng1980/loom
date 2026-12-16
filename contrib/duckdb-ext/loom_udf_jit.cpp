@@ -3,22 +3,10 @@ extern "C" {
 #include "loom.h"
 }
 
-#include <llvm/Config/llvm-config.h>
-#include <llvm/ExecutionEngine/Orc/LLJIT.h>
-#include <llvm/IR/IRBuilder.h>
-#include <llvm/IR/Verifier.h>
-#include <llvm/Support/TargetSelect.h>
-#include <stdexcept>
+#include "loom_orc.hpp"
 
 namespace {
 using namespace llvm;
-
-void InitializeTarget() {
-    static const bool failed = InitializeNativeTarget() || InitializeNativeTargetAsmPrinter();
-    if (failed) {
-        throw std::runtime_error("loom_apply_jit could not initialize the native target");
-    }
-}
 
 // Only the five verified opcodes, signed literals and SSA indices reach LLVM.
 // The artifact supplies no LLVM text, addresses, external symbols or loop bounds.
@@ -85,35 +73,9 @@ void EmitKernel(Module &module, const LoomUdfStep *begin, const LoomUdfStep *end
 } // namespace
 
 LoomUdfJit::LoomUdfJit(const LoomUdfStep *begin, const LoomUdfStep *end) {
-    InitializeTarget();
-    auto jit = llvm::orc::LLJITBuilder()
-                   .setPlatformSetUp(llvm::orc::setUpInactivePlatform)
-                   .setLinkProcessSymbolsByDefault(false)
-                   .create();
-    if (!jit) {
-        throw std::runtime_error(llvm::toString(jit.takeError()));
-    }
-    engine = std::move(*jit);
-    auto ctx = std::make_unique<llvm::LLVMContext>();
-    auto module = std::make_unique<llvm::Module>("loom_udf", *ctx);
-    module->setDataLayout(engine->getDataLayout());
-#if LLVM_VERSION_MAJOR >= 21
-    module->setTargetTriple(engine->getTargetTriple());
-#else
-    module->setTargetTriple(engine->getTargetTriple().str());
-#endif
-    EmitKernel(*module, begin, end);
-    if (llvm::verifyModule(*module)) {
-        throw std::runtime_error("loom_apply_jit generated an invalid LLVM module");
-    }
-    if (auto err = engine->addIRModule(llvm::orc::ThreadSafeModule(std::move(module), std::move(ctx)))) {
-        throw std::runtime_error(llvm::toString(std::move(err)));
-    }
-    auto symbol = engine->lookup("loom_udf");
-    if (!symbol) {
-        throw std::runtime_error(llvm::toString(symbol.takeError()));
-    }
-    entry = symbol->toPtr<Entry>();
+    entry = loom_orc::Compile<Entry>(engine, "loom_udf", [&](llvm::Module &module) {
+        EmitKernel(module, begin, end);
+    });
 }
 
 LoomUdfJit::~LoomUdfJit() = default;

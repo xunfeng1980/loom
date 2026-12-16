@@ -13,9 +13,23 @@
 
 #define EXPECTED_MLIR_MAJOR 22
 
+#define LOOM_DECODE_MAX_OPS 16
+
 #define LOOM_UDF_MAX_BYTES 4096
 
 #define LOOM_UDF_MAX_OPS 16
+
+typedef enum LoomDecodeOp {
+  LoomDecodeEnd,
+  LoomReadI8,
+  LoomReadU8,
+  LoomReadI16LE,
+  LoomReadI32LE,
+  LoomPrevious,
+  LoomAddI32,
+  LoomSubI32,
+  LoomXorI32,
+} LoomDecodeOp;
 
 typedef enum LoomUdfOp {
   LoomUdfAdd,
@@ -32,6 +46,14 @@ typedef struct LoomIndex LoomIndex;
 typedef struct LoomScanPlan LoomScanPlan;
 
 typedef struct RuntimeAbiVersion RuntimeAbiVersion;
+
+typedef struct LoomDecodeProgram {
+  uint64_t rows;
+  uint64_t size;
+  uint8_t digest[32];
+  enum LoomDecodeOp first[LOOM_DECODE_MAX_OPS];
+  enum LoomDecodeOp next[LOOM_DECODE_MAX_OPS];
+} LoomDecodeProgram;
 
 /**
  * Operands are 0 for the input, 1..N for earlier results, -1 for the
@@ -376,6 +398,20 @@ int32_t loom_index_read(const struct LoomIndex *index,
  * Pass null or a unique live index after all reads complete.
  */
 void loom_index_close(struct LoomIndex *index);
+
+/**
+ * Verify a Substrait integer stream, returning zero on success.
+ * # Safety
+ * Provide len readable bytes and one disjoint writable output.
+ */
+int32_t loom_decode_verify(const uint8_t *bytes, uintptr_t len, struct LoomDecodeProgram *out);
+
+/**
+ * Check the pinned compressed bytes before JIT compilation.
+ * # Safety
+ * Supply a verified program and len bytes readable for this call.
+ */
+bool loom_decode_matches(const struct LoomDecodeProgram *p, const uint8_t *bytes, uintptr_t len);
 
 /**
  * Validate a scalar L2IR or Substrait ExtendedExpression and write its vector program.

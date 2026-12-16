@@ -14,3 +14,25 @@ message FixedWidthScan {
     uint32 dimension = 2;   // Zero for a scalar, positive for a fixed list.
   }
 }
+
+// One required i32 column named "value". Each straight-line stack program
+// consumes bytes in order and emits its single result. The host owns the loop.
+message DecodeScan {
+  uint64 file_size = 1;
+  bytes file_blake3 = 2;
+  uint64 rows = 3;
+  repeated Op first = 4;  // Once, no previous value.
+  repeated Op next = 5;   // Exactly rows - 1 times.
+
+  enum Op {
+    INVALID = 0;
+    READ_I8 = 1;
+    READ_U8 = 2;
+    READ_I16_LE = 3;
+    READ_I32_LE = 4;
+    PREVIOUS = 5;
+    ADD = 6;
+    SUB = 7;
+    XOR = 8;
+  }
+}

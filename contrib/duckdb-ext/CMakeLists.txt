@@ -50,7 +50,7 @@ endif()
 
 # The optional JIT consumes the same verified instruction stream as loom_apply.
 # Keep LLVM headers and linkage out of the Rust staticlib and default build.
-option(LOOM_UDF_JIT "Compile verified scalar expressions with LLVM ORC" OFF)
+option(LOOM_UDF_JIT "Compile verified scalar expressions and decode programs with LLVM ORC" OFF)
 if(LOOM_UDF_JIT)
     find_program(LOOM_LLVM_CONFIG NAMES llvm-config-22 llvm-config llvm-config-21 llvm-config-20 REQUIRED)
     execute_process(COMMAND "${LOOM_LLVM_CONFIG}" --includedir
@@ -61,7 +61,7 @@ if(LOOM_UDF_JIT)
         message(FATAL_ERROR "LOOM_UDF_JIT requires the shared libLLVM library from llvm-config")
     endif()
     message(STATUS "Loom scalar JIT: ${llvm_library}")
-    target_sources(loom_loadable_extension PRIVATE loom_udf_jit.cpp)
+    target_sources(loom_loadable_extension PRIVATE loom_udf_jit.cpp loom_decode_jit.cpp)
     target_compile_definitions(loom_loadable_extension PRIVATE LOOM_UDF_JIT)
     target_include_directories(loom_loadable_extension SYSTEM PRIVATE "${llvm_include}")
     target_link_libraries(loom_loadable_extension PRIVATE "${llvm_library}")

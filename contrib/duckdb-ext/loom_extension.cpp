@@ -13,6 +13,9 @@
 
 #define DUCKDB_EXTENSION_MAIN
 #include "vendor/duckdb-src/duckdb.hpp"  // DuckDB v1.5.3 amalgamated header
+#ifdef LOOM_UDF_JIT
+#include "loom_decode_jit.hpp"
+#endif
 
 extern "C" {
 #include "../../crates/loom-ffi/include/loom.h"
@@ -56,13 +59,12 @@ static bool ReadFileBytes(const string &path, std::vector<uint8_t> &out) {
 struct ScanSource {
     LoomScanPlan *plan = nullptr;
     LoomIndex *index = nullptr;
-    ArrowSchema schema;
-    ArrowArray array;
-
-    ScanSource() {
-        schema.release = nullptr;
-        array.release = nullptr;
-    }
+    ArrowSchema schema {};
+    ArrowArray array {};
+#ifdef LOOM_UDF_JIT
+    std::unique_ptr<LoomDecodeJit> decode;
+#endif
+    ScanSource() = default;
     ~ScanSource() {
         loom_index_close(index);
         loom_scan_close(plan);
@@ -138,6 +140,7 @@ struct SidecarLocalState : LocalTableFunctionState {
     idx_t pos = 0;
     idx_t end = 0;
     idx_t batch_index = 0;
+    int32_t previous = 0;
 };
 
 // Read a bit from an Arrow validity bitmap (1 = valid). Null bitmap => valid.
@@ -312,6 +315,28 @@ static shared_ptr<ScanSource> OpenSubstrait(ClientContext &context, const string
     plan->Read(bytes.data(), size, 0);
     auto decoded = make_shared_ptr<ScanSource>();
     auto rc = loom_substrait_open(path.c_str(), bytes.data(), size, &decoded->index, &rows, &decoded->schema);
+    // Only a schema/profile rejection can select the other typed reader.
+    // Host failures never fall through to an alternate execution path.
+    if (rc == 3) {
+        LoomDecodeProgram program {};
+        if (loom_decode_verify(bytes.data(), size, &program) == 0) {
+#ifdef LOOM_UDF_JIT
+            if (host->GetFileSize() != program.size) {
+                throw BinderException("loom_scan[verification/size]: compressed input length mismatch");
+            }
+            std::vector<uint8_t> stream(program.size);
+            host->Read(stream.data(), program.size, 0);
+            if (!loom_decode_matches(&program, stream.data(), stream.size())) {
+                throw BinderException("loom_scan[verification/HashMismatch]: compressed input changed");
+            }
+            decoded->decode = std::make_unique<LoomDecodeJit>(program, std::move(stream));
+            rows = program.rows;
+            return decoded;
+#else
+            throw BinderException("loom_scan[decode/jit-required]: build with LOOM_UDF_JIT=ON");
+#endif
+        }
+    }
     if (rc == 2) {
         throw IOException("loom_scan[host/read-failed]: cannot read '%s'", path);
     }
@@ -361,7 +386,14 @@ static unique_ptr<FunctionData> SidecarBind(
         decoded = OpenSidecar(path, version, rows);
     }
 
-    // The exported struct array's children are the output columns.
+#ifdef LOOM_UDF_JIT
+    if (decoded->decode) {
+        bind_data->col_types.push_back(LogicalType::INTEGER);
+        return_types.push_back(LogicalType::INTEGER);
+        names.emplace_back("value");
+    }
+#endif
+    // The exported struct array's children are the output columns of Arrow scans.
     int64_t n_children = decoded->schema.n_children;
     for (int64_t c = 0; c < n_children; c++) {
         const ArrowSchema *child = decoded->schema.children[c];
@@ -388,6 +420,7 @@ static unique_ptr<GlobalTableFunctionState> SidecarInit(
     auto state = make_uniq<SidecarScanState>();
     auto &bind = input.bind_data->Cast<SidecarBindData>();
     state->columns = input.column_ids;
+    // Stateful decode programs use a single ordered worker across all partitions.
     state->partitions = bind.row_count && (bind.decoded->plan || bind.decoded->index)
         ? (bind.row_count + PARTITION_ROWS - 1) / PARTITION_ROWS : 1;
     return std::move(state);
@@ -414,6 +447,30 @@ static void SidecarScan(ClientContext &, TableFunctionInput &data, DataChunk &ou
         local.end = MinValue<idx_t>(local.pos + PARTITION_ROWS, bind.row_count);
     }
     idx_t n = MinValue<idx_t>(local.end - local.pos, STANDARD_VECTOR_SIZE);
+#ifdef LOOM_UDF_JIT
+    if (source.decode) {
+        int32_t scratch[STANDARD_VECTOR_SIZE];
+        int32_t *values = scratch;
+        for (idx_t c = 0; c < state.columns.size(); ++c) {
+            auto id = state.columns[c];
+            if (id == 0) {
+                values = FlatVector::GetData<int32_t>(output.data[c]);
+            } else if (id == COLUMN_IDENTIFIER_ROW_ID) {
+                output.data[c].Sequence(local.pos, 1, n);
+            } else if (id != COLUMN_IDENTIFIER_EMPTY) {
+                throw InternalException("invalid stream projection");
+            }
+        }
+        // Advance even when only ordinality was requested.
+        if (!source.decode->Read(local.pos, n, local.previous, values)) {
+            throw OutOfRangeException("loom_scan[decode/overflow]: INTEGER overflow");
+        }
+        local.previous = values[n - 1];
+        output.SetCardinality(n);
+        local.pos += n;
+        return;
+    }
+#endif
     for (idx_t c = 0; c < state.columns.size(); ++c) {
         auto id = state.columns[c];
         auto &vec = output.data[c];
@@ -458,6 +515,16 @@ static void LoadInternal(ExtensionLoader &loader) {
     fn.projection_pushdown = true;
     fn.named_parameters["substrait"] = LogicalType::VARCHAR;
     fn.named_parameters["version"] = LogicalType::UBIGINT;
+#ifdef LOOM_UDF_JIT
+    fn.to_string = [](TableFunctionToStringInput &input) {
+        InsertionOrderPreservingMap<string> result;
+        result["Function"] = "LOOM_SCAN";
+        if (input.bind_data && input.bind_data->Cast<SidecarBindData>().decoded->decode) {
+            result["Decoder"] = "LLVM JIT";
+        }
+        return result;
+    };
+#endif
     fn.cardinality = [](ClientContext &, const FunctionData *data) {
         return make_uniq<NodeStatistics>(data->Cast<SidecarBindData>().row_count);
     };

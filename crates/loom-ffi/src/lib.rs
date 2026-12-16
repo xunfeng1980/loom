@@ -82,6 +82,7 @@ pub use jit::toolchain;
 pub mod ffi;
 pub mod scan;
 pub mod indexed_scan;
+pub mod decode_program;
 pub mod udf;
 pub mod http;
 
