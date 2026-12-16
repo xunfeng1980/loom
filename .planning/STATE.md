@@ -1,8 +1,11 @@
 # Project state
 
-DuckDB reads local Lance snapshots, Parquet and Lance columns including FSST, and SafeTensors matrices through the existing indexed reader. CI checks nine fixed-width files with the current and frozen DuckDB consumers. The Lean and K jobs use a shared Rust corpus for reads and loops. The indexed Lean model covers FSST row and output bounds.
+Loom accepts Substrait 0.110.0 Protobuf for physical reads and scalar expressions.
+Physical plans use typed read extensions. The verified internal Kernel model,
+interpreter, LLVM paths and scoped Lean and K checks remain in place.
 
-On 2026-12-16, quick task 261216-wnx verified and JIT-compiled new Substrait integer decode programs after loading one frozen DuckDB extension.
+On 2026-12-17, quick task 261216-wy6 retired L2IR, LIX1 and the custom
+scalar wire format. Regenerate old artifacts using the [producer guide](../docs/substrait.md).
 
 ### Quick Tasks Completed
 
@@ -36,3 +39,5 @@ On 2026-12-16, quick task 261216-wnx verified and JIT-compiled new Substrait int
 | 261216-vmx | Direct Substrait scalar UDFs and LLVM clip comparison | 2026-12-16 | 25bc10d | [Summary](quick/261216-vmx-direct-substrait-clip-udf-llvm-jit-and-n/261216-vmx-SUMMARY.md) |
 | 261216-w74 | SafeTensors via Substrait extension tables and LIX1 in DuckDB | 2026-12-16 | 26b9c16 | [Summary](quick/261216-w74-substrait-extensiontable-safetensors-duc/261216-w74-SUMMARY.md) |
 | 261216-wnx | FooZip and alternate decode programs on a frozen DuckDB JIT extension | 2026-12-16 | d3485dc | [Summary](quick/261216-wnx-foozip-substrait-decode-ir-jit-on-frozen/261216-wnx-SUMMARY.md) |
+| 261216-vxi | Substrait-only scalar functions | 2026-12-16 | bf25be7 | [Summary](quick/261216-vxi-use-only-substrait-for-scalar-udfs-and-r/261216-vxi-SUMMARY.md) |
+| 261216-wy6 | Typed physical plans, file bindings, verification and DuckDB | 2026-12-17 | 17a726d, e8f30fe | [Summary](quick/261216-wy6-unify-loom-public-wire-formats-on-substr/261216-wy6-SUMMARY.md) |

@@ -1,9 +1,10 @@
 # Sensor interpreter in Docker
 
 The host runs `loom execute --sandbox` for the existing [three-step
-plan](../assets/sensor-report/README.md). The agent supplies a plan and an IR
-file. Only the trusted launcher chooses the policy, Docker environment, local
-image and CLI arguments. The default `execute` mode remains local.
+plan](../assets/sensor-report/README.md). The agent supplies `task.json` and a sibling
+`detect.substrait` Kernel plan. Only the trusted launcher chooses the
+policy, Docker environment, local image and CLI arguments. The default
+`execute` mode remains local.
 
 ## Reproduce
 
@@ -45,8 +46,9 @@ target/release/loom execute --sandbox \
    path fails closed if Docker or the local image is unavailable.
 3. The [worker](../crates/loom-sensor/src/main.rs) installs an additional
    syscall allowlist before reading stdin. Failure to install it aborts the
-   worker. Input is the snapshot followed by canonical L2IR (up to 256 KiB)
-   and EOF. The worker verifies the sensor capabilities and L2Core again,
+   worker. Input is the eight-byte snapshot followed by a canonical
+   Substrait Kernel plan (up to 256 KiB) and EOF. The worker decodes the
+   plan and verifies the sensor capabilities and L2Core program again,
    then interprets the program. No host path, policy, target or credential
    is part of this protocol.
 4. The broker accepts one byte followed by EOF and a successful exit.

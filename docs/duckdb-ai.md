@@ -8,7 +8,10 @@ including any rows hidden by a dataset deletion.
 
 Build the current extension with DuckDB CLI v1.5.3. For Lance datasets and
 rich Lance files, point the generator at Python 3.12 with the pinned SDKs.
-Python runs during generation only. The DuckDB process reads the original
+The independent plan inspection in `duckdb-ai.py` also requires `protoc` on PATH.
+The test also builds a bound Kernel directly in Python and checks a relative
+read, its public output name and rejection of a changed plan digest.
+Python runs during generation and reference checks only. The DuckDB process reads the original
 local files and their adjacent sidecar.
 
 ```sh
@@ -35,10 +38,10 @@ LIMIT 5;
 SELECT count(*) FROM loom_scan('points.lance', version=1);"
 ```
 
-- `points.lance.loomsidecar` names the head at generation time. A later
+- `points.lance.substrait` names the head at generation time. A later
   append, delete or other commit makes that head stale. Regenerate it before
   binding another unversioned query.
-- `points.lance.v1.loomsidecar` pins version 1. Keep its manifest, data
+- `points.lance.v1.substrait` pins version 1. Keep its manifest, data
   files and deletion files. A different version's sidecar cannot be used
   by renaming it.
 - One local data file per fragment and a consistent schema are required.
@@ -74,10 +77,14 @@ low-cardinality string column with bit-packed dictionary indices.
 
 ## Compatibility, validation and cost
 
-The [nine-file matrix](duckdb-file-versions.md) exercises fixed-width L2Core
-copy loops. A separately built older extension can read these sidecars.
-Snapshots and richer columns use an indexed plan tagged `LIX1` and require
-the current DuckDB extension. Its Rust validator checks input names, version,
+Both paths use a single Substrait 0.110.0 `Plan`. The
+[nine-file matrix](duckdb-file-versions.md) exercises fixed-width L2Core
+copy loops in `loom.physical.v1.Kernel`. Snapshots and richer columns use
+[`loom.physical.v1.IndexedScan`](../crates/loom-ir-core/physical.proto).
+Each group identifies a file and row count. Its columns contain ordered
+spans and optional page tails or FSST table offsets and row ends.
+`Plan.advanced_extensions.enhancement` carries the input bindings.
+The Rust validator checks input names, version,
 types, counts, bounds, offsets and plan identity. A [separate Lean model](../contrib/kloom/formal/Indexed.lean) checks
 range and resource properties for indexed projections and FSST. The file
 parser, provenance of the plan and the Rust implementation remain outside
@@ -87,7 +94,7 @@ Use trusted producers and keep inputs immutable. At bind the extension
 opens the local inputs and checks their BLAKE3 digests, including the
 manifest and deletion files, even for a count. This detects changes but
 does not authenticate a sidecar or independently prove its row selection.
-Generation materializes native data offline. Indexed plans use JSON and may
+Generation materializes native data offline. Indexed plans encode typed Protobuf spans and may
 grow with row count. The current limits include 65,535 inputs, 4,096 fields,
 2³²−1 visible rows, dimensions up to 16,384 and 64 MiB of decoded values
 per column window. Bind cost includes reading all input files.

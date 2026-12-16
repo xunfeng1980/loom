@@ -1,7 +1,7 @@
 # Serve a Loom scalar function from DuckDB
 
 A DuckDB connection can publish a verified `BIGINT → BIGINT` function to
-local HTTP clients. Registration loads the same [IR profile](duckdb-udf.md)
+local HTTP clients. Registration loads the same [Substrait ExtendedExpression subset](duckdb-udf.md)
 as `loom_apply`. A JIT-enabled build selects `loom_apply_jit`'s compiled plan.
 HTTP requests reuse the published plan directly on DuckDB vectors. They
 never open a database connection, prepare SQL or reread the program.
@@ -20,7 +20,7 @@ duckdb -no-init -unsigned -line
 
 ```sql
 LOAD 'contrib/duckdb-ext/build/loom.duckdb_extension';
-CALL loom_register('score', 'assets/udf/clip.l2ir');
+CALL loom_register('score', 'assets/udf/clip.substrait');
 CALL loom_serve('127.0.0.1', 8080);
 CALL loom_services();
 ```

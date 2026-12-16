@@ -1,6 +1,6 @@
 # Sensor report experiment
 
-The host stages [task.json](task.json) and [detect.ron](detect.ron) together.
+The host stages [task.json](task.json) and [detect.substrait](detect.substrait) together.
 It keeps [policy.json](policy.json) and the sensor file under its own control.
 From the repository root, run the self-contained experiment with Rust and
 Python 3.10 or newer.
@@ -10,7 +10,8 @@ cargo build --release --locked -p loom-cli
 python3 scripts/sensor-report.py --json target/sensor-audit.json
 ```
 
-The [runner](../../scripts/sensor-report.py) creates separate temporary
+The [runner](../../scripts/sensor-report.py) compiles each test variation of
+[detect.ron](detect.ron) to a Substrait Kernel. It creates separate temporary
 directories for the plan and the policy. It starts an HTTP receiver on an
 ephemeral loopback port and updates the host policy with that port. Each
 normal fixture contains two little-endian signed 32-bit integers followed by
@@ -32,7 +33,7 @@ target/release/loom execute --plan assets/sensor-report/task.json --policy /path
 
 1. Check the exact `file.read → ir.execute → http.post` order, references,
    grants, program budgets and L2Core verification result. Each control
-   file is limited to 64 KiB. The IR must be a sibling RON file. Every
+   file is limited to 64 KiB. The program must be a sibling Substrait Kernel plan. Every
    execution repeats verification and uses the in-memory program it checked.
 2. Read eight bytes at the granted offset. Run the verified program with
    only that slice. The host independently checks the same bytes. A negative
@@ -70,5 +71,5 @@ own shell, network or filesystem access can bypass this experiment.
 
 The optional [sandbox experiment](../../sandbox/README.md) runs the same 25
 cases with `loom execute --sandbox`. The host keeps the file and HTTP grants.
-It sends only the eight authorized bytes and verified L2IR to a fresh worker
+It sends only the eight authorized bytes and a verified Substrait plan to a fresh worker
 and checks its single-byte reply before releasing any status.

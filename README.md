@@ -4,19 +4,31 @@
   <img src="assets/loom-logo-minimal.svg" width="180" alt="Loom logo">
 </p>
 
-# Loom — Decode IR for Self-Decoding Datasets
+# Loom — Verified execution for Substrait expressions and physical reads
 
-Loom is the **Decode IR** implementation predicted by the [AnyBlox](https://gienieczko.com/anyblox-paper) paper (VLDB 2025 Best Paper). It is a deliberately
-non-Turing-complete, total-function language whose only possible output is
-well-formed Apache Arrow.
+Loom lets producers ship a bounded decoder alongside data, an idea inspired by
+[AnyBlox](https://gienieczko.com/anyblox-paper). Its DuckDB extension can read
+selected Parquet, Lance and SafeTensors layouts and apply a scalar expression
+to a column. Its CLI can run a decoder independently. Both use **Substrait
+0.110.0 Protobuf** for interchange.
 
-Loom realizes the **self-decoding dataset** vision: bundle a verified, tiny
-decoder with the data so any engine can read it without learning every source
-format. The Decode IR is small enough to formally verify, total enough to
-guarantee termination, and Arrow-shaped so host engines consume the result
-without format-specific logic.
+| Use | Protobuf message | Example |
+| --- | --- | --- |
+| Decode bounded input bytes | `Plan` with `loom.physical.v1.Kernel` | [CLI](#run-a-decoder-with-the-standalone-cli), fixed-width file scans |
+| Project selected byte ranges | `Plan` with `loom.physical.v1.IndexedScan` | [Lance snapshots and FSST](docs/duckdb-ai.md) |
+| Project contiguous columns | `Plan` with `loom.scan.v1.FixedWidthScan` | [SafeTensors](docs/duckdb-safetensors.md) |
+| Run a bounded integer decoder with LLVM | `Plan` with `loom.scan.v1.DecodeScan` | [FooZip](docs/duckdb-foozip.md) |
+| Compute over a nullable integer column | `ExtendedExpression` | [DuckDB UDF](docs/duckdb-udf.md) and [HTTP registration](docs/duckdb-serve.md) |
 
-## Run L2Core with the standalone CLI
+See the [wire format and producer guide](docs/substrait.md) for schema and file binding details.
+
+**Breaking change.** Regenerate old L2IR and LIX1 artifacts from the original
+source or dataset. Renaming `.loomsidecar` files will not convert their contents.
+Rebuild both producer and consumer. For scalar functions, regenerate the
+examples with `uv run scripts/substrait-udf.py` or supply a supported
+`ExtendedExpression`. The SQL entry point determines the expected message.
+
+## Run a decoder with the standalone CLI
 
 Build from the repository root. The caller selects the decoder with `--ir`,
 chooses the input operation with `--op`, and grants access to the first N bytes
@@ -24,10 +36,12 @@ with `--allow-bytes N`. Output is JSON lines. No DuckDB, curl or sidecar is requ
 
 ```sh
 cargo build --release --locked -p loom-cli
-target/release/loom run --ir assets/http-status.ron --op text 'HTTP/1.1 404 Not Found' --allow-bytes 12
+target/release/loom convert assets/http-status.ron target/http-status.substrait
+target/release/loom run --ir target/http-status.substrait --op text 'HTTP/1.1 404 Not Found' --allow-bytes 12
 # {"status_code":"404"}
-target/release/loom run --ir assets/http-status.ron --op http-status https://www.baidu.com/ --allow-bytes 12
-target/release/loom run --ir assets/int32-pair.ron --op hex 2a000000f9ffffff --allow-bytes 8
+target/release/loom run --ir target/http-status.substrait --op http-status https://www.baidu.com/ --allow-bytes 12
+target/release/loom convert assets/int32-pair.ron target/int32-pair.substrait
+target/release/loom run --ir target/int32-pair.substrait --op hex 2a000000f9ffffff --allow-bytes 8
 # {"value":42}
 # {"value":-7}
 ```
@@ -39,14 +53,15 @@ target/release/loom run --ir assets/int32-pair.ron --op hex 2a000000f9ffffff --a
 | `http-status URL` | HEAD response version and status normalized to 12 bytes, e.g. `HTTP/1.1 404` |
 | `http-get URL` | GET response body for 2xx responses. Other statuses fail. |
 
-The CLI accepts `.ron` and `.l2ir` files. The positional program and `--input PATH`
-still work. Agents can pipe RON into `--ir -` when another operation supplies
+Use `.substrait` for an unbound Kernel plan. The CLI also accepts `.ron` as
+a local authoring syntax. The positional program and `--input PATH` still
+work. Agents can pipe a plan into `--ir -` when another operation supplies
 the data. Add `--dry-run` to verify the IR, the grant and any known input length.
 It reports the IR hash and required prefix without opening the data file or
 making a request. Actual source availability is checked at execution time.
 
 ```sh
-target/release/loom run --ir - --op http-status https://www.baidu.com/ --allow-bytes 12 --dry-run < assets/http-status.ron
+target/release/loom run --ir - --op http-status https://www.baidu.com/ --allow-bytes 12 --dry-run < target/http-status.substrait
 ```
 
 The host should choose the file, URL and grant independently. HTTP(S) requests
@@ -73,13 +88,14 @@ both formats with an independent MCP client. No Docker is required.
 ## Sensor report experiment
 
 An agent supplies a [plan](assets/sensor-report/task.json) and
-[detector IR](assets/sensor-report/detect.ron). The host supplies a separate
+a Kernel plan compiled from the [detector source](assets/sensor-report/detect.ron). The host supplies a separate
 [policy](assets/sensor-report/policy.json). Read two signed integers, check
 whether either is negative, and send only the approved status to a loopback
 monitor. Run the 25 cases with Python 3.10+ and the Rust CLI.
 
 ```sh
 cargo build --release --locked -p loom-cli
+target/release/loom convert assets/sensor-report/detect.ron assets/sensor-report/detect.substrait
 target/release/loom verify --plan assets/sensor-report/task.json --policy assets/sensor-report/policy.json
 python3 scripts/sensor-report.py --json target/sensor-audit.json
 ```
@@ -88,16 +104,25 @@ This experiment supports one three-step workflow. The host must control
 the policy and restrict the agent's other access to files, commands and
 the network. See [execution, audit fields and limits](assets/sensor-report/README.md).
 
-## Integration Model: Sidecar Overlay
+## How file plans work
 
-The sidecar is strippable metadata carried alongside host data:
+A file plan contains one root `ReadRel` with the output schema in
+`base_schema`. The `extension_table.detail` field is a Protobuf `Any` with a
+typed [physical](crates/loom-ir-core/physical.proto) or
+[scan](crates/loom-substrait-scan/scan.proto) message. A consumer needs the
+corresponding extension implementation to execute it. Loom accepts a limited
+read profile and performs its own program and input checks.
 
-- **External sidecar** (production): `data.parquet.loomsidecar` — never touches the original file
-- **Embedded sidecar** (dev): `loom.sidecar.v1` KeyValue metadata in Parquet
-- **Iceberg/Puffin** (planned): metadata references to external sidecar blobs
-
-Engines that understand Loom take the verifiable-native fast path; engines that
-don't keep reading with their own host-native reader.
+- A bound `Kernel` or `IndexedScan` includes `loom.physical.v1.Bindings` in
+  `Plan.advanced_extensions.enhancement`. These associate input ranges and
+  their hashes with the unbound plan's identity. The compact `FixedWidthScan`
+  and `DecodeScan` messages carry their own input size and digest.
+- DuckDB finds `data.parquet.substrait` beside `data.parquet`. The original
+  data stays unchanged. A pinned Lance snapshot uses `points.lance.v1.substrait`.
+  An explicit plan path, as in `loom_scan('data.parquet', substrait := 'p.substrait')`,
+  selects that plan. Invalid plans fail the query.
+- The development-only embedded Parquet path stores the bound plan in
+  `loom.sidecar.v1` metadata. Other readers can ignore it.
 
 ## Read Parquet and Lance data files in DuckDB
 
@@ -119,7 +144,7 @@ builds, configure `contrib/duckdb-ext/build` first with
 using the matching `static-libs-linux-amd64.zip` or `static-libs-linux-arm64.zip`.
 
 Use the built tools with your own file. Generation writes or replaces the adjacent
-`values.parquet.loomsidecar` and leaves the original file unchanged.
+`values.parquet.substrait` and leaves the original file unchanged.
 
 ```bash
 target/release/loom sidecar generate values.parquet
@@ -141,7 +166,7 @@ that cannot load the tested Lance 2.1 and 2.2 files.
 - Pass a Lance dataset directory to honor deletions and fragment order.
   Use `--version 1` at generation and `version=1` in SQL to pin a snapshot.
   See [setup and layout coverage](docs/duckdb-ai.md) for the offline PyLance
-  dependency and the distinction between L2Core and indexed sidecars.
+  dependency and the distinction between Kernel and IndexedScan plans.
 
 Generation reads the original file offline and writes an adjacent sidecar.
 At bind, the extension verifies the IR and streams through all byte ranges
@@ -154,17 +179,18 @@ Choose a tensor and write a Substrait extension table next to the checkpoint.
 Load the current Loom DuckDB extension and pass the plan explicitly.
 
 ```sh
-target/release/loom sidecar generate model.safetensors --tensor embeddings.word_embeddings.weight --format substrait
+target/release/loom sidecar generate model.safetensors --tensor embeddings.word_embeddings.weight --format fixed-width
 ```
 
 ```sql
-SELECT * FROM loom_scan('model.safetensors', substrait := 'model.safetensors.substrait') LIMIT 1;
+SELECT * FROM loom_scan('model.safetensors', substrait := 'model.safetensors.fixed-width.substrait') LIMIT 1;
 ```
 
 For MiniLM this projects one of 104 tensors as 30,522 rows of `FLOAT[384]`.
-Omit both `--format substrait` and the SQL option for the original LIX1 path.
+Omit both `--format fixed-width` and the SQL option to generate and
+auto-discover an `IndexedScan` in `model.safetensors.substrait`.
 The [worked example](docs/duckdb-safetensors.md) includes model download,
-SQL nearest neighbors, SDK byte checks and timings for both paths.
+SQL nearest neighbors and SDK byte checks for both plans.
 
 ## Load a new decoder after DuckDB starts
 
@@ -179,18 +205,18 @@ SELECT * FROM loom_scan('assets/foozip/sample.bin', substrait := 'assets/foozip/
 
 ## Apply an IR function to a DuckDB column
 
-After loading the extension, use `loom_apply('assets/udf/double.l2ir', amount)`
+After loading the extension, use `loom_apply('assets/udf/double.substrait', amount)`
 on any `BIGINT` column. DuckDB binds the verified program once and executes it
 on vectors. The optional `loom_apply_jit` compiles the same IR into one
-checked loop using LLVM ORC. Both accept a binary Substrait 0.110.0
-`ExtendedExpression` directly, for example
+checked loop using LLVM ORC. Both require a binary Substrait 0.110.0
+`ExtendedExpression`, for example
 `loom_apply_jit('assets/udf/clip.substrait', amount)`.
 See the [scalar UDF example and C++ comparison](docs/duckdb-udf.md)
 for build instructions, supported operations and benchmark commands.
 
 ## Serve a verified function from DuckDB
 
-Run `CALL loom_register('score', 'assets/udf/clip.l2ir');` followed by
+Run `CALL loom_register('score', 'assets/udf/clip.substrait');` followed by
 `CALL loom_serve('127.0.0.1', 8080);` in a persistent DuckDB session.
 The [HTTP example](docs/duckdb-serve.md) uses the returned token to send
 integer batches, inspect call counts and stop the listener.
@@ -213,14 +239,14 @@ cargo build --release -p loom-cli
 cat assets/quickstart.ron
 ```
 
-This is a 5-row program: for each row, append `Int32(42)` to the output.
+This program writes five rows of six constants, including `out_id = 42`.
 Edit `assets/quickstart.ron` or write your own.
 
 ### 3. Convert and verify
 
 ```bash
-cargo run --release -p loom-cli -- convert assets/quickstart.ron assets/quickstart.l2ir
-cargo run --release -p loom-cli -- verify-l2core assets/quickstart.l2ir
+cargo run --release -p loom-cli -- convert assets/quickstart.ron assets/quickstart.substrait
+cargo run --release -p loom-cli -- verify-l2core assets/quickstart.substrait
 ```
 
 `verify-l2core` exits nonzero on malformed or rejected IR and reports the
@@ -228,20 +254,21 @@ reason on stderr. The verifier accounts for loop iterations in the step and
 output event limits. A cursor starts at zero and advances by the positive
 constant in `cursor + stride`.
 
-### 4. Embed as external sidecar
+### 4. Bind the plan to the file
 
 ```bash
-cargo run --release -p loom-cli -- sidecar embed-external assets/data.parquet assets/quickstart.l2ir
+cargo run --release -p loom-cli -- sidecar embed-external assets/data.parquet assets/quickstart.substrait
 ```
 
-Writes `assets/data.parquet.loomsidecar`. The original `assets/data.parquet` is never touched.
+Writes `assets/data.parquet.substrait`. The original `assets/data.parquet` is never touched.
 
 ### 5. Run the DuckDB extension
 
-Build the extension:
+Build the extension from the repository root.
 
 ```bash
-cd contrib/duckdb-ext && mkdir -p build && cd build && cmake .. && make -j$(sysctl -n hw.logicalcpu) && cd ../../..
+cmake -S contrib/duckdb-ext -B contrib/duckdb-ext/build -DCMAKE_BUILD_TYPE=Release
+cmake --build contrib/duckdb-ext/build --parallel 2
 ```
 
 Load the extension with DuckDB CLI v1.5.3.
@@ -251,7 +278,7 @@ duckdb -unsigned \
   -c "LOAD '$(pwd)/contrib/duckdb-ext/build/loom.duckdb_extension'; SELECT * FROM loom_scan('$(pwd)/assets/data.parquet');"
 ```
 
-The decoded data is real Arrow — any SQL works. Try complex queries:
+Run these queries to group and filter the six decoded columns.
 
 ```bash
 duckdb -unsigned -c "
@@ -305,7 +332,8 @@ loom_free_bytes    → free returned byte buffers
 ## Correctness Model
 
 The offline gates share [17 L2Core programs](crates/loom-ffi/tests/semantic_parity.rs).
-Each job uses the same Rust AST, expected slice offsets and acceptance decisions.
+The tests round-trip each program through a Substrait Kernel plan before
+comparing the expected reads and acceptance decisions.
 
 | Check | Evidence |
 | --- | --- |
@@ -317,82 +345,42 @@ Each job uses the same Rust AST, expected slice offsets and acceptance decisions
 At query time Rust validates each plan against the bound files. Fixed-width
 L2Core loops use `loom_scan_open`, richer indexed plans use `loom_index_open`,
 and general L2Core examples use the interpreter. Lean and K run offline.
-The proofs apply to the models. The Rust implementation, native code,
-Arrow ABI and file-format readers remain outside the proof boundary.
+The proofs apply to the models. The Protobuf parser, Rust implementation,
+native code, Arrow ABI and file-format readers remain outside that boundary.
 
 See [semantics and reproduction](contrib/kloom/docs/SEMANTICS.md).
 
-## 4-Gate Routing
+## Execution and trust boundaries
 
-Every sidecar read passes through four fail-closed gates:
-
-1. Engine integrated? → no → fallback
-2. Sidecar present? → no → fallback
-3. Content-hash match? → no → fallback
-4. Encoding supported? → no → fallback
-5. All pass → Loom-native decode
-
-Content hashes use **BLAKE3-256** (`blake3:<hex>`) for tamper-resistant binding.
-
-## End-to-End Flow
-
-```
- ┌──────────────────────────────────────────────────────────────────────┐
- │                        DATA PRODUCER                                 │
- │                                                                      │
- │  Parquet / Lance / Vortex                        L2Core Decode IR    │
- │  ┌──────────────────┐                           ┌──────────────┐    │
- │  │  id  name  score │     loom sidecar          │ for i in 0..N │    │
- │  │   1  alice  0.5  │──── embed-external ──────→│   copy input  │    │
- │  │   2  bob    1.2  │                           │   → output    │    │
- │  └──────────────────┘                           └──────────────┘    │
- │         │                                              │             │
- │         │         data.parquet.loomsidecar             │             │
- │         └──────────────┬───────────────────────────────┘             │
- └────────────────────────┼────────────────────────────────────────────┘
-                          │
-               ship / distribute / Iceberg snapshot
-                          │
- ┌────────────────────────┼────────────────────────────────────────────┐
- │                        │         DATA CONSUMER                       │
- │                        ▼                                             │
- │  ┌─────────────────────────────────────────────────────────────┐    │
- │  │                    loom-ffi (C ABI)                          │    │
- │  │                                                              │    │
- │  │  extract ──→ verify ──→ 4-gate route ──→ decode             │    │
- │  │     │           │         ┌───┴───┐           │              │    │
- │  │     │    verify_l2core    │ Loom  │ Host     │              │    │
- │  │     │    + kloom diff     │ native│ native   │              │    │
- │  │     │                     │ decode│ fallback │              │    │
- │  │     │                     └───┬───┴─────┬────┘              │    │
- │  │     │                         │         │                   │    │
- │  │     │                    interp/JIT   host reader           │    │
- │  └─────┼─────────────────────────┼─────────┼──────────────────┘    │
- │        │                         │         │                        │
- │        ▼                         ▼         ▼                        │
- │  ┌─────────────────────────────────────────────────────────────┐    │
- │  │              DuckDB / Spark / DataFusion / Arrow             │    │
- │  │                                                              │    │
- │  │  SELECT * FROM loom_scan('data.parquet')                     │    │
- │  │  ┌──────────────────────────────┐                            │    │
- │  │  │  id  name   score            │                            │    │
- │  │  │   1  alice   0.5             │                            │    │
- │  │  │   2  bob     1.2             │                            │    │
- │  │  └──────────────────────────────┘                            │    │
- │  └─────────────────────────────────────────────────────────────┘    │
- └──────────────────────────────────────────────────────────────────────┘
+```text
+Substrait Plan + local input                 ExtendedExpression + BIGINT
+              │                                             │
+   validate schema, extension,                    validate types, anchors,
+   budgets and file bindings                       functions and limits
+              │                                             │
+    checked decoder or ranges                    bounded vector instructions
+              │                                             │
+   interpreter / scan / DecodeScan JIT           vector loop / scalar JIT
+              └────────────────── DuckDB ───────────────────┘
 ```
 
-The Decode IR is the contract: verified once at write time, replayed at read time.
-The sidecar is strippable — engines that don't understand it fall back to their
-own native reader seamlessly.
+The internal L2Core model and verifier handle Kernel programs. Other extensions
+and scalar functions have their own validators. A host can use `loom_route`
+to decide whether an integrated reader can handle a file. DuckDB's explicit
+`loom_scan` reports validation failures. To use DuckDB's own Parquet reader,
+call `read_parquet`.
+
+BLAKE3 hashes detect changes to bound data. They do not authenticate the
+producer or establish that a chosen decoder matches the intended format.
+Use a trusted producer and keep inputs immutable during a scan.
 
 ## Repository Map
 
 | Path | Purpose |
 |------|---------|
-| `crates/loom-ir-core` | Zero-dependency decode IR — L2Core program model, sidecar overlay, BLAKE3 content-hash identity, 4-gate routing, verifier |
-| `crates/loom-ffi` | Production core + C ABI — `interp/` Rust decoder (kloom-verified), `jit/` melior/LLVM acceleration, 7-function FFI surface |
+| `crates/loom-ir-core` | Substrait Kernel and IndexedScan, internal L2Core model, verifier, file bindings and routing |
+| `crates/loom-substrait-scan` | FixedWidthScan and DecodeScan extensions |
+| `crates/loom-ffi` | C ABI, Rust interpreter, scan readers, scalar validation and lowering |
 | `crates/loom-parquet-ingress` | Parquet adapter — sidecar extract/embed, decode IR auto-generation, chunk binding computation |
 | `crates/loom-vortex-ingress` | Vortex adapter — ingress boundary for real Vortex files |
 | `crates/loom-lance-ingress` | Lance adapter and offline file and snapshot layout discovery |
@@ -401,55 +389,20 @@ own native reader seamlessly.
 | `contrib/duckdb-ext` | C++ DuckDB extension (links `libloom_ffi.a`) |
 | `contrib/kloom` | K framework spec-oracle for differential verification |
 
-## Architecture
-
-```
-Parquet / Lance / Vortex
-        │
-  .loomsidecar (external)  or  embedded metadata
-        │
-        ▼
-  loom-ffi (C ABI)
-  extract → verify → 4-gate route → decode
-        │
-   ┌────┴────┐
-   ▼         ▼
-Loom-native  Host-native
-   decode      fallback
-(L2Core interp)  │
-   │             │
-   └─────┬───────┘
-         ▼
-  DuckDB / Arrow consumer
-```
-
 ## Encodings
 
 Raw, bitpack, frame-of-reference, dictionary, RLE, FSST, dict-over-FSST,
 ALP Float32/Float64. L2Core IR supports Boolean, Int32, Int64, Float32,
 Float64, Utf8.
 
-## Decode runtime & JIT
+## Decode runtime and JIT
 
-The production decode runtime is the **L2Core interpreter**: `loom_decode`
-extracts the sidecar, verifies the IR, evaluates the 4-gate route, and — on the
-Loom-native path — interprets the program to a real Arrow `RecordBatch`, returned
-as a bare IPC stream and via the Arrow C Data Interface. The DuckDB `loom_scan`
-table function materializes those columns into typed SQL rows. Auto-generated IR
-(`generate_decode_ir_from_parquet`) covers non-null i32/i64/f32/f64/bool, nullable
-fixed-width, and non-null Utf8 columns.
+For general Kernel programs, `loom_decode` runs the L2Core interpreter and
+returns Arrow IPC. `loom_decode_carray` exports through the Arrow C Data Interface.
+Fixed-width and indexed readers can project columns directly. The default
+DuckDB build has no LLVM dependency.
 
-The melior/LLVM **JIT** is compiled in and validated against the interpreter in
-CI (offline differential, `production_arrow_semantic_*`), but is **not yet wired
-to the production sidecar FFI** — routing decode through the JIT is future work.
-The DuckDB extension links `libloom_ffi.a` built with `--no-default-features`.
-The default build has no LLVM dependency. Enabling `LOOM_UDF_JIT` links
-LLVM separately for scalar UDFs and leaves `loom_scan` unchanged.
-
-## Why Loom
-
-Data engines share query plans and columnar memory. They don't share the
-decoder with the data. AnyBlox predicted Decode IR as the bridge. Loom builds
-it: a decoder small enough to verify, total enough to terminate, and
-Arrow-shaped enough that any host engine can consume the result without
-learning every source format.
+Enable `LOOM_UDF_JIT` for `loom_apply_jit`, compiled HTTP functions and
+`DecodeScan`. The separate Rust melior/LLVM backend is tested offline against
+the interpreter. General Kernel plans still use the interpreter or a matching
+fixed-width reader.

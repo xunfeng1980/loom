@@ -4,34 +4,44 @@ Stock DuckDB CLI v1.5.3 rejected both a direct scan of the downloaded
 `model.safetensors` and a call to `read_safetensors`. The Rust
 [offline adapter](../crates/loom-safetensors-layout/src/lib.rs) translates
 the [SafeTensors layout](https://github.com/huggingface/safetensors#format)
-into either a Substrait extension table or the original LIX1 sidecar.
-Both paths read the same unmodified checkpoint. The current Loom DuckDB
-extension accepts either plan. Earlier LIX1 readers can keep using LIX1.
+into a Substrait plan for the unmodified checkpoint. Choose the projection
+with `loom sidecar generate model.safetensors --tensor NAME`.
+
+| Generator option | Extension | Plan path | DuckDB |
+| --- | --- | --- | --- |
+| Default or `--format indexed` | `loom.physical.v1.IndexedScan` | `model.safetensors.substrait` | Auto-discovered or explicit |
+| `--format fixed-width` | `loom.scan.v1.FixedWidthScan` | `model.safetensors.fixed-width.substrait` | Explicit `substrait := 'path'` |
 
 ## What travels in the Substrait plan
 
 The producer writes a binary Substrait 0.110.0 `Plan` with one root and one
 [`ReadRel.extension_table`](https://github.com/substrait-io/substrait/blob/v0.110.0/proto/substrait/algebra.proto).
 The base schema declares the required names, scalar types and lists.
-`detail` packs [`loom.scan.v1.FixedWidthScan`](../crates/loom-substrait-scan/scan.proto)
-in a protobuf `Any`. It carries the byte length, BLAKE3 digest, row count
-and a contiguous offset and dimension per column. For this matrix the
-first row starts at byte 808088 and each row contains 384 float32 values.
-The plan has no file path, tensor data, executable code or nested LIX1.
+The `detail` field packs the selected extension in a Protobuf `Any`.
 
-The [consumer](../crates/loom-substrait-scan/src/lib.rs) limits the plan to
-64 KiB, checks the schema, type URL, dimensions, ranges and per-column
-budget, and lowers the result to the same in-memory ranges as LIX1.
-DuckDB supplies the local file. The [shared reader](../crates/loom-ffi/src/indexed_scan.rs)
-checks the entire file digest at bind and reads only projected columns in
-batches. The explicit Substrait path rejects a bad plan even when a valid
-LIX1 sidecar exists. It also rejects `version`, extra relations, filters
-and projections inside the plan. DuckDB handles the SQL operations.
+- [`IndexedScan`](../crates/loom-ir-core/physical.proto) describes the
+  fields, input, row group and column spans. The plan's
+  `advanced_extensions.enhancement` holds `loom.physical.v1.Bindings`,
+  tying the file size and digest to the unbound plan identity.
+- [`FixedWidthScan`](../crates/loom-substrait-scan/scan.proto) contains the
+  byte length, BLAKE3 digest, row count and one contiguous offset and
+  dimension per column. For this matrix the first row starts at byte
+  808088 and each row contains 384 float32 values. The
+  [consumer](../crates/loom-substrait-scan/src/lib.rs) limits this compact
+  plan to 64 KiB and checks its schema, type URL, dimensions, ranges and
+  per-column budget before lowering to in-memory ranges.
 
-This MVP requires a consumer that implements this extension. The file
-digest binds the plan to the file. It cannot authenticate a plan's author
-or prove that an in-bounds offset belongs to the claimed tensor. Use a
-trusted producer and authorize access to the whole immutable file.
+Both use the [same reader](../crates/loom-ffi/src/indexed_scan.rs).
+DuckDB supplies the local file. The reader checks the entire digest at
+bind and reads projected columns in batches. An explicit invalid plan
+fails even if an adjacent valid plan exists. The reader rejects filters,
+extra relations and projections inside these plans. DuckDB handles SQL
+operations.
+
+A consumer needs the selected extension implementation. The digest
+cannot authenticate a plan's author or prove that an in-bounds offset
+belongs to the claimed tensor. Use a trusted producer and authorize access
+to the whole immutable file.
 
 ## Reproduce the SQL query
 
@@ -49,8 +59,8 @@ curl -fLsS "$base/vocab.txt" -o "$dest/vocab.txt"
   cd "$dest"
   echo "53aa51172d142c89d9012cce15ae4d6cc0ca6895895114379cacb4fab128d9db  model.safetensors" | shasum -a 256 -c -
   echo "07eced375cec144d27c900241f3e339478dec958f92fddbc551f295c992038a3  vocab.txt" | shasum -a 256 -c -
-  "$root/target/release/loom" sidecar generate model.safetensors --tensor embeddings.word_embeddings.weight --format substrait
-  sql=$(sed "s/loom_scan('model.safetensors')/loom_scan('model.safetensors', substrait := 'model.safetensors.substrait')/" "$root/scripts/duckdb-minilm.sql")
+  "$root/target/release/loom" sidecar generate model.safetensors --tensor embeddings.word_embeddings.weight --format fixed-width
+  sql=$(sed "s/loom_scan('model.safetensors')/loom_scan('model.safetensors', substrait := 'model.safetensors.fixed-width.substrait')/" "$root/scripts/duckdb-minilm.sql")
   duckdb -unsigned -bail -c "LOAD '$root/contrib/duckdb-ext/build/loom.duckdb_extension';
     SET threads=4;
     $sql"
@@ -86,14 +96,22 @@ python3.12 -m venv "$dest/venv"
 "$dest/venv/bin/python" scripts/duckdb-safetensors.py --minilm "$dest" --json "$dest/results.json"
 ```
 
-Both paths matched all 11,720,448 float32 values byte for byte against the
-reference SDK and matched NumPy's top five IDs, tokens and scores within
-an absolute score tolerance of 0.000002. The test exports only the SQL
+For each plan the test checks all 11,720,448 float32 values byte for byte
+against the reference SDK and compares NumPy's top five IDs, tokens and
+scores within an absolute score tolerance of 0.000002. The test exports only the SQL
 result to temporary Parquet for comparison. Without `--minilm` it uses
 local SDK fixtures, including empty and mixed-shape tensors, malformed
 plans and mutations outside the selected tensor.
 
-## LIX1 and Substrait timings
+The 90,868,376-byte MiniLM checkpoint uses a 548-byte IndexedScan plan
+and a 267-byte FixedWidthScan plan. Both passed the full value comparison
+and the nearest-neighbor query in DuckDB v1.5.3 on macOS ARM64.
+
+## Historical LIX1 and FixedWidthScan timings
+
+This comparison predates the retirement of LIX1. The Substrait column
+refers to FixedWidthScan. The current script compares IndexedScan with
+FixedWidthScan. These numbers do not measure IndexedScan.
 
 The benchmark uses a warm filesystem cache, four DuckDB threads, one
 release extension and alternating AB and BA pairs. Generation and fresh
@@ -137,7 +155,7 @@ same scan implementation after binding.
 - The adapter reads the bounded JSON header, checks tensor names, shapes,
   element types and contiguous offsets, and hashes the file incrementally.
   Each selected column uses one span. The 90,868,376-byte model yielded a
-  267-byte Substrait plan or a 380-byte LIX1 sidecar for the 30,522 × 384 matrix.
+  267-byte FixedWidthScan plan for the 30,522 × 384 matrix.
 - A rank-one tensor becomes a scalar column. Rank two becomes a fixed-size
   DuckDB array. The tensor name is preserved, including dots. Quote it in
   SQL. Supported projected types are F32, F64, I32 and I64. Other types,
