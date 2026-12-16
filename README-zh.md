@@ -60,6 +60,17 @@ SELECT * FROM loom_scan('values.parquet') LIMIT 5;"
 生成器离线读取原文件，写出相邻的 sidecar。绑定查询时，扩展验证 IR，并分块读取完整文件核对 BLAKE3。
 执行时只读取所需列，按行区间并行写入 DuckDB 向量。扫描期间请保持本地文件不变。
 
+## 用同一个 DuckDB 扩展读取 SafeTensors
+
+用新版 CLI 为本地模型选择一个张量，生成相邻的 sidecar。已有的 LIX1 扩展可以直接从原文件中读取权重。
+
+```sh
+target/release/loom sidecar generate model.safetensors --tensor embeddings.word_embeddings.weight
+```
+
+在 MiniLM 的 104 个张量中，这个矩阵对应 30,522 行 `FLOAT[384]`。
+[完整示例](docs/duckdb-safetensors.md)包含模型下载、SQL 近邻查询和逐字节对照。
+
 ## 手写 IR 演示
 
 下面的独立示例运行常量程序，演示 IR 到 Arrow 的转换。`assets/data.parquet`

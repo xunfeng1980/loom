@@ -76,6 +76,19 @@ At bind, the extension verifies the IR and streams through all byte ranges
 to check their BLAKE3 hashes. Execution reads projected columns in parallel.
 Keep the local files immutable during use.
 
+## Query SafeTensors with the same DuckDB extension
+
+The current CLI can select a tensor from a checkpoint and generate an adjacent
+sidecar. An existing LIX1 reader can then query weights in the original file.
+
+```sh
+target/release/loom sidecar generate model.safetensors --tensor embeddings.word_embeddings.weight
+```
+
+For MiniLM this projects one of 104 tensors as 30,522 rows of `FLOAT[384]`.
+The [worked example](docs/duckdb-safetensors.md) includes model download,
+SQL nearest neighbors and a byte-for-byte comparison with the reference reader.
+
 ## Handwritten IR demo
 
 The separate example below runs a constant program to demonstrate Arrow output.
