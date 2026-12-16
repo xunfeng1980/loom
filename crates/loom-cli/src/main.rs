@@ -1,6 +1,7 @@
 #![allow(deprecated)]
 use std::env;
 use std::fs;
+use std::path::Path;
 
 use loom_ir_core::full_verifier::verify_l2_core;
 use loom_ir_core::l2_core::L2CoreProgram;
@@ -54,7 +55,7 @@ fn usage() -> String {
     let mut s = String::new();
     s.push_str("loom — Loom sidecar CLI (Phase 101)\n\n");
     s.push_str("USAGE:\n");
-    s.push_str("  loom sidecar generate <file.parquet|file.lance>     Generate fixed-width physical sidecar\n");
+    s.push_str("  loom sidecar generate <file.parquet|file.lance|dataset.lance> [--version N]\n");
     s.push_str("  loom sidecar embed <parquet_file> [ir_file]          Embed sidecar inline (dev only)\n");
     s.push_str("  loom sidecar embed-external <parquet_file> [ir_file] Write external .loomsidecar file\n");
     s.push_str("  loom gen-ir <output.l2ir|output.ron>                 Generate L2Core IR file (binary or RON)\n");
@@ -65,7 +66,7 @@ fn usage() -> String {
 }
 
 fn sidecar_usage() -> String {
-    "USAGE: loom sidecar generate <file.parquet|file.lance>\n       loom sidecar <embed|embed-external> <parquet_file> [ir_file]".to_string()
+    "USAGE: loom sidecar generate <file.parquet|file.lance|dataset.lance> [--version N]\n       loom sidecar <embed|embed-external> <parquet_file> [ir_file]".to_string()
 }
 
 // ── sidecar ───────────────────────────────────────────────────────────────
@@ -73,7 +74,11 @@ fn sidecar_usage() -> String {
 fn sidecar(mode: &str, args: Vec<String>) -> Result<(), String> {
     match mode {
         "generate" => match args.as_slice() {
-            [path] => sidecar_generate(path),
+            [path] => sidecar_generate(path, None),
+            [path, flag, version] if flag == "--version" => {
+                let n = version.parse::<u64>().ok().filter(|n| *n > 0).ok_or_else(sidecar_usage)?;
+                sidecar_generate(path, Some(n))
+            }
             _ => Err(sidecar_usage()),
         },
         "embed" => sidecar_embed(args),
@@ -82,18 +87,72 @@ fn sidecar(mode: &str, args: Vec<String>) -> Result<(), String> {
     }
 }
 
-fn sidecar_generate(path: &str) -> Result<(), String> {
-    let file = fs::read(path).map_err(|e| format!("cannot read {path}: {e}"))?;
-    let overlay = if file.ends_with(b"LANC") {
-        loom_lance_layout::generate(&file).map_err(|e| format!("{path}: {e}"))?
+fn sidecar_generate(path: &str, version: Option<u64>) -> Result<(), String> {
+    let path = path.trim_end_matches('/');
+    let root = Path::new(path);
+    let overlay = if root.is_dir() {
+        if !root.join("_versions").is_dir() {
+            return Err("expected a local Lance dataset".into());
+        }
+        lance_index(root, version)?
     } else {
-        loom_parquet_ingress::generate_physical_sidecar(&file)
-            .map_err(|e| format!("{path}: {e}"))?
+        if version.is_some() {
+            return Err("--version requires a Lance dataset directory".into());
+        }
+        let file = fs::read(root).map_err(|e| format!("cannot read {path}: {e}"))?;
+        if file.ends_with(b"LANC") {
+            match loom_lance_layout::generate(&file) {
+                Ok(overlay) => overlay,
+                Err(e) if e.contains("unsupported Lance trailer") => return Err(e),
+                Err(_) => lance_index(root, None)?,
+            }
+        } else {
+            match loom_parquet_ingress::generate_physical_sidecar(&file) {
+                Ok(overlay) => overlay,
+                Err(e) if e.0.starts_with("unsupported Parquet") => {
+                    loom_parquet_ingress::generate_indexed_sidecar(file)?
+                }
+                Err(e) => return Err(format!("{path}: {e}")),
+            }
+        }
     };
-    let out = format!("{path}.loomsidecar");
+    let suffix = version.map(|n| format!(".v{n}")).unwrap_or_default();
+    let out = format!("{path}{suffix}.loomsidecar");
     fs::write(&out, overlay.encode()).map_err(|e| format!("cannot write {out}: {e}"))?;
     println!("Generated physical sidecar: {out}");
     Ok(())
+}
+
+fn lance_index(root: &Path, version: Option<u64>) -> Result<SidecarOverlay, String> {
+    use loom_ir_core::indexed::Plan;
+    use loom_ir_core::sidecar::compute_chunk_hash;
+    use sha2::{Digest, Sha256};
+    let python = env::var_os("LOOM_PYTHON").unwrap_or_else(|| "python3".into());
+    let output = std::process::Command::new(python)
+        .args(["-I", "-c", loom_lance_layout::INDEX_PRODUCER])
+        .arg(root)
+        .arg(version.unwrap_or(0).to_string())
+        .output()
+        .map_err(|e| format!("Lance generation needs LOOM_PYTHON with pylance and pyarrow: {e}"))?;
+    if !output.status.success() {
+        return Err(format!("{} (check LOOM_PYTHON with pylance and pyarrow)",
+            String::from_utf8_lossy(&output.stderr).trim()));
+    }
+    let (plan, hashes): (Plan, Vec<String>) =
+        serde_json::from_slice(&output.stdout).map_err(|e| e.to_string())?;
+    if hashes.len() != plan.sources.len() || version.is_some() && version != plan.version {
+        return Err("invalid snapshot metadata".into());
+    }
+    let mut inputs = Vec::new();
+    for (name, hash) in plan.sources.iter().zip(hashes) {
+        let path = if name.is_empty() { root.to_owned() } else { root.join(name) };
+        let bytes = fs::read(path).map_err(|e| e.to_string())?;
+        if format!("{:x}", Sha256::digest(&bytes)) != hash {
+            return Err("source changed while generating sidecar".into());
+        }
+        inputs.push((bytes.len() as u64, compute_chunk_hash(&bytes)));
+    }
+    plan.overlay(inputs)
 }
 
 #[allow(deprecated)]

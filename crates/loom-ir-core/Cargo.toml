@@ -8,3 +8,5 @@ description = "Independent Loom decode IR — L2Core codec, verifier, sidecar ov
 fnv = { workspace = true }
 blake3 = { workspace = true }
 serde = { workspace = true }
+
+serde_json = { workspace = true }

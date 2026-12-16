@@ -5,6 +5,7 @@ edition = "2021"
 description = "Isolated local Parquet file ingress adapter for Loom"
 
 [dependencies]
+bytes = "1"
 arrow-array = { workspace = true }
 arrow-schema = { workspace = true }
 base64 = "0.22.1"

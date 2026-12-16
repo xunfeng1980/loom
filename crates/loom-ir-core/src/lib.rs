@@ -14,3 +14,5 @@ pub mod full_verifier;
 pub mod sidecar;
 pub mod sidecar_routing;
 pub mod fixed_width;
+
+pub mod indexed;

@@ -11,6 +11,8 @@
 
 pub mod decode_ir_gen;
 mod physical_layout;
+mod indexed_layout;
+pub use indexed_layout::generate_indexed_sidecar;
 pub use physical_layout::generate_physical_sidecar;
 pub mod source_contract;
 pub mod sidecar_parquet;

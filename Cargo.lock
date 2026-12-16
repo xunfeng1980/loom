@@ -3490,6 +3490,8 @@ dependencies = [
  "loom-parquet-ingress",
  "ron",
  "serde",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]
@@ -3530,6 +3532,7 @@ dependencies = [
  "blake3",
  "fnv",
  "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -3561,6 +3564,7 @@ dependencies = [
  "arrow-array",
  "arrow-schema",
  "base64",
+ "bytes",
  "crc32fast",
  "loom-ffi",
  "loom-ir-core",
