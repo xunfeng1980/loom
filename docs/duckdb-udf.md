@@ -53,7 +53,7 @@ cmp target/double.l2ir assets/udf/double.l2ir
    A prepared query keeps its bound program. A new bind sees changed bytes.
 3. [DuckDB](../contrib/duckdb-ext/loom_udf.cpp) runs one vector kernel per
    operation with temporary vectors for intermediate results. The hot loop
-   runs in C++ without file access, Rust calls, or JIT compilation.
+   for `loom_apply` runs in C++ without file access or Rust calls.
 
 The `loom.udf.i64.v1` profile requires one eight-byte input, an explicit
 signed bitcast and one `Int64` output. It accepts identity, `Add`, `Sub`,
@@ -91,6 +91,98 @@ The MiniLM checkpoint produced 30,522 rows, zero mismatches and a sum of
 1,070,552. This checks composition with a real scan. The timings below use
 a separate in-memory table to isolate the UDF comparison.
 
+## Optional LLVM JIT
+
+Build the CLI and Rust library as above. Install LLVM development headers
+and shared libLLVM, then select `llvm-config` from that installation.
+The following build includes the two C++ benchmark controls. Omit
+`-DLOOM_UDF_BENCHMARK=ON` and the runner's `--bench` flag to test just the
+two Loom backends. Use a fresh DuckDB process when switching builds.
+
+```sh
+cmake -S contrib/duckdb-ext -B target/udf-jit -DCMAKE_BUILD_TYPE=Release \
+  -DLOOM_UDF_JIT=ON -DLOOM_UDF_BENCHMARK=ON \
+  -DLOOM_LLVM_CONFIG="$(command -v llvm-config)"
+cmake --build target/udf-jit --parallel 2
+python3 scripts/duckdb-udf.py --jit
+```
+
+On Apple Silicon with Homebrew, the local test used
+`-DLOOM_LLVM_CONFIG=/opt/homebrew/opt/llvm@22/bin/llvm-config`.
+The JIT extension needs its matching LLVM shared library at runtime.
+
+```sql
+LOAD 'target/udf-jit/loom.duckdb_extension';
+CREATE TEMP MACRO score_jit(x) AS loom_apply_jit('assets/udf/clip.l2ir', x);
+SELECT i, score_jit(i) FROM range(-3, 4) t(i);
+```
+
+Both entry points call the same Rust verifier. On a cache miss the
+[JIT backend](../contrib/duckdb-ext/loom_udf_jit.cpp) translates the
+validated instruction sequence into LLVM IR using IRBuilder, verifies the
+module and compiles it with ORC. The generated loop checks overflow at each
+step and keeps intermediate results in SSA values. Only DuckDB supplies
+input and output pointers and the row count. No user-provided LLVM text
+is accepted. JIT errors fail the query. There is no silent fallback.
+
+The two backends have separate 32-entry connection caches. A bound function
+retains its executable code even if the cache is cleared. Flat non-null data
+uses one call per vector. Nullable chunks use contiguous runs of valid rows.
+The adapter materializes selected rows before evaluating a dictionary vector.
+Those cases have different costs from the dense benchmark. The JIT follows
+the same arithmetic contract and has no independent formal equivalence proof.
+
+### JIT results against the two baselines
+
+The same process loaded all four implementations for each trial. Run from
+the repository root with the benchmark build above.
+
+```sh
+for trial in 1 2 3; do
+  for threads in 1 4; do
+    python3 scripts/duckdb-udf.py --jit --bench --threads "$threads" --rounds 24 \
+      --json "target/udf-jit-${threads}-${trial}.json"
+  done
+done
+```
+
+DuckDB v1.5.3 (14eca11bd9), LLVM 22.1.7, macOS 26.5.2 ARM64, release build.
+Each cell is the median of three independent process medians in milliseconds,
+each from 24 rotating prepared runs after two warmups. Queries aggregate
+10 million rows as described below. Deltas use the unrounded medians.
+
+| Threads | Expression | Vector | JIT | C++ UDF | SQL | JIT vs vector | JIT vs C++ |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | x × 2 | 19.06 | 15.56 | 14.87 | 9.38 | −18.4% | +4.6% |
+| 1 | clamp(3x + 7, 0, 100) | 27.94 | 21.94 | 24.33 | 115.42 | −21.5% | −9.8% |
+| 4 | x × 2 | 6.91 | 6.04 | 5.07 | 3.81 | −12.6% | +19.1% |
+| 4 | clamp(3x + 7, 0, 100) | 10.70 | 7.58 | 7.77 | 33.30 | −29.2% | −2.5% |
+
+The JIT reduced single-thread clamp projection time from 17.59 to
+11.93 ms. The C++ projection took 14.35 ms. The JIT beat the C++ clamp
+in all three single-thread trials by 7.3% to 10.6%. At four threads the
+relative difference ranged from −3.1% to +4.6%. The parallel clamp results
+overlap. The native double UDF won in all six trials. Both native controls
+already fuse their operations, so the comparison with them also reflects
+differences in generated machine code.
+
+| Threads | Expression | First JIT query | First C++ query | First JIT bind | Cached JIT bind |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 1 | Double | 19.93 | 14.71 | 3.78 | 0.16 |
+| 1 | Clamp | 24.52 | 24.65 | 2.44 | 0.13 |
+| 4 | Double | 9.66 | 4.69 | 3.12 | 0.15 |
+| 4 | Clamp | 10.67 | 6.89 | 2.50 | 0.12 |
+
+Binding times come from DuckDB's `planner_binding` field and are included
+in the first query. They include file I/O, verification, code generation and
+other binder work. Double was the first expression to initialize LLVM in
+each process. A second direct query rereads the file and reuses the code.
+The benchmark excludes process startup and loading libLLVM. Short, one-off
+queries can spend more time binding than evaluating rows.
+
+All sums matched the controls. The MiniLM query above with `score_jit`
+also matched the C++ clamp on all 30,522 rows, with the same sum.
+
 ## Compare with native C++ and SQL
 
 Build a separate extension with two handwritten vectorized C++ controls.
@@ -119,12 +211,13 @@ The runner checks all sums, including warmups.
 DuckDB JSON profiling measures elapsed query time for the scan, projection
 and aggregation. The first direct query also includes SQL planning and
 binding, including the first IR read and verification for Loom. Process
-startup, extension loading and table creation are excluded. The hot result
-is the median of 18 prepared runs after two warmups per query, rotating the
-execution order. First runs are single observations in fixed order and do
-not isolate verification time.
+startup, extension loading and table creation are excluded. The runner
+also executes a second direct query to measure binding with a warm cache.
+By default the hot result is the median of 18 prepared runs after two
+warmups per query, rotating the execution order. First runs are single
+observations in fixed order and do not isolate verification time.
 
-### Local results
+### Earlier vector-only results
 
 DuckDB v1.5.3 (14eca11bd9), release build, macOS 26.5.2 on ARM64.
 Each pair is **first / hot median** in milliseconds. The last column uses

@@ -165,8 +165,9 @@ SQL nearest neighbors and a byte-for-byte comparison with the reference reader.
 
 After loading the extension, use `loom_apply('assets/udf/double.l2ir', amount)`
 on any `BIGINT` column. DuckDB binds the verified program once and executes it
-on vectors. See the [scalar UDF example and C++ comparison](docs/duckdb-udf.md)
-for supported operations and benchmark commands.
+on vectors. The optional `loom_apply_jit` compiles the same IR into one
+checked loop using LLVM ORC. See the [scalar UDF example and C++ comparison](docs/duckdb-udf.md)
+for build instructions, supported operations and benchmark commands.
 
 ## Handwritten IR demo
 
@@ -415,8 +416,9 @@ fixed-width, and non-null Utf8 columns.
 The melior/LLVM **JIT** is compiled in and validated against the interpreter in
 CI (offline differential, `production_arrow_semantic_*`), but is **not yet wired
 to the production sidecar FFI** — routing decode through the JIT is future work.
-The DuckDB extension links `libloom_ffi.a` built `--no-default-features`, so the
-JIT/LLVM is excluded from the loadable extension.
+The DuckDB extension links `libloom_ffi.a` built with `--no-default-features`.
+The default build has no LLVM dependency. Enabling `LOOM_UDF_JIT` links
+LLVM separately for scalar UDFs and leaves `loom_scan` unchanged.
 
 ## Why Loom
 

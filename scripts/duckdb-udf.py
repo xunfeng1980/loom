@@ -52,7 +52,8 @@ def build_case(work, name, expression):
     return quote(artifact)
 
 
-def check(bench):
+def check(bench, function):
+    print("Checking", function)
     with tempfile.TemporaryDirectory() as work:
         branch = build_case(
             work,
@@ -62,13 +63,13 @@ def check(bench):
         identity = build_case(work, "identity", 'Var("x")')
         # Filtered, nullable values, multiple chunks, tail and two different branches.
         checks = [
-            ("loom_apply('assets/udf/double.l2ir', x)", "x * 2"),
+            (f"{function}('assets/udf/double.l2ir', x)", "x * 2"),
             (
-                "loom_apply('assets/udf/clip.l2ir', x)",
+                f"{function}('assets/udf/clip.l2ir', x)",
                 "CASE WHEN x IS NOT NULL THEN " + SQL["clip"] + " END",
             ),
             ("branch_score(x)", "x*x-(20-x)"),
-            (f"loom_apply({identity}, x)", "x"),
+            (f"{function}({identity}, x)", "x"),
         ]
         if bench:
             checks += [
@@ -80,13 +81,13 @@ def check(bench):
         )
         rows, _ = query(f"""
             SET threads=4;
-            CREATE TEMP MACRO branch_score(v) AS loom_apply({branch}, v);
+            CREATE TEMP MACRO branch_score(v) AS {function}({branch}, v);
             CREATE TEMP TABLE vals AS SELECT i, CASE WHEN i%11<>0 THEN i%201-100 END AS x
               FROM range(500003) t(i);
             SELECT count(*), count(*) FILTER (WHERE {comparisons}) FROM vals WHERE i%5<>0;
-            SELECT loom_apply('assets/udf/double.l2ir',-12),
-                   loom_apply('assets/udf/clip.l2ir',NULL::BIGINT) IS NULL,
-                   loom_apply('assets/udf/double.l2ir',-4611686018427387904::BIGINT);
+            SELECT {function}('assets/udf/double.l2ir',-12),
+                   {function}('assets/udf/clip.l2ir',NULL::BIGINT) IS NULL,
+                   {function}('assets/udf/double.l2ir',-4611686018427387904::BIGINT);
         """)
         assert rows == ["400002,0", "-24,true,-9223372036854775808"], rows
         print(
@@ -96,11 +97,11 @@ def check(bench):
         swap = quote(Path(work, "swap.l2ir"))
         rows, _ = query(f"""
             COPY (SELECT content FROM read_blob('assets/udf/double.l2ir')) TO {swap} (FORMAT BLOB);
-            PREPARE old AS SELECT loom_apply({swap},i) FROM range(3,4) t(i);
+            PREPARE old AS SELECT {function}({swap},i) FROM range(3,4) t(i);
             EXECUTE old;
             COPY (SELECT content FROM read_blob('assets/udf/clip.l2ir')) TO {swap} (FORMAT BLOB);
             EXECUTE old;
-            SELECT loom_apply({swap},3);
+            SELECT {function}({swap},3);
         """)
         assert rows == ["6", "6", "16"], rows
         print(
@@ -109,29 +110,66 @@ def check(bench):
 
         bad = Path(work, "bad.l2ir")
         bad.write_bytes((ASSETS / "double.l2ir").read_bytes() + b"junk")
-        query(f"SELECT loom_apply({quote(bad)},1);", "rejected IR")
-        query("SELECT loom_apply('assets/quickstart.l2ir',1);", "rejected IR")
+        query(f"SELECT {function}({quote(bad)},1);", "rejected IR")
+        query(f"SELECT {function}('assets/quickstart.l2ir',1);", "rejected IR")
         query(
-            "SELECT loom_apply(p,i) FROM (VALUES ('assets/udf/double.l2ir',1)) t(p,i);",
+            f"SELECT {function}(p,i) FROM (VALUES ('assets/udf/double.l2ir',1)) t(p,i);",
             "constant IR path",
         )
         query(
-            "SELECT loom_apply('assets/udf/double.l2ir',i) FROM (VALUES (9223372036854775807::BIGINT)) t(i);",
+            f"SELECT {function}('assets/udf/double.l2ir',i) FROM (VALUES (9223372036854775807::BIGINT)) t(i);",
             "BIGINT overflow",
         )
         query(
-            "SELECT loom_apply('assets/udf/clip.l2ir',9223372036854775807::BIGINT);",
+            f"SELECT {function}('assets/udf/clip.l2ir',9223372036854775807::BIGINT);",
             "BIGINT overflow",
         )
         query(
-            """SELECT loom_apply('assets/udf/double.l2ir',1);
+            f"""SELECT {function}('assets/udf/double.l2ir',1);
               SET enable_external_access=false;
-              SELECT loom_apply('assets/udf/double.l2ir',1);""",
+              SELECT {function}('assets/udf/double.l2ir',1);""",
             "Permission Error",
         )
         print(
             "PASS wrong profile, trailing bytes, varying path, overflow and denied file access"
         )
+        plus = build_case(
+            work, "plus", 'Min(Add(Var("x"), Const(Int64(1))), Const(Int64(0)))'
+        )
+        negate = build_case(work, "negate", 'Sub(Const(Int64(0)), Var("x"))')
+        query(
+            f"SELECT {function}({plus}, 9223372036854775807::BIGINT);",
+            "BIGINT overflow",
+        )
+        query(
+            f"SELECT {function}({negate}, '-9223372036854775808'::BIGINT);",
+            "BIGINT overflow",
+        )
+        rows, _ = query(f"""
+            CREATE TEMP TABLE edges AS SELECT i, CASE i%3
+                WHEN 0 THEN 9223372036854775807::BIGINT WHEN 1 THEN -4 ELSE NULL END AS v
+                FROM range(9000) AS t(i);
+            SELECT sum({function}({plus},v)) FROM edges WHERE i%3<>0;
+        """)
+        assert rows == ["-9000"], rows
+        print("PASS checked add and subtract, skipped overflow on unselected rows")
+
+
+def check_jit_cache():
+    with tempfile.TemporaryDirectory() as work:
+        commands = [
+            "PREPARE pinned AS SELECT sum(loom_apply_jit('assets/udf/double.l2ir',i)) FROM range(10) t(i);",
+            "EXECUTE pinned;",
+        ]
+        for k in range(32):
+            path = build_case(work, str(k), f'Add(Var("x"), Const(Int64({k})))')
+            commands.append(
+                f"SELECT sum(loom_apply_jit({path},i)) FROM range(10) t(i);"
+            )
+        commands.append("EXECUTE pinned;")
+        rows, _ = query("\n".join(commands))
+        assert rows == ["90"] + [str(45 + k * 10) for k in range(32)] + ["90"], rows
+        print("PASS bound JIT code survives eviction after 33 distinct programs")
 
 
 def profiles(raw):
@@ -152,23 +190,31 @@ def projection(node):
 def benchmark(args, version):
     queries = {}
     for name, expr in SQL.items():
-        for kind, body in [
+        implementations = [
             ("loom", f"loom_apply('assets/udf/{name}.l2ir',x)"),
             ("cpp", f"loom_native_{name}(x)"),
             ("sql", expr),
-        ]:
+        ]
+        if args.jit:
+            implementations.insert(
+                1, ("jit", f"loom_apply_jit('assets/udf/{name}.l2ir',x)")
+            )
+        for kind, body in implementations:
             queries[f"{name}_{kind}"] = f"SELECT sum({body}) FROM amounts"
     commands = [
         f"SET threads={args.threads};",
         f"CREATE TEMP TABLE amounts AS SELECT (hash(i)%201)::BIGINT-100 x FROM range({args.rows}) t(i);",
+        "PRAGMA profiling_mode='detailed';",
         "PRAGMA enable_profiling='json';",
     ]
     keys = list(queries)
     order = []
-    # First query includes parsing and binding. Prepared statements reuse plans.
-    for key, sql in queries.items():
-        commands.append(sql + ";")
-        order.append(key)
+    # Two direct queries expose cache miss and rebind time before preparation.
+    for _ in range(2):
+        for key, sql in queries.items():
+            commands.append(sql + ";")
+            order.append(key)
+    commands.append("PRAGMA profiling_mode='standard';")
     for key, sql in queries.items():
         commands.append(f"PREPARE {key} AS {sql};")
     for i in range(args.rounds + 2):
@@ -190,27 +236,34 @@ def benchmark(args, version):
         name = key.split("_")[0]
         assert checksums.setdefault(name, value) == value, (key, value)
         assert report["cumulative_rows_scanned"] >= args.rows, report["query_name"]
-        samples[key].append(
-            {
-                "query_ms": report["latency"] * 1000,
-                "projection_ms": projection(report) * 1000,
-            }
-        )
+        sample = {
+            "query_ms": report["latency"] * 1000,
+            "projection_ms": projection(report) * 1000,
+        }
+        if len(samples[key]) < 2:
+            sample["binding_ms"] = report["planner_binding"] * 1000
+        samples[key].append(sample)
     summary = {}
-    print("query                first ms   hot median ms   projection ms     vs C++")
+    print(
+        "query                first ms  first bind ms  rebind ms   hot median ms   projection ms     vs C++"
+    )
     for key in keys:
         data = samples[key]
         summary[key] = {
             "first_ms": data[0]["query_ms"],
+            "first_bind_ms": data[0]["binding_ms"],
+            "rebind_ms": data[1]["binding_ms"],
             **{
-                field: statistics.median(row[field] for row in data[3:])
-                for field in data[0]
+                field: statistics.median(row[field] for row in data[4:])
+                for field in ("query_ms", "projection_ms")
             },
         }
     for key, record in summary.items():
         ratio = record["query_ms"] / summary[key.split("_")[0] + "_cpp"]["query_ms"]
         print(
-            f"{key:19} {record['first_ms']:9.3f} {record['query_ms']:15.3f} {record['projection_ms']:15.3f} {ratio:9.2f}x"
+            f"{key:19} {record['first_ms']:9.3f} {record['first_bind_ms']:14.3f}"
+            f" {record['rebind_ms']:10.3f} {record['query_ms']:15.3f}"
+            f" {record['projection_ms']:15.3f} {ratio:9.2f}x"
         )
     if args.json:
         args.json.write_text(
@@ -223,7 +276,7 @@ def benchmark(args, version):
                     rounds=args.rounds,
                     checksums=checksums,
                     summary=summary,
-                    samples_including_first_and_two_warmups=samples,
+                    samples_including_first_rebind_and_two_warmups=samples,
                 ),
                 indent=2,
             )
@@ -238,6 +291,9 @@ if __name__ == "__main__":
     parser.add_argument(
         "--bench", action="store_true", help="use the separate LOOM_UDF_BENCHMARK build"
     )
+    parser.add_argument(
+        "--jit", action="store_true", help="exercise the LLVM build in target/udf-jit"
+    )
     parser.add_argument("--rows", type=int, default=10_000_000)
     parser.add_argument("--threads", type=int, default=1)
     parser.add_argument("--rounds", type=int, default=18)
@@ -245,10 +301,15 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if min(args.rows, args.threads, args.rounds) < 1:
         parser.error("rows, threads and rounds must be positive")
-    if args.bench:
+    if args.jit:
+        EXT = ROOT / "target/udf-jit/loom.duckdb_extension"
+    elif args.bench:
         EXT = ROOT / "target/udf-bench/loom.duckdb_extension"
     version = subprocess.check_output([DUCK, "--version"], text=True).strip()
     print(version)
-    check(args.bench)
+    check(args.bench, "loom_apply")
+    if args.jit:
+        check(args.bench, "loom_apply_jit")
+        check_jit_cache()
     if args.bench:
         benchmark(args, version)

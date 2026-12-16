@@ -128,6 +128,7 @@ target/release/loom sidecar generate model.safetensors --tensor embeddings.word_
 
 加载扩展后，可以在任意 `BIGINT` 列上调用 `loom_apply('assets/udf/double.l2ir', amount)`。
 DuckDB 在绑定时验证程序，执行时直接处理向量。更换 IR 文件即可更换计算逻辑。
+可选的 `loom_apply_jit` 通过 LLVM ORC 把同一份 IR 编译为一次循环，保留每一步的溢出检查。
 [标量 UDF 示例与性能对照](docs/duckdb-udf.md)列出了支持的运算和原生 C++ UDF 的复测命令。
 
 ## 手写 IR 演示
@@ -369,7 +370,7 @@ i32/i64/f32/f64/bool、可空定宽、以及非空 Utf8 列。
 melior/LLVM **JIT** 已编译在二进制中，并在 CI 中与解释器离线对比验证
 （`production_arrow_semantic_*`），但**尚未接入生产 sidecar FFI**——把解码路由到
 JIT 是后续工作。DuckDB 扩展链接的 `libloom_ffi.a` 以 `--no-default-features` 构建，
-因此 JIT/LLVM 不进入可加载扩展。
+默认无需 LLVM。启用 `LOOM_UDF_JIT` 时，扩展会为标量 UDF 单独链接 LLVM，`loom_scan` 的解码路径保持不变。
 
 ## 为什么需要 Loom
 
