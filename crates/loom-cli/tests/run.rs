@@ -1,8 +1,10 @@
 use std::fs;
-use std::io::Write;
+use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::net::TcpListener;
 use std::process::{Command, Output, Stdio};
 
 const STATUS: &str = include_str!("../../../assets/http-status.ron");
+const PAIR: &str = include_str!("../../../assets/int32-pair.ron");
 
 fn loom() -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_loom"));
@@ -115,4 +117,149 @@ fn invalid_inputs_never_emit_rows() {
     );
     reject(run(&aborted, &args, b""), "ExplicitFailClosed");
     reject(run(STATUS, &args, b"HTTP/1.1 \xff00"), "not valid UTF-8");
+}
+
+#[test]
+fn operations_work_with_piped_ir_and_binary_data() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("line"), b"HTTP/1.1 418 Teapot").unwrap();
+    let mut child = loom()
+        .current_dir(dir.path())
+        .args([
+            "run",
+            "--ir",
+            "-",
+            "--op",
+            "file",
+            "line",
+            "--allow-bytes",
+            "12",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(STATUS.as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"{\"status_code\":\"418\"}\n");
+
+    let text = run(
+        STATUS,
+        &["--op", "text", "HTTP/1.1 418", "--allow-bytes", "12"],
+        b"",
+    );
+    assert!(text.status.success(), "{text:?}");
+    assert_eq!(text.stdout, output.stdout);
+    let hex = run(
+        PAIR,
+        &["--op", "hex", "2a000000f9ffffff", "--allow-bytes", "8"],
+        b"",
+    );
+    assert!(hex.status.success(), "{hex:?}");
+    assert_eq!(hex.stdout, b"{\"value\":42}\n{\"value\":-7}\n");
+}
+
+#[test]
+fn malformed_or_conflicting_operations_fail() {
+    for (extra, reason) in [
+        (vec!["--op", "unknown"], "unknown operation"),
+        (vec!["--op", "stdin", "--input", "file"], "loom run"),
+        (vec!["--op", "hex", "gg"], "invalid hex"),
+        (vec!["--op", "text", "short", "--dry-run"], "short input"),
+        (vec!["--op", "http-get", "file:///tmp/input"], "HTTP(S) URL"),
+        (
+            vec!["--op", "http-status", "https://u:p@example.org/"],
+            "HTTP(S) URL",
+        ),
+    ] {
+        let mut args = vec!["--allow-bytes", "12"];
+        args.extend(extra);
+        reject(run(STATUS, &args, b""), reason);
+    }
+    reject(
+        loom()
+            .args(["run", "--ir", "-", "--op", "stdin", "--allow-bytes", "12"])
+            .output()
+            .unwrap(),
+        "both use stdin",
+    );
+}
+
+#[test]
+fn dry_run_and_rejections_make_no_request() {
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    server.set_nonblocking(true).unwrap();
+    let url = format!("http://{}/", server.local_addr().unwrap());
+    let args = ["--op", "http-status", &url, "--allow-bytes", "12"];
+    let mut dry = args.to_vec();
+    dry.push("--dry-run");
+    let result = run(STATUS, &dry, b"");
+    assert!(result.status.success(), "{result:?}");
+    let plan: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(plan["verified"], true);
+    assert_eq!(plan["required_bytes"], 12);
+    assert_eq!(plan["operation"], "http-status");
+    let bad = STATUS.replace("UInt64(9)", "UInt64(10)");
+    reject(run(&bad, &args, b""), "MissingInputCapability");
+    let wider = bad.replace("length: 12", "length: 13");
+    reject(run(&wider, &args, b""), "host denied");
+    let granted = ["--op", "http-status", &url, "--allow-bytes", "13"];
+    reject(run(&wider, &granted, b""), "short input");
+    assert_eq!(server.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+}
+
+#[test]
+fn http_operations_select_status_or_body_without_following_redirects() {
+    for (op, method, program, reply, expected) in [
+        (
+            "http-status",
+            "HEAD",
+            STATUS,
+            "404 Not Found",
+            "{\"status_code\":\"404\"}\n",
+        ),
+        (
+            "http-get",
+            "GET",
+            PAIR,
+            "200 OK",
+            "{\"value\":42}\n{\"value\":-7}\n",
+        ),
+        ("http-get", "GET", PAIR, "302 Found", ""),
+    ] {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/sample", server.local_addr().unwrap());
+        let handler = std::thread::spawn(move || {
+            let (mut conn, _) = server.accept().unwrap();
+            conn.set_read_timeout(Some(std::time::Duration::from_secs(3)))
+                .unwrap();
+            let mut lines = BufReader::new(&conn).lines();
+            assert_eq!(
+                lines.next().unwrap().unwrap(),
+                format!("{method} /sample HTTP/1.1")
+            );
+            while !lines.next().unwrap().unwrap().is_empty() {}
+            let mut response = format!(
+                "HTTP/1.1 {reply}\r\nLocation: /elsewhere\r\nContent-Length: 8\r\nConnection: close\r\n\r\n"
+            ).into_bytes();
+            if method == "GET" {
+                response.extend_from_slice(&[42, 0, 0, 0, 249, 255, 255, 255]);
+            }
+            conn.write_all(&response).unwrap();
+        });
+        let result = run(program, &["--op", op, &url, "--allow-bytes", "12"], b"");
+        if expected.is_empty() {
+            reject(result, "http-get: 302");
+        } else {
+            assert!(result.status.success(), "{result:?}");
+            assert_eq!(result.stdout, expected.as_bytes());
+        }
+        handler.join().unwrap();
+    }
 }

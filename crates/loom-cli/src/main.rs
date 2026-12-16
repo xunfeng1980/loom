@@ -60,7 +60,7 @@ fn usage() -> String {
     s.push_str("USAGE:\n");
     s.push_str("  ");
     s.push_str(execute::USAGE);
-    s.push_str("\n      Read stdin by default. Grant the first N input bytes and emit JSON lines.\n");
+    s.push_str("\n      Grant the first N input bytes and emit JSON lines.\n");
     s.push_str("  loom sidecar generate <file.parquet|file.lance|dataset.lance> [--version N]\n");
     s.push_str("  loom sidecar generate <file.safetensors> [--tensor NAME]\n");
     s.push_str("  loom sidecar embed <parquet_file> [ir_file]          Embed sidecar inline (dev only)\n");

@@ -12,24 +12,32 @@ Loom 实现了**自解码数据集**愿景：将经过验证的微型解码器�
 
 ## 用独立 CLI 执行 L2Core
 
-在仓库根目录运行以下命令，只需 Rust 工具链。这个例子从 HTTP/1.1 状态行提取三位状态码。
+在仓库根目录编译 CLI。调用者用 `--ir` 指定解码程序，用 `--op` 选择输入操作，用 `--allow-bytes N` 授权程序访问输入的前 N 字节。结果按行输出为 JSON，无需 DuckDB、curl 或 sidecar。
 
 ```sh
 cargo build --release --locked -p loom-cli
-printf 'HTTP/1.1 200 OK\r\n' | target/release/loom run assets/http-status.ron --allow-bytes 12
-# {"status_code":"200"}
+target/release/loom run --ir assets/http-status.ron --op text 'HTTP/1.1 404 Not Found' --allow-bytes 12
+# {"status_code":"404"}
+target/release/loom run --ir assets/http-status.ron --op http-status https://www.baidu.com/ --allow-bytes 12
+target/release/loom run --ir assets/int32-pair.ron --op hex 2a000000f9ffffff --allow-bytes 8
+# {"value":42}
+# {"value":-7}
 ```
 
-`loom run` 接受文本 `.ron` 或二进制 `.l2ir`。CLI 在打开数据源之前验证程序，并检查每个输入切片的绝对范围是否落在宿主授权的前 12 个字节内。切片内的读取使用相对偏移。默认从标准输入读取，指定 `--input 文件路径` 可读取本地文件。解释器将 Arrow 结果按行输出为 JSON。运行这个例子无需 DuckDB、扩展或 sidecar。
+| 操作 | IR 可读取的输入 |
+|---|---|
+| `stdin`（默认）或 `file PATH` | 标准输入或文件的原始字节 |
+| `text STRING` 或 `hex HEX` | UTF-8 文本或十六进制解码后的字节 |
+| `http-status URL` | HEAD 响应的版本和状态码，规范化为 12 字节，如 `HTTP/1.1 404` |
+| `http-get URL` | GET 返回的 2xx 响应正文，其他状态报错 |
 
-可以让 curl 负责网络请求，把 HTTP 响应头交给同一份 IR。
+CLI 接受 `.ron` 或 `.l2ir` 文件，保留位置参数和 `--input PATH` 写法。Agent 可以通过 `--ir -` 从标准输入提交 RON，此时数据需来自其他操作。加上 `--dry-run` 可先检查程序、授权和已知输入长度，打印 IR 哈希与所需字节数。预检不会打开数据文件或发起请求，无法确认实际数据是否可用。
 
 ```sh
-curl -sS --http1.1 --suppress-connect-headers --max-time 10 -D - -o /dev/null http://www.baidu.com/ |
-  target/release/loom run assets/http-status.ron --allow-bytes 12
+target/release/loom run --ir - --op http-status https://www.baidu.com/ --allow-bytes 12 --dry-run < assets/http-status.ron
 ```
 
-样例只提取第一行中偏移 9 的三个字节。偏移改为 10 会越界，程序自行将切片扩大到 13 字节也会被宿主拒绝。偏移改为 0 则会合法读出 `HTT`，应用仍需判断结果是否符合 HTTP 语义。`--allow-bytes` 只限制单个数据源的可见前缀，不能替代进程隔离或资源配额。
+宿主应自行选择文件、URL 和授权范围。HTTP 操作限 HTTP(S)，超时 10 秒，不跟随重定向。字节授权约束 IR 可见的范围，网络传输量可能更大。状态码样例读取偏移 9 的三个字节。改为 10 会越界，扩大切片至 13 字节会超出授权。偏移 0 合法却会读出 `HTT`，业务语义仍由调用者校验。
 
 ## 集成模型：Sidecar Overlay
 
@@ -286,7 +294,7 @@ Decode IR 是契约：写入时验证一次，读取时重放。sidecar 可剥�
 | `crates/loom-vortex-ingress` | Vortex 适配器 — 真实 Vortex 文件入口 |
 | `crates/loom-lance-ingress` | Lance 适配器、离线文件布局分析和快照解析 |
 | `crates/loom-source-ingress` | 共享的源无关合约类型 |
-| `crates/loom-cli` | 命令行 — `sidecar embed`、`sidecar embed-external`、`verify-l2core` |
+| `crates/loom-cli` | 命令行 — `run`、`verify-l2core`、`convert`、`sidecar` |
 | `contrib/duckdb-ext` | C++ DuckDB 扩展（链接 `libloom_ffi.a`） |
 | `contrib/kloom` | K 框架 spec-oracle，用于差分验证 |
 

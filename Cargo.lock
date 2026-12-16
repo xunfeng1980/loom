@@ -3488,11 +3488,13 @@ name = "loom-cli"
 version = "0.1.0"
 dependencies = [
  "arrow",
+ "hex",
  "loom-interp",
  "loom-ir-core",
  "loom-lance-layout",
  "loom-parquet-ingress",
  "loom-safetensors-layout",
+ "reqwest",
  "ron",
  "serde",
  "serde_json",
@@ -4676,6 +4678,7 @@ dependencies = [
  "base64",
  "bytes",
  "encoding_rs",
+ "futures-channel",
  "futures-core",
  "futures-util",
  "h2",

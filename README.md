@@ -18,29 +18,42 @@ without format-specific logic.
 
 ## Run L2Core with the standalone CLI
 
-From the repository root, use the Rust toolchain to extract the three status
-digits from an HTTP/1.1 status line. This requires no DuckDB, extension or sidecar.
+Build from the repository root. The caller selects the decoder with `--ir`,
+chooses the input operation with `--op`, and grants access to the first N bytes
+with `--allow-bytes N`. Output is JSON lines. No DuckDB, curl or sidecar is required.
 
 ```sh
 cargo build --release --locked -p loom-cli
-printf 'HTTP/1.1 200 OK\r\n' | target/release/loom run assets/http-status.ron --allow-bytes 12
-# {"status_code":"200"}
+target/release/loom run --ir assets/http-status.ron --op text 'HTTP/1.1 404 Not Found' --allow-bytes 12
+# {"status_code":"404"}
+target/release/loom run --ir assets/http-status.ron --op http-status https://www.baidu.com/ --allow-bytes 12
+target/release/loom run --ir assets/int32-pair.ron --op hex 2a000000f9ffffff --allow-bytes 8
+# {"value":42}
+# {"value":-7}
 ```
 
-`loom run` accepts a text `.ron` or binary `.l2ir` program. Before opening
-the data source, it verifies the program and checks each absolute input
-slice against the host's grant of the first 12 bytes. Reads within a slice
-use relative offsets. The CLI reads stdin by default or a local file with
-`--input PATH`. It emits the interpreter's Arrow result as JSON lines.
+| Operation | Input available to the IR |
+|---|---|
+| `stdin` (default) or `file PATH` | Raw bytes from stdin or a file |
+| `text STRING` or `hex HEX` | UTF-8 text or decoded hexadecimal bytes |
+| `http-status URL` | HEAD response version and status normalized to 12 bytes, e.g. `HTTP/1.1 404` |
+| `http-get URL` | GET response body for 2xx responses. Other statuses fail. |
 
-For a live response, let curl fetch the headers and pipe them into the same IR.
+The CLI accepts `.ron` and `.l2ir` files. The positional program and `--input PATH`
+still work. Agents can pipe RON into `--ir -` when another operation supplies
+the data. Add `--dry-run` to verify the IR, the grant and any known input length.
+It reports the IR hash and required prefix without opening the data file or
+making a request. Actual source availability is checked at execution time.
 
 ```sh
-curl -sS --http1.1 --suppress-connect-headers --max-time 10 -D - -o /dev/null http://www.baidu.com/ |
-  target/release/loom run assets/http-status.ron --allow-bytes 12
+target/release/loom run --ir - --op http-status https://www.baidu.com/ --allow-bytes 12 --dry-run < assets/http-status.ron
 ```
 
-The example extracts three bytes at offset 9 of the first status line. Moving
+The host should choose the file, URL and grant independently. HTTP(S) requests
+use a ten-second timeout and never follow redirects. The grant limits the bytes
+visible to the IR. Network traffic can exceed it.
+
+The status example extracts three bytes at offset 9. Moving
 the read to offset 10 fails verification. Widening the slice to 13 bytes
 exceeds the host grant. Offset 0 is in bounds and returns `HTT`, so the caller
 still needs to validate HTTP semantics. The prefix grant covers one data
@@ -320,7 +333,7 @@ own native reader seamlessly.
 | `crates/loom-vortex-ingress` | Vortex adapter — ingress boundary for real Vortex files |
 | `crates/loom-lance-ingress` | Lance adapter and offline file and snapshot layout discovery |
 | `crates/loom-source-ingress` | Shared source-neutral contract types |
-| `crates/loom-cli` | CLI — `sidecar embed`, `sidecar embed-external`, `verify-l2core` |
+| `crates/loom-cli` | CLI — `run`, `verify-l2core`, `convert`, `sidecar` |
 | `contrib/duckdb-ext` | C++ DuckDB extension (links `libloom_ffi.a`) |
 | `contrib/kloom` | K framework spec-oracle for differential verification |
 
