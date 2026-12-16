@@ -2,6 +2,8 @@
 
 DuckDB reads local Lance snapshots, Parquet and Lance columns including FSST, and SafeTensors matrices through the existing indexed reader. CI checks nine fixed-width files with the current and frozen DuckDB consumers. The Lean and K jobs use a shared Rust corpus for reads and loops. The indexed Lean model covers FSST row and output bounds.
 
+Last activity on 2026-12-16 completed quick task 261216-oty for the standalone Loom MCP server.
+
 ### Quick Tasks Completed
 
 | ID | Description | Date | Commit | Directory |
@@ -23,3 +25,4 @@ DuckDB reads local Lance snapshots, Parquet and Lance columns including FSST, an
 | 261216-hvf | Sensor plan verification, local reporting and 25 cases | 2026-12-16 | 69853ed | [Summary](quick/261216-hvf-verify-and-execute-sensor-report-plans/261216-hvf-SUMMARY.md) |
 | 261216-ic8 | Isolated Docker sensor worker, host broker and probes | 2026-12-16 | 325b942 | [Summary](quick/261216-ic8-isolate-loom-sensor-ir-in-docker-with-ho/261216-ic8-SUMMARY.md) |
 | 261216-iju | Offline Codex CLI in front of the isolated Loom worker | 2026-12-16 | 1adc54f | [Summary](quick/261216-iju-run-codex-cli-inside-a-network-isolated-/261216-iju-SUMMARY.md) |
+| 261216-oty | Standalone MCP order gateway and 26 cases on Parquet and Lance | 2026-12-16 | 33d8bcc | [Summary](quick/261216-oty-build-standalone-loom-mcp-server-and-run/261216-oty-SUMMARY.md) |
