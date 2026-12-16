@@ -80,16 +80,84 @@ indexes **all** entries in `Plan.relations`.
   memory, time and result-size limits separately. A small join can produce
   many rows.
 
-### Supported Substrait features
+### Check each stage separately
 
-The [integration suite](../scripts/duckdb-plan.py) generates plans with
-`substrait-protobuf==0.110.0` and compares column names, types and rows
-against native SQL. It inspects the official
-[algebra definitions](https://github.com/substrait-io/substrait/blob/v0.110.0/proto/substrait/algebra.proto)
-for branch coverage. Passing cases exercise **19 of 26** `Rel.rel_type`
-branches and **17 of 17** `Expression.rex_type` branches. Each count includes
-one encoding-only detached ordinal. One successful use of a branch does
-not imply every signature, option or combination is implemented.
+Run these commands after [building the CLI](cli.md). Only the last two
+commands provide the requested table grants.
+
+```sh
+plan=assets/plans/orders.substrait
+target/release/loom verify-plan "$plan" --stage validate
+target/release/loom verify-plan "$plan" --stage capabilities
+target/release/loom verify-plan "$plan" --stage authorize --table orders --table customers
+target/release/loom verify-plan "$plan" --table orders --table customers
+```
+
+The [validator](../crates/loom-ir-core/src/substrait/plan/mod.rs) checks
+the message and its reachable expressions, references and schemas without
+a catalog or file grant. Each later stage requires that check to succeed.
+
+| Stage | Decision | Example |
+| --- | --- | --- |
+| `validate` | Can Loom check this plan against its pinned Substrait profile? | A write with a mismatched input schema fails even if the host forbids writes. |
+| `capabilities` | Does the DuckDB backend support the required operators and sources? | A well-formed ORC read passes validation and fails this stage. |
+| `authorize` | Does the read-only policy permit all requested resources? | Granting just `orders` fails because the right side of the join also reads `customers`. |
+| `all` (default) | Do both checks pass on the same validated plan? | A valid insert reports both the missing capability and the denied mutation. |
+
+The [two decisions](../crates/loom-ir-core/src/substrait/plan/policy.rs)
+are independent. In Rust, call `loom_substrait_scan::validate_plan` once,
+then `check_capabilities()` and `authorize(tables, input)` on its result.
+Only `bind(tables, input)` can release SQL. It always enforces both checks,
+including on unselected roots. DuckDB's `loom_plan` uses this path. No CLI
+stage executes a statement, opens a data source or contacts an exchange
+target. The capability check covers the backend's operator profile. Loading a
+suitable extension build, checking the live catalog and enforcing physical
+file integrity still happen in DuckDB.
+
+Try the [insert fixture](../assets/plans/insert-orders.substrait) with
+the offline CLI. The plan would copy the rows of `orders` into the same
+table. The first command succeeds. The second reports unsupported `WriteRel`
+and the third denies the mutation even though the read is granted.
+
+```sh
+plan=assets/plans/insert-orders.substrait
+target/release/loom verify-plan "$plan" --stage validate
+target/release/loom verify-plan "$plan" --stage capabilities
+target/release/loom verify-plan "$plan" --stage authorize --table orders
+```
+
+### Validation and execution coverage
+
+The [integration suite](../scripts/duckdb-plan.py) builds independent plans
+with `substrait-protobuf==0.110.0`. It records successful validation and SQL
+execution against the pinned [algebra definitions](https://github.com/substrait-io/substrait/blob/v0.110.0/proto/substrait/algebra.proto).
+Each count includes a detached ordinal used only for encoding. The counts
+measure exercised oneof branches. They do not cover every signature, option
+or composition.
+
+| Protobuf oneof | Validated examples | Executed examples |
+| --- | ---: | ---: |
+| `Rel.rel_type` | 26/26 including 3 opaque envelopes | 19/26 |
+| `Expression.rex_type` | 17/17 | 17/17 |
+
+Seven forms are **validation only**. The default backend and policy both
+reject them, including inside a shared subtree or an unselected root.
+
+| Form | Checks performed |
+| --- | --- |
+| [WriteRel](https://substrait.io/relations/logical_relations/#write-operator) | Target, input, operation and explicit output mode. CTAS requires a schema and creation mode. Any supplied schema must match the input including nullability. |
+| UpdateRel | Named target, schema, boolean condition and unique, in-range assignments evaluated against the original row. Loom models the affected-row count as required i64. |
+| DdlRel | Object and operation, after-image schema and defaults, view body and its schema. The DROP variants accept no after-image or body. |
+| [ExchangeRel](https://substrait.io/relations/physical_relations/#exchange-operator) | All five routing kinds, field and bucket types, partition IDs, target forms and constant constrained buckets. A distributing backend would need to check dynamic bucket values. |
+| ExtensionLeafRel, ExtensionSingleRel, ExtensionMultiRel | Input count, children, common fields and Protobuf Any type URL. Payload semantics and output schema require a matching extension validator. |
+
+For opaque extensions `--stage validate` reports **structure only**. A typed
+parent that needs an unknown output schema produces `incomplete validation`.
+Loom does not assume pass-through types. An invalid independent root still
+produces its own error. The host cannot enable a missing operator by adding
+a table or file grant.
+
+### Executable subset
 
 | Area | Implemented | Limits |
 | --- | --- | --- |

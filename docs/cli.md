@@ -64,8 +64,12 @@ target/release/loom verify-plan assets/plans/orders.substrait --table orders --t
 ```
 
 Add `--input FILE` for a file-backed plan or `--root N` for another result.
-This validates the graph and the requested grants offline. [Execute the plan
-in DuckDB](substrait.md#run-a-complete-query-plan) to check live sources.
+The default checks the graph, backend support and requested grants offline.
+To isolate a decision, use [`--stage validate`, `--stage capabilities` or
+`--stage authorize`](substrait.md#check-each-stage-separately). An opaque
+extension can pass an envelope check. Its semantics remain unchecked and
+execution is blocked. [Execute a supported plan in DuckDB](substrait.md#run-a-complete-query-plan)
+to check live sources.
 
 ## Host responsibilities
 
