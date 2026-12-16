@@ -63,6 +63,13 @@ pub struct ProofObligationTrace {
     pub constraint_ids: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Address {
+    Interval((u64, u64)),
+    RawI32,
+    InputOffset,
+}
+
 #[derive(Debug, serde::Serialize, serde::Deserialize, Clone, PartialEq)]
 pub struct AbstractState {
     pub input_capabilities: HashMap<String, InputSliceCapability>,
@@ -72,6 +79,8 @@ pub struct AbstractState {
     pub steps_used: u64,
     pub builder_events_used: u64,
     pub loop_bounds: Vec<(String, u64)>,
+    #[serde(skip)]
+    addresses: HashMap<String, Address>,
     pub constraints: ConstraintSet,
 }
 
@@ -109,6 +118,7 @@ impl AbstractState {
             steps_used: 0,
             builder_events_used: 0,
             loop_bounds: Vec::new(),
+            addresses: HashMap::new(),
             constraints: ConstraintSet::new(),
         }
     }
@@ -273,21 +283,23 @@ fn verify_statements(
                 end,
                 body,
             } => {
-                let iterations = const_u64(end)
-                    .zip(const_u64(start))
-                    .and_then(|(end, start)| {
-                        if end >= start {
-                            Some(end - start)
-                        } else {
-                            None
-                        }
-                    });
-
+                let iterations = const_u64(start)
+                    .zip(const_u64(end))
+                    .and_then(|(start, end)| end.checked_sub(start).map(|count| (start, count)));
                 match iterations {
-                    Some(count) if count <= state.resource_budget.max_rows => {
-                        verify_loop(index, count, executions, body, &stmt_path, state, report);
+                    Some((first, count)) if count <= state.resource_budget.max_rows => {
+                        let bounds = (first, first + count.saturating_sub(1));
+                        verify_loop(
+                            (index, bounds),
+                            count,
+                            executions,
+                            body,
+                            &stmt_path,
+                            state,
+                            report,
+                        );
                     }
-                    Some(count) => report.push(
+                    Some((_, count)) => report.push(
                         FullVerificationCode::ResourceBudgetExceeded,
                         format!("{stmt_path}.end"),
                         format!(
@@ -320,7 +332,7 @@ fn verify_statements(
                 match const_u64(limit) {
                     Some(limit) if limit <= state.resource_budget.max_rows => {
                         verify_loop(
-                            cursor,
+                            (cursor, (0, limit.saturating_sub(1) / step * step)),
                             limit.div_ceil(step),
                             executions,
                             body,
@@ -360,24 +372,32 @@ fn verify_statements(
                     );
                     continue;
                 };
-                if let (Some(offset), Some(width)) = (const_u64(offset), const_u64(width)) {
-                    // ReadInput addresses the already-windowed slice, not the file.
-                    if offset
-                        .checked_add(width)
-                        .is_none_or(|end| end > input.length)
-                    {
-                        report.push(
-                            FullVerificationCode::MissingInputCapability,
-                            format!("{stmt_path}.range"),
-                            format!(
-                                "read offset {offset} width {width} is outside input capability '{capability}' range 0..{}",
-                                input.length
-                            ),
-                        );
-                        continue;
-                    }
-                };
-
+                // Address expressions are relative to the already-windowed slice.
+                // A recorded SMT obligation alone does not prove a dynamic read.
+                let fits = address_bounds(offset, state)
+                    .zip(address_bounds(width, state))
+                    .and_then(|((_, off), (_, len))| off.checked_add(len))
+                    .is_some_and(|end| end <= input.length);
+                if !fits
+                    && !input_window(offset, width, state)
+                    && (executions != 0
+                        || const_u64(offset).is_some() && const_u64(width).is_some())
+                {
+                    report.push(
+                        FullVerificationCode::MissingInputCapability,
+                        format!("{stmt_path}.range"),
+                        format!(
+                            "cannot prove read within input capability '{capability}' range 0..{}",
+                            input.length
+                        ),
+                    );
+                    continue;
+                }
+                if const_u64(width) == Some(4) {
+                    state.addresses.insert(bind.clone(), Address::RawI32);
+                } else {
+                    state.addresses.remove(bind);
+                }
                 push_read_constraints(capability, &input, offset, width, &stmt_path, state);
                 state
                     .scalar_types
@@ -385,6 +405,17 @@ fn verify_statements(
             }
             L2CoreStmt::LetScalar { name, expr } => {
                 if let Some(ty) = verify_expr(expr, &format!("{stmt_path}.expr"), state, report) {
+                    if let Some(bounds) = address_bounds(expr, state) {
+                        state
+                            .addresses
+                            .insert(name.clone(), Address::Interval(bounds));
+                    } else if matches!(expr, ScalarExpr::Bitcast { target: ScalarType::Int32, value }
+                        if matches!(&**value, ScalarExpr::Var(id) if state.addresses.get(id) == Some(&Address::RawI32)))
+                    {
+                        state.addresses.insert(name.clone(), Address::InputOffset);
+                    } else {
+                        state.addresses.remove(name);
+                    }
                     state.scalar_types.insert(name.clone(), ty);
                 }
             }
@@ -453,6 +484,7 @@ fn verify_statements(
                 let events = state.builder_events_used;
                 let builders = state.output_builders.clone();
                 let types = state.scalar_types.clone();
+                let addresses = state.addresses.clone();
                 verify_statements(
                     then_body,
                     &format!("{stmt_path}.then"),
@@ -464,6 +496,7 @@ fn verify_statements(
                 let then_events = std::mem::replace(&mut state.builder_events_used, events);
                 let then_builders = std::mem::replace(&mut state.output_builders, builders);
                 let then_types = std::mem::replace(&mut state.scalar_types, types);
+                let then_addresses = std::mem::replace(&mut state.addresses, addresses);
                 verify_statements(
                     else_body,
                     &format!("{stmt_path}.else"),
@@ -471,6 +504,19 @@ fn verify_statements(
                     state,
                     report,
                 );
+                state.addresses.retain(|key, value| {
+                    let Some(other) = then_addresses.get(key) else {
+                        return false;
+                    };
+                    if let (Address::Interval((lo, hi)), Address::Interval((a, b))) =
+                        (*value, *other)
+                    {
+                        *value = Address::Interval((lo.min(a), hi.max(b)));
+                        true
+                    } else {
+                        value == other
+                    }
+                });
                 state.steps_used = state.steps_used.max(then_steps);
                 state.builder_events_used = state.builder_events_used.max(then_events);
                 for (id, builder) in &mut state.output_builders {
@@ -531,8 +577,87 @@ fn verify_expr(
     }
 }
 
+// String offsets loaded from the input are checked when the data is
+// available. Only recognize data[lo..hi] from two i32 loads. The recorded
+// constraints still apply, and the interpreter checks both ends at runtime.
+fn input_window(offset: &ScalarExpr, width: &ScalarExpr, state: &AbstractState) -> bool {
+    use ScalarExpr::*;
+    let (Var(lo), Sub(end, start)) = (offset, width) else {
+        return false;
+    };
+    let (Var(hi), Var(base)) = (&**end, &**start) else {
+        return false;
+    };
+    lo == base
+        && [lo, hi]
+            .iter()
+            .all(|id| state.addresses.get(*id) == Some(&Address::InputOffset))
+}
+
+/// Inclusive intervals. Never wrap, clamp, or treat a loaded value as an
+/// induction variable. Correlated expressions may be conservatively rejected.
+fn address_bounds(expr: &ScalarExpr, state: &AbstractState) -> Option<(u64, u64)> {
+    use ScalarExpr::*;
+    let operands = |a, b| address_bounds(a, state).zip(address_bounds(b, state));
+    Some(match expr {
+        Const(_) => {
+            let n = const_u64(expr)?;
+            (n, n)
+        }
+        Var(id) => match state.addresses.get(id)? {
+            Address::Interval(bounds) => *bounds,
+            _ => return None,
+        },
+        Add(a, b) => {
+            let ((l, h), (x, y)) = operands(a, b)?;
+            (l.checked_add(x)?, h.checked_add(y)?)
+        }
+        Sub(a, b) => {
+            let ((l, h), (x, y)) = operands(a, b)?;
+            (l.checked_sub(y)?, h.checked_sub(x)?)
+        }
+        Mul(a, b) => {
+            let ((l, h), (x, y)) = operands(a, b)?;
+            (l.checked_mul(x)?, h.checked_mul(y)?)
+        }
+        Min(a, b) => {
+            let ((l, h), (x, y)) = operands(a, b)?;
+            (l.min(x), h.min(y))
+        }
+        Max(a, b) => {
+            let ((l, h), (x, y)) = operands(a, b)?;
+            (l.max(x), h.max(y))
+        }
+        _ => return None,
+    })
+}
+
+// A binding written inside a repeated body cannot keep its incoming range
+// across the back edge. A new assignment can re-establish its bounds.
+fn forget_writes(body: &[L2CoreStmt], state: &mut AbstractState) {
+    for stmt in body {
+        match stmt {
+            L2CoreStmt::ReadInput { bind: name, .. } | L2CoreStmt::LetScalar { name, .. } => {
+                state.addresses.remove(name);
+            }
+            L2CoreStmt::ForRange { body, .. } | L2CoreStmt::CursorLoop { body, .. } => {
+                forget_writes(body, state)
+            }
+            L2CoreStmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                forget_writes(then_body, state);
+                forget_writes(else_body, state);
+            }
+            _ => {}
+        }
+    }
+}
+
 fn verify_loop(
-    index: &str,
+    (index, bounds): (&str, (u64, u64)),
     count: u64,
     executions: u64,
     body: &[L2CoreStmt],
@@ -550,12 +675,27 @@ fn verify_loop(
     };
     // Verify the body even for an empty range, without exporting its bindings.
     let before_empty = (count == 0).then(|| state.scalar_types.clone());
+    let saved = state.addresses.get(index).copied();
+    let empty_addresses = (count == 0).then(|| state.addresses.clone());
+    if count > 1 {
+        forget_writes(body, state);
+    }
+    state
+        .addresses
+        .insert(index.to_owned(), Address::Interval(bounds));
     let previous = state
         .scalar_types
         .insert(index.to_owned(), ScalarType::RowIndex);
     state.loop_bounds.push((index.to_owned(), count));
     verify_statements(body, &format!("{path}.body"), visits, state, report);
     state.loop_bounds.pop();
+    if let Some(addresses) = empty_addresses {
+        state.addresses = addresses;
+    } else if let Some(saved) = saved {
+        state.addresses.insert(index.to_owned(), saved);
+    } else {
+        state.addresses.remove(index);
+    }
     if let Some(types) = before_empty {
         state.scalar_types = types;
     } else if let Some(ty) = previous {

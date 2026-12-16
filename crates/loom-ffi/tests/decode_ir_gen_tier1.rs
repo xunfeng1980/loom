@@ -213,6 +213,22 @@ fn tier3_utf8_roundtrip() {
     for (i, want) in names.iter().enumerate() {
         assert_eq!(dec_name.value(i), *want, "utf8 row {i}");
     }
+    // The same verified program must reject negative, decreasing and
+    // out-of-slice string endpoints before any array is returned.
+    for (lo, hi) in [(-1i32, 4i32), (4, 2), (0, 22)] {
+        let mut corrupt = inputs["offsets_name"].to_vec();
+        corrupt[..4].copy_from_slice(&lo.to_le_bytes());
+        // Hold subsequent endpoints equal so only the first pair is invalid.
+        for endpoint in corrupt[4..].chunks_exact_mut(4) {
+            endpoint.copy_from_slice(&hi.to_le_bytes());
+        }
+        let mut changed = inputs.clone();
+        changed.insert("offsets_name".into(), &corrupt);
+        // Even a longer supplied slice cannot extend the 21-byte capability.
+        let enlarged = vec![b'a'; 64];
+        changed.insert("data_name".into(), &enlarged);
+        assert!(interpret_l2core(&program, &changed).is_err(), "{lo}..{hi}");
+    }
 }
 
 #[test]

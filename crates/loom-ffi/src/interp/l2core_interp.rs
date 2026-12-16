@@ -188,8 +188,19 @@ pub fn interpret_l2core(
         return Err(InterpError::NoOutputBuilders);
     }
 
+    // The caller supplies already-windowed slices. A larger backing buffer
+    // must never extend a declared capability.
+    let mut windows = InputSlices::new();
+    for cap in &program.capabilities {
+        if let Capability::InputSlice(input) = cap {
+            if let Some(bytes) = inputs.get(&input.id) {
+                let limit = usize::try_from(input.length).unwrap_or(usize::MAX);
+                windows.insert(input.id.clone(), &bytes[..bytes.len().min(limit)]);
+            }
+        }
+    }
     let mut state = ExecState {
-        inputs,
+        inputs: &windows,
         builders: &mut builders,
         remaining_events: program.resource_budget.max_builder_events,
         max_rows: program.resource_budget.max_rows,
@@ -365,18 +376,18 @@ fn exec_stmt(stmt: &L2CoreStmt, state: &mut ExecState) -> Result<(), InterpError
                 .inputs
                 .get(capability)
                 .ok_or_else(|| InterpError::UnknownInputSlice(capability.clone()))?;
-            let off = eval_int(offset, &state.env)?.max(0) as u64;
-            let w = eval_int(width, &state.env)?.max(0) as u64;
-            let end = off.saturating_add(w);
-            if end as usize > slice.len() {
+            let off = address(offset, &state.env)?;
+            let w = address(width, &state.env)?;
+            let end = off.checked_add(w).and_then(|n| usize::try_from(n).ok());
+            let Some(end) = end.filter(|&n| n <= slice.len()) else {
                 return Err(InterpError::ReadOutOfBounds {
                     capability: capability.clone(),
                     offset: off,
                     width: w,
                     available: slice.len(),
                 });
-            }
-            let bytes = slice[off as usize..end as usize].to_vec();
+            };
+            let bytes = slice[off as usize..end].to_vec();
             state.env.insert(bind.clone(), ScalarValue::Bytes(bytes));
             Ok(())
         }
@@ -632,6 +643,22 @@ fn reinterpret_scalar(value: &ScalarValue, target: &ScalarType) -> Result<Scalar
 }
 
 /// Evaluate a scalar expression to an integer (for loop bounds, offsets, widths).
+// Address arithmetic is unsigned at every node, including intermediates.
+fn address(expr: &ScalarExpr, env: &HashMap<String, ScalarValue>) -> Result<u64, InterpError> {
+    use ScalarExpr::*;
+    let eval = |e| address(e, env);
+    match expr {
+        Const(_) | Var(_) => u64::try_from(eval_int(expr, env)?).ok(),
+        Add(a, b) => eval(a)?.checked_add(eval(b)?),
+        Sub(a, b) => eval(a)?.checked_sub(eval(b)?),
+        Mul(a, b) => eval(a)?.checked_mul(eval(b)?),
+        Min(a, b) => Some(eval(a)?.min(eval(b)?)),
+        Max(a, b) => Some(eval(a)?.max(eval(b)?)),
+        _ => None,
+    }
+    .ok_or(InterpError::UnsupportedExpr("invalid slice address"))
+}
+
 fn eval_int(expr: &ScalarExpr, env: &HashMap<String, ScalarValue>) -> Result<i128, InterpError> {
     match expr {
         ScalarExpr::Const(v) => scalar_as_int(v),
