@@ -54,7 +54,7 @@ fn usage() -> String {
     let mut s = String::new();
     s.push_str("loom — Loom sidecar CLI (Phase 101)\n\n");
     s.push_str("USAGE:\n");
-    s.push_str("  loom sidecar generate <parquet_file>                 Generate physical PLAIN integer sidecar\n");
+    s.push_str("  loom sidecar generate <file.parquet|file.lance>     Generate fixed-width physical sidecar\n");
     s.push_str("  loom sidecar embed <parquet_file> [ir_file]          Embed sidecar inline (dev only)\n");
     s.push_str("  loom sidecar embed-external <parquet_file> [ir_file] Write external .loomsidecar file\n");
     s.push_str("  loom gen-ir <output.l2ir|output.ron>                 Generate L2Core IR file (binary or RON)\n");
@@ -65,7 +65,7 @@ fn usage() -> String {
 }
 
 fn sidecar_usage() -> String {
-    "USAGE: loom sidecar generate <parquet_file>\n       loom sidecar <embed|embed-external> <parquet_file> [ir_file]".to_string()
+    "USAGE: loom sidecar generate <file.parquet|file.lance>\n       loom sidecar <embed|embed-external> <parquet_file> [ir_file]".to_string()
 }
 
 // ── sidecar ───────────────────────────────────────────────────────────────
@@ -84,8 +84,12 @@ fn sidecar(mode: &str, args: Vec<String>) -> Result<(), String> {
 
 fn sidecar_generate(path: &str) -> Result<(), String> {
     let file = fs::read(path).map_err(|e| format!("cannot read {path}: {e}"))?;
-    let overlay = loom_parquet_ingress::generate_physical_sidecar(&file)
-        .map_err(|e| format!("{path}: {e}"))?;
+    let overlay = if file.ends_with(b"LANC") {
+        loom_lance_layout::generate(&file).map_err(|e| format!("{path}: {e}"))?
+    } else {
+        loom_parquet_ingress::generate_physical_sidecar(&file)
+            .map_err(|e| format!("{path}: {e}"))?
+    };
     let out = format!("{path}.loomsidecar");
     fs::write(&out, overlay.encode()).map_err(|e| format!("cannot write {out}: {e}"))?;
     println!("Generated physical sidecar: {out}");

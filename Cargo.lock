@@ -3486,6 +3486,7 @@ name = "loom-cli"
 version = "0.1.0"
 dependencies = [
  "loom-ir-core",
+ "loom-lance-layout",
  "loom-parquet-ingress",
  "ron",
  "serde",
@@ -3542,6 +3543,14 @@ dependencies = [
  "loom-source-ingress",
  "tempfile",
  "tokio",
+]
+
+[[package]]
+name = "loom-lance-layout"
+version = "0.1.0"
+dependencies = [
+ "loom-ir-core",
+ "prost",
 ]
 
 [[package]]

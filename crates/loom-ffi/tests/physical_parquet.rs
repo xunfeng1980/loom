@@ -174,15 +174,25 @@ fn physical_bindings_are_required_on_both_ffi_paths() {
 }
 
 #[test]
-fn generation_rejects_unsupported_or_inconsistent_layouts() {
+fn multiple_groups_pages_and_v2_keep_logical_order() {
     for props in [
-        plain().set_dictionary_enabled(true),
-        plain().set_compression(Compression::SNAPPY),
         plain().set_max_row_group_row_count(Some(2)),
         plain()
             .set_write_batch_size(1)
             .set_data_page_row_count_limit(2),
         plain().set_writer_version(WriterVersion::PARQUET_2_0),
+    ] {
+        let file = parquet(&batch(), props);
+        let sidecar = generate_physical_sidecar(&file).unwrap();
+        assert_eq!(carray(&file, &sidecar).unwrap(), batch());
+    }
+}
+
+#[test]
+fn generation_rejects_unsupported_or_inconsistent_layouts() {
+    for props in [
+        plain().set_dictionary_enabled(true),
+        plain().set_compression(Compression::SNAPPY),
     ] {
         let file = parquet(&batch(), props);
         assert!(generate_physical_sidecar(&file)

@@ -7,6 +7,7 @@ members = [
     "crates/loom-vortex-ingress",
     "crates/loom-source-ingress",
     "crates/loom-lance-ingress",
+    "crates/loom-lance-ingress/layout",
     "crates/loom-parquet-ingress",
     "contrib/interp",
 ]

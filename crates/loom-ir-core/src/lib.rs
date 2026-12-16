@@ -13,3 +13,4 @@ pub mod l2core_codec;
 pub mod full_verifier;
 pub mod sidecar;
 pub mod sidecar_routing;
+pub mod fixed_width;

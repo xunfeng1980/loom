@@ -1,0 +1,9 @@
+[package]
+name = "loom-lance-layout"
+version = "0.1.0"
+edition = "2021"
+description = "Offline fixed-width Lance data file layout adapter for Loom"
+
+[dependencies]
+loom-ir-core = { path = "../../loom-ir-core" }
+prost = "=0.14.3"
