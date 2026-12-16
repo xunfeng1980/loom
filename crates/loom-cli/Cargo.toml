@@ -12,6 +12,7 @@ path = "src/main.rs"
 loom-ir-core = { path = "../loom-ir-core" }
 loom-parquet-ingress = { path = "../loom-parquet-ingress" }
 loom-lance-layout = { path = "../loom-lance-ingress/layout" }
+loom-safetensors-layout = { path = "../loom-safetensors-layout" }
 ron = { workspace = true }
 serde = { workspace = true }
 

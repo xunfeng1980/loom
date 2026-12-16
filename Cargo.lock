@@ -2364,6 +2364,8 @@ dependencies = [
  "allocator-api2",
  "equivalent",
  "foldhash 0.2.0",
+ "serde",
+ "serde_core",
 ]
 
 [[package]]
@@ -3488,6 +3490,7 @@ dependencies = [
  "loom-ir-core",
  "loom-lance-layout",
  "loom-parquet-ingress",
+ "loom-safetensors-layout",
  "ron",
  "serde",
  "serde_json",
@@ -3572,6 +3575,17 @@ dependencies = [
  "parquet",
  "tempfile",
  "thrift",
+]
+
+[[package]]
+name = "loom-safetensors-layout"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "loom-ir-core",
+ "safetensors",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -4828,6 +4842,19 @@ name = "ryu"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
+
+[[package]]
+name = "safetensors"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "79b079b829cb27a1c3c374341345ed2e8b2c0c839034522cee576c140bd7f846"
+dependencies = [
+ "hashbrown 0.16.1",
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
 
 [[package]]
 name = "same-file"

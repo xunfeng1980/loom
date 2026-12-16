@@ -56,6 +56,7 @@ fn usage() -> String {
     s.push_str("loom — Loom sidecar CLI (Phase 101)\n\n");
     s.push_str("USAGE:\n");
     s.push_str("  loom sidecar generate <file.parquet|file.lance|dataset.lance> [--version N]\n");
+    s.push_str("  loom sidecar generate <file.safetensors> [--tensor NAME]\n");
     s.push_str("  loom sidecar embed <parquet_file> [ir_file]          Embed sidecar inline (dev only)\n");
     s.push_str("  loom sidecar embed-external <parquet_file> [ir_file] Write external .loomsidecar file\n");
     s.push_str("  loom gen-ir <output.l2ir|output.ron>                 Generate L2Core IR file (binary or RON)\n");
@@ -66,7 +67,7 @@ fn usage() -> String {
 }
 
 fn sidecar_usage() -> String {
-    "USAGE: loom sidecar generate <file.parquet|file.lance|dataset.lance> [--version N]\n       loom sidecar <embed|embed-external> <parquet_file> [ir_file]".to_string()
+    "USAGE: loom sidecar generate <file.parquet|file.lance|dataset.lance> [--version N]\n       loom sidecar generate <file.safetensors> [--tensor NAME]\n       loom sidecar <embed|embed-external> <parquet_file> [ir_file]".to_string()
 }
 
 // ── sidecar ───────────────────────────────────────────────────────────────
@@ -74,10 +75,13 @@ fn sidecar_usage() -> String {
 fn sidecar(mode: &str, args: Vec<String>) -> Result<(), String> {
     match mode {
         "generate" => match args.as_slice() {
-            [path] => sidecar_generate(path, None),
+            [path] => sidecar_generate(path, None, None),
+            [path, flag, tensor] if flag == "--tensor" && !tensor.is_empty() => {
+                sidecar_generate(path, None, Some(tensor))
+            }
             [path, flag, version] if flag == "--version" => {
                 let n = version.parse::<u64>().ok().filter(|n| *n > 0).ok_or_else(sidecar_usage)?;
-                sidecar_generate(path, Some(n))
+                sidecar_generate(path, Some(n), None)
             }
             _ => Err(sidecar_usage()),
         },
@@ -87,14 +91,20 @@ fn sidecar(mode: &str, args: Vec<String>) -> Result<(), String> {
     }
 }
 
-fn sidecar_generate(path: &str, version: Option<u64>) -> Result<(), String> {
+fn sidecar_generate(path: &str, version: Option<u64>, tensor: Option<&str>) -> Result<(), String> {
     let path = path.trim_end_matches('/');
     let root = Path::new(path);
+    let safetensors = root.extension().is_some_and(|s| s.eq_ignore_ascii_case("safetensors"));
+    if tensor.is_some() && (!safetensors || root.is_dir()) {
+        return Err("--tensor requires a SafeTensors file".into());
+    }
     let overlay = if root.is_dir() {
         if !root.join("_versions").is_dir() {
             return Err("expected a local Lance dataset".into());
         }
         lance_index(root, version)?
+    } else if safetensors && version.is_none() {
+        loom_safetensors_layout::generate(root, tensor).map_err(|e| format!("{path}: {e}"))?
     } else {
         if version.is_some() {
             return Err("--version requires a Lance dataset directory".into());
