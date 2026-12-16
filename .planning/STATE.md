@@ -20,3 +20,4 @@ DuckDB reads local Lance snapshots, Parquet and Lance columns including FSST, an
 | 261216-hc8 | H.264 MP4 packet and frame trial with the existing reader | 2026-12-16 | 1a877d5 (tested) | [Summary](quick/261216-hc8-trial-one-h264-mp4-through-the-existing-/261216-hc8-SUMMARY.md) |
 | 261216-hlo | Standalone L2Core CLI and HTTP status example | 2026-12-16 | 73223fe | [Summary](quick/261216-hlo-standalone-l2core-cli-for-http-status/261216-hlo-SUMMARY.md) |
 | 261216-hqa | Explicit CLI input operations and dry run | 2026-12-16 | 0862512 | [Summary](quick/261216-hqa-bind-cli-ir-to-explicit-host-operations/261216-hqa-SUMMARY.md) |
+| 261216-hvf | Sensor plan verification, local reporting and 25 cases | 2026-12-16 | 69853ed | [Summary](quick/261216-hvf-verify-and-execute-sensor-report-plans/261216-hvf-SUMMARY.md) |
