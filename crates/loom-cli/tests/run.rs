@@ -349,6 +349,24 @@ fn external_parquet_plan_binds_the_program_and_keeps_the_source_intact() {
 }
 
 #[test]
+fn inline_parquet_embed_warns_about_rewriting_data_pages() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("input.parquet");
+    fs::write(&input, include_bytes!("../../../assets/data.parquet")).unwrap();
+    let result = loom()
+        .args(["sidecar", "embed"])
+        .arg(&input)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    assert!(String::from_utf8_lossy(&result.stderr).contains("WARNING: embed rewrites data pages"));
+    let plan = loom_parquet_ingress::extract_sidecar_bytes_from_parquet_path(&input)
+        .unwrap()
+        .expect("embedded plan");
+    loom_ir_core::sidecar::SidecarOverlay::decode(&plan).unwrap();
+}
+
+#[test]
 fn sensor_task_requires_a_substrait_program_before_accessing_data() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

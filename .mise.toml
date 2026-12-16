@@ -6,23 +6,25 @@ LOOM_EXPECTED_MLIR_MAJOR = "22"
 LOOM_ALLOW_NATIVE_TOOL_SKIP = "0"
 
 [tasks.formal-tools]
-description = "Install Lean and TLC tools required by formal verifier gates"
-run = "scripts/install-formal-tools.sh"
+description = "Install the pinned Lean toolchain with elan"
+run = 'elan toolchain install "$(cat lean-toolchain)"'
 
 [tasks.external-tools]
-description = "Install LLVM/MLIR tools required by backend; Bitwuzla is optional (evidence layer only, not production-gated)"
-run = "scripts/install-external-tools.sh"
+description = "Install LLVM/MLIR for the Rust JIT on macOS"
+run = "bash scripts/install-external-tools.sh"
 
 [tasks.tools]
-description = "Install all managed local verification tools"
+description = "Install Lean and LLVM/MLIR"
 depends = ["formal-tools", "external-tools"]
 
 [tasks.full-verifier]
-description = "Run Phase 13 full-verifier gate with required formal tools"
-depends = ["formal-tools"]
-run = "scripts/full-verifier-test.sh"
+description = "Check Lean, the verifier, the interpreter and the CLI"
+run = "bash scripts/full-verifier-test.sh"
 
 [tasks.verify]
-description = "Run the full release gate with managed required tools"
-depends = ["tools"]
-run = "scripts/mvp0-verify.sh"
+description = "Check the C ABI, workspace, Rust JIT and locally installed K"
+run = "bash scripts/e2e-full.sh"
+
+[tasks.duckdb]
+description = "Run DuckDB scans, UDF and HTTP tests"
+run = "bash scripts/duckdb-smoke-test.sh"
