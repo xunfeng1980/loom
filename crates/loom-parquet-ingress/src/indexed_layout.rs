@@ -4,7 +4,7 @@ use arrow_array::{cast::AsArray, Array};
 use arrow_schema::DataType;
 use bytes::Bytes;
 use loom_ir_core::{
-    indexed::{Field, Group, Kind, Plan, Span, MAX_DIM},
+    indexed::{Extra, Field, Group, Kind, Plan, Span, MAX_DIM},
     sidecar::{compute_chunk_hash, SidecarOverlay},
 };
 use parquet::{
@@ -113,12 +113,12 @@ fn pages(file: &[u8], col: &ColumnChunkMetaData) -> Result<Vec<Range<usize>>, St
 
 fn append(spans: &mut Vec<Span>, offset: Option<u64>, len: u64) {
     if let Some(Span(previous, width, n, tail)) = spans.last_mut() {
-        if tail.is_empty() && *width == len && previous.map(|p| p + len * (*n)) == offset {
+        if tail.is_none() && *width == len && previous.map(|p| p + len * (*n)) == offset {
             *n += 1;
             return;
         }
     }
-    spans.push(Span(offset, len, 1, vec![]));
+    spans.push(Span(offset, len, 1, None));
 }
 
 fn locate(
@@ -181,7 +181,12 @@ fn locate(
                     pages.pop();
                 }
             }
-            out.push(Span(Some(start as u64), first as u64, 1, tail));
+            out.push(Span(
+                Some(start as u64),
+                first as u64,
+                1,
+                Some(Extra::Tail(tail)),
+            ));
             continue;
         }
         if file[page.clone()].get(..bytes.len()) != Some(bytes) {

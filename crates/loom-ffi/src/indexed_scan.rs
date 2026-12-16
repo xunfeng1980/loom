@@ -1,22 +1,74 @@
 //! Projection and window execution for verified indexed-copy plans. The
-//! reader knows Arrow types and bounded file ranges, never Parquet or Lance
-//! encodings. Every input is pinned and checked before any rows are visible.
+//! reader knows typed ranges and FSST symbols. Layout discovery is offline.
+//! Every input is pinned and checked before any rows are visible.
 use crate::ffi::LoomSidecarError::{self as Error, *};
 use crate::scan::{check_snapshot, read_at, status};
 use arrow::ffi::{FFI_ArrowArray, FFI_ArrowSchema};
 use arrow_buffer::{Buffer, NullBuffer};
 use arrow_data::ArrayData;
 use arrow_schema::{DataType, Field, Schema};
-use loom_ir_core::indexed::{Kind, Plan, Span, MAGIC, MAX_VECTOR_BYTES};
+use loom_ir_core::indexed::{Extra, Kind, Plan, Span, FSST_TABLE_SIZE, MAGIC, MAX_VECTOR_BYTES};
 use loom_ir_core::sidecar::SidecarOverlay;
 use std::{
+    collections::HashMap,
     ffi::{c_char, c_void, CStr},
     fs::{self, File, Metadata},
     panic::{catch_unwind, AssertUnwindSafe},
     path::Path,
+    sync::Arc,
 };
 
 type Result<T> = std::result::Result<T, Error>;
+
+// The Lance FSST header stores the active symbol count in its low byte.
+// There are count little-endian 8-byte symbols followed by count lengths.
+// The page's input binding covers this table and all its compressed rows.
+struct Symbols {
+    table: Box<[u8; FSST_TABLE_SIZE as usize]>,
+    count: usize,
+}
+
+impl Symbols {
+    fn parse(table: Box<[u8; FSST_TABLE_SIZE as usize]>) -> Result<Self> {
+        let count = table[0] as usize;
+        if &table[4..8] != b"TSSF"
+            || table[3] != 1
+            || table[8 + 8 * count..8 + 9 * count]
+                .iter()
+                .any(|n| !(1..=8).contains(n))
+        {
+            return Err(VerificationFailed);
+        }
+        Ok(Self { table, count })
+    }
+
+    fn append(&self, codes: &[u8], out: &mut Vec<u8>) -> Result<()> {
+        let mut it = codes.iter();
+        while let Some(&code) = it.next() {
+            let value = if code == 255 {
+                std::slice::from_ref(it.next().ok_or(VerificationFailed)?)
+            } else {
+                let i = code as usize;
+                if i >= self.count {
+                    return Err(VerificationFailed);
+                }
+                let start = 8 + 8 * i;
+                let size = self.table[8 + 8 * self.count + i] as usize;
+                &self.table[start..start + size]
+            };
+            if out.len() + value.len() > MAX_VECTOR_BYTES as usize {
+                return Err(VerificationFailed);
+            }
+            out.extend_from_slice(value);
+        }
+        Ok(())
+    }
+}
+
+struct FsstRun {
+    symbols: Arc<Symbols>,
+    ends: Vec<u32>,
+}
 
 struct Run {
     file: usize,
@@ -25,6 +77,7 @@ struct Run {
     offset: Option<u64>,
     width: u64,
     tail: Vec<(u64, u64)>,
+    fsst: Option<FsstRun>,
 }
 
 struct Column {
@@ -119,11 +172,32 @@ impl LoomIndex {
                 width,
             });
         }
+        let mut tables: HashMap<(usize, u64), Arc<Symbols>> = HashMap::new();
         let mut base = 0;
         for group in plan.groups {
             for (column, spans) in columns.iter_mut().zip(group.columns) {
                 let mut start = base;
-                for Span(offset, width, n, tail) in spans {
+                for Span(offset, width, n, extra) in spans {
+                    let mut tail = vec![];
+                    let mut fsst = None;
+                    match extra {
+                        Some(Extra::Fsst { table, ends }) => {
+                            let key = (group.file, table);
+                            let symbols = match tables.get(&key) {
+                                Some(s) => s.clone(),
+                                None => {
+                                    let mut bytes = Box::new([0; FSST_TABLE_SIZE as usize]);
+                                    read_at(&files[group.file].0, bytes.as_mut(), table)?;
+                                    let s = Arc::new(Symbols::parse(bytes)?);
+                                    tables.insert(key, s.clone());
+                                    s
+                                }
+                            };
+                            fsst = Some(FsstRun { symbols, ends });
+                        }
+                        Some(Extra::Tail(pieces)) => tail = pieces,
+                        None => {}
+                    }
                     column.runs.push(Run {
                         file: group.file,
                         start,
@@ -131,6 +205,7 @@ impl LoomIndex {
                         offset,
                         width,
                         tail,
+                        fsst,
                     });
                     start += n;
                 }
@@ -165,18 +240,39 @@ impl LoomIndex {
             let take = end.min(run.end) - row;
             let width = column.width.unwrap_or(run.width);
             let old = values.len();
+            if run.offset.is_some() && last_file != Some(run.file) {
+                if let Some(idx) = last_file {
+                    self.check(idx)?;
+                }
+                last_file = Some(run.file);
+            }
+            if let Some(fsst) = &run.fsst {
+                let from = (row - run.start) as usize;
+                let to = from + take as usize;
+                let base = if from == 0 { 0 } else { fsst.ends[from - 1] };
+                let mut codes = vec![0; (fsst.ends[to - 1] - base) as usize];
+                read_at(
+                    &self.files[run.file].0,
+                    &mut codes,
+                    run.offset.ok_or(VerificationFailed)? + u64::from(base),
+                )?;
+                let mut cursor = 0;
+                for &stop in &fsst.ends[from..to] {
+                    let next = (stop - base) as usize;
+                    fsst.symbols.append(&codes[cursor..next], &mut values)?;
+                    offsets.push(values.len() as i32);
+                    valid.push(true);
+                    cursor = next;
+                }
+                row += take;
+                continue;
+            }
             let len = old as u64 + width * take;
             if len > MAX_VECTOR_BYTES {
                 return Err(VerificationFailed);
             }
             values.resize(len as usize, 0);
             if let Some(offset) = run.offset {
-                if last_file != Some(run.file) {
-                    if let Some(idx) = last_file {
-                        self.check(idx)?;
-                    }
-                    last_file = Some(run.file);
-                }
                 let file = &self.files[run.file].0;
                 let mut cursor = old + (run.width * take) as usize;
                 read_at(
@@ -311,5 +407,40 @@ pub unsafe extern "C" fn loom_index_read(
 pub unsafe extern "C" fn loom_index_close(index: *mut LoomIndex) {
     if !index.is_null() {
         let _ = catch_unwind(AssertUnwindSafe(|| drop(Box::from_raw(index))));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn table() -> Box<[u8; FSST_TABLE_SIZE as usize]> {
+        let mut bytes = Box::new([0; FSST_TABLE_SIZE as usize]);
+        bytes[0] = 1;
+        bytes[3] = 1;
+        bytes[4..8].copy_from_slice(b"TSSF");
+        bytes[8..10].copy_from_slice(b"ab");
+        bytes[16] = 2;
+        bytes
+    }
+
+    #[test]
+    fn fsst_preserves_binary_literals_and_checks_each_row() {
+        let symbols = Symbols::parse(table()).unwrap();
+        let mut value = vec![];
+        symbols.append(&[0, 255, 255, 255, 0], &mut value).unwrap();
+        symbols.append(&[], &mut value).unwrap();
+        assert_eq!(value, b"ab\xff\0");
+        assert!(symbols.append(&[1], &mut value).is_err());
+        assert!(symbols.append(&[255], &mut value).is_err());
+    }
+
+    #[test]
+    fn fsst_rejects_inactive_or_malformed_tables() {
+        for (index, value) in [(3, 0), (4, 1), (16, 0), (16, 9)] {
+            let mut bytes = table();
+            bytes[index] = value;
+            assert!(Symbols::parse(bytes).is_err());
+        }
     }
 }

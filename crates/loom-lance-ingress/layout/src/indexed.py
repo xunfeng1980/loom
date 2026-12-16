@@ -87,14 +87,59 @@ def align(value):
     return (value + 7) & ~7
 
 
+def fsst_table(data, layout, layout_tag):
+    # encodings_v2_0.ArrayEncoding.Fsst or encodings_v2_1.CompressiveEncoding.Fsst.
+    if layout_tag == 0:
+        fsst = next(fields(data, layout, 8), None)
+        tag = 2
+    else:
+        encoding = next(fields(data, layout, 3 if layout_tag == 1 else 7))
+        fsst = next(fields(data, encoding, 6), None)
+        tag = 1
+    if fsst is None:
+        return None
+    pos, end = next(fields(data, fsst, tag))
+    require(
+        end - pos == 2312 and data[pos + 4 : pos + 8] == b"TSSF", "invalid FSST table"
+    )
+    require(data[pos + 3] in (0, 1), "unsupported FSST header")
+    if not data[pos + 3]:  # Writer stored the page uncompressed.
+        return None
+    count = data[pos]
+    sizes = data[pos + 8 + 8 * count : pos + 8 + 9 * count]
+    require(all(1 <= n <= 8 for n in sizes), "invalid FSST lengths")
+    symbols = [data[pos + 8 + 8 * i : pos + 8 + 8 * i + n] for i, n in enumerate(sizes)]
+    return pos, symbols
+
+
+def decode_codes(data, start, size, symbols):
+    # Compare the exact encoded interval with the independent native reader.
+    out = bytearray()
+    cursor = start
+    end = start + size
+    while cursor < end:
+        code = data[cursor]
+        cursor += 1
+        if code == 255:
+            require(cursor < end, "incomplete FSST escape")
+            out.append(data[cursor])
+            cursor += 1
+        else:
+            require(code < len(symbols), "unknown FSST code")
+            out.extend(symbols[code])
+    return out
+
+
 def mini(data, buffers, layout, rows, width, dim):
     block = next(fields(data, layout, 1))
+    table = fsst_table(data, block, 1) if not width else None
     levels = next(fields(data, block, 2), None) is not None
     num_buffers = next(fields(data, block, 7))
     stride = 4 if next(fields(data, block, 10), 0) else 2
     require(
         num_buffers == 1 or (num_buffers == 2 and dim), "unsupported compressed values"
     )
+    require(len(buffers) == 2, "unsupported dictionary or multi-buffer mini-block")
     meta, payload = buffers
     require(meta.size % stride == 0, "invalid block metadata")
     cursor = payload.position
@@ -124,7 +169,9 @@ def mini(data, buffers, layout, rows, width, dim):
             for j in range(count):
                 offset = integer(data, start + j * 4, 4)
                 require((count + 1) * 4 <= offset <= sizes[-1], "invalid binary offset")
-                yield start + offset
+                stop = integer(data, start + (j + 1) * 4, 4)
+                require(offset <= stop <= sizes[-1], "invalid end offset")
+                yield (start + offset, stop - offset, table)
         cursor = end
     require(
         rows == 0 and cursor == payload.position + payload.size,
@@ -150,15 +197,21 @@ def locations(data, meta, col, array, width, dim):
                     for j in range(rows):
                         yield b[-1].position + j * width
             else:
+                require(
+                    len(b) == 2,
+                    "unsupported dictionary or non-flat Lance 2.0 binary page",
+                )
                 offsets, values = b
                 require(offsets.size == rows * 8, "invalid binary lengths")
+                table = fsst_table(data, layout, 0)
                 offset = 0
                 for j in range(rows):
-                    yield values.position + offset
-                    offset = integer(data, offsets.position + j * 8, 8)
-                    if offset > values.size:
-                        offset -= values.size + 1
-                    require(offset <= values.size, "bad binary offset")
+                    stop = integer(data, offsets.position + j * 8, 8)
+                    if stop > values.size:
+                        stop -= values.size + 1
+                    require(offset <= stop <= values.size, "bad binary offset")
+                    yield (values.position + offset, stop - offset, table)
+                    offset = stop
         elif (mini_layout := next(fields(data, layout, 1), None)) is not None:
             require(mini_layout[0] < mini_layout[1], "empty mini-block layout")
             yield from mini(data, b, layout, rows, width, dim)
@@ -179,11 +232,12 @@ def locations(data, meta, col, array, width, dim):
                 for j in range(rows):
                     yield cursor + stride * (j + 1) - width
             else:
+                table = fsst_table(data, full, 3)
                 for j in range(rows):
                     cursor += control
                     if array[first + j].is_valid:
                         size = integer(data, cursor, 4)
-                        yield cursor + 4
+                        yield (cursor + 4, size, table)
                         cursor += 4 + size
                     else:
                         yield None
@@ -211,7 +265,11 @@ def column(data, meta, i, field, array, visible):
     wanted = next(live, None)
     for row, offset in enumerate(locations(data, meta, i, array, width, dim)):
         value = array[row]
+        table = None
+        if isinstance(offset, tuple):
+            offset, encoded_size, table = offset
         if not value.is_valid:
+            table = None
             offset, size = None, 0
         else:
             if width:
@@ -222,14 +280,41 @@ def column(data, meta, i, field, array, visible):
             else:
                 actual = value.as_buffer().to_pybytes()
             size = len(actual)
+            decoded = (
+                decode_codes(data, offset, encoded_size, table[1])
+                if table
+                else (data[offset : offset + size] if offset is not None else None)
+            )
             require(
-                offset is not None and data[offset : offset + size] == actual,
+                decoded == actual,
                 f"column {field['name']} row {row} has no matching flat bytes",
             )
         if row != wanted:
             continue
         wanted = next(live, None)
-        if spans:
+        if table:
+            if spans and len(spans[-1]) == 4:
+                last = spans[-1]
+                spec = last[3]["Fsst"]
+                if (
+                    spec["table"] == table[0]
+                    and last[0] + last[1] == offset
+                    and last[1] + encoded_size <= 64 << 20
+                ):
+                    last[1] += encoded_size
+                    last[2] += 1
+                    spec["ends"].append(last[1])
+                    continue
+            spans.append(
+                [
+                    offset,
+                    encoded_size,
+                    1,
+                    {"Fsst": {"table": table[0], "ends": [encoded_size]}},
+                ]
+            )
+            continue
+        if spans and len(spans[-1]) == 3:
             prev, length, count = spans[-1]
             if (
                 length == size

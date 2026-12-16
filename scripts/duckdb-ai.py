@@ -1,5 +1,6 @@
 """Native-oracle regressions for typed physical copies and Lance snapshot selection."""
 
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -219,10 +220,117 @@ def data_files(work):
     compare(path, nullable)
 
 
-def changed_file(path, source):
+def indexed_columns(path):
+    overlay = Path(f"{path}.loomsidecar").read_bytes()
+    size = int.from_bytes(overlay[:4], "little")
+    assert overlay[4:8] == b"LIX1"
+    return json.loads(overlay[8 : 4 + size])["groups"][0]["columns"]
+
+
+def fsst_files(work):
+    # Let Lance select FSST for UTF-8 automatically. Request it explicitly
+    # for opaque bytes that include invalid UTF-8 and embedded zeros.
+    text = [
+        None if i % 17 == 0 else ("" if i % 103 == 0 else f"abc🎈北京{i}")
+        for i in range(33777)
+    ]
+    binary = [None if s is None else s.encode() + bytes([255, 0]) for s in text]
+    schema = pa.schema(
+        [
+            pa.field("caption", pa.string()),
+            pa.field(
+                "payload", pa.binary(), metadata={"lance-encoding:compression": "fsst"}
+            ),
+        ]
+    )
+    table = pa.table([text, binary], schema=schema)
+    for version in ("2.1", "2.2"):
+        path = work / f"fsst-{version}.lance"
+        with lf.LanceFileWriter(
+            str(path), schema, version=version, data_cache_bytes=100000
+        ) as writer:
+            for batch in table.to_batches(max_chunksize=8192):
+                writer.write_batch(batch)
+        native = lf.LanceFileReader(str(path))
+        for column in native.metadata().columns:
+            assert any("Fsst {" in page.encoding for page in column.pages)
+        generate(path)
+        # A page may carry an FSST descriptor with compression switched off.
+        # Require real compressed runs, multiple symbol tables and both types.
+        for spans in indexed_columns(path):
+            runs = [s for s in spans if len(s) == 4 and "Fsst" in s[3]]
+            assert len({s[3]["Fsst"]["table"] for s in runs}) >= 2
+            assert sum(s[2] for s in runs) > 16000
+        reference = native.read_all().to_table()
+        assert reference.equals(table)
+        compare(path, reference)
+        assert sql(f"SELECT count(caption) FROM {scan(path)}").strip() == str(
+            len(text) - text.count(None)
+        )
+        changed_file(path, scan(path), runs[0][3]["Fsst"]["table"])
+        changed_file(path, scan(path), runs[0][0])
+
+        # Long strings use a different layout. Per-row control bytes and
+        # lengths separate adjacent compressed values in FullZip.
+        long_text = pa.table(
+            {
+                "caption": [
+                    None if i % 17 == 0 else "abc北京" * 120 + str(i)
+                    for i in range(1200)
+                ]
+            }
+        )
+        path = work / f"fullzip-fsst-{version}.lance"
+        with lf.LanceFileWriter(str(path), long_text.schema, version=version) as writer:
+            writer.write_batch(long_text)
+        native = lf.LanceFileReader(str(path))
+        assert "FullZipLayout" in native.metadata().columns[0].pages[0].encoding
+        generate(path)
+        assert any(len(s) == 4 and "Fsst" in s[3] for s in indexed_columns(path)[0])
+        compare(path, native.read_all().to_table())
+
+    # Low cardinality can select a dictionary of values with bit-packed
+    # indices even though the logical type is the same.
+    path = work / "dictionary.lance"
+    low_cardinality = pa.table({"caption": ["name"] * 1200})
+    with lf.LanceFileWriter(str(path), low_cardinality.schema, version="2.1") as writer:
+        writer.write_batch(low_cardinality)
+    generate(path, error="unsupported dictionary")
+    assert not Path(f"{path}.loomsidecar").exists()
+
+    # Deletions split a compressed run in two. The remaining ranges must
+    # still select the correct codes from the original page dictionary.
+    path = work / "fsst-dataset.lance"
+    values = np.random.default_rng(22).random(len(table) * 8, dtype=np.float32)
+    mixed = table.append_column(
+        "embedding", pa.FixedSizeListArray.from_arrays(pa.array(values), 8)
+    )
+    ds = lance.write_dataset(mixed, path, data_storage_version="2.1")
+    ds.delete("caption IN ('abc🎈北京1', 'abc🎈北京2', 'abc🎈北京3001')")
+    generate(path)
+    captions = indexed_columns(path)[0]
+    assert any(len(s) == 4 and "Fsst" in s[3] for s in captions)
+    reference = ds.to_table()
+    assert len(reference) == len(table) - 3
+    compare(path, reference)
+    assert (
+        sql(
+            f"SELECT count(*) FROM {scan(path)} WHERE caption = 'abc🎈北京3' "
+            "AND array_inner_product(embedding,embedding) > 0"
+        ).strip()
+        == "1"
+    )
+    print(
+        "PASS FSST symbol table and code integrity, projected UTF-8 and binary, deletes"
+    )
+
+
+def changed_file(path, source, offset=0):
     saved = path.read_bytes()
     try:
-        path.write_bytes(bytes([saved[0] ^ 1]) + saved[1:])
+        path.write_bytes(
+            saved[:offset] + bytes([saved[offset] ^ 1]) + saved[offset + 1 :]
+        )
         sql(f"SELECT count(*) FROM {source}", "HashMismatch")
     finally:
         path.write_bytes(saved)
@@ -273,3 +381,4 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="loom-ai-") as directory:
         data_files(Path(directory))
         snapshots(Path(directory))
+        fsst_files(Path(directory))

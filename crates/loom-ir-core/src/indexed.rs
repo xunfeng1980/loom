@@ -39,15 +39,26 @@ impl Field {
     }
 }
 
-/// (first value offset, bytes per value, consecutive row count).
+pub const FSST_TABLE_SIZE: u64 = 8 + 256 * 8 + 256;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum Extra {
+    // An embedding straddling multiple data pages.
+    Tail(Vec<(u64, u64)>),
+    // Absolute dictionary offset and cumulative compressed row ends.
+    // The span's width is the total input size for this run.
+    Fsst { table: u64, ends: Vec<u32> },
+}
+
+/// (first value offset, bytes per value, consecutive row count, optional layout).
 /// None denotes nulls. Some(offset) with length zero is an empty string/blob.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Span(
     pub Option<u64>,
     pub u64,
     pub u64,
-    // When one vector straddles pages, append these (offset, bytes) pieces.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")] pub Vec<(u64, u64)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub Option<Extra>,
 );
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -134,14 +145,36 @@ impl Plan {
                 .ok_or("row count overflow")?;
             for (field, spans) in self.fields.iter().zip(&g.columns) {
                 let mut left = g.rows;
-                for &Span(offset, width, n, ref tail) in spans {
+                for &Span(offset, width, n, ref extra) in spans {
                     if n == 0 || n > left {
                         return Err("invalid span count".into());
                     }
                     left -= n;
                     let mut full = width;
-                    if !tail.is_empty() {
-                        if n != 1 || field.dimension == 0 || offset.is_none() || width == 0 {
+                    if let Some(Extra::Fsst { table, ends }) = extra {
+                        if field.width().is_some()
+                            || width > MAX_VECTOR_BYTES
+                            || table
+                                .checked_add(FSST_TABLE_SIZE)
+                                .is_none_or(|e| e > sizes[g.file])
+                            || offset
+                                .and_then(|s| s.checked_add(width))
+                                .is_none_or(|e| e > sizes[g.file])
+                            || ends.len() as u64 != n
+                            || ends.last().copied().map(u64::from) != Some(width)
+                            || !ends.is_sorted()
+                        {
+                            return Err("invalid FSST table, codes or row offsets".into());
+                        }
+                        continue;
+                    }
+                    if let Some(Extra::Tail(tail)) = extra {
+                        if tail.is_empty()
+                            || n != 1
+                            || field.dimension == 0
+                            || offset.is_none()
+                            || width == 0
+                        {
                             return Err("unexpected split value".into());
                         }
                         for &(pos, size) in tail {
@@ -219,5 +252,96 @@ impl Plan {
         }
         let rows = plan.validate(&sizes)?;
         Ok((plan, rows))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample() -> Plan {
+        Plan {
+            version: Some(5),
+            sources: vec!["_versions/5.manifest".into(), "data/part.lance".into()],
+            fields: vec![Field {
+                name: "text".into(),
+                kind: Kind::Utf8,
+                dimension: 0,
+                nullable: false,
+            }],
+            groups: vec![Group {
+                file: 1,
+                rows: 3,
+                columns: vec![vec![Span(
+                    Some(FSST_TABLE_SIZE),
+                    5,
+                    3,
+                    Some(Extra::Fsst {
+                        table: 0,
+                        ends: vec![0, 2, 5],
+                    }),
+                )]],
+            }],
+        }
+    }
+
+    #[test]
+    fn validates_fsst_offsets_type_and_extent() {
+        let mut p = sample();
+        let sizes = [1, FSST_TABLE_SIZE + 5];
+        assert_eq!(p.validate(&sizes), Ok(3));
+        assert!(p.validate(&[1, FSST_TABLE_SIZE + 4]).is_err());
+        p.fields[0].kind = Kind::I32;
+        assert!(p.validate(&sizes).is_err());
+        p.fields[0].kind = Kind::Binary;
+        for (table, ends) in [
+            (6, vec![0, 2, 5]),
+            (u64::MAX, vec![0, 2, 5]),
+            (0, vec![0, 5]),
+            (0, vec![0, 2, 4]),
+            (0, vec![2, 1, 5]),
+        ] {
+            p.groups[0].columns[0][0].3 = Some(Extra::Fsst { table, ends });
+            assert!(p.validate(&sizes).is_err());
+        }
+    }
+
+    #[test]
+    fn binds_snapshot_and_plan_identity() {
+        let mut p = sample();
+        let mut overlay = p
+            .overlay(vec![(1, "manifest".into()), (4096, "data".into())])
+            .unwrap();
+        assert_eq!(Plan::verified(&overlay).unwrap().1, 3);
+        overlay.bindings[0].ir_identity.clear();
+        assert!(Plan::verified(&overlay).is_err());
+        p.version = Some(4);
+        assert!(p.validate(&[1, 4096]).is_err());
+        p.version = Some(5);
+        p.groups[0].file = 0;
+        assert!(p.validate(&[4096, 4096]).is_err());
+        p.groups[0].file = 1;
+        for path in ["data/../part.lance", "/part.lance", "data/sub/part.lance"] {
+            p.sources[1] = path.into();
+            assert!(p.validate(&[1, 4096]).is_err());
+        }
+    }
+
+    #[test]
+    fn checks_nullability_and_split_embeddings() {
+        let mut p = sample();
+        let sizes = [1, 16];
+        p.groups[0].columns[0] = vec![
+            Span(None, 0, 2, None),
+            Span(Some(0), 4, 1, Some(Extra::Tail(vec![(8, 8)]))),
+        ];
+        p.fields[0].kind = Kind::F32;
+        p.fields[0].dimension = 3;
+        assert!(p.validate(&sizes).is_err());
+        p.fields[0].nullable = true;
+        assert_eq!(p.validate(&sizes), Ok(3));
+        assert!(p.validate(&[1, 15]).is_err());
+        p.fields[0].dimension = 4;
+        assert!(p.validate(&sizes).is_err());
     }
 }
