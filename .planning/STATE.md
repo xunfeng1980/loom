@@ -17,3 +17,4 @@ DuckDB reads local Lance snapshots, Parquet and Lance columns including FSST, an
 | 261216-e2h | Frozen consumer, Lance snapshots, nullable AI columns and FSST | 2026-12-16 | 7b4c2f8 | [Summary](quick/261216-e2h-frozen-duckdb-ci-and-lance-snapshots-wit/261216-e2h-SUMMARY.md) |
 | 261216-gfx | Slice-relative addressing, shared verification corpus and FSST bounds | 2026-12-16 | 392ae06 | [Summary](quick/261216-gfx-align-lean-k-rust-and-prove-indexed-fsst/261216-gfx-SUMMARY.md) |
 | 261216-guu | SafeTensors and MiniLM in DuckDB | 2026-12-16 | c31dfca | [Summary](quick/261216-guu-read-safetensors-weights-via-unchanged-d/261216-guu-SUMMARY.md) |
+| 261216-hc8 | H.264 MP4 packet and frame trial with the existing reader | 2026-12-16 | 1a877d5 (tested) | [Summary](quick/261216-hc8-trial-one-h264-mp4-through-the-existing-/261216-hc8-SUMMARY.md) |
