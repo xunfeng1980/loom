@@ -891,7 +891,7 @@ use crate::l2_core::L2DataType;
     fn diverse_programs_no_hash_collisions() {
         // Generate a small equivalence-class corpus inline and assert all hashes are unique.
         let mut programs: Vec<L2CoreProgram> = Vec::new();
-        let base_types = vec![
+        let base_types = [
             L2DataType::Int32,
             L2DataType::Int64,
             L2DataType::Float32,
@@ -1025,8 +1025,8 @@ use crate::l2_core::L2DataType;
                 L2DataType::Boolean => ScalarExpr::Const(ScalarValue::Bool(true)),
                 L2DataType::Int32 => ScalarExpr::Const(ScalarValue::Int32(42)),
                 L2DataType::Int64 => ScalarExpr::Const(ScalarValue::Int64(42)),
-                L2DataType::Float32 => ScalarExpr::Const(ScalarValue::Float32Bits(3.14f32.to_bits())),
-                L2DataType::Float64 => ScalarExpr::Const(ScalarValue::Float64Bits(3.14f64.to_bits())),
+                L2DataType::Float32 => ScalarExpr::Const(ScalarValue::Float32Bits(std::f32::consts::PI.to_bits())),
+                L2DataType::Float64 => ScalarExpr::Const(ScalarValue::Float64Bits(std::f64::consts::PI.to_bits())),
                 L2DataType::Utf8 => ScalarExpr::Const(ScalarValue::Bytes(vec![0xAB, 0xCD])),
             };
         }
