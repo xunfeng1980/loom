@@ -3,7 +3,7 @@
 `loom-mcp` is a local Rust process. An MCP client starts it over stdio.
 The [gateway](src/gateway.rs) handles tool discovery, parsing, verification,
 execution and audit. The host selects a read-only backend at startup.
-Both backends expose `loom.capabilities`, `loom.verify` and `loom.execute`.
+All backends expose `loom.capabilities`, `loom.verify` and `loom.execute`.
 No Docker or model is required.
 
 ## One order status without DuckDB
@@ -39,6 +39,118 @@ stdio. Only the outbound backend call uses HTTP.
   `status` of `pending`, `paid`, `shipped` or `cancelled`. The gateway discards
   other fields. It limits the body to 4 KiB and the request to two seconds.
   Redirects, proxies and retries are disabled.
+
+## Register operations at runtime
+
+Run the [registry trial](../../scripts/mcp-registry.py) with the HTTP-only
+build and Python environment above. It starts two local mock APIs, creates
+temporary grants and exercises the server with the Python MCP client.
+
+```sh
+.tools/loom-mcp/bin/python scripts/mcp-registry.py
+```
+
+The host sets the maximum access at startup. A provider can then register
+named reads within its grant. The MCP client can only discover, check and
+execute those reads. The tool list stays fixed. Call `loom.capabilities` again
+to discover changes.
+
+```text
+host grants ──────► service, key, value, fields, port, registrar token
+provider ──HTTP──► POST /operations or DELETE /operations/{name}
+                              │
+                           registry
+                              │
+client ──stdio──► verify IR ──┴─► local GET ──► recheck registration ──► project fields
+```
+
+### Bind the services
+
+For your own APIs on ports 8001 and 8002, create a private grants file in a
+trusted shell. Each provider should receive only its own random token.
+Keep the file and tokens outside the agent's reach.
+
+```sh
+config_dir=$(mktemp -d)
+order_token=$(openssl rand -hex 32)
+stock_token=$(openssl rand -hex 32)
+(umask 077
+cat > "$config_dir/grants.json" <<EOF
+[
+  {"service":"order", "port":8001, "token":"$order_token",
+   "collection":"orders", "key":"order_id", "value":1001,
+   "fields":{"status":{"enum":["pending","paid","shipped","cancelled"]}}},
+  {"service":"inventory", "port":8002, "token":"$stock_token",
+   "collection":"inventory", "key":"sku", "value":"SKU-001",
+   "fields":{"available":"uint"}}
+]
+EOF
+)
+echo "$config_dir/grants.json"
+```
+
+Launch the server from an MCP client with the absolute grants path printed
+above and a free local management port. Keep the stdio session open.
+
+```sh
+target/release/loom-mcp registry --grants /absolute/path/grants.json --admin-port 8090
+```
+
+The registry starts empty. To preload operations, repeat `--manifest FILE`
+with the paths of [order.json](../../assets/mcp-registry/order.json) and
+[inventory.json](../../assets/mcp-registry/inventory.json). Startup and live
+registration apply the same grant checks. Changes are in memory until exit.
+
+### Register and remove a read
+
+From the original trusted shell, send each manifest with its matching token.
+These examples pass the header through stdin to keep tokens out of arguments.
+
+```sh
+admin=http://127.0.0.1:8090/operations
+printf 'Authorization: Bearer %s\n' "$order_token" | curl --noproxy '*' -i -H @- \
+  -H 'Content-Type: application/json' --data-binary @assets/mcp-registry/order.json "$admin"
+printf 'Authorization: Bearer %s\n' "$stock_token" | curl --noproxy '*' -i -H @- \
+  -H 'Content-Type: application/json' --data-binary @assets/mcp-registry/inventory.json "$admin"
+```
+
+Each successful POST returns 201. An existing name returns 409. Missing or
+invalid tokens return 401. A manifest outside the grant returns 403.
+The name must be `service.action`. Each grant covers one exact resource.
+The input takes one integer with a minimum or one string with a maximum length.
+The only allowed request is `GET /{collection}/{value}` on the host-bound
+loopback port. Output must include the matching key and at least one allowed
+field, either an unsigned integer or a string from the host's enumeration.
+The server discards every unrequested field.
+
+Use one of the returned plans as the arguments to `loom.verify` or
+`loom.execute` by passing just its `ir` member in the request.
+
+```json
+{"ir":{"op":"inventory.lookup","sku":"SKU-001"}}
+```
+
+An example successful execution returns
+`{"verified":true,"executed":true,"data":{"sku":"SKU-001","available":17}}`.
+Remove the order operation without interrupting inventory reads.
+
+```sh
+printf 'Authorization: Bearer %s\n' "$order_token" | curl --noproxy '*' -i -H @- \
+  -X DELETE "$admin/order.status"
+```
+
+After a 204, replaying the old order IR fails with `operation_denied` until a new
+registration permits it. Removing an operation cannot undo a GET already
+sent. If it was removed while waiting for the reply, Loom withholds that
+reply even if the provider registered the same name again.
+
+This local trial limits the registry to 32 names and each manifest to 8 KiB.
+The same two-second and 4 KiB business response limits apply as above. The
+management listener serves one request at a time on 127.0.0.1. Its bearer
+tokens authorize registration only. Business APIs receive no registration
+credentials. The host must trust their read semantics and isolate credentials
+and local services from clients with independent file or network access.
+There is no per-user identity service or general-purpose sandbox.
 
 ## Order aggregates with DuckDB
 

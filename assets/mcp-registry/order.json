@@ -1,0 +1,12 @@
+{
+  "name": "order.status",
+  "effect": "read",
+  "input": {"order_id": {"type": "integer", "minimum": 1}},
+  "executor": {
+    "type": "http",
+    "service": "order",
+    "method": "GET",
+    "path": "/orders/{order_id}"
+  },
+  "output": {"fields": ["order_id", "status"]}
+}

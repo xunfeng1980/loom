@@ -1,0 +1,12 @@
+{
+  "name": "inventory.lookup",
+  "effect": "read",
+  "input": {"sku": {"type": "string", "maxLength": 32}},
+  "executor": {
+    "type": "http",
+    "service": "inventory",
+    "method": "GET",
+    "path": "/inventory/{sku}"
+  },
+  "output": {"fields": ["sku", "available"]}
+}
