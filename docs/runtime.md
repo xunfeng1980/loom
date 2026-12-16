@@ -9,6 +9,7 @@ Loom supports a subset of Substrait and is still experimental.
 
 | Input | Validation and execution |
 | --- | --- |
+| [Relational `Plan`](substrait.md#run-a-complete-query-plan) | Loom checks supported operators, expressions, sources and physical leaves. DuckDB binds and executes the selected root. |
 | `Kernel` | The L2Core verifier checks bounded reads, loops, types and budgets. General programs run in the interpreter. A matching fixed-width reader can scan columns directly. |
 | `IndexedScan` | The reader checks the schema, file bindings and byte spans before projecting Arrow columns. |
 | `FixedWidthScan` | The reader checks the input digest, dimensions and contiguous ranges, then uses the indexed reader. |
@@ -43,6 +44,7 @@ the [DuckDB extension](../contrib/duckdb-ext).
 | --- | --- |
 | Extract a plan, verify it and choose a reader | `loom_extract`, `loom_verify`, `loom_verify_json`, `loom_route` |
 | Export Arrow IPC or Arrow C Data | `loom_decode`, `loom_decode_carray` |
+| Compile a read-only query | `loom_plan_compile`, `loom_free_cstr` |
 | Fill fixed-width vectors | `loom_scan_open`, `loom_scan_read`, `loom_scan_close` |
 | Read indexed Arrow columns | `loom_index_open`, `loom_index_read`, `loom_index_close` |
 | Validate and lower a scalar expression | `loom_udf_compile` |

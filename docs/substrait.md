@@ -6,9 +6,102 @@ prefix, JSON body or fallback to a retired decoder.
 
 | Entry point | Top-level message | Required content |
 | --- | --- | --- |
+| `loom verify-plan`, `loom_plan` | `Plan` | A read-only relational query and explicit grants |
 | `loom run`, `loom verify-l2core` | `Plan` | Unbound `Kernel` |
 | `loom_scan` | `Plan` | A supported, file-bound read |
 | `loom_apply`, `loom_apply_jit`, `loom_register` | `ExtendedExpression` | [One supported scalar expression](duckdb-udf.md) |
+
+## Run a complete query plan
+
+After [building the extension](duckdb.md#build-and-test), run this from the
+repository root with the DuckDB 1.5.3 CLI. The [sample data](../assets/plans/orders.sql)
+creates two temporary tables. The [binary plan](../assets/plans/orders.substrait)
+filters paid orders, joins customers, computes the projected amounts, groups
+by region, sorts the groups and returns three rows after skipping the first.
+
+```sh
+target/release/loom verify-plan assets/plans/orders.substrait --table orders --table customers
+duckdb -unsigned -bail -c "
+LOAD '$(pwd)/contrib/duckdb-ext/build/loom.duckdb_extension';
+$(cat assets/plans/orders.sql)
+SELECT * FROM loom_plan('assets/plans/orders.substrait', tables := ['orders','customers']);"
+```
+
+| area | revenue | buyers |
+| --- | ---: | ---: |
+| north | 54 | 2 |
+| west | 12 | 1 |
+| NULL | 2 | 1 |
+
+With the [LLVM build](duckdb-foozip.md), one plan can also include a Loom
+decoder. The [FooZip example](../assets/foozip/filtered-total.substrait)
+decodes 100, 103, 105 and 109, filters on `value > 103` and returns **214**.
+Only the decoder uses LLVM here. DuckDB executes the relational operators.
+
+```sql
+SELECT * FROM loom_plan('assets/foozip/filtered-total.substrait',
+                        input := 'assets/foozip/sample.bin');
+```
+
+### Binding and authorization
+
+Use the [0.110.0 Plan schema](https://github.com/substrait-io/substrait/blob/v0.110.0/proto/substrait/plan.proto)
+and set `execution_behavior.variable_eval_mode` to `VARIABLE_EVALUATION_MODE_PER_PLAN`.
+Existing single-read physical sidecars can omit this field. Assign all root
+names in depth-first order. Use sibling names that remain distinct after case folding.
+Each file can have multiple roots and shared subtrees. The optional
+`root := 0` selects the first **root**. A `ReferenceRel.subtree_ordinal`
+indexes **all** entries in `Plan.relations`.
+
+- The caller grants exact catalog names with `tables := ['orders']` or repeated
+  CLI `--table` flags. Grant only trusted tables or views. The plan cannot
+  request arbitrary SQL or choose a function by SQL name.
+- `input := 'data.parquet'` or CLI `--input` grants a local input. A standard
+  file URI must match it. Physical extensions go through `loom_scan` with
+  the binary leaf supplied as `substrait_bytes`. This is mutually exclusive
+  with the `substrait` path argument. A Kernel or IndexedScan keeps the
+  original leaf's producer, digest and binding. Use one bound leaf per
+  plan and reference it for reuse.
+- [Rust validation](../crates/loom-ir-core/src/substrait/plan) checks every
+  PlanRel, resolves reachable detached trees and rejects cycles, unknown
+  wire fields, unsupported semantic enhancements and invalid expressions.
+  Optional optimizations may be ignored. The compiler produces a single
+  read-only query for the [DuckDB binder](../contrib/duckdb-ext/loom_extension.cpp).
+  It runs in the caller's connection and transaction. Use
+  `row_number() OVER ()` for an ordinal column. DuckDB 1.5.3 does not add
+  `WITH ORDINALITY` to the result of this replacement binder.
+- `verify-plan` checks the plan and grants offline. It does not open the
+  input, consult the live catalog or run the query. DuckDB checks live access,
+  physical file integrity and execution-time conditions. Only the existing
+  physical models have scoped [formal checks](runtime.md). Plan compilation
+  and DuckDB execution remain outside those proofs.
+- Limits include a 1 MiB binary plan, 128 PlanRel entries, 48 relation levels,
+  1,024 output columns per relation, and 4 MiB of generated SQL. Apply host
+  memory, time and result-size limits separately. A small join can produce
+  many rows.
+
+### Supported Substrait features
+
+The [integration suite](../scripts/duckdb-plan.py) generates plans with
+`substrait-protobuf==0.110.0` and compares column names, types and rows
+against native SQL. It inspects the official
+[algebra definitions](https://github.com/substrait-io/substrait/blob/v0.110.0/proto/substrait/algebra.proto)
+for branch coverage. Passing cases exercise **19 of 26** `Rel.rel_type`
+branches and **17 of 17** `Expression.rex_type` branches. Each count includes
+one encoding-only detached ordinal. One successful use of a branch does
+not imply every signature, option or combination is implemented.
+
+| Area | Implemented | Limits |
+| --- | --- | --- |
+| Reads | Named tables, virtual rows, one local Parquet or delimited text file, four Loom extension tables, filters and top-level masks | No Iceberg metadata, globs, remote paths, file slices or nested read masks |
+| Relations | Project, filter, aggregate, grouping sets, sort, fetch, TopN with ties, sets, expand, window, references | No distributed exchange. Write, update and DDL are denied. No custom single, multi or leaf relation handlers |
+| Joins | Cross, logical, lateral, hash, merge and nested-loop forms with supported keys and conditions | Physical forms preserve result semantics. DuckDB chooses the algorithm. No custom key comparison functions |
+| Values | Typed literals, fields, parameters, aliases, casts, CASE, IN, subqueries, execution variables, inline and named lambdas | Supported precisions and casts only. Map keys must be unique. No function-valued outputs, custom types or subqueries inside lambdas |
+| Functions | [Scalar overloads](../crates/loom-ir-core/src/substrait/plan/expr/scalar.rs), [aggregates and windows](../crates/loom-ir-core/src/substrait/plan/expr/analytic.rs), list callbacks and integer `generate_series` | Only registered URN and signature pairs. Partial aggregation, frame bounds, options and return types are checked per function |
+
+For a reproducible check, run `uv run scripts/duckdb-plan.py` after the
+default build. Use `--extension PATH` to test a separate LLVM build.
+`loom_scan` and the scalar UDF keep their narrower input contracts.
 
 ## Build a physical read
 
@@ -34,7 +127,7 @@ batch, even when no observed value is null. List dimensions for indexed
 and contiguous reads live in the extension, with a required list element
 in the Substrait schema.
 
-Loom validates the supported shape and types. It rejects additional roots,
+The standalone scan validates its shape and types. It rejects additional roots,
 filters, schema disagreement, unsupported enhancements and unknown operations.
 Each consumer needs an implementation of the chosen extension. A generic
 Substrait parser alone can inspect the envelope.

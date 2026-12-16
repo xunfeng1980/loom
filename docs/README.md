@@ -14,6 +14,7 @@ or [build the DuckDB extension](duckdb.md) to query files with SQL.
 
 ## Run computations
 
+- [Substrait query execution](substrait.md#run-a-complete-query-plan) covers table grants, joins, aggregates, windows and execution limits.
 - [DuckDB scalar functions](duckdb-udf.md) covers `loom_apply`, LLVM JIT and the C++ benchmark.
 - [HTTP serving](duckdb-serve.md) registers an expression and serves integer batches from DuckDB.
 - [MCP server](../crates/loom-mcp/README.md) shows how to register, authorize and revoke operations.

@@ -3,7 +3,7 @@
   Loom
 </h1>
 
-<p align="center">Verified execution for Substrait expressions and decoders.</p>
+<p align="center">Verified execution for Substrait queries, expressions and decoders.</p>
 
 <p align="center">
   <a href="docs/cli.md">Quick start</a> ·
@@ -37,4 +37,4 @@ The result is **30,522 tokens × 384 dimensions**. You can now use SQL to
 
 - [Read Parquet and Lance](docs/duckdb.md) with the same DuckDB extension.
 - [Run a scalar expression](docs/duckdb-udf.md) on a column, optionally with LLVM JIT.
-- [Write a Substrait plan](docs/substrait.md) and see [what Loom verifies](docs/runtime.md).
+- [Run a Substrait query plan](docs/substrait.md#run-a-complete-query-plan) and see [what Loom verifies](docs/runtime.md).

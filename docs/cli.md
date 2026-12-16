@@ -57,6 +57,16 @@ target/release/loom run --ir - --op http-status https://example.com/ \
   --allow-bytes 12 --dry-run < target/http-status.substrait
 ```
 
+## Check a relational plan
+
+```sh
+target/release/loom verify-plan assets/plans/orders.substrait --table orders --table customers
+```
+
+Add `--input FILE` for a file-backed plan or `--root N` for another result.
+This validates the graph and the requested grants offline. [Execute the plan
+in DuckDB](substrait.md#run-a-complete-query-plan) to check live sources.
+
 ## Host responsibilities
 
 Choose the input source and grant independently of the plan. An in-bounds
