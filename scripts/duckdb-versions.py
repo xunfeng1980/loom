@@ -68,9 +68,9 @@ def files(work):
     old = pa.table(
         [[1, 2, 3], [10, 20, 30], [1.25, -2.5, 3.75], [1.5, 2.5, 3.5]], schema=schema
     )
-    fixtures = ROOT / "crates"
-    parquet = fixtures / "loom-parquet-ingress/tests/fixtures/plain-pyarrow-15.parquet"
-    lance = fixtures / "loom-lance-ingress/tests/fixtures/legacy/legacy-v1.lance/data"
+    fixtures = ROOT / "assets/versions"
+    parquet = fixtures / "plain-pyarrow-15.parquet"
+    lance = fixtures / "rust-lance-6.lance/data"
     yield Path(shutil.copy(parquet, work)), "1.0", old
     yield (
         Path(shutil.copy(next(lance.glob("*.lance")), work / "rust-lance-6.lance")),

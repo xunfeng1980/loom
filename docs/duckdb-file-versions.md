@@ -49,7 +49,7 @@ point values at 32 and 64 bits. Parquet varies both the file version and
 the data page version, with eight row groups and page checksums. Lance
 uses multiple pages, including full and partial mini-blocks. Its 2.0 footer
 stores version (0, 3). The two small fixtures have the same three rows.
-The [Lance fixture manifest](../crates/loom-lance-ingress/tests/fixtures/legacy/MANIFEST.md)
+The [fixture manifest](../assets/versions/README.md)
 records their schema and values. The matching Parquet fixture was written
 from the same Arrow table with PyArrow 15.0.2 using
 `pq.write_table(table, path, version="1.0", data_page_version="1.0", compression=None, use_dictionary=False)`.
@@ -57,7 +57,7 @@ from the same Arrow table with PyArrow 15.0.2 using
 ## Reproduce
 
 Run from the repository root with Python 3.12 and the build prerequisites
-in the [README](../README.md). Set `DUCKDB_CLI` if the executable is outside
+in the [DuckDB guide](duckdb.md#build-and-test). Set `DUCKDB_CLI` if the executable is outside
 PATH and not at `.tools/duckdb`.
 
 ```bash

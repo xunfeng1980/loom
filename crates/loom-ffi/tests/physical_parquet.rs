@@ -265,8 +265,15 @@ fn streaming_ffi_reads_across_pages_and_rejects_an_invalid_range_or_changed_host
 }
 
 #[test]
+fn historical_dictionary_pages_are_not_plain_values() {
+    let file = include_bytes!("../../../assets/versions/dictionary-parquet-57.parquet");
+    let error = generate_physical_sidecar(file).unwrap_err();
+    assert!(error.0.contains("without dictionary"), "{error}");
+}
+
+#[test]
 fn historical_plain_floats_agree_with_the_interpreter() {
-    let file = include_bytes!("../../loom-parquet-ingress/tests/fixtures/plain-pyarrow-15.parquet");
+    let file = include_bytes!("../../../assets/versions/plain-pyarrow-15.parquet");
     let overlay = generate_physical_sidecar(file).unwrap();
     let decoded = carray(file, &overlay).unwrap();
     assert_eq!(decoded.num_rows(), 3);
