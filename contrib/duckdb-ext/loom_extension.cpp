@@ -1,7 +1,7 @@
 // loom_extension.cpp — Loom DuckDB extension
 //
 // Exports: loom_duckdb_cpp_init (via DUCKDB_CPP_EXTENSION_ENTRY macro)
-// Registers loom_scan(VARCHAR), loom_apply(VARCHAR, BIGINT) and optionally loom_apply_jit.
+// Registers loom_scan, loom_apply, the SQL service controls and optionally loom_apply_jit.
 //
 // A verified physical plan streams projected windows into DuckDB vectors.
 // Older nonphysical IR is decoded through the Arrow interpreter at bind time.
@@ -401,9 +401,11 @@ static void SidecarScan(ClientContext &, TableFunctionInput &data, DataChunk &ou
 }
 
 void RegisterLoomUdf(ExtensionLoader &loader);
+void RegisterLoomService(ExtensionLoader &loader);
 
 static void LoadInternal(ExtensionLoader &loader) {
     RegisterLoomUdf(loader);
+    RegisterLoomService(loader);
     TableFunction fn("loom_scan", {LogicalType::VARCHAR}, SidecarScan, SidecarBind,
                      SidecarInit, SidecarLocalInit);
     fn.projection_pushdown = true;

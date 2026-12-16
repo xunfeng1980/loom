@@ -25,6 +25,7 @@ git diff --exit-code -- "$header"
 nm -g target/release/libloom_ffi.a > "$work/symbols" 2>"$work/nm.log" || { cat "$work/nm.log" >&2; exit 1; }
 for name in loom_extract loom_verify loom_route loom_decode_carray loom_free_bytes loom_free_cstr \
             loom_scan_open loom_scan_read loom_scan_close loom_udf_compile \
+            loom_http_start loom_http_stop \
             loom_index_open loom_index_read loom_index_close; do
     grep -Fq " $name(" "$header"
     grep -Eq "[[:space:]]T[[:space:]]_?$name$" "$work/symbols"

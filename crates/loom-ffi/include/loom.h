@@ -25,6 +25,8 @@ typedef enum LoomUdfOp {
   LoomUdfMax,
 } LoomUdfOp;
 
+typedef struct LoomHttp LoomHttp;
+
 typedef struct LoomIndex LoomIndex;
 
 typedef struct LoomScanPlan LoomScanPlan;
@@ -41,6 +43,17 @@ typedef struct LoomUdfStep {
   int32_t right;
   int64_t immediate;
 } LoomUdfStep;
+
+typedef int32_t (*LoomInvoke)(void *context,
+                              const char *name,
+                              int64_t *input,
+                              int64_t *output,
+                              uintptr_t count);
+
+typedef struct LoomHttpEndpoint {
+  uint16_t port;
+  uint8_t token[64];
+} LoomHttpEndpoint;
 
 
 
@@ -360,5 +373,27 @@ void loom_index_close(struct LoomIndex *index);
  * The output must not overlap the input.
  */
 int32_t loom_udf_compile(const uint8_t *bytes, uintptr_t len, struct LoomUdfStep *out);
+
+/**
+ * Bind IPv4 loopback, returning an owned handle or NULL on failure.
+ *
+ * # Safety
+ * endpoint must be writable. The callback must be non-null, safe to call from a worker,
+ * never unwind, and borrow its buffers only for the call. context must stay
+ * live and synchronized until loom_http_stop returns.
+ */
+struct LoomHttp *loom_http_start(uint16_t port,
+                                 LoomInvoke invoke,
+                                 void *context,
+                                 struct LoomHttpEndpoint *endpoint);
+
+/**
+ * Stop accepting requests and join the worker.
+ *
+ * # Safety
+ * server must be NULL or a live handle returned by loom_http_start. Call once
+ * from the owning connection, never from the worker or while holding its lock.
+ */
+void loom_http_stop(struct LoomHttp *server);
 
 #endif  /* LOOM_SIDECAR_H */

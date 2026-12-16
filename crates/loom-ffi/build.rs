@@ -18,6 +18,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/scan.rs");
     println!("cargo:rerun-if-changed=src/indexed_scan.rs");
     println!("cargo:rerun-if-changed=src/udf.rs");
+    println!("cargo:rerun-if-changed=src/http.rs");
     println!("cargo:rerun-if-changed=src/lib.rs");
     println!("cargo:rerun-if-changed=cbindgen.toml");
 

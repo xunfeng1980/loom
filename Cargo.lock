@@ -3571,8 +3571,13 @@ dependencies = [
  "arrow-schema",
  "blake3",
  "cbindgen",
+ "constant_time_eq",
  "fnv",
  "fsst-rs",
+ "getrandom 0.3.4",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "loom-ir-core",
  "loom-parquet-ingress",
  "melior",
@@ -3581,6 +3586,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "tokio",
 ]
 
 [[package]]

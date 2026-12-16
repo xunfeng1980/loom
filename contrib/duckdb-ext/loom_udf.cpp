@@ -1,6 +1,7 @@
 // The Rust verifier emits a bounded, topologically ordered vector program.
 // No IR decoding, file I/O or foreign-function calls in the execution loop.
 #include "duckdb.hpp"
+#include "loom_service.hpp"
 #include <algorithm>
 #include <type_traits>
 extern "C" {
@@ -173,6 +174,17 @@ unique_ptr<FunctionData> BindApply(ClientContext &context, ScalarFunction &fn,
     return nullptr;
 }
 } // namespace
+
+LoomBatch BindLoomBatch(ClientContext &context, const string &path) {
+#ifdef LOOM_UDF_JIT
+    auto plan = LoadPlan<LoomUdfJit>(context, path);
+#else
+    auto plan = LoadPlan<Plan>(context, path);
+#endif
+    return [plan](Vector &input, Vector &output, idx_t count) {
+        Apply(*plan, input, output, count);
+    };
+}
 
 void RegisterLoomUdf(ExtensionLoader &loader) {
     auto register_apply = [&](const char *name, bind_scalar_function_t bind) {

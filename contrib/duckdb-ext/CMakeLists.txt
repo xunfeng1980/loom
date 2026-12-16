@@ -23,15 +23,13 @@ set(DUCKDB_VERSION v1.5.3)
 # D-03: the staticlib must be rebuilt before the C++ extension links against it.
 # Phase 101: sidecar-only mode is now the only code path.
 # ---------------------------------------------------------------------------
-add_custom_command(
-    OUTPUT "${LIBLOOM_FFI}"
-    COMMAND cargo build -p loom-ffi --release --no-default-features
+add_custom_target(loom_ffi_build ALL
+    BYPRODUCTS "${LIBLOOM_FFI}"
+    COMMAND cargo build -p loom-ffi --release --locked --no-default-features
+            --target-dir "${WORKSPACE_ROOT}/target"
             --manifest-path "${WORKSPACE_CARGO_TOML}"
     WORKING_DIRECTORY "${WORKSPACE_ROOT}"
     COMMENT "Building libloom_ffi.a (sidecar-only staticlib, JIT/LLVM excluded)"
-)
-add_custom_target(loom_ffi_build ALL
-    DEPENDS "${LIBLOOM_FFI}"
 )
 
 # ---------------------------------------------------------------------------
@@ -43,6 +41,7 @@ add_custom_target(loom_ffi_build ALL
 add_library(loom_loadable_extension SHARED
     "${CMAKE_SOURCE_DIR}/loom_extension.cpp"
     "${CMAKE_SOURCE_DIR}/loom_udf.cpp"
+    "${CMAKE_SOURCE_DIR}/loom_service.cpp"
 )
 option(LOOM_UDF_BENCHMARK "Register the native C++ benchmark controls" OFF)
 if(LOOM_UDF_BENCHMARK)
