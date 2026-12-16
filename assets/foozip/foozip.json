@@ -1,0 +1,53 @@
+{
+  "relations": [
+    {
+      "root": {
+        "input": {
+          "read": {
+            "base_schema": {
+              "names": [
+                "value"
+              ],
+              "struct": {
+                "types": [
+                  {
+                    "i32": {
+                      "nullability": "NULLABILITY_REQUIRED"
+                    }
+                  }
+                ],
+                "nullability": "NULLABILITY_REQUIRED"
+              }
+            },
+            "extension_table": {
+              "detail": {
+                "@type": "type.googleapis.com/loom.scan.v1.DecodeScan",
+                "file_size": "7",
+                "file_blake3": "NMgGooBCTXmgP6T04davrcdK4q7rIFgKBN66BfBohUE=",
+                "rows": "4",
+                "first": [
+                  "READ_I32_LE"
+                ],
+                "next": [
+                  "PREVIOUS",
+                  "READ_I8",
+                  "ADD"
+                ]
+              }
+            }
+          }
+        },
+        "names": [
+          "value"
+        ]
+      }
+    }
+  ],
+  "expected_type_urls": [
+    "type.googleapis.com/loom.scan.v1.DecodeScan"
+  ],
+  "version": {
+    "minor_number": 110,
+    "producer": "python"
+  }
+}
