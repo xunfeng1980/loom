@@ -3,9 +3,8 @@
 // Exports: loom_duckdb_cpp_init (via DUCKDB_CPP_EXTENSION_ENTRY macro)
 // Registers: loom_scan(VARCHAR) — table function.
 //
-// loom_decode_carray verifies the IR and bindings, routes, and decodes the
-// file through the L2Core interpreter. Only ask loom_route for diagnostics on
-// failure so a successful query hashes the file once.
+// A verified physical plan streams projected windows into DuckDB vectors.
+// Older nonphysical IR is decoded through the Arrow interpreter at bind time.
 //
 // Failed binds raise SQL errors. A diagnostic must never be counted as data.
 // Links only libloom_ffi.a (JIT/LLVM excluded — see CMakeLists.txt).
@@ -20,6 +19,7 @@ extern "C" {
 #include "../../crates/loom-ffi/include/loom.h"
 }
 
+#include <atomic>
 #include <cstdint>
 #include <cstddef>
 #include <cstring>
@@ -52,17 +52,19 @@ static bool ReadFileBytes(const string &path, std::vector<uint8_t> &out) {
     return static_cast<bool>(in.read(reinterpret_cast<char *>(out.data()), size));
 }
 
-// Owns a decoded Arrow C struct array (schema + array); releases both via their
-// C Data Interface release callbacks on destruction.
-struct DecodedArrow {
+// Physical scans own an Arrow C schema and immutable plan. Legacy scans
+// instead own the schema and a materialized Arrow array.
+struct ScanSource {
+    LoomScanPlan *plan = nullptr;
     ArrowSchema schema;
     ArrowArray array;
 
-    DecodedArrow() {
+    ScanSource() {
         schema.release = nullptr;
         array.release = nullptr;
     }
-    ~DecodedArrow() {
+    ~ScanSource() {
+        loom_scan_close(plan);
         if (array.release) {
             array.release(&array);
         }
@@ -70,8 +72,8 @@ struct DecodedArrow {
             schema.release(&schema);
         }
     }
-    DecodedArrow(const DecodedArrow &) = delete;
-    DecodedArrow &operator=(const DecodedArrow &) = delete;
+    ScanSource(const ScanSource &) = delete;
+    ScanSource &operator=(const ScanSource &) = delete;
 };
 
 // Map an Arrow C Data Interface format string to a DuckDB LogicalType.
@@ -92,8 +94,7 @@ static bool ArrowFormatToLogicalType(const char *format, LogicalType &out) {
 
 struct SidecarBindData : TableFunctionData {
     string file_path;
-    // Loom-native decoded columns.
-    shared_ptr<DecodedArrow> decoded;
+    shared_ptr<ScanSource> decoded;
     vector<LogicalType> col_types;
     idx_t row_count = 0;
 
@@ -112,12 +113,22 @@ struct SidecarBindData : TableFunctionData {
     }
 };
 
+static constexpr idx_t PARTITION_ROWS = 32768;
+
 struct SidecarScanState : GlobalTableFunctionState {
-    idx_t row_offset = 0;     // loom-native: next row to emit
+    std::atomic<idx_t> next {0};
+    vector<column_t> columns;
+    idx_t partitions;
 
     idx_t MaxThreads() const override {
-        return 1;
+        return partitions;
     }
+};
+
+struct SidecarLocalState : LocalTableFunctionState {
+    idx_t pos = 0;
+    idx_t end = 0;
+    idx_t batch_index = 0;
 };
 
 // Read a bit from an Arrow validity bitmap (1 = valid). Null bitmap => valid.
@@ -217,6 +228,9 @@ static unique_ptr<FunctionData> SidecarBind(
 
     auto bind_data = make_uniq<SidecarBindData>();
     bind_data->file_path = input.inputs[0].GetValue<string>();
+    if (bind_data->file_path.find('\0') != string::npos) {
+        throw BinderException("loom_scan requires a path without embedded NULs");
+    }
 
     uint8_t *overlay_bytes = nullptr;
     uintptr_t overlay_len = 0;
@@ -234,23 +248,40 @@ static unique_ptr<FunctionData> SidecarBind(
                               extract_rc, bind_data->file_path);
     }
 
-    std::vector<uint8_t> host;
-    if (!ReadFileBytes(bind_data->file_path, host)) {
+    auto decoded = make_shared_ptr<ScanSource>();
+    uint64_t rows = 0;
+    int32_t rc = loom_scan_open(bind_data->file_path.c_str(), overlay_bytes, overlay_len,
+                                &decoded->plan, &rows, &decoded->schema);
+    if (rc == 2) {
         throw IOException("loom_scan[host/read-failed]: cannot read '%s'", bind_data->file_path);
     }
-    const uint8_t *host_ptr = host.empty() ? nullptr : host.data();
-    uintptr_t host_len = host.size();
+    if (rc == 6) {
+        throw BinderException("loom_scan[verification/HashMismatch]: invalid IR or host binding for '%s'",
+                              bind_data->file_path);
+    }
+    if (rc != 0) {
+        throw BinderException("loom_scan[plan/failed]: code %d for '%s'", rc, bind_data->file_path);
+    }
+    if (!decoded->plan) {
+        std::vector<uint8_t> host;
+        if (!ReadFileBytes(bind_data->file_path, host)) {
+            throw IOException("loom_scan[host/read-failed]: cannot read '%s'", bind_data->file_path);
+        }
+        const uint8_t *host_ptr = host.empty() ? nullptr : host.data();
+        uintptr_t host_len = host.size();
 
-    auto decoded = make_shared_ptr<DecodedArrow>();
-    int32_t decode_rc = loom_decode_carray(overlay_bytes, overlay_len, host_ptr, host_len,
-                                         &decoded->schema, &decoded->array);
-    if (decode_rc != 0 || !decoded->schema.release || !decoded->array.release) {
-        const char *decision_json = nullptr;
-        loom_route(overlay_bytes, overlay_len, host_ptr, host_len, &decision_json);
-        std::unique_ptr<char, decltype(&loom_free_cstr)> decision(
-            const_cast<char *>(decision_json), &loom_free_cstr);
-        throw BinderException("loom_scan[decode/failed]: code %d for '%s'. %s",
-                              decode_rc, bind_data->file_path, CStringOrEmpty(decision.get()));
+        int32_t decode_rc = loom_decode_carray(overlay_bytes, overlay_len, host_ptr, host_len,
+                                             &decoded->schema, &decoded->array);
+        if (decode_rc != 0 || !decoded->schema.release || !decoded->array.release) {
+            const char *decision_json = nullptr;
+            loom_route(overlay_bytes, overlay_len, host_ptr, host_len, &decision_json);
+            std::unique_ptr<char, decltype(&loom_free_cstr)> decision(
+                const_cast<char *>(decision_json), &loom_free_cstr);
+            throw BinderException("loom_scan[decode/failed]: code %d for '%s'. %s",
+                                  decode_rc, bind_data->file_path, CStringOrEmpty(decision.get()));
+        }
+
+        rows = static_cast<uint64_t>(decoded->array.length);
     }
 
     // The exported struct array's children are the output columns.
@@ -268,52 +299,77 @@ static unique_ptr<FunctionData> SidecarBind(
                                                : ("col" + std::to_string(c)));
     }
 
-    bind_data->row_count = static_cast<idx_t>(decoded->array.length);
+    bind_data->row_count = rows;
     bind_data->decoded = decoded;
     return std::move(bind_data);
 }
 
 static unique_ptr<GlobalTableFunctionState> SidecarInit(
     ClientContext & /*ctx*/,
-    TableFunctionInitInput & /*input*/)
+    TableFunctionInitInput &input)
 {
-    return make_uniq<SidecarScanState>();
+    auto state = make_uniq<SidecarScanState>();
+    auto &bind = input.bind_data->Cast<SidecarBindData>();
+    state->columns = input.column_ids;
+    state->partitions = bind.decoded->plan ? (bind.row_count + PARTITION_ROWS - 1) / PARTITION_ROWS : 1;
+    return std::move(state);
 }
 
-static void SidecarScan(
-    ClientContext & /*ctx*/,
-    TableFunctionInput &data,
-    DataChunk &output)
-{
+static unique_ptr<LocalTableFunctionState> SidecarLocalInit(
+    ExecutionContext &, TableFunctionInitInput &, GlobalTableFunctionState *) {
+    return make_uniq<SidecarLocalState>();
+}
+
+static void SidecarScan(ClientContext &, TableFunctionInput &data, DataChunk &output) {
     auto &state = data.global_state->Cast<SidecarScanState>();
-    auto &bind_data = data.bind_data->Cast<SidecarBindData>();
+    auto &local = data.local_state->Cast<SidecarLocalState>();
+    auto &bind = data.bind_data->Cast<SidecarBindData>();
+    auto &source = *bind.decoded;
 
-    // Loom-native: emit decoded rows in STANDARD_VECTOR_SIZE chunks.
-    idx_t remaining = bind_data.row_count - state.row_offset;
-    if (remaining == 0) {
-        output.SetCardinality(0);
-        return;
+    if (local.pos == local.end) {
+        local.pos = state.next.fetch_add(PARTITION_ROWS);
+        if (local.pos >= bind.row_count) {
+            output.SetCardinality(0);
+            return;
+        }
+        local.batch_index = local.pos / PARTITION_ROWS;
+        local.end = MinValue<idx_t>(local.pos + PARTITION_ROWS, bind.row_count);
     }
-    idx_t n = MinValue<idx_t>(remaining, STANDARD_VECTOR_SIZE);
-
-    const ArrowArray &array = bind_data.decoded->array;
-    for (idx_t c = 0; c < bind_data.col_types.size(); c++) {
-        const ArrowArray *child = array.children[c];
-        FillVector(output.data[c], bind_data.col_types[c], child,
-                   static_cast<int64_t>(state.row_offset), n);
+    idx_t n = MinValue<idx_t>(local.end - local.pos, STANDARD_VECTOR_SIZE);
+    for (idx_t c = 0; c < state.columns.size(); ++c) {
+        auto id = state.columns[c];
+        auto &vec = output.data[c];
+        if (id == COLUMN_IDENTIFIER_ROW_ID) {
+            vec.Sequence(local.pos, 1, n);
+        } else if (id == COLUMN_IDENTIFIER_EMPTY) {
+            continue;
+        } else if (id >= bind.col_types.size()) {
+            throw InternalException("loom_scan invalid projected column");
+        } else if (source.plan) {
+            auto bytes = n * GetTypeIdSize(vec.GetType().InternalType());
+            auto rc = loom_scan_read(source.plan, id, local.pos, n, FlatVector::GetData(vec), bytes);
+            if (rc != 0) {
+                throw IOException("loom_scan[host/read-failed]: changed or unreadable file '%s' (code %d)",
+                                  bind.file_path, rc);
+            }
+        } else {
+            FillVector(vec, bind.col_types[id], source.array.children[id], local.pos, n);
+        }
     }
     output.SetCardinality(n);
-    state.row_offset += n;
+    local.pos += n;
 }
 
 static void LoadInternal(ExtensionLoader &loader) {
-    TableFunction fn(
-        "loom_scan",
-        {LogicalType::VARCHAR},
-        SidecarScan,
-        SidecarBind,
-        SidecarInit);
-    fn.projection_pushdown = false;
+    TableFunction fn("loom_scan", {LogicalType::VARCHAR}, SidecarScan, SidecarBind,
+                     SidecarInit, SidecarLocalInit);
+    fn.projection_pushdown = true;
+    fn.cardinality = [](ClientContext &, const FunctionData *data) {
+        return make_uniq<NodeStatistics>(data->Cast<SidecarBindData>().row_count);
+    };
+    fn.get_partition_data = [](ClientContext &, TableFunctionGetPartitionInput &input) {
+        return OperatorPartitionData(input.local_state->Cast<SidecarLocalState>().batch_index);
+    };
     loader.RegisterFunction(fn);
 }
 

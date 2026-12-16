@@ -13,6 +13,8 @@
 
 #define EXPECTED_MLIR_MAJOR 22
 
+typedef struct LoomScanPlan LoomScanPlan;
+
 typedef struct RuntimeAbiVersion RuntimeAbiVersion;
 
 
@@ -258,5 +260,38 @@ int32_t loom_free_bytes(uint8_t *ptr,
  * A non-null pointer must identify a live C string returned by Loom. Free it only once.
  */
 int32_t loom_free_cstr(char *ptr);
+
+/**
+ * Return an immutable physical plan, row count and Arrow C schema. Success
+ * with a null plan requests the legacy interpreter for nonphysical programs.
+ * # Safety
+ * Supply a valid C path, readable overlay and disjoint writable outputs.
+ * Release a returned schema and plan independently after use.
+ */
+int32_t loom_scan_open(const char *path,
+                       const uint8_t *bytes,
+                       uintptr_t len,
+                       struct LoomScanPlan **plan,
+                       uint64_t *rows,
+                       void *schema);
+
+/**
+ * Fill one non-null fixed-width vector. Concurrent reads may share a plan.
+ * # Safety
+ * The plan must remain live. Output must contain exactly len writable bytes
+ * and must not alias the plan or any other active vector.
+ */
+int32_t loom_scan_read(const struct LoomScanPlan *plan,
+                       uintptr_t column,
+                       uint64_t row,
+                       uint64_t count,
+                       uint8_t *out,
+                       uintptr_t len);
+
+/**
+ * # Safety
+ * Pass null or the unique plan from loom_scan_open after all readers finish.
+ */
+void loom_scan_close(struct LoomScanPlan *plan);
 
 #endif  /* LOOM_SIDECAR_H */

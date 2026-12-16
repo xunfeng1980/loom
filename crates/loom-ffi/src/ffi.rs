@@ -120,7 +120,7 @@ fn route_overlay(
 /// `loom.h`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(i32)]
-enum LoomSidecarError {
+pub(crate) enum LoomSidecarError {
     Success = 0,
     NullPointer = 1,
     IoError = 2,
@@ -131,7 +131,7 @@ enum LoomSidecarError {
 }
 
 impl LoomSidecarError {
-    fn code(self) -> i32 {
+    pub(crate) fn code(self) -> i32 {
         self as i32
     }
 }

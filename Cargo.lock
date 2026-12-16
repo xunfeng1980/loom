@@ -3502,6 +3502,7 @@ dependencies = [
  "arrow-data",
  "arrow-ipc",
  "arrow-schema",
+ "blake3",
  "cbindgen",
  "fnv",
  "fsst-rs",

@@ -17,6 +17,7 @@ default = ["jit"]
 jit = ["dep:melior"]
 
 [dependencies]
+blake3 = { workspace = true }
 loom-ir-core = { path = "../loom-ir-core" }
 loom-parquet-ingress = { path = "../loom-parquet-ingress" }
 arrow         = { workspace = true }

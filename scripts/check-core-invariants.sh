@@ -23,7 +23,8 @@ grep -A1 '^#\[global_allocator\]' crates/loom-ffi/src/lib.rs | grep -Eq ': Syste
 header=crates/loom-ffi/include/loom.h
 git diff --exit-code -- "$header"
 nm -g target/release/libloom_ffi.a > "$work/symbols" 2>"$work/nm.log" || { cat "$work/nm.log" >&2; exit 1; }
-for name in loom_extract loom_verify loom_route loom_decode_carray loom_free_bytes loom_free_cstr; do
+for name in loom_extract loom_verify loom_route loom_decode_carray loom_free_bytes loom_free_cstr \
+            loom_scan_open loom_scan_read loom_scan_close; do
     grep -Fq " $name(" "$header"
     grep -Eq "[[:space:]]T[[:space:]]_?$name$" "$work/symbols"
 done

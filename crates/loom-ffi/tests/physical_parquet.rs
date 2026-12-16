@@ -211,3 +211,71 @@ fn generation_rejects_unsupported_or_inconsistent_layouts() {
     assert!(generate_physical_sidecar(&file).is_err());
     assert!(generate_physical_sidecar(b"PAR1").is_err());
 }
+
+#[test]
+fn streaming_ffi_reads_across_pages_and_rejects_an_invalid_range_or_changed_host() {
+    use loom_ffi::scan::{loom_scan_close, loom_scan_open, loom_scan_read};
+    use std::ffi::CString;
+    use std::io::Write;
+
+    let file = parquet(&batch(), plain().set_max_row_group_row_count(Some(2)));
+    let bytes = generate_physical_sidecar(&file).unwrap().encode();
+    let mut host = tempfile::NamedTempFile::new().unwrap();
+    host.write_all(&file).unwrap();
+    let path = CString::new(host.path().to_str().unwrap()).unwrap();
+    let mut schema = FFI_ArrowSchema::empty();
+    let mut plan = std::ptr::null_mut();
+    let mut rows = 0;
+    unsafe {
+        assert_eq!(
+            loom_scan_open(
+                path.as_ptr(),
+                bytes.as_ptr(),
+                bytes.len(),
+                &mut plan,
+                &mut rows,
+                std::ptr::from_mut(&mut schema).cast()
+            ),
+            0
+        );
+        assert!(!plan.is_null());
+        assert_eq!(rows, 5);
+        assert_eq!(Schema::try_from(&schema).unwrap(), *batch().schema());
+        let mut out = [0i64; 3];
+        let mut read = |column, row, count| {
+            let rc = loom_scan_read(
+                plan,
+                column,
+                row,
+                count,
+                out.as_mut_ptr().cast(),
+                std::mem::size_of_val(&out),
+            );
+            (rc, out)
+        };
+        assert_eq!(read(1, 1, 3), (0, [0, -1, 1 << 40]));
+        assert_eq!(read(2, 0, 3).0, 6); // unknown column
+        assert_eq!(read(0, 0, 3).0, 6); // wrong destination width
+        assert_eq!(read(1, u64::MAX, 3).0, 6);
+        assert_eq!(read(1, 3, 3).0, 6);
+        host.write_all(&[0]).unwrap();
+        assert_eq!(read(1, 1, 3).0, 6);
+        loom_scan_close(plan);
+    }
+}
+
+#[test]
+fn historical_plain_floats_agree_with_the_interpreter() {
+    let file = include_bytes!("../../loom-parquet-ingress/tests/fixtures/plain-pyarrow-15.parquet");
+    let overlay = generate_physical_sidecar(file).unwrap();
+    let decoded = carray(file, &overlay).unwrap();
+    assert_eq!(decoded.num_rows(), 3);
+    assert_eq!(
+        decoded.column(2).as_ref(),
+        &arrow_array::Float32Array::from(vec![1.25, -2.5, 3.75])
+    );
+    assert_eq!(
+        decoded.column(3).as_ref(),
+        &arrow_array::Float64Array::from(vec![1.5, 2.5, 3.5])
+    );
+}
