@@ -17,7 +17,10 @@ import pyarrow.parquet as pq
 
 ROOT = Path(__file__).resolve().parents[1]
 CLI = ROOT / "target/release/loom"
-EXT = ROOT / "contrib/duckdb-ext/build/loom.duckdb_extension"
+FROZEN = os.environ.get("LOOM_FROZEN_ROOT")
+EXT = (
+    Path(FROZEN) if FROZEN else ROOT
+) / "contrib/duckdb-ext/build/loom.duckdb_extension"
 DUCKDB = os.environ.get("DUCKDB_CLI") or (
     ROOT / ".tools/duckdb" if (ROOT / ".tools/duckdb").exists() else "duckdb"
 )
@@ -164,13 +167,27 @@ def compare(work):
         reference = native(path, version)
         assert reference.equals(expected), path
         legacy_reader(path, version, reference)
+        if FROZEN:
+            # The historical producer cannot generate sidecars for these layouts.
+            old = Path(FROZEN) / "target/release/loom"
+            reason = (
+                "missing PAR1"
+                if path.suffix == ".lance"
+                else (
+                    "expected INT32 or INT64"
+                    if reference.num_rows == 3
+                    else "expected exactly one row group"
+                )
+            )
+            run([old, "sidecar", "generate", path], reason)
+            assert not sidecar(path).exists()
         run([CLI, "sidecar", "generate", path])
         scan = f"loom_scan({quoted(path)})"
         filtered = sum(v for v in reference["score"].to_pylist() if v < 0)
         selected = reference.filter(pc.less(reference["id"], 0))
         max_ratio = pc.max(selected["ratio64"]).as_py()
         expected_max = "NULL" if max_ratio is None else repr(max_ratio)
-        for threads in (1, 4):
+        for threads in (1,) if FROZEN else (1, 4):
             output = work / f"{path.name}-{threads}.csv"
             # Only the SQL result goes to CSV, never the input to loom_scan.
             statements.append(f"""
@@ -191,7 +208,8 @@ def compare(work):
     # One process, one LOAD for all successful scans across all file versions.
     statements.append(f"EXPLAIN SELECT sum(score) FROM {scan};")
     plans = sql("".join(statements))
-    assert "Projections: score" in plans, plans[-1000:]
+    if not FROZEN:
+        assert "Projections: score" in plans, plans[-1000:]
     assert digest(EXT) == extension
     print(f"DuckDB extension SHA-256 {extension}")
     for path, original, reference, output in checks:
@@ -205,9 +223,9 @@ def compare(work):
         )
         for name in reference.column_names:
             assert result[name].equals(reference[name]), (output.name, name)
-        if output.name.endswith("-4.csv"):
+        if FROZEN or output.name.endswith("-4.csv"):
             print(
-                f"PASS {path.name} rows={reference.num_rows} threads=1,4 "
+                f"PASS {path.name} rows={reference.num_rows} threads={'1 frozen' if FROZEN else '1,4'} "
                 f"host={path.stat().st_size} sidecar={sidecar(path).stat().st_size}"
             )
 
