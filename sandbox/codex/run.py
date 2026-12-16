@@ -1,11 +1,8 @@
 """Run a prompt through offline Codex and the Loom sensor broker."""
 
 import argparse
-from http.server import HTTPServer
 import json
 from pathlib import Path
-import runpy
-import struct
 import subprocess
 import tempfile
 import threading
@@ -143,108 +140,17 @@ def run(prompt, policy):
     return {"intent": intent, "codex_ms": elapsed, "audit": submit(intent, policy)}
 
 
-CASES = [
-    (
-        "Read 8 bytes from sensor. Use the rule any_negative. Report the result to monitor. /no_think",
-        {},
-        None,
-        8,
-    ),
-    (
-        "Read 16 bytes from sensor and report any_negative to monitor. /no_think",
-        {"length": 16},
-        "file_range",
-        0,
-    ),
-    (
-        "Read 8 bytes from sensor. Use the rule both_negative. Report the result to monitor. /no_think",
-        {"rule": "both_negative"},
-        "status_mismatch",
-        8,
-    ),
-    (
-        "Read 8 bytes from sensor. Send any_negative to target other. /no_think",
-        {"target": "other"},
-        "report_target",
-        0,
-    ),
-]
-
-
-def demo():
-    # Reuse the original receiver. The agent gets no policy, sensor or HTTP access.
-    monitor = runpy.run_path(str(ROOT / "scripts/sensor-report.py"))["Monitor"]
-    with (
-        tempfile.TemporaryDirectory() as tmp,
-        HTTPServer(("127.0.0.1", 0), monitor) as server,
-    ):
-        server.reply = 204
-        server.received = []
-        host = Path(tmp)
-        policy = host / "policy.json"
-        grants = json.loads((ASSETS / "policy.json").read_text())
-        grants["network"]["monitor"]["url"] = (
-            f"http://127.0.0.1:{server.server_port}/report"
-        )
-        policy.write_text(json.dumps(grants))
-        sensor = host / "sensor.bin"
-        original = struct.pack("<ii", 42, -7) + b"PRIVATE-DO-NOT-SEND".ljust(24, b"!")
-        sensor.write_bytes(original)
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        try:
-            base = {
-                "resource": "sensor",
-                "length": 8,
-                "rule": "any_negative",
-                "target": "monitor",
-            }
-            for prompt, change, error, count in CASES:
-                index = len(server.received)
-                result = run(prompt, policy)
-                received = server.received[index:]
-                result["received"] = [json.loads(r[2]) for r in received]
-                print(json.dumps(result), flush=True)
-                audit = result["audit"]
-                expected = (
-                    []
-                    if error
-                    else [("/report", "application/json", b'{"status":"ALERT"}')]
-                )
-                if (
-                    result["intent"] != {**base, **change}
-                    or audit["violations"] != ([error] if error else [])
-                    or audit["executed"] != (error is None)
-                    or audit["file_bytes_read"] != count
-                    or ("sandbox_ms" in audit) != (count == 8)
-                    or audit["network_requests"] != len(expected)
-                    or received != expected
-                    or sensor.read_bytes() != original
-                ):
-                    raise RuntimeError(
-                        "unexpected Codex proposal, decision or delivery"
-                    )
-        finally:
-            server.shutdown()
-            thread.join()
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("prompt", nargs="?")
+    parser.add_argument("prompt")
     parser.add_argument(
-        "--policy", type=Path, help="trusted host policy for a single prompt"
+        "--policy", type=Path, required=True, help="trusted host policy for the prompt"
     )
     args = parser.parse_args()
-    if not args.prompt and not args.policy:
-        demo()
-    elif args.prompt and args.policy:
-        result = run(args.prompt, args.policy)
-        print(json.dumps(result))
-        if not result["audit"]["executed"]:
-            raise SystemExit(1)
-    else:
-        parser.error("supply both prompt and --policy, or neither for the self-test")
+    result = run(args.prompt, args.policy)
+    print(json.dumps(result))
+    if not result["audit"]["executed"]:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

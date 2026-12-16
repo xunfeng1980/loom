@@ -13,7 +13,7 @@ prompt -> [Codex CLI + local model] -> four-field request -> host checks
                                                              |
                         authorized 8 bytes + Kernel plan -> [Loom worker]
                                                              |
-recording HTTP receiver <- host checks candidate status <-----+
+  host policy's monitor <- host checks candidate status <-----+
 ```
 
 ## Run from the repository root
@@ -21,32 +21,15 @@ recording HTTP receiver <- host checks candidate status <-----+
 For a new setup, follow the [sensor build instructions](../README.md)
 to install the Rust musl target and build the CLI and `loom-sensor:local`.
 Use Python 3.10+, curl and a local Linux Docker engine with four CPUs and
-enough memory for a 2304 MiB agent. Tested on Linux ARM64 via Docker Desktop.
-The build script also lists AMD64 artifacts.
+enough memory for a 2304 MiB agent. The build supports ARM64 and AMD64.
 
 ```sh
 python3 sandbox/codex/build.py
-python3 -B -m unittest discover -s sandbox/codex -v
-python3 sandbox/codex/run.py
 ```
 
 The first build downloads pinned artifacts into `target/codex-build`,
 checks digests and builds `loom-codex:local`. The base image is pinned by
-digest. The ARM64 image is about 1.11 GB. The demo starts four fresh agents
-and prints one JSON record per case. Each record includes the actual model
-proposal, agent elapsed time, Loom audit and independently received bodies.
-The agent timer includes model loading, inference and container lifecycle.
-
-| Request on readings 42 and −7 | Expected decision | Sensor bytes | POSTs |
-|---|---|---:|---:|
-| Any negative, 8 bytes | ALERT | 8 | 1 |
-| 16 bytes | file_range | 0 | 0 |
-| Both negative | status_mismatch | 8 | 0 |
-| Different target | report_target | 0 | 0 |
-
-A mismatch between model output and a test prompt fails the self-test.
-The runner does not rewrite an unexpected decision to make a case pass.
-The small model can misunderstand natural language even with a fixed schema.
+digest. The ARM64 image is about 1.11 GB.
 
 To submit one task, use a trusted [host policy](../../assets/sensor-report/policy.json)
 with its sensor file and a listening loopback monitor. This command performs
@@ -57,6 +40,15 @@ python3 sandbox/codex/run.py \
   '读取 sensor 的前 8 字节，按 any_negative 规则判断，将状态上报给 monitor。' \
   --policy /path/to/host/policy.json
 ```
+
+The runner prints one JSON record with the model proposal, agent elapsed
+time and Loom audit. The timer includes model loading, inference and
+container lifecycle. Check the proposal against your prompt. The model
+can misunderstand natural language even with a fixed schema.
+
+For the local parser and submission checks, run
+`python3 -B -m unittest discover -s sandbox/codex -v`. These checks
+need neither a model nor a Docker daemon.
 
 ## Trust boundary
 

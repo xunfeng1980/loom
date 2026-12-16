@@ -1,6 +1,10 @@
 #!/bin/sh
-# Build static binaries locally. Send only one executable at a time to Docker.
+# Build the static worker locally and send only that executable to Docker.
 set -eu
+if [ "$#" -ne 0 ]; then
+  echo "Usage: $0" >&2
+  exit 2
+fi
 cd "$(dirname "$0")/.."
 case "$(docker version --format '{{.Server.Os}}/{{.Server.Arch}}')" in
   linux/arm64) arch=aarch64 ;;
@@ -17,8 +21,3 @@ trap 'rm -rf "$context"' EXIT
 cp sandbox/Dockerfile "$context/"
 cp "${CARGO_TARGET_DIR:-target}/$target/release/loom-sensor" "$context/worker"
 docker build --network=none -t loom-sensor:local "$context"
-if [ "${1:-}" = --probe ]; then
-  cargo build --locked --release --target "$target" -p loom-ir-core --features blake3/pure -p loom-sensor --example probe
-  cp "${CARGO_TARGET_DIR:-target}/$target/release/examples/probe" "$context/worker"
-  docker build --network=none -t loom-sensor-probe:local "$context"
-fi

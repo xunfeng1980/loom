@@ -6,27 +6,22 @@ plan](../assets/sensor-report/README.md). The agent supplies `task.json` and a s
 policy, Docker environment, local image and CLI arguments. The default
 `execute` mode remains local.
 
-## Reproduce
+## Build and run the worker
 
-Use a local Linux Docker engine, the repository Rust toolchain and Python
-3.10 or newer. Run these commands from the repository root. For an AMD64
+Use a local Linux Docker engine and the repository Rust toolchain.
+Run these commands from the repository root. For an AMD64
 engine substitute `x86_64-unknown-linux-musl` in the first command.
 
 ```sh
 rustup target add aarch64-unknown-linux-musl
 cargo build --release --locked -p loom-cli
-sandbox/build.sh --probe
-cargo test --release --locked -p loom-cli docker_isolation -- --ignored
-python3 scripts/sensor-report.py --json target/sensor-local.json
-python3 scripts/sensor-report.py --sandbox --json target/sensor-sandbox.json
+sandbox/build.sh
 ```
 
-The build script cross-compiles static executables with Rust's bundled
-linker and packages each in a separate scratch image. It updates local
-tags `loom-sensor:local` and, with `--probe`, `loom-sensor-probe:local`.
-The report runner uses a temporary sensor file and recording loopback HTTP
-server. It checks the exact received path, content type, body and request
-count. To use your own host policy and local receiver, run
+The build script uses Rust's bundled linker to cross-compile a static worker
+and packages it in the local scratch image `loom-sensor:local`.
+Supply a host policy, the sensor file it grants and a listening loopback
+receiver. An authorized execution sends a real POST.
 
 ```sh
 target/release/loom execute --sandbox \
@@ -59,14 +54,6 @@ target/release/loom execute --sandbox \
    The request budget applies to one invocation. HTTP failure can still mean
    delivery. The optional `sandbox_ms` audit field measures the whole worker
    call including Docker startup, IPC and exit.
-
-The [probe](../crates/loom-sensor/examples/probe.rs) checks the container
-settings and tries to open a real host file and reach a loopback listener.
-It checks routing and attempts a connection to a documentation address.
-After loading the worker's filter it checks for EPERM on file and socket
-operations, including opening the worker itself. The separate
-[broker tests](../crates/loom-cli/tests/sandbox.rs) exercise missing Docker,
-false status, duplicate, trailing and empty responses without network delivery.
 
 This isolates the interpreter in a trusted-host experiment. The host still
 parses untrusted plans and IR. Keep the staged directories stable, and do

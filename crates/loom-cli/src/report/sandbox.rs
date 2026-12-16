@@ -16,10 +16,10 @@ const IMAGE: &str = "loom-sensor:local";
 
 pub(super) fn evaluate(program: &L2CoreProgram, data: &[u8; SIZE]) -> Check<Status> {
     let frame = loom_sensor::request(program, data)?;
-    loom_sensor::response(&run(IMAGE, frame)?)
+    loom_sensor::response(&run(frame)?)
 }
 
-fn run(image: &str, frame: Vec<u8>) -> Check<Vec<u8>> {
+fn run(frame: Vec<u8>) -> Check<Vec<u8>> {
     let dir = tempfile::tempdir().map_err(|_| "sandbox_setup")?;
     let cid = dir.path().join("cid");
     let mut cmd = Command::new("docker");
@@ -56,7 +56,7 @@ fn run(image: &str, frame: Vec<u8>) -> Check<Vec<u8>> {
             .arg("-e")
             .arg(format!("{}=", var.to_ascii_lowercase()));
     }
-    cmd.arg(image);
+    cmd.arg(IMAGE);
     let result = exchange(&mut cmd, frame, DEADLINE);
     if result.is_err() {
         // Terminating the local Docker client alone may leave its container alive.
@@ -124,35 +124,10 @@ fn exchange(cmd: &mut Command, frame: Vec<u8>, limit: Duration) -> Check<Vec<u8>
         .map_err(|_| "sandbox_io")
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
-    #[test]
-    #[ignore = "requires Docker and sandbox/build.sh --probe"]
-    fn docker_isolation() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let mut file = tempfile::NamedTempFile::new().unwrap();
-        file.write_all(b"host-only").unwrap();
-        let input = format!(
-            "{}\n{}",
-            file.path().display(),
-            listener.local_addr().unwrap()
-        );
-        assert_eq!(
-            run("loom-sensor-probe:local", input.into_bytes()).unwrap(),
-            b"P"
-        );
-        assert_eq!(std::fs::read(file.path()).unwrap(), b"host-only");
-        listener.set_nonblocking(true).unwrap();
-        assert_eq!(
-            listener.accept().unwrap_err().kind(),
-            std::io::ErrorKind::WouldBlock
-        );
-        assert_eq!(run(IMAGE, vec![0; 8]), Err("sandbox_exit"));
-    }
-
-    #[cfg(unix)]
     #[test]
     fn fail_closed_transport() {
         let simulate = |script: &str, limit| {

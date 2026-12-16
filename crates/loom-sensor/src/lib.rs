@@ -168,6 +168,11 @@ mod tests {
         let ir = include_str!("../../../assets/sensor-report/detect.ron");
         let program = ron::from_str(ir).unwrap();
         let mut frame = request(&program, &[0; SIZE]).unwrap();
+        assert_eq!(&frame[..SIZE], &[0; SIZE]);
+        assert_eq!(
+            &frame[SIZE..],
+            include_bytes!("../../../assets/sensor-report/detect.substrait")
+        );
         assert_eq!(process(&frame), Ok(b'O'));
         frame[7] = 0x80;
         assert_eq!(process(&frame), Ok(b'A'));

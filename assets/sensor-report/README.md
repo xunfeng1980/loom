@@ -2,8 +2,8 @@
 
 The host stages [task.json](task.json) and [detect.substrait](detect.substrait) together.
 It keeps [policy.json](policy.json) and the sensor file under its own control.
-From the repository root, run the self-contained experiment with Rust and
-Python 3.10 or newer.
+From the repository root, run all 25 local cases with Rust and Python
+3.10 or newer. No Docker daemon is required.
 
 ```sh
 cargo build --release --locked -p loom-cli
@@ -69,7 +69,7 @@ own shell, network or filesystem access can bypass this experiment.
 
 ## Run the interpreter in Docker
 
-The optional [sandbox experiment](../../sandbox/README.md) runs the same 25
-cases with `loom execute --sandbox`. The host keeps the file and HTTP grants.
-It sends only the eight authorized bytes and a verified Substrait plan to a fresh worker
-and checks its single-byte reply before releasing any status.
+For a single plan, [build the optional worker](../../sandbox/README.md) and
+use `loom execute --sandbox`. The host keeps the file and HTTP grants.
+It sends only the eight authorized bytes and a verified Substrait plan to a
+fresh worker and checks its single-byte reply before releasing any status.
