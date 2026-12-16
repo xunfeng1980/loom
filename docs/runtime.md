@@ -48,18 +48,41 @@ the [DuckDB extension](../contrib/duckdb-ext).
 | Validate and lower a scalar expression | `loom_udf_compile` |
 | Release returned strings or buffers | `loom_free_cstr`, `loom_free_bytes` |
 
-The [IR core](../crates/loom-ir-core) owns Kernel and IndexedScan plans,
-bindings and routing. The [scan crate](../crates/loom-substrait-scan)
-owns FixedWidthScan and DecodeScan. The [FFI crate](../crates/loom-ffi)
-implements the interpreter, vector readers and scalar lowering. Format
-adapters live in separate [crates](../crates).
+## Where the code lives
+
+| Directory | Responsibility |
+| --- | --- |
+| [crates](../crates) | Rust workspace. [IR core](../crates/loom-ir-core) and [scan extensions](../crates/loom-substrait-scan) define the read profiles. [loom-ffi](../crates/loom-ffi) implements the interpreter, vector readers, scalar lowering and C ABI. |
+| [contrib](../contrib) | [DuckDB extension](../contrib/duckdb-ext) and [K and Lean models](../contrib/kloom). |
+| [assets](../assets) | Runnable plans, example inputs and [shared version fixtures](../assets/versions/README.md). |
+| [scripts](../scripts) | Build and integration checks. Crate-specific tests live with each crate. |
+| [benchmarks](../benchmarks/decoder) and [sandbox](../sandbox) | Standalone benchmark and isolation experiments. |
+
+The [CLI](../crates/loom-cli) uses the [Lance layout reader](../crates/loom-lance-layout)
+and [SafeTensors layout reader](../crates/loom-safetensors-layout) to generate
+plans. The [Lance SDK adapter](../crates/loom-lance-ingress) stays separate
+so that building the CLI does not pull in the Rust Lance SDK.
+
+The [Vortex adapter](../crates/loom-vortex-ingress) exposes file metadata and
+native value scans for comparison tests. Inspecting a valid file returns
+its metadata with `Unsupported` for payload emission. Malformed input is
+rejected. DuckDB's `loom_scan` has no Vortex producer.
+
+Rust callers of the former `loom-interp` wrapper can use
+`loom_ffi::interp::l2core_interp` with the default features disabled. For file
+bindings, use the [producer guide](substrait.md#bind-a-kernel-or-indexedscan-to-files).
+The old `bind_content_hash_to_*` helpers and Vortex embed stub never wrote a binding.
 
 ## Test changes
 
-Run these checks from the repository root. See the [Lean and K guide](../contrib/kloom/docs/SEMANTICS.md)
-for the separate formal checks and their prerequisites.
+Run from the repository root. Choose the checks for the components you changed.
 
-```sh
-cargo test --workspace
-bash scripts/e2e-full.sh
-```
+| Command | Coverage |
+| --- | --- |
+| `cargo test --release --locked --workspace --no-default-features` | Rust workspace including the Lance and Vortex SDK adapters. Requires `protoc` and `rg`. |
+| `bash scripts/e2e-full.sh` | C ABI, workspace tests, Rust JIT with LLVM/MLIR 22, and K when installed. |
+| `bash scripts/duckdb-smoke-test.sh` | [DuckDB build](duckdb.md#build-and-test), SQL, UDF, HTTP and interpreter checks. Requires Python with Substrait bindings or `uv`. |
+| `bash scripts/full-verifier-test.sh` | Lean, Rust validation, CLI rejection and sensor tests. |
+
+The [formal verification guide](../contrib/kloom/docs/SEMANTICS.md) covers the
+required tools and the standalone K check.

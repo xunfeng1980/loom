@@ -7,8 +7,6 @@ use std::fs::File;
 use std::path::Path;
 use std::sync::Arc;
 
-#[cfg(test)]
-use arrow_array::RecordBatch;
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use loom_source_ingress::{
     SourceCoverage, SourceDiagnostic, SourceDiagnosticCode,
@@ -110,15 +108,6 @@ pub fn extract_sidecar_bytes_from_parquet_path(
     }
 }
 
-/// Bind the L2Core IR content-hash to a host data range (Phase 50 placeholder).
-#[expect(clippy::result_large_err, reason = "preserve the shared ingress report API")]
-pub fn bind_content_hash_to_parquet_data(
-    _ir_hash: &str,
-    _host_data_range: (u64, u64),
-) -> Result<(), SourceIngressReport> {
-    Ok(())
-}
-
 /// Error reading Parquet physical bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParquetPhysicalError(pub String);
@@ -183,52 +172,6 @@ pub fn parquet_column_chunk_hash(
 ) -> Result<String, ParquetPhysicalError> {
     let bytes = read_column_chunk_physical_bytes(path, row_group, column)?;
     Ok(loom_ir_core::sidecar::compute_chunk_hash(&bytes))
-}
-
-/// Read a local Parquet file through the official Arrow scan path.
-///
-/// This is source evidence only. Accepted Loom artifact bytes come from
-/// `LMC2(LMA1)` Arrow semantic emission plus artifact verification.
-#[cfg(test)]
-pub fn parquet_arrow_oracle_batches_from_path(
-    path: &Path,
-) -> Result<Vec<RecordBatch>, SourceIngressReport> {
-    let file = File::open(path).map_err(|error| {
-        rejected_report(
-            path,
-            diagnostic_with_detail(
-                SourceDiagnosticCode::OpenFailed,
-                "$.oracle.open",
-                "local Parquet file could not be opened for Arrow oracle scan",
-                error.to_string(),
-            ),
-        )
-    })?;
-    let reader = ParquetRecordBatchReaderBuilder::try_new(file)
-        .and_then(|builder| builder.build())
-        .map_err(|error| {
-            rejected_report(
-                path,
-                diagnostic_with_detail(
-                    SourceDiagnosticCode::ReadFailed,
-                    "$.oracle.scan",
-                    "local Parquet file could not be scanned as Arrow batches",
-                    error.to_string(),
-                ),
-            )
-        })?;
-
-    reader.collect::<Result<Vec<_>, _>>().map_err(|error| {
-        rejected_report(
-            path,
-            diagnostic_with_detail(
-                SourceDiagnosticCode::ReadFailed,
-                "$.oracle.scan",
-                "local Parquet Arrow oracle scan failed",
-                error.to_string(),
-            ),
-        )
-    })
 }
 
 fn source_facts_from_metadata(

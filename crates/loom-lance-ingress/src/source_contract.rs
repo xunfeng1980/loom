@@ -5,11 +5,7 @@
 
 use std::path::Path;
 
-#[cfg(test)]
-use arrow_array::RecordBatch;
 use arrow_schema::{DataType, Field, Schema};
-#[cfg(test)]
-use futures::TryStreamExt;
 use lance::Dataset;
 use loom_source_ingress::{
     SourceCoverage, SourceDiagnostic, SourceDiagnosticCode,
@@ -21,40 +17,7 @@ use loom_source_ingress::{
 
 /// Extract source-neutral facts from a local Lance dataset path.
 pub async fn lance_source_facts_from_path(path: &Path) -> Result<SourceFacts, SourceIngressReport> {
-    let uri = path.to_str().ok_or_else(|| {
-        rejected_report(
-            path,
-            SourceDiagnostic::new(
-                SourceDiagnosticCode::OpenFailed,
-                "$.open",
-                "local Lance dataset path is not valid UTF-8",
-            ),
-        )
-    })?;
-
-    if uri.contains("://") {
-        return Err(rejected_report(
-            path,
-            SourceDiagnostic::new(
-                SourceDiagnosticCode::OpenFailed,
-                "$.open",
-                "only local Lance dataset paths are supported by this adapter",
-            ),
-        ));
-    }
-
-    let dataset = Dataset::open(uri).await.map_err(|error| {
-        rejected_report(
-            path,
-            diagnostic_with_detail(
-                SourceDiagnosticCode::OpenFailed,
-                "$.open",
-                "local Lance dataset could not be opened",
-                error.to_string(),
-            ),
-        )
-    })?;
-
+    let dataset = open_local_dataset(path).await?;
     let schema = Schema::from(dataset.schema());
     if schema.fields().is_empty() {
         return Err(rejected_report(
@@ -82,93 +45,13 @@ pub async fn lance_source_facts_from_path(path: &Path) -> Result<SourceFacts, So
     Ok(source_facts_from_dataset(path, &dataset, &schema, row_count as u64).await)
 }
 
-/// Extract sidecar bytes from a Lance dataset (Phase 50).
-///
-/// Opens the Lance dataset at the given path, then delegates to
-/// [`sidecar_lance::extract_sidecar_from_lance_dataset`]. As of Lance 7.0.0,
-/// the manifest does not expose a general-purpose writable metadata dictionary,
-/// so this returns `Ok(None)` gracefully with a documented reason. This is a
-/// real function, not a stub — it correctly handles the format limitation.
+/// Validate the local dataset. Loom reads Lance plans from adjacent files,
+/// so a successfully opened dataset has no embedded plan.
 pub async fn extract_sidecar_bytes_from_lance_path(
     path: &Path,
 ) -> Result<Option<Vec<u8>>, SourceIngressReport> {
-    let _ = Dataset::open(path.to_str().ok_or_else(|| {
-        rejected_report(path, SourceDiagnostic::new(
-            SourceDiagnosticCode::OpenFailed,
-            "$.open",
-            "local Lance dataset path is not valid UTF-8",
-        ))
-    })?).await.map_err(|error| {
-        rejected_report(path, diagnostic_with_detail(
-            SourceDiagnosticCode::OpenFailed,
-            "$.open",
-            "local Lance dataset could not be opened",
-            error.to_string(),
-        ))
-    })?;
-
-    match crate::sidecar_lance::extract_sidecar_from_lance_dataset()
-        .and_then(|overlay| overlay.map(|plan| plan.encode()).transpose())
-    {
-        Ok(bytes) => Ok(bytes),
-        Err(err) => Err(rejected_report(
-            path,
-            SourceDiagnostic::new(
-                SourceDiagnosticCode::UnsupportedConversion,
-                "$.sidecar",
-                format!("sidecar extraction failed: {err}"),
-            ),
-        )),
-    }
-}
-
-/// Bind the L2Core IR content-hash to a host data range (Phase 50).
-///
-/// As of Lance 7.0.0, the manifest does not support writing arbitrary
-/// user-defined metadata, so this is a documented no-op. When Lance adds
-/// custom metadata support, this function will write the content-hash
-/// binding into the manifest.
-#[expect(clippy::result_large_err, reason = "preserve the shared ingress report API")]
-pub fn bind_content_hash_to_lance_data(
-    _ir_hash: &str,
-    _host_data_range: (u64, u64),
-) -> Result<(), SourceIngressReport> {
-    Ok(())
-}
-
-/// Read a local Lance dataset through Lance's native scan path.
-///
-/// This is source evidence only. Accepted Loom artifact bytes come from
-/// `LMC2(LMA1)` Arrow semantic emission plus artifact verification.
-#[cfg(test)]
-#[allow(dead_code)]
-pub async fn lance_native_oracle_batches_from_path(
-    path: &Path,
-) -> Result<Vec<RecordBatch>, SourceIngressReport> {
-    let dataset = open_local_dataset(path, "$.oracle.open").await?;
-    let scanner = dataset.scan();
-    let stream = scanner.try_into_stream().await.map_err(|error| {
-        rejected_report(
-            path,
-            diagnostic_with_detail(
-                SourceDiagnosticCode::ReadFailed,
-                "$.oracle.scan",
-                "local Lance dataset could not be scanned as native Arrow batches",
-                error.to_string(),
-            ),
-        )
-    })?;
-    stream.try_collect::<Vec<_>>().await.map_err(|error| {
-        rejected_report(
-            path,
-            diagnostic_with_detail(
-                SourceDiagnosticCode::ReadFailed,
-                "$.oracle.scan",
-                "local Lance native oracle scan failed",
-                error.to_string(),
-            ),
-        )
-    })
+    open_local_dataset(path).await?;
+    Ok(None)
 }
 
 async fn source_facts_from_dataset(
@@ -414,18 +297,13 @@ fn child_field_names(data_type: &DataType) -> Vec<String> {
     }
 }
 
-#[cfg(test)]
-#[allow(dead_code)]
-async fn open_local_dataset(
-    path: &Path,
-    diagnostic_path: &'static str,
-) -> Result<Dataset, SourceIngressReport> {
+async fn open_local_dataset(path: &Path) -> Result<Dataset, SourceIngressReport> {
     let uri = path.to_str().ok_or_else(|| {
         rejected_report(
             path,
             SourceDiagnostic::new(
                 SourceDiagnosticCode::OpenFailed,
-                diagnostic_path,
+                "$.open",
                 "local Lance dataset path is not valid UTF-8",
             ),
         )
@@ -436,7 +314,7 @@ async fn open_local_dataset(
             path,
             SourceDiagnostic::new(
                 SourceDiagnosticCode::OpenFailed,
-                diagnostic_path,
+                "$.open",
                 "only local Lance dataset paths are supported by this adapter",
             ),
         ));
@@ -447,7 +325,7 @@ async fn open_local_dataset(
             path,
             diagnostic_with_detail(
                 SourceDiagnosticCode::OpenFailed,
-                diagnostic_path,
+                "$.open",
                 "local Lance dataset could not be opened",
                 error.to_string(),
             ),

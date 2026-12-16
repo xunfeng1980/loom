@@ -88,15 +88,15 @@ fn reader_recursive_facts_dtype_records_struct_fields() {
     let bytes = struct_vortex_bytes();
     let facts = reader_facts_from_vortex_buffer(&bytes).expect("reader facts");
 
-    assert_eq!(facts.support, VortexReaderSupport::Accepted);
-    assert_eq!(facts.emission_kind, VortexReaderEmissionKind::Lmt1);
+    assert_eq!(facts.support, VortexReaderSupport::Unsupported);
+    assert_eq!(facts.emission_kind, VortexReaderEmissionKind::None);
     assert_eq!(
         facts.coverage.emission_disposition,
-        VortexEmissionDisposition::CanonicalTable
+        VortexEmissionDisposition::None
     );
     assert_eq!(
         facts.coverage.lowering_disposition,
-        VortexLoweringDisposition::ProductionLoweringSupported
+        VortexLoweringDisposition::FailClosedDeferred
     );
     assert_eq!(facts.coverage.dtype_kind, "struct");
     assert_eq!(facts.coverage.array_encoding, "struct");

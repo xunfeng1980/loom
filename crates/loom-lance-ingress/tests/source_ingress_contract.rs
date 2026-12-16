@@ -13,7 +13,7 @@ use loom_ffi::arrow_semantic::{ArrowSemanticBatch, ArrowSemanticPayload};
 use loom_ffi::arrow_semantic_codec::encode_arrow_semantic_container_payload;
 use loom_ffi::artifact_types::{verify_artifact, ArtifactVerificationStatus};
 use loom_ffi::l2_kernel_registry::L2KernelRegistry;
-use loom_lance_ingress::lance_source_facts_from_path;
+use loom_lance_ingress::{extract_sidecar_bytes_from_lance_path, lance_source_facts_from_path};
 use loom_source_ingress::{
     SourceArtifactVerificationSummary, SourceDiagnostic, SourceDiagnosticCode,
     SourceEmissionDisposition, SourceEmissionKind,
@@ -123,6 +123,17 @@ async fn supported_table_path(temp: &TempDir) -> std::path::PathBuf {
     .expect("record batch");
     write_lance_dataset(&path, batch).await;
     path
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn only_valid_local_datasets_report_no_embedded_plan() {
+    let temp = TempDir::new().unwrap();
+    let path = supported_int32_dataset(&temp).await;
+    assert_eq!(extract_sidecar_bytes_from_lance_path(&path).await.unwrap(), None);
+    for invalid in [temp.path().join("missing.lance"), "s3://bucket/remote.lance".into()] {
+        let report = extract_sidecar_bytes_from_lance_path(&invalid).await.unwrap_err();
+        assert_eq!(report.diagnostics[0].code, SourceDiagnosticCode::OpenFailed);
+    }
 }
 
 #[tokio::test(flavor = "current_thread")]

@@ -300,21 +300,6 @@ fn const_u64_or(expr: &ScalarExpr, default: u64) -> u64 {
     }
 }
 
-#[allow(dead_code)]
-fn scalar_type_to_arrow(ty: &ScalarType) -> arrow_schema::DataType {
-    match ty {
-        ScalarType::Int32 => arrow_schema::DataType::Int32,
-        ScalarType::Int64 => arrow_schema::DataType::Int64,
-        ScalarType::UInt32 => arrow_schema::DataType::UInt32,
-        ScalarType::UInt64 => arrow_schema::DataType::UInt64,
-        ScalarType::Float32 => arrow_schema::DataType::Float32,
-        ScalarType::Float64 => arrow_schema::DataType::Float64,
-        ScalarType::Bool => arrow_schema::DataType::Boolean,
-        ScalarType::Bytes => arrow_schema::DataType::Binary,
-        ScalarType::RowIndex => arrow_schema::DataType::UInt64,
-    }
-}
-
 fn scalar_type_to_l2(ty: &ScalarType) -> L2DataType {
     match ty {
         ScalarType::Int32 => L2DataType::Int32,
@@ -409,10 +394,21 @@ mod tests {
     fn stmt_uses_op(stmt: &L2CoreStmt, pred: fn(&ScalarExpr) -> bool) -> bool {
         match stmt {
             L2CoreStmt::AppendValue { value, .. } => expr_has_op(value, pred),
-            L2CoreStmt::ForRange { body, .. } => expr_uses_op(body, pred),
-            L2CoreStmt::CursorLoop { body, .. } => expr_uses_op(body, pred),
+            L2CoreStmt::ForRange { start, end, body, .. } => {
+                expr_has_op(start, pred) || expr_has_op(end, pred) || expr_uses_op(body, pred)
+            }
+            L2CoreStmt::CursorLoop { limit, progress, body, .. } => {
+                expr_has_op(limit, pred) || expr_has_op(progress, pred) || expr_uses_op(body, pred)
+            }
             L2CoreStmt::LetScalar { expr, .. } => expr_has_op(expr, pred),
-            L2CoreStmt::ReadInput { .. } => false,
+            L2CoreStmt::ReadInput { offset, width, .. } => {
+                expr_has_op(offset, pred) || expr_has_op(width, pred)
+            }
+            L2CoreStmt::If { cond, then_body, else_body } => {
+                expr_has_op(cond, pred)
+                    || expr_uses_op(then_body, pred)
+                    || expr_uses_op(else_body, pred)
+            }
             L2CoreStmt::AppendNull { .. } => false,
             L2CoreStmt::FailClosed { .. } => false,
         }
@@ -424,6 +420,7 @@ mod tests {
         }
         match expr {
             ScalarExpr::Const(_) | ScalarExpr::Var(_) => false,
+            ScalarExpr::Bitcast { value, .. } => expr_has_op(value, pred),
             ScalarExpr::Add(l, r) | ScalarExpr::Sub(l, r) | ScalarExpr::Mul(l, r)
             | ScalarExpr::Min(l, r) | ScalarExpr::Max(l, r)
             | ScalarExpr::Eq(l, r) | ScalarExpr::Lt(l, r) | ScalarExpr::Le(l, r) => {
@@ -438,5 +435,25 @@ mod tests {
 
     fn is_max(expr: &ScalarExpr) -> bool {
         matches!(expr, ScalarExpr::Max(_, _))
+    }
+
+    #[test]
+    fn visitor_checks_condition_and_both_branches_through_bitcasts() {
+        let branch = |expr| L2CoreStmt::AppendValue {
+            builder: "out".into(),
+            value: ScalarExpr::Bitcast {
+                target: ScalarType::Int64,
+                value: Box::new(expr),
+            },
+        };
+        let arg = || Box::new(ScalarExpr::u64(1));
+        let body = [L2CoreStmt::If {
+            cond: ScalarExpr::Eq(arg(), arg()),
+            then_body: vec![branch(ScalarExpr::Min(arg(), arg()))],
+            else_body: vec![branch(ScalarExpr::Max(arg(), arg()))],
+        }];
+        assert!(expr_uses_op(&body, |e| matches!(e, ScalarExpr::Eq(..))));
+        assert!(expr_uses_op(&body, is_min));
+        assert!(expr_uses_op(&body, is_max));
     }
 }

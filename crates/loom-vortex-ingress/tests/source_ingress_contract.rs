@@ -16,7 +16,7 @@ use loom_source_ingress::{
     SourceLoweringDisposition, SourceOracleEvidence, SourceOracleStrategy,
 };
 use loom_vortex_ingress::{
-    inspect_vortex_buffer, reader_facts_from_vortex_buffer,
+    extract_sidecar_bytes_from_vortex_buffer, inspect_vortex_buffer, reader_facts_from_vortex_buffer,
     source_coverage_from_vortex_coverage, source_diagnostic_from_vortex_ingress_diagnostic,
     source_diagnostic_from_vortex_reader_diagnostic, source_facts_from_vortex_buffer,
     source_facts_from_vortex_reader_facts, source_report_from_vortex_ingress_report,
@@ -191,14 +191,21 @@ fn dev_time_source_report_from_vortex_buffer(bytes: &[u8]) -> SourceIngressRepor
 }
 
 #[test]
-fn supported_non_null_primitive_maps_to_source_contract() {
+fn only_valid_buffers_report_no_embedded_plan() {
+    let bytes = include_bytes!("fixtures/int32-flat.vortex");
+    assert_eq!(extract_sidecar_bytes_from_vortex_buffer(bytes).unwrap(), None);
+    assert!(extract_sidecar_bytes_from_vortex_buffer(b"not a vortex file").is_err());
+}
+
+#[test]
+fn primitive_inspection_preserves_schema_without_emitting_a_payload() {
     let bytes = vortex_file_bytes(buffer![7i32, -1, 42]);
     let vortex = reader_facts_from_vortex_buffer(&bytes).expect("Vortex reader facts");
     let source = source_facts_from_vortex_buffer(&bytes).expect("source facts");
     let coverage = source.coverage.as_ref().expect("source coverage");
 
-    assert_eq!(vortex.support, VortexReaderSupport::Accepted);
-    assert_eq!(vortex.emission_kind, VortexReaderEmissionKind::Lmp1);
+    assert_eq!(vortex.support, VortexReaderSupport::Unsupported);
+    assert_eq!(vortex.emission_kind, VortexReaderEmissionKind::None);
     assert_eq!(source.row_count, 3);
     assert_eq!(source.identity.source_kind, "buffer");
     assert_eq!(source.identity.format, "external-source");
@@ -210,20 +217,20 @@ fn supported_non_null_primitive_maps_to_source_contract() {
             .logical_kind,
         "primitive"
     );
-    assert_eq!(coverage.support, SourceIngressStatus::Accepted);
-    assert_eq!(coverage.emission_kind, SourceEmissionKind::Lmp1);
+    assert_eq!(coverage.support, SourceIngressStatus::Unsupported);
+    assert_eq!(coverage.emission_kind, SourceEmissionKind::None);
     assert_eq!(
         coverage.emission_disposition,
-        SourceEmissionDisposition::CanonicalRaw
+        SourceEmissionDisposition::None
     );
     assert_eq!(
         coverage.lowering_disposition,
-        SourceLoweringDisposition::ProductionLoweringSupported
+        SourceLoweringDisposition::FailClosedDeferred
     );
 }
 
 #[test]
-fn supported_primitive_struct_maps_to_table_contract() {
+fn struct_inspection_preserves_field_names_without_emitting_a_payload() {
     let bytes = supported_table_bytes();
     let source = source_facts_from_vortex_buffer(&bytes).expect("source facts");
     let coverage = source.coverage.as_ref().expect("source coverage");
@@ -232,15 +239,15 @@ fn supported_primitive_struct_maps_to_table_contract() {
     assert_eq!(source.row_count, 3);
     assert_eq!(root.logical_kind, "struct");
     assert_eq!(root.field_names, vec!["id", "score"]);
-    assert_eq!(coverage.support, SourceIngressStatus::Accepted);
-    assert_eq!(coverage.emission_kind, SourceEmissionKind::Lmt1);
+    assert_eq!(coverage.support, SourceIngressStatus::Unsupported);
+    assert_eq!(coverage.emission_kind, SourceEmissionKind::None);
     assert_eq!(
         coverage.emission_disposition,
-        SourceEmissionDisposition::CanonicalTable
+        SourceEmissionDisposition::None
     );
     assert_eq!(
         coverage.lowering_disposition,
-        SourceLoweringDisposition::ProductionLoweringSupported
+        SourceLoweringDisposition::FailClosedDeferred
     );
 }
 
@@ -409,13 +416,16 @@ fn old_vortex_api_and_new_source_helpers_compile_together() {
             "conversion unsupported",
         ));
 
-    assert_eq!(legacy_inspect.status, VortexIngressStatus::Accepted);
-    assert_eq!(legacy_facts.support, VortexReaderSupport::Accepted);
-    // Phase 101: sidecar-only — emission kind is always None
+    assert_eq!(legacy_inspect.status, VortexIngressStatus::Unsupported);
+    assert_eq!(legacy_facts.support, VortexReaderSupport::Unsupported);
     assert_eq!(legacy_facts.emission_kind, VortexReaderEmissionKind::None);
     assert_eq!(source_facts.row_count, legacy_facts.row_count);
-    assert_eq!(source_report.status, SourceIngressStatus::Accepted);
-    assert_eq!(source_coverage.emission_kind, SourceEmissionKind::Lmp1);
+    assert_eq!(source_report.status, SourceIngressStatus::Unsupported);
+    assert_eq!(
+        source_report.diagnostics[0].code,
+        SourceDiagnosticCode::UnsupportedConversion
+    );
+    assert_eq!(source_coverage.emission_kind, SourceEmissionKind::None);
     assert_eq!(
         source_diagnostic.code,
         SourceDiagnosticCode::VerificationFailed

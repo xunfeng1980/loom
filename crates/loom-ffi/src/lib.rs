@@ -1,12 +1,6 @@
-//! `loom-ffi` — Loom sidecar FFI staticlib.
-//!
-//! # Structure
-//!
-//! - `interp/` — Rust interpreter (offline verification, verified by kloom)
-//! - `jit/`   — JIT acceleration (melior/LLVM), production runtime
-//! - `ffi.rs` — C ABI entry points
-//!
-//! # Safety boundary
+//! Rust runtime and C ABI for Loom.
+//! The CLI and sensor worker use the interpreter directly. DuckDB links the
+//! static library without the optional Rust MLIR/LLVM backend.
 
 use std::alloc::System;
 

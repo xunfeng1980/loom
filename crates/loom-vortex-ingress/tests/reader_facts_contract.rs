@@ -88,22 +88,22 @@ fn reader_facts_contract_stable_strings() {
 }
 
 #[test]
-fn reader_facts_contract_supported_i32_reports_complete_boundary_fields() {
+fn reader_facts_contract_inspected_i32_reports_complete_boundary_fields() {
     let bytes = vortex_file_bytes(buffer![7i32, -1, 42]);
     let facts = reader_facts_from_vortex_buffer(&bytes).expect("reader facts");
 
     assert_eq!(facts.row_count, 3);
-    assert_eq!(facts.support, VortexReaderSupport::Accepted);
-    assert_eq!(facts.emission_kind, VortexReaderEmissionKind::Lmp1);
-    assert_eq!(facts.coverage.reader_support, VortexReaderSupport::Accepted);
-    assert_eq!(facts.coverage.emission_kind, VortexReaderEmissionKind::Lmp1);
+    assert_eq!(facts.support, VortexReaderSupport::Unsupported);
+    assert_eq!(facts.emission_kind, VortexReaderEmissionKind::None);
+    assert_eq!(facts.coverage.reader_support, VortexReaderSupport::Unsupported);
+    assert_eq!(facts.coverage.emission_kind, VortexReaderEmissionKind::None);
     assert_eq!(
         facts.coverage.emission_disposition,
-        VortexEmissionDisposition::CanonicalRaw
+        VortexEmissionDisposition::None
     );
     assert_eq!(
         facts.coverage.lowering_disposition,
-        VortexLoweringDisposition::ProductionLoweringSupported
+        VortexLoweringDisposition::FailClosedDeferred
     );
     assert_eq!(facts.coverage.dtype_kind, "primitive");
     assert_eq!(facts.coverage.nullable, Some(false));

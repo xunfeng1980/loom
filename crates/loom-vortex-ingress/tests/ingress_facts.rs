@@ -3,8 +3,8 @@ use std::sync::LazyLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use loom_vortex_ingress::{
-    inspect_vortex_buffer, inspect_vortex_path, VortexIngressDiagnosticCode,
-    VortexIngressSourceKind, VortexIngressStatus,
+    inspect_vortex_buffer, inspect_vortex_path, scan_i32_values_from_vortex_buffer,
+    VortexIngressDiagnosticCode, VortexIngressSourceKind, VortexIngressStatus,
 };
 use vortex_array::memory::MemorySession;
 use vortex_array::scalar_fn::session::ScalarFnSession;
@@ -52,7 +52,11 @@ fn simple_i32_vortex_bytes() -> Vec<u8> {
 fn ingress_facts_real_buffer_reports_owned_metadata() {
     let bytes = simple_i32_vortex_bytes();
     let report = inspect_vortex_buffer(&bytes);
-    assert_eq!(report.status, VortexIngressStatus::Accepted);
+    assert_eq!(report.status, VortexIngressStatus::Unsupported);
+    assert_eq!(
+        report.diagnostics[0].code,
+        VortexIngressDiagnosticCode::UnsupportedConversion
+    );
 
     let facts = report.facts.expect("facts for valid Vortex file");
     assert_eq!(facts.source_kind, VortexIngressSourceKind::Buffer);
@@ -61,7 +65,11 @@ fn ingress_facts_real_buffer_reports_owned_metadata() {
     assert!(!facts.layout_summary.is_empty());
     assert_eq!(facts.segment_count, facts.segment_ranges.len());
     assert_eq!(facts.segment_count, facts.alignment_summary.len());
-    assert!(facts.supported_loom_payload);
+    assert!(!facts.supported_loom_payload);
+    assert_eq!(
+        scan_i32_values_from_vortex_buffer(&bytes).unwrap(),
+        [10, 20, 30]
+    );
 }
 
 #[test]
@@ -77,7 +85,11 @@ fn ingress_facts_real_path_reports_path_source_kind() {
     let report = inspect_vortex_path(&path);
     let _ = fs::remove_file(&path);
 
-    assert_eq!(report.status, VortexIngressStatus::Accepted);
+    assert_eq!(report.status, VortexIngressStatus::Unsupported);
+    assert_eq!(
+        report.diagnostics[0].code,
+        VortexIngressDiagnosticCode::UnsupportedConversion
+    );
     let facts = report.facts.expect("facts for path Vortex file");
     assert_eq!(facts.source_kind, VortexIngressSourceKind::Path);
     assert_eq!(facts.row_count, 3);

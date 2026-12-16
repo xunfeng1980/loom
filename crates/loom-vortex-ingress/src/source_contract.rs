@@ -6,13 +6,6 @@
 
 use std::path::Path;
 
-#[cfg(test)]
-use std::sync::Arc;
-
-#[cfg(test)]
-use arrow_array::RecordBatch;
-#[cfg(test)]
-use arrow_schema::Schema;
 use loom_source_ingress::{
     SourceArtifactVerificationSummary, SourceCoverage, SourceDiagnostic, SourceDiagnosticCode,
     SourceEmissionDisposition, SourceEmissionKind, SourceFacts, SourceIdentity,
@@ -20,19 +13,10 @@ use loom_source_ingress::{
     SourceSchemaFact, SourceSegmentFact,
     SourceSplitFact,
 };
-#[cfg(test)]
-use vortex_array::arrow::ArrowSessionExt;
-#[cfg(test)]
-use vortex_array::stream::ArrayStreamExt;
-#[cfg(test)]
-use vortex_array::VortexSessionExecute;
-#[cfg(test)]
-use vortex_io::runtime::BlockingRuntime;
 
 use crate::{
     opened_buffer_or_report,
     reader_facts_from_vortex_buffer, reader_facts_from_vortex_path,
-    sidecar_vortex,
     VortexEmissionDisposition, VortexEncodingCoverage, VortexFileFacts, VortexIngressDiagnostic,
     VortexIngressDiagnosticCode, VortexIngressReport, VortexIngressSourceKind, VortexIngressStatus,
     VortexLoweringDisposition, VortexReaderDTypeFact, VortexReaderDiagnostic,
@@ -56,109 +40,13 @@ pub fn source_facts_from_vortex_path(path: &Path) -> Result<SourceFacts, SourceI
         .map_err(source_report_from_vortex_ingress_report)
 }
 
-/// Extract sidecar bytes from a Vortex buffer (Phase 50).
-///
-/// Validates that the buffer can be opened as a Vortex file, then delegates to
-/// [`sidecar_vortex::extract_sidecar_from_vortex_buffer`]. As of Vortex 0.74.0,
-/// the footer does not expose a general-purpose metadata dictionary, so this
-/// returns `Ok(None)` gracefully with a documented reason. This is a real
-/// function, not a stub — it correctly handles the format limitation.
+/// Check the Vortex file before reporting that this adapter has no embedded plan.
 #[expect(clippy::result_large_err, reason = "preserve the shared ingress report API")]
 pub fn extract_sidecar_bytes_from_vortex_buffer(
     bytes: &[u8],
 ) -> Result<Option<Vec<u8>>, SourceIngressReport> {
-    let _ = opened_buffer_or_report(bytes).map_err(source_report_from_vortex_ingress_report)?;
-    match sidecar_vortex::extract_sidecar_from_vortex_buffer(bytes)
-        .and_then(|overlay| overlay.map(|plan| plan.encode()).transpose())
-    {
-        Ok(bytes) => Ok(bytes),
-        Err(err) => Err(SourceIngressReport::rejected(
-            SourceIdentity::new("vortex", "external-source"),
-            SourceDiagnostic::new(
-                SourceDiagnosticCode::UnsupportedConversion,
-                "$.sidecar",
-                format!("sidecar extraction failed: {err}"),
-            ),
-        )),
-    }
-}
-
-/// Bind the L2Core IR content-hash to a host data range (Phase 50).
-///
-/// As of Vortex 0.74.0, the footer does not support writing arbitrary
-/// user-defined metadata, so this is a documented no-op. When Vortex adds
-/// custom metadata support, this function will write the content-hash
-/// binding into the footer.
-#[expect(clippy::result_large_err, reason = "preserve the shared ingress report API")]
-pub fn bind_content_hash_to_vortex_data(
-    _ir_hash: &str,
-    _host_data_range: (u64, u64),
-) -> Result<(), SourceIngressReport> {
-    Ok(())
-}
-
-/// Materialize a Vortex buffer through the Vortex Arrow executor.
-#[cfg(test)]
-pub fn vortex_arrow_oracle_batches_from_buffer(
-    bytes: &[u8],
-) -> Result<Vec<RecordBatch>, SourceIngressReport> {
-    let file = opened_buffer_or_report(bytes).map_err(source_report_from_vortex_ingress_report)?;
-    let facts = || crate::facts_from_file(&file, VortexIngressSourceKind::Buffer);
-    let array = crate::RUNTIME
-        .block_on(async {
-            let stream = file
-                .scan()
-                .map_err(|err| format!("failed to create Vortex Arrow scan: {err}"))?
-                .into_array_stream()
-                .map_err(|err| format!("failed to create Vortex Arrow array stream: {err}"))?;
-            stream
-                .read_all()
-                .await
-                .map_err(|err| format!("failed to scan Vortex Arrow rows: {err}"))
-        })
-        .map_err(|message| {
-            source_report_from_vortex_ingress_report(VortexIngressReport::unsupported(
-                Some(facts()),
-                VortexIngressDiagnosticCode::UnsupportedConversion,
-                "$.oracle",
-                message,
-            ))
-        })?;
-    let mut ctx = file.session().create_execution_ctx();
-    let field = file
-        .session()
-        .arrow()
-        .to_arrow_field("value", file.dtype())
-        .map_err(|err| {
-            source_report_from_vortex_ingress_report(VortexIngressReport::unsupported(
-                Some(facts()),
-                VortexIngressDiagnosticCode::UnsupportedConversion,
-                "$.oracle",
-                format!("failed to derive Vortex Arrow field: {err}"),
-            ))
-        })?;
-    let arrow_array = file
-        .session()
-        .arrow()
-        .execute_arrow(array, Some(&field), &mut ctx)
-        .map_err(|err| {
-            source_report_from_vortex_ingress_report(VortexIngressReport::unsupported(
-                Some(facts()),
-                VortexIngressDiagnosticCode::UnsupportedConversion,
-                "$.oracle",
-                format!("failed to materialize Vortex rows as Arrow: {err}"),
-            ))
-        })?;
-    let batch = RecordBatch::try_new(Arc::new(Schema::new(vec![field])), vec![arrow_array])
-        .map_err(|err| {
-            source_report_from_vortex_ingress_report(VortexIngressReport::unsupported(
-                Some(facts()),
-                VortexIngressDiagnosticCode::UnsupportedConversion,
-                "$.oracle",
-                format!("failed to build Vortex Arrow record batch: {err}"),
-            ))
-        })?;
-    Ok(vec![batch])
+    opened_buffer_or_report(bytes).map_err(source_report_from_vortex_ingress_report)?;
+    Ok(None)
 }
 
 /// Convert rich reader facts into the generic source fact contract.

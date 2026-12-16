@@ -2,18 +2,13 @@
 //!
 //! This crate is the only workspace crate that may depend on `vortex-file`.
 //! It translates real Vortex file/container metadata into Loom-owned facts and
-//! diagnostics so `loom-core` and `loom-ffi` remain Vortex-free.
-//!
-//! Phase 50.1: Degraded to thin host adapter — mount + extract facts + sidecar stubs.
-//! Arrow materialization and LMC2/LMA1 emission removed from public API.
+//! diagnostics so the core verifier and interpreter stay independent of Vortex.
 
-pub mod sidecar_vortex;
 pub mod source_contract;
 pub mod corpus;
 pub mod oracle;
 pub mod vortex_reader;
 pub use source_contract::{
-    bind_content_hash_to_vortex_data,
     extract_sidecar_bytes_from_vortex_buffer,
     source_coverage_from_vortex_coverage,
     source_diagnostic_from_vortex_ingress_diagnostic,
@@ -29,8 +24,6 @@ use std::fmt;
 use std::path::Path;
 use std::sync::LazyLock;
 
-use arrow_schema::DataType;
-use loom_ffi::l1_model::{LayoutDescription, LayoutNode};
 use vortex_array::arrays::primitive::PrimitiveArrayExt;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::dtype::{DType, Nullability, PType};
@@ -50,13 +43,6 @@ use vortex_layout::session::LayoutSession;
 use vortex_session::VortexSession;
 
 static RUNTIME: LazyLock<CurrentThreadRuntime> = LazyLock::new(CurrentThreadRuntime::new);
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct SingleColumnSupport {
-    ptype: PType,
-    data_type: DataType,
-    elem_size: u8,
-}
 
 /// High-level classification of an ingress attempt.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1012,17 +998,12 @@ fn report_for_opened_file(
     file: &VortexFile,
     source_kind: VortexIngressSourceKind,
 ) -> VortexIngressReport {
-    let mut facts = facts_from_file(file, source_kind);
-    if reader_emission_kind(file) != VortexReaderEmissionKind::None {
-        facts.supported_loom_payload = true;
-        return VortexIngressReport::accepted(facts);
-    }
-
+    let facts = facts_from_file(file, source_kind);
     VortexIngressReport::unsupported(
         Some(facts),
         VortexIngressDiagnosticCode::UnsupportedConversion,
         "$.payload",
-        "real Vortex file opened successfully, but Phase 15 conversion is not enabled for this layout",
+        "the Vortex adapter inspects this layout without emitting a Loom payload",
     )
 }
 
@@ -1063,12 +1044,6 @@ fn reader_facts_from_file(
 ) -> VortexReaderFacts {
     let footer = file.footer();
     let layout = footer.layout();
-    let emission_kind = reader_emission_kind(file);
-    let support = if emission_kind == VortexReaderEmissionKind::None {
-        VortexReaderSupport::Unsupported
-    } else {
-        VortexReaderSupport::Accepted
-    };
 
     let mut diagnostics = Vec::new();
     let mut layout_facts = Vec::new();
@@ -1092,8 +1067,6 @@ fn reader_facts_from_file(
         layout.encoding_id().as_ref(),
         split_facts.as_slice(),
         file.file_stats().is_some(),
-        support,
-        emission_kind,
     );
 
     VortexReaderFacts {
@@ -1108,8 +1081,8 @@ fn reader_facts_from_file(
         split_facts,
         statistics_present: file.file_stats().is_some(),
         footer_approx_byte_size: footer.approx_byte_size(),
-        support,
-        emission_kind,
+        support: coverage.reader_support,
+        emission_kind: coverage.emission_kind,
         coverage,
         diagnostics,
     }
@@ -1120,70 +1093,21 @@ fn coverage_from_reader_shape(
     root_layout_encoding: &str,
     split_facts: &[VortexReaderSplitFact],
     has_statistics: bool,
-    reader_support: VortexReaderSupport,
-    emission_kind: VortexReaderEmissionKind,
 ) -> VortexEncodingCoverage {
-    let emission_disposition = match emission_kind {
-        VortexReaderEmissionKind::None => VortexEmissionDisposition::None,
-        VortexReaderEmissionKind::Lmp1 => VortexEmissionDisposition::CanonicalRaw,
-        VortexReaderEmissionKind::Lmt1 => VortexEmissionDisposition::CanonicalTable,
-    };
-    let layout_class = layout_class(root_layout_encoding);
-    let array_encoding = array_encoding(root_dtype, root_layout_encoding);
-    let can_use_current_production_lowering = reader_support == VortexReaderSupport::Accepted
-        && root_dtype.nullable == Some(false)
-        && layout_class != "chunked"
-        && matches!(array_encoding.as_str(), "primitive" | "struct")
-        && matches!(
-            emission_kind,
-            VortexReaderEmissionKind::Lmp1 | VortexReaderEmissionKind::Lmt1
-        );
-    let lowering_disposition = match (reader_support, emission_kind) {
-        (VortexReaderSupport::Accepted, VortexReaderEmissionKind::Lmp1)
-        | (VortexReaderSupport::Accepted, VortexReaderEmissionKind::Lmt1)
-            if can_use_current_production_lowering =>
-        {
-            VortexLoweringDisposition::ProductionLoweringSupported
-        }
-        (VortexReaderSupport::Accepted, VortexReaderEmissionKind::Lmp1)
-        | (VortexReaderSupport::Accepted, VortexReaderEmissionKind::Lmt1) => {
-            VortexLoweringDisposition::InterpreterOnly
-        }
-        (VortexReaderSupport::Accepted, VortexReaderEmissionKind::None)
-        | (VortexReaderSupport::Unsupported, _)
-        | (VortexReaderSupport::Rejected, _) => VortexLoweringDisposition::FailClosedDeferred,
-    };
-    let mut notes = Vec::new();
-    if emission_disposition == VortexEmissionDisposition::CanonicalRaw
-        || emission_disposition == VortexEmissionDisposition::CanonicalTable
-    {
-        notes.push(
-            "canonicalized Vortex scan rows feed the current Loom raw/table artifact shape"
-                .to_string(),
-        );
-    }
-    if lowering_disposition == VortexLoweringDisposition::FailClosedDeferred {
-        notes.push(
-            "valid input remains fact-bearing but has no Phase 21 artifact emission".to_string(),
-        );
-    }
-    if lowering_disposition == VortexLoweringDisposition::InterpreterOnly {
-        notes.push("reader can emit a verified canonical artifact, but original Vortex shape is outside the production native-lowering slice".to_string());
-    }
-
+    // Inspecting a layout never creates a verified payload or authorizes lowering.
     VortexEncodingCoverage {
         dtype_kind: root_dtype.kind.clone(),
         nullable: root_dtype.nullable,
         root_layout_encoding: root_layout_encoding.to_string(),
-        layout_class: layout_class.to_string(),
-        array_encoding,
+        layout_class: layout_class(root_layout_encoding).to_string(),
+        array_encoding: array_encoding(root_dtype, root_layout_encoding),
         has_splits: !split_facts.is_empty(),
         has_statistics,
-        reader_support,
-        emission_kind,
-        emission_disposition,
-        lowering_disposition,
-        notes,
+        reader_support: VortexReaderSupport::Unsupported,
+        emission_kind: VortexReaderEmissionKind::None,
+        emission_disposition: VortexEmissionDisposition::None,
+        lowering_disposition: VortexLoweringDisposition::FailClosedDeferred,
+        notes: vec!["Vortex inspection provides metadata only".to_string()],
     }
 }
 
@@ -1606,111 +1530,22 @@ pub fn scan_f64_values_from_vortex_buffer(bytes: &[u8]) -> Result<Vec<f64>, Vort
     })
 }
 
-fn single_column_support(file: &VortexFile) -> Result<SingleColumnSupport, String> {
-    single_column_support_for_dtype(file.dtype())
-}
-
-fn single_column_support_for_dtype(dtype: &DType) -> Result<SingleColumnSupport, String> {
-    match dtype {
-        DType::Primitive(PType::I32, Nullability::NonNullable) => Ok(SingleColumnSupport {
-            ptype: PType::I32,
-            data_type: DataType::Int32,
-            elem_size: 4,
-        }),
-        DType::Primitive(PType::I64, Nullability::NonNullable) => Ok(SingleColumnSupport {
-            ptype: PType::I64,
-            data_type: DataType::Int64,
-            elem_size: 8,
-        }),
-        DType::Primitive(PType::F32, Nullability::NonNullable) => Ok(SingleColumnSupport {
-            ptype: PType::F32,
-            data_type: DataType::Float32,
-            elem_size: 4,
-        }),
-        DType::Primitive(PType::F64, Nullability::NonNullable) => Ok(SingleColumnSupport {
-            ptype: PType::F64,
-            data_type: DataType::Float64,
-            elem_size: 8,
-        }),
+fn single_column_type(file: &VortexFile) -> Result<PType, String> {
+    match file.dtype() {
+        DType::Primitive(
+            ptype @ (PType::I32 | PType::I64 | PType::F32 | PType::F64),
+            Nullability::NonNullable,
+        ) => Ok(*ptype),
         dtype => Err(format!(
             "supported single-column matrix requires non-null Int32/Int64/Float32/Float64 rows, found {dtype:?}"
         )),
     }
 }
 
-fn reader_emission_kind(_file: &VortexFile) -> VortexReaderEmissionKind {
-    // Phase 101: sidecar-only mode — no LMC1 emission.
-    VortexReaderEmissionKind::None
-}
-
-#[allow(dead_code)]
-fn primitive_array_to_layout(
-    canonical: PrimitiveArray,
-    support: &SingleColumnSupport,
-) -> Result<LayoutDescription, String> {
-    let len = canonical.as_ref().len();
-    if canonical.ptype() != support.ptype {
-        return Err(format!(
-            "supported primitive matrix expected {:?} rows, found {:?}",
-            support.ptype,
-            canonical.ptype(),
-        ));
-    }
-    let validity = PrimitiveArrayExt::validity(&canonical);
-    if has_nulls(&validity, len) {
-        return Err("supported primitive matrix requires non-null rows".to_string());
-    }
-
-    let data = match support.ptype {
-        PType::I32 => canonical
-            .as_slice::<i32>()
-            .iter()
-            .flat_map(|value| value.to_le_bytes())
-            .collect(),
-        PType::I64 => canonical
-            .as_slice::<i64>()
-            .iter()
-            .flat_map(|value| value.to_le_bytes())
-            .collect(),
-        PType::F32 => canonical
-            .as_slice::<f32>()
-            .iter()
-            .flat_map(|value| value.to_le_bytes())
-            .collect(),
-        PType::F64 => canonical
-            .as_slice::<f64>()
-            .iter()
-            .flat_map(|value| value.to_le_bytes())
-            .collect(),
-        other => {
-            return Err(format!(
-                "supported single-column matrix cannot encode {other:?} rows"
-            ))
-        }
-    };
-
-    Ok(LayoutDescription {
-        data_type: support.data_type.clone(),
-        row_count: len,
-        root: LayoutNode::Raw {
-            data,
-            elem_size: support.elem_size,
-            count: len,
-        },
-    })
-}
-
 fn scan_supported_primitive_array(
     file: &VortexFile,
-    support: &SingleColumnSupport,
+    expected: PType,
 ) -> Result<PrimitiveArray, String> {
-    if !matches!(file.dtype(), DType::Primitive(_, Nullability::NonNullable)) {
-        return Err(format!(
-            "supported single-column matrix requires non-null rows, found {:?}",
-            file.dtype()
-        ));
-    }
-
     let array = RUNTIME.block_on(async {
         let stream = file
             .scan()
@@ -1728,10 +1563,10 @@ fn scan_supported_primitive_array(
         .execute::<PrimitiveArray>(&mut ctx)
         .map_err(|err| format!("supported slice requires primitive rows: {err}"))?;
 
-    if canonical.ptype() != support.ptype {
+    if canonical.ptype() != expected {
         return Err(format!(
             "supported single-column matrix expected {:?} rows, found {:?}",
-            support.ptype,
+            expected,
             canonical.ptype(),
         ));
     }
@@ -1745,53 +1580,53 @@ fn scan_supported_primitive_array(
 }
 
 fn scan_supported_i32_values(file: &VortexFile) -> Result<Vec<i32>, String> {
-    let support = single_column_support(file)?;
-    if support.ptype != PType::I32 {
+    let ptype = single_column_type(file)?;
+    if ptype != PType::I32 {
         return Err(format!(
             "supported Int32 oracle requires Int32 rows, found {:?}",
             file.dtype()
         ));
     }
-    Ok(scan_supported_primitive_array(file, &support)?
+    Ok(scan_supported_primitive_array(file, ptype)?
         .as_slice::<i32>()
         .to_vec())
 }
 
 fn scan_supported_i64_values(file: &VortexFile) -> Result<Vec<i64>, String> {
-    let support = single_column_support(file)?;
-    if support.ptype != PType::I64 {
+    let ptype = single_column_type(file)?;
+    if ptype != PType::I64 {
         return Err(format!(
             "supported Int64 oracle requires Int64 rows, found {:?}",
             file.dtype()
         ));
     }
-    Ok(scan_supported_primitive_array(file, &support)?
+    Ok(scan_supported_primitive_array(file, ptype)?
         .as_slice::<i64>()
         .to_vec())
 }
 
 fn scan_supported_f32_values(file: &VortexFile) -> Result<Vec<f32>, String> {
-    let support = single_column_support(file)?;
-    if support.ptype != PType::F32 {
+    let ptype = single_column_type(file)?;
+    if ptype != PType::F32 {
         return Err(format!(
             "supported Float32 oracle requires Float32 rows, found {:?}",
             file.dtype()
         ));
     }
-    Ok(scan_supported_primitive_array(file, &support)?
+    Ok(scan_supported_primitive_array(file, ptype)?
         .as_slice::<f32>()
         .to_vec())
 }
 
 fn scan_supported_f64_values(file: &VortexFile) -> Result<Vec<f64>, String> {
-    let support = single_column_support(file)?;
-    if support.ptype != PType::F64 {
+    let ptype = single_column_type(file)?;
+    if ptype != PType::F64 {
         return Err(format!(
             "supported Float64 oracle requires Float64 rows, found {:?}",
             file.dtype()
         ));
     }
-    Ok(scan_supported_primitive_array(file, &support)?
+    Ok(scan_supported_primitive_array(file, ptype)?
         .as_slice::<f64>()
         .to_vec())
 }
