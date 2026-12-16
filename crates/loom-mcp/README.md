@@ -194,7 +194,7 @@ CPU instructions, virtualize time or control every internal thread schedule.
 
 The default build also supports the original file arguments. Rebuild
 without `--no-default-features` when switching back. The host binds one
-immutable orders file, its adjacent Loom sidecar, a trusted DuckDB v1.5.3
+immutable orders file, its adjacent `<file>.substrait` plan, a trusted DuckDB v1.5.3
 CLI and the host-built extension.
 
 ```text
@@ -297,6 +297,9 @@ does not prove the application policy or the database correct.
 * One scan can run at a time. A fresh DuckDB process has a five-second
   deadline, one thread, a 256 MB DuckDB memory setting and no temporary
   spill budget. These settings do not enforce an OS memory limit.
+* After loading the trusted extension, the backend allows exactly the
+  host-selected orders file and its adjacent `.substrait` plan through
+  DuckDB's `allowed_paths`. General external access remains disabled.
 * The host must protect the launch arguments, executable, unsigned
   extension, inputs and sidecars. A client with independent access to
   the files or the host shell can bypass this gateway. Stdio provides

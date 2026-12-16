@@ -169,7 +169,16 @@ def fixtures(work):
     assert query(implicit) == str(n)
     query("SET enable_external_access=false; " + implicit, error="disabled")
     moved.replace(indexed)
+    # The MCP backend allows only these two host-selected paths.
+    for single in (path, indexed):
+        query(
+            f"SET allowed_paths=[{q(single)}]; SET enable_external_access=false; " + implicit,
+            error="disabled",
+        )
+    restricted = f"SET allowed_paths=[{q(path)}, {q(indexed)}]; SET enable_external_access=false; "
+    assert query(restricted + implicit) == str(n)
     sql = f"SELECT count(*) FROM {scan_sql(path, 'fixed_width')}"
+    query(restricted + sql, error="disabled")
     query("SET enable_external_access=false; " + sql, error="disabled")
     query(sql[:-1] + ", version := 1)", error="without version")
     for bad in [

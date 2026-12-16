@@ -63,6 +63,8 @@ impl Host {
         };
         let extension = self.extension.to_string_lossy().replace('\'', "''");
         let orders = self.orders.to_string_lossy().replace('\'', "''");
+        // The scanner opens both files through DuckDB's filesystem policy.
+        // Only the host supplies the dataset path and its adjacent plan.
         let limit = MAX_GROUPS + 1;
         format!(
             "SET autoinstall_known_extensions=false;
@@ -71,6 +73,7 @@ impl Host {
              SET memory_limit='256MB';
              SET max_temp_directory_size='0B';
              LOAD '{extension}';
+             SET allowed_paths=['{orders}', '{orders}.substrait'];
              SET enable_external_access=false;
              SELECT {region} AS region_id,
                     count(DISTINCT customer_id) AS customers,
