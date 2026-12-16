@@ -102,7 +102,7 @@ void Apply(const Plan &plan, Vector &input, Vector &result, idx_t count) {
     for (idx_t i = 0; i < plan.size(); i++) {
         const auto &step = plan[i];
         const bool last = i + 1 == plan.size();
-        if (!last) tmp.emplace_back(LogicalType::BIGINT);
+        if (!last) tmp.emplace_back(LogicalTypeId::BIGINT);
         auto &out = last ? result : tmp.back();
         switch (step.op) {
         case LoomUdfAdd: ExecuteStep<LoomUdfAdd>(step, input, tmp, out, count); break;
@@ -176,7 +176,7 @@ unique_ptr<FunctionData> BindApply(ClientContext &context, ScalarFunction &fn,
 
 void RegisterLoomUdf(ExtensionLoader &loader) {
     auto register_apply = [&](const char *name, bind_scalar_function_t bind) {
-        ScalarFunction apply(name, {LogicalType::VARCHAR, LogicalType::BIGINT}, LogicalType::BIGINT,
+        ScalarFunction apply(name, {LogicalType::VARCHAR, LogicalTypeId::BIGINT}, LogicalTypeId::BIGINT,
                              [](DataChunk &, ExpressionState &, Vector &) {
                                  throw InternalException("unbound loom_apply");
                              }, bind);
@@ -190,14 +190,14 @@ void RegisterLoomUdf(ExtensionLoader &loader) {
 
 #ifdef LOOM_UDF_BENCHMARK
     // Handwritten, fused C++ UDFs. Same DuckDB executor and overflow semantics.
-    ScalarFunction twice("loom_native_double", {LogicalType::BIGINT}, LogicalType::BIGINT,
+    ScalarFunction twice("loom_native_double", {LogicalTypeId::BIGINT}, LogicalTypeId::BIGINT,
                          [](DataChunk &args, ExpressionState &, Vector &out) {
         UnaryExecutor::Execute<int64_t, int64_t>(args.data[0], out, args.size(),
             [](int64_t x) { return Calculate<LoomUdfMul>(x, 2); });
     });
     twice.SetFallible();
     loader.RegisterFunction(twice);
-    ScalarFunction clip("loom_native_clip", {LogicalType::BIGINT}, LogicalType::BIGINT,
+    ScalarFunction clip("loom_native_clip", {LogicalTypeId::BIGINT}, LogicalTypeId::BIGINT,
                         [](DataChunk &args, ExpressionState &, Vector &out) {
         UnaryExecutor::Execute<int64_t, int64_t>(args.data[0], out, args.size(), [](int64_t x) {
             auto y = Calculate<LoomUdfAdd>(Calculate<LoomUdfMul>(x, 3), 7);
