@@ -1,9 +1,51 @@
 # Loom MCP server
 
 `loom-mcp` is a local Rust process. An MCP client starts it over stdio.
-The host binds one immutable orders file, its adjacent Loom sidecar, a
-trusted DuckDB v1.5.3 CLI and the host-built extension. Running the server
-requires no Docker, model, Python or network listener.
+The [gateway](src/gateway.rs) handles tool discovery, parsing, verification,
+execution and audit. The host selects a read-only backend at startup.
+Both backends expose `loom.capabilities`, `loom.verify` and `loom.execute`.
+No Docker or model is required.
+
+## One order status without DuckDB
+
+Run from the repository root. The feature flag below excludes the DuckDB
+adapter. Python is only needed for the test client and mock order API.
+
+```sh
+cargo build --release --locked -p loom-mcp --no-default-features
+python3.12 -m venv .tools/loom-mcp
+.tools/loom-mcp/bin/python -m pip install mcp==1.30.0
+.tools/loom-mcp/bin/python scripts/mcp-http.py
+```
+
+The [test](../../scripts/mcp-http.py) starts a local HTTP service on a free
+port. It repeats this request in the same MCP session.
+
+```json
+{"ir":{"op":"order.status","order_id":1001}}
+```
+
+For a trusted API on port 8080, configure the MCP client to launch
+`target/release/loom-mcp http --port 8080 --order-id 1001`. MCP still uses
+stdio. Only the outbound backend call uses HTTP.
+
+* Static verification checks the operation and host-granted ID without I/O.
+  A client-supplied URL, different ID or different operation is rejected.
+* Each execution rechecks the IR and calls `GET http://127.0.0.1:8080/orders/1001`.
+  A 401 or 403 yields `access_denied`. The test changes the API response
+  from paid to forbidden to shipped. The host grant stays fixed. The demo
+  has no user identity service.
+* A 200 response must contain the matching numeric `order_id` and a
+  `status` of `pending`, `paid`, `shipped` or `cancelled`. The gateway discards
+  other fields. It limits the body to 4 KiB and the request to two seconds.
+  Redirects, proxies and retries are disabled.
+
+## Order aggregates with DuckDB
+
+The default build also supports the original file arguments. Rebuild
+without `--no-default-features` when switching back. The host binds one
+immutable orders file, its adjacent Loom sidecar, a trusted DuckDB v1.5.3
+CLI and the host-built extension.
 
 ```text
 MCP client → order IR → static checks → fixed DuckDB query → loom_scan
@@ -11,7 +53,7 @@ MCP client → order IR → static checks → fixed DuckDB query → loom_scan
     └──── totals only ← check every group ← aggregate verified data
 ```
 
-## Try the two formats
+### Try the two formats
 
 Run from the repository root with the [extension prerequisites](../../README.md#read-parquet-and-lance-data-files-in-duckdb).
 Set `DUCKDB_CLI` to the absolute path of the v1.5.3 executable. Python 3.12
@@ -35,7 +77,7 @@ without dictionaries. A standalone Lance data file exposes physical rows,
 including rows a dataset might have deleted. Only use sources authorized
 at that scope.
 
-## Start from an MCP client
+### Start from an MCP client
 
 Configure the client to launch the following command using absolute paths.
 Use `orders.lance` in place of `orders.parquet` for the second fixture.
@@ -75,7 +117,7 @@ Set `group_by` to `[]` for the overall total. Both tools return JSON in
 `isError` and returns a short error code without any rows. Successful
 verification grants no reusable token.
 
-## Results and limits
+### Results and limits
 
 The [test](../../scripts/mcp-orders.py) writes 12,000 synthetic orders per
 file. It compares the two queries with independent sums computed from the

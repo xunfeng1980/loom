@@ -6,13 +6,7 @@ use serde_json::{json, Value};
 
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct Request {
-    ir: OrderIr,
-}
-
-#[derive(Deserialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct OrderIr {
+pub struct OrderIr {
     /// The logical resource "orders".
     source: String,
     /// Only "sum" is granted.
@@ -32,12 +26,7 @@ pub enum Plan {
 }
 
 impl Plan {
-    pub fn verify(arguments: Value) -> Result<Self, &'static str> {
-        // Serde also accepts positional arrays for structs. MCP exposes only objects.
-        if !arguments["ir"].is_object() {
-            return Err("invalid_ir");
-        }
-        let Request { ir } = serde_json::from_value(arguments).map_err(|_| "invalid_ir")?;
+    pub fn verify(ir: OrderIr) -> Result<Self, &'static str> {
         if ir.source != "orders" {
             return Err("source_denied");
         }
@@ -73,17 +62,21 @@ impl Plan {
 mod tests {
     use super::*;
 
+    fn verify(args: Value) -> Result<Plan, &'static str> {
+        Plan::verify(crate::gateway::parse_ir(args)?)
+    }
+
     #[test]
     fn examples_cover_both_grants() {
         for plan in [Plan::Total, Plan::ByRegion] {
-            assert_eq!(Plan::verify(plan.example()), Ok(plan));
+            assert_eq!(verify(plan.example()), Ok(plan));
         }
     }
 
     #[test]
     fn reject_positional_ir_even_for_authorized_fields() {
         let positional = json!({"ir":["orders", "sum", "amount_cents", [], "mcp"]});
-        assert_eq!(Plan::verify(positional), Err("invalid_ir"));
+        assert_eq!(verify(positional), Err("invalid_ir"));
     }
 
     #[test]
@@ -110,10 +103,10 @@ mod tests {
         ] {
             let mut args = Plan::Total.example();
             args["ir"][field] = value;
-            assert_eq!(Plan::verify(args), Err(reason));
+            assert_eq!(verify(args), Err(reason));
         }
         let mut args = Plan::Total.example();
         args["policy"] = json!({});
-        assert_eq!(Plan::verify(args), Err("invalid_ir"));
+        assert_eq!(verify(args), Err("invalid_ir"));
     }
 }

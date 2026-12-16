@@ -1,15 +1,17 @@
 //! Trusted host configuration and the DuckDB loom_scan release boundary.
-use crate::plan::Plan;
-use clap::Parser;
+mod plan;
+
+use crate::gateway::Backend;
+use plan::{OrderIr, Plan};
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use std::{path::PathBuf, process::Stdio, time::Duration};
 use tokio::{process::Command, time::timeout};
 
-pub const MAX_GROUPS: usize = 64;
+const MAX_GROUPS: usize = 64;
 const SCAN_ERROR: &str = "scan_failed";
 
-#[derive(Parser)]
-#[command(version, about)]
+#[derive(clap::Args)]
 pub struct Host {
     /// Absolute path to a trusted DuckDB v1.5.3 executable.
     #[arg(long)]
@@ -22,7 +24,7 @@ pub struct Host {
     orders: PathBuf,
     /// Minimum distinct customers required in every released group.
     #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u32).range(2..))]
-    pub min_customers: u32,
+    min_customers: u32,
 }
 
 #[derive(Deserialize)]
@@ -35,7 +37,7 @@ struct Candidate {
 }
 
 #[derive(Serialize, Debug)]
-pub struct Released {
+struct Released {
     #[serde(skip_serializing_if = "Option::is_none")]
     region_id: Option<i32>,
     total_cents: i64,
@@ -82,8 +84,26 @@ impl Host {
              FROM loom_scan('{orders}') {group} LIMIT {limit};"
         )
     }
+}
 
-    pub async fn execute(&self, plan: Plan) -> Result<Vec<Released>, &'static str> {
+impl Backend for Host {
+    type Ir = OrderIr;
+    type Plan = Plan;
+    const DESCRIPTION: &'static str = "Verify and sum orders in cents, optionally by region_id.";
+
+    fn capabilities(&self) -> Value {
+        json!({
+            "plans": [Plan::Total.example(), Plan::ByRegion.example()],
+            "min_distinct_customers": self.min_customers,
+            "max_groups": MAX_GROUPS,
+        })
+    }
+
+    fn verify(&self, ir: OrderIr) -> Result<Plan, &'static str> {
+        Plan::verify(ir)
+    }
+
+    async fn execute(&self, plan: Plan) -> Result<Value, &'static str> {
         let mut command = Command::new(&self.duckdb);
         command
             .env_clear()
@@ -100,7 +120,8 @@ impl Host {
             return Err(SCAN_ERROR);
         }
         let rows = serde_json::from_slice(&output.stdout).map_err(|_| SCAN_ERROR)?;
-        release(plan, self.min_customers, rows)
+        let rows = release(plan, self.min_customers, rows)?;
+        Ok(json!({"verified":true, "executed":true, "rows":rows}))
     }
 }
 

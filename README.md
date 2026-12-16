@@ -62,9 +62,10 @@ source. Process isolation and resource quotas remain the host's responsibility.
 ## Query orders over MCP
 
 The [standalone Rust MCP server](crates/loom-mcp/README.md) exposes
-`loom.capabilities`, `loom.verify` and `loom.execute` over stdio. It uses
-DuckDB and `loom_scan` to return approved totals for a host-selected
-Parquet or Lance file. The [26-case test](scripts/mcp-orders.py) checks
+`loom.capabilities`, `loom.verify` and `loom.execute` over stdio. The
+[HTTP example](scripts/mcp-http.py) reads one order status without DuckDB.
+The optional DuckDB adapter uses `loom_scan` to return approved totals for
+a host-selected Parquet or Lance file. The [26-case test](scripts/mcp-orders.py) checks
 both formats with an independent MCP client. No Docker is required.
 
 ## Sensor report experiment

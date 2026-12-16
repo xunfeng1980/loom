@@ -43,7 +43,8 @@ target/release/loom run --ir - --op http-status https://www.baidu.com/ --allow-b
 
 [独立的 Rust MCP Server](crates/loom-mcp/README.md) 通过标准输入输出提供
 `loom.capabilities`、`loom.verify` 和 `loom.execute`，无需 Docker。
-宿主指定 Parquet 或 Lance 文件，服务验证订单 IR，调用 DuckDB 的
+[HTTP 示例](scripts/mcp-http.py) 只查询一笔订单的状态，可独立编译运行，无需 DuckDB。
+使用可选的 DuckDB 后端时，宿主指定 Parquet 或 Lance 文件，服务验证订单 IR，调用
 `loom_scan`，仅返回通过检查的总金额或地区汇总。
 [26 个用例](scripts/mcp-orders.py) 使用独立的 MCP 客户端验证两种格式。
 

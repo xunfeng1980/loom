@@ -43,10 +43,19 @@ jobs:
         run: cargo build --release --locked --workspace --no-default-features
 
       - name: Clippy
-        run: cargo clippy --release --locked --workspace --no-default-features -- -D warnings
+        run: cargo clippy --release --locked --workspace --no-default-features --features loom-mcp/duckdb -- -D warnings
 
       - name: Check decoder dependencies and FFI invariants
         run: bash scripts/check-core-invariants.sh
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Check the HTTP-only MCP build before installing DuckDB
+        run: |
+          python -m pip install mcp==1.30.0
+          python scripts/mcp-http.py
 
       - name: Download DuckDB CLI (linux-amd64)
         run: |
@@ -60,10 +69,6 @@ jobs:
       - name: Run interpreter tests and DuckDB SQL regression checks
         run: bash scripts/duckdb-smoke-test.sh
 
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-
       - name: Compare Parquet and Lance file versions with their native readers
         run: |
           python -m pip install -r scripts/duckdb-versions-requirements.txt
@@ -73,7 +78,8 @@ jobs:
 
       - name: Check the standalone Loom MCP server on Parquet and Lance
         run: |
-          python -m pip install mcp==1.30.0
+          cargo build --release --locked -p loom-mcp
+          cargo test --release --locked -p loom-mcp
           python scripts/mcp-orders.py
 
       - name: Check Lance snapshots and nullable AI columns in DuckDB
