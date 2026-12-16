@@ -39,10 +39,10 @@ shared_ptr<const T> LoadPlan(ClientContext &context, const string &path) {
     string bytes(size, '\0');
     file->Read(bytes.data(), size, 0);
 
-    const char *key = std::is_same_v<T, Plan> ? "loom.udf.i64.v1" : "loom.udf.i64.v1.jit";
+    const char *key = std::is_same_v<T, Plan> ? "loom.substrait.vector" : "loom.substrait.jit";
     auto cache = context.registered_state->GetOrCreate<PlanCache<T>>(key);
     lock_guard<mutex> guard(cache->lock);
-    // Exact canonical bytes distinguish edits at the same path and share copies.
+    // Exact protobuf bytes distinguish edits at the same path and share copies.
     auto hit = cache->entries.find(bytes);
     if (hit != cache->entries.end()) {
         return hit->second;
@@ -50,7 +50,7 @@ shared_ptr<const T> LoadPlan(ClientContext &context, const string &path) {
     LoomUdfStep steps[LOOM_UDF_MAX_OPS];
     int32_t n = loom_udf_compile(reinterpret_cast<const uint8_t *>(bytes.data()), size, steps);
     if (n < 0 || n > LOOM_UDF_MAX_OPS) {
-        throw BinderException("loom_apply rejected IR: expected loom.udf.i64.v1 or a supported Substrait BIGINT expression");
+        throw BinderException("loom_apply rejected IR: expected a Substrait 0.110.0 BIGINT ExtendedExpression");
     }
     auto plan = make_shared_ptr<T>(steps, steps + n);
     if (cache->entries.size() >= 32) {

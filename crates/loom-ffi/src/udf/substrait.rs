@@ -157,7 +157,7 @@ pub(super) fn compile(bytes: &[u8]) -> Option<Vec<LoomUdfStep>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::udf::compile;
+    use crate::udf::{loom_udf_compile, LoomUdfOp::*, LOOM_UDF_MAX_BYTES};
     use substrait_prost::{
         expression::ScalarFunction, extensions::simple_extension_declaration::ExtensionFunction,
     };
@@ -207,11 +207,51 @@ mod tests {
     }
 
     #[test]
-    fn independent_producers_lower_to_identical_steps() {
-        let legacy = include_bytes!("../../../../assets/udf/clip.l2ir");
+    fn clip_and_double_emit_checked_steps() {
+        let double = include_bytes!("../../../../assets/udf/double.substrait");
+        let plan = |bytes: &[u8]| {
+            compile(bytes)
+                .unwrap()
+                .into_iter()
+                .map(|s| (s.op, s.left, s.right, s.immediate))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(plan(double), [(LoomUdfMul, 0, -1, 2)]);
+        assert_eq!(
+            plan(CLIP),
+            [
+                (LoomUdfMul, 0, -1, 3),
+                (LoomUdfAdd, 1, -1, 7),
+                (LoomUdfMax, 2, -1, 0),
+                (LoomUdfMin, 3, -1, 100),
+            ]
+        );
+    }
+
+    #[test]
+    fn ffi_rejects_decoder_artifacts_and_oversized_protobufs() {
+        let mut slots = [LoomUdfStep {
+            op: LoomUdfAdd,
+            left: 0,
+            right: 0,
+            immediate: 0,
+        }; LOOM_UDF_MAX_OPS];
+        let mut bind = |bytes: &[u8]| unsafe {
+            loom_udf_compile(bytes.as_ptr(), bytes.len(), slots.as_mut_ptr())
+        };
+        assert_eq!(bind(CLIP), 4);
+        assert_eq!(
+            bind(include_bytes!("../../../../assets/quickstart.l2ir")),
+            -1
+        );
+        let mut p = fixture();
+        p.version.as_mut().unwrap().producer = "x".repeat(LOOM_UDF_MAX_BYTES);
+        assert_eq!(bind(&p.encode_to_vec()), -1);
+    }
+
+    #[test]
+    fn resolve_local_anchors_and_preserve_operand_order() {
         let steps = compile(CLIP).unwrap();
-        assert_eq!(steps.len(), 4);
-        assert_eq!(steps, compile(legacy).unwrap());
         let mut p = fixture();
         p.extensions.reverse();
         p.extension_urns.reverse();
@@ -296,6 +336,28 @@ mod tests {
             let bytes = p.encode_to_vec();
             assert!(bytes.len() < crate::udf::LOOM_UDF_MAX_BYTES);
             assert_eq!(compile(&bytes).is_some(), count <= LOOM_UDF_MAX_OPS);
+        }
+    }
+
+    #[test]
+    fn enforce_total_op_count_on_a_shallow_tree() {
+        let mut p = fixture();
+        // Duplicate both subtrees per level, yielding 9, then 19 operations.
+        for n in [9, 19] {
+            let mut layer = call(&mut p, 0).clone();
+            let Some(ExprType::Expression(root)) = &mut p.referred_expr[0].expr_type else {
+                unreachable!()
+            };
+            for arg in &mut layer.arguments {
+                arg.arg_type = Some(ArgType::Value(root.clone()));
+            }
+            root.rex_type = Some(RexType::ScalarFunction(layer));
+            let bytes = p.encode_to_vec();
+            assert!(bytes.len() <= LOOM_UDF_MAX_BYTES);
+            assert_eq!(
+                compile(&bytes).map(|s| s.len()),
+                (n <= LOOM_UDF_MAX_OPS).then_some(n)
+            );
         }
     }
 }

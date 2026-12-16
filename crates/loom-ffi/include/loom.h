@@ -414,7 +414,7 @@ int32_t loom_decode_verify(const uint8_t *bytes, uintptr_t len, struct LoomDecod
 bool loom_decode_matches(const struct LoomDecodeProgram *p, const uint8_t *bytes, uintptr_t len);
 
 /**
- * Validate a scalar L2IR or Substrait ExtendedExpression and write its vector program.
+ * Validate a Substrait ExtendedExpression and write its vector program.
  * Returns the instruction count (zero for identity), or -1 on rejection.
  *
  * # Safety

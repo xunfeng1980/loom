@@ -2,19 +2,21 @@
 
 import argparse
 from collections import defaultdict
+from importlib.util import find_spec
 import json
 import os
 from pathlib import Path
 import platform
+import shutil
 import statistics
 import subprocess
+import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 DUCK = os.getenv("DUCKDB_CLI") or (
     ROOT / ".tools/duckdb" if (ROOT / ".tools/duckdb").exists() else "duckdb"
 )
-CLI = ROOT / "target/release/loom"
 ASSETS = ROOT / "assets/udf"
 EXT = ROOT / "contrib/duckdb-ext/build/loom.duckdb_extension"
 SQL = {"double": "x * 2", "clip": "least(100, greatest(0, x * 3 + 7))"}
@@ -40,32 +42,31 @@ def query(sql, error=None):
     return p.stdout.strip().splitlines(), p.stderr
 
 
-def build_case(work, name, expression):
-    source = (ASSETS / "double.ron").read_text()
-    source = source.replace('Mul(Var("x"), Const(Int64(2)))', expression)
-    ron = Path(work, name + ".ron")
-    artifact = ron.with_suffix(".l2ir")
-    ron.write_text(source)
+def generate_cases(directory):
+    # Use installed bindings in CI or the producer's isolated, pinned uv environment.
+    if find_spec("substrait") is not None:
+        runner = [sys.executable]
+    elif shutil.which("uv"):
+        runner = ["uv", "run"]
+    else:
+        raise SystemExit(
+            "Install substrait-protobuf==0.110.0 or uv to generate test cases"
+        )
     subprocess.run(
-        [CLI, "convert", ron, artifact], stdout=subprocess.DEVNULL, check=True
+        [*runner, ROOT / "scripts/substrait-udf.py", "--test-dir", directory],
+        check=True,
     )
-    return quote(artifact)
 
 
-def check(bench, function):
+def check(bench, function, fixtures):
     print("Checking", function)
     with tempfile.TemporaryDirectory() as work:
-        branch = build_case(
-            work,
-            "branch",
-            'Sub(Mul(Var("x"), Var("x")), Sub(Const(Int64(20)), Var("x")))',
-        )
-        identity = build_case(work, "identity", 'Var("x")')
+        branch = quote(fixtures / "branch.substrait")
+        identity = quote(fixtures / "identity.substrait")
         # Filtered, nullable values, multiple chunks, tail and two different branches.
         clip_sql = "CASE WHEN x IS NOT NULL THEN " + SQL["clip"] + " END"
         checks = [
-            (f"{function}('assets/udf/double.l2ir', x)", "x * 2"),
-            (f"{function}('assets/udf/clip.l2ir', x)", clip_sql),
+            (f"{function}('assets/udf/double.substrait', x)", "x * 2"),
             (f"{function}('assets/udf/clip.substrait', x)", clip_sql),
             ("branch_score(x)", "x*x-(20-x)"),
             (f"{function}({identity}, x)", "x"),
@@ -85,21 +86,21 @@ def check(bench, function):
               FROM range(500003) t(i);
             SELECT count(*), count(*) - count(x), count(*) FILTER (WHERE {comparisons})
               FROM vals WHERE i%5<>0;
-            SELECT {function}('assets/udf/double.l2ir',-12),
-                   {function}('assets/udf/clip.l2ir',NULL::BIGINT) IS NULL,
-                   {function}('assets/udf/double.l2ir',-4611686018427387904::BIGINT);
+            SELECT {function}('assets/udf/double.substrait',-12),
+                   {function}('assets/udf/clip.substrait',NULL::BIGINT) IS NULL,
+                   {function}('assets/udf/double.substrait',-4611686018427387904::BIGINT);
         """)
         assert rows == ["400002,36364,0", "-24,true,-9223372036854775808"], rows
         print(
-            "PASS L2IR and Substrait, 400002 filtered rows, 36364 NULLs, macro, limits and constants"
+            "PASS Substrait, 400002 filtered rows, 36364 NULLs, macro, limits and constants"
         )
 
-        swap = quote(Path(work, "swap.l2ir"))
+        swap = quote(Path(work, "swap.substrait"))
         rows, _ = query(f"""
-            COPY (SELECT content FROM read_blob('assets/udf/double.l2ir')) TO {swap} (FORMAT BLOB);
+            COPY (SELECT content FROM read_blob('assets/udf/double.substrait')) TO {swap} (FORMAT BLOB);
             PREPARE old AS SELECT {function}({swap},i) FROM range(3,4) t(i);
             EXECUTE old;
-            COPY (SELECT content FROM read_blob('assets/udf/clip.l2ir')) TO {swap} (FORMAT BLOB);
+            COPY (SELECT content FROM read_blob('assets/udf/clip.substrait')) TO {swap} (FORMAT BLOB);
             EXECUTE old;
             SELECT {function}({swap},3);
         """)
@@ -108,42 +109,38 @@ def check(bench, function):
             "PASS prepared statement pins verified IR, a fresh bind sees replacement bytes"
         )
 
-        bad = Path(work, "bad.l2ir")
-        bad.write_bytes((ASSETS / "double.l2ir").read_bytes() + b"junk")
-        query(f"SELECT {function}({quote(bad)},1);", "rejected IR")
         bad = Path(work, "bad.substrait")
+        bad.write_bytes((ASSETS / "double.substrait").read_bytes() + b"junk")
+        query(f"SELECT {function}({quote(bad)},1);", "rejected IR")
         proto = (ASSETS / "clip.substrait").read_bytes()
         bad.write_bytes(proto.replace(b"ERROR", b"WRONG"))
         query(f"SELECT {function}({quote(bad)},1);", "rejected IR")
         query(f"SELECT {function}('assets/quickstart.l2ir',1);", "rejected IR")
         query(
-            f"SELECT {function}(p,i) FROM (VALUES ('assets/udf/double.l2ir',1)) t(p,i);",
+            f"SELECT {function}(p,i) FROM (VALUES ('assets/udf/double.substrait',1)) t(p,i);",
             "constant IR path",
         )
         query(
-            f"SELECT {function}('assets/udf/double.l2ir',i) FROM (VALUES (9223372036854775807::BIGINT)) t(i);",
+            f"SELECT {function}('assets/udf/double.substrait',i) FROM (VALUES (9223372036854775807::BIGINT)) t(i);",
             "BIGINT overflow",
         )
-        for ext in ("l2ir", "substrait"):
-            # The second input fits the multiply but overflows on the add.
-            for x in (9223372036854775807, 3074457345618258602):
-                query(
-                    f"SELECT {function}('assets/udf/clip.{ext}',{x}::BIGINT);",
-                    "BIGINT overflow",
-                )
+        # The second input fits the multiply but overflows on the add.
+        for x in (9223372036854775807, 3074457345618258602):
+            query(
+                f"SELECT {function}('assets/udf/clip.substrait',{x}::BIGINT);",
+                "BIGINT overflow",
+            )
         query(
-            f"""SELECT {function}('assets/udf/double.l2ir',1);
+            f"""SELECT {function}('assets/udf/double.substrait',1);
               SET enable_external_access=false;
-              SELECT {function}('assets/udf/double.l2ir',1);""",
+              SELECT {function}('assets/udf/double.substrait',1);""",
             "Permission Error",
         )
         print(
-            "PASS wrong profile, trailing bytes, varying path, overflow and denied file access"
+            "PASS invalid protobuf and options, trailing bytes, varying path, overflow and denied file access"
         )
-        plus = build_case(
-            work, "plus", 'Min(Add(Var("x"), Const(Int64(1))), Const(Int64(0)))'
-        )
-        negate = build_case(work, "negate", 'Sub(Const(Int64(0)), Var("x"))')
+        plus = quote(fixtures / "plus.substrait")
+        negate = quote(fixtures / "negate.substrait")
         query(
             f"SELECT {function}({plus}, 9223372036854775807::BIGINT);",
             "BIGINT overflow",
@@ -162,21 +159,18 @@ def check(bench, function):
         print("PASS checked add and subtract, skipped overflow on unselected rows")
 
 
-def check_jit_cache():
-    with tempfile.TemporaryDirectory() as work:
-        commands = [
-            "PREPARE pinned AS SELECT sum(loom_apply_jit('assets/udf/double.l2ir',i)) FROM range(10) t(i);",
-            "EXECUTE pinned;",
-        ]
-        for k in range(32):
-            path = build_case(work, str(k), f'Add(Var("x"), Const(Int64({k})))')
-            commands.append(
-                f"SELECT sum(loom_apply_jit({path},i)) FROM range(10) t(i);"
-            )
-        commands.append("EXECUTE pinned;")
-        rows, _ = query("\n".join(commands))
-        assert rows == ["90"] + [str(45 + k * 10) for k in range(32)] + ["90"], rows
-        print("PASS bound JIT code survives eviction after 33 distinct programs")
+def check_jit_cache(fixtures):
+    commands = [
+        "PREPARE pinned AS SELECT sum(loom_apply_jit('assets/udf/double.substrait',i)) FROM range(10) t(i);",
+        "EXECUTE pinned;",
+    ]
+    for k in range(32):
+        path = quote(fixtures / f"add{k}.substrait")
+        commands.append(f"SELECT sum(loom_apply_jit({path},i)) FROM range(10) t(i);")
+    commands.append("EXECUTE pinned;")
+    rows, _ = query("\n".join(commands))
+    assert rows == ["90"] + [str(45 + k * 10) for k in range(32)] + ["90"], rows
+    print("PASS bound JIT code survives eviction after 33 distinct programs")
 
 
 def profiles(raw):
@@ -195,21 +189,18 @@ def projection(node):
 
 
 def benchmark_cases(args):
-    if args.substrait:
-        # Initialize LLVM on the Substrait path in this fresh CLI process.
-        return {
-            "clip_substrait_jit": "loom_apply_jit('assets/udf/clip.substrait',x)",
-            "clip_cpp": "loom_native_clip(x)",
-            "clip_l2ir_jit": "loom_apply_jit('assets/udf/clip.l2ir',x)",
-            "clip_substrait_vec": "loom_apply('assets/udf/clip.substrait',x)",
-        }
     cases = {}
     for name, expr in SQL.items():
-        cases[f"{name}_loom"] = f"loom_apply('assets/udf/{name}.l2ir',x)"
+        if args.case and name != args.case:
+            continue
+        # Start with the JIT so its first bind includes LLVM initialization.
         if args.jit:
-            cases[f"{name}_jit"] = f"loom_apply_jit('assets/udf/{name}.l2ir',x)"
+            cases[f"{name}_substrait_jit"] = (
+                f"loom_apply_jit('assets/udf/{name}.substrait',x)"
+            )
         cases[f"{name}_cpp"] = f"loom_native_{name}(x)"
         cases[f"{name}_sql"] = expr
+        cases[f"{name}_substrait_vec"] = f"loom_apply('assets/udf/{name}.substrait',x)"
     return cases
 
 
@@ -312,17 +303,23 @@ if __name__ == "__main__":
         "--jit", action="store_true", help="exercise the LLVM build in target/udf-jit"
     )
     parser.add_argument(
+        "--case", choices=SQL, help="time a single UDF in a fresh DuckDB session"
+    )
+    # Keep the previous clip benchmark command working.
+    parser.add_argument(
         "--substrait",
-        action="store_true",
-        help="time clip only, comparing Substrait, L2IR JIT and native C++",
+        dest="case",
+        action="store_const",
+        const="clip",
+        help=argparse.SUPPRESS,
     )
     parser.add_argument("--rows", type=int, default=10_000_000)
     parser.add_argument("--threads", type=int, default=1)
     parser.add_argument("--rounds", type=int, default=18)
     parser.add_argument("--json", type=Path)
     args = parser.parse_args()
-    if args.substrait and not (args.jit and args.bench):
-        parser.error("--substrait requires --jit --bench")
+    if args.case and not args.bench:
+        parser.error("--case requires --bench")
     if min(args.rows, args.threads, args.rounds) < 1:
         parser.error("rows, threads and rounds must be positive")
     if args.jit:
@@ -331,9 +328,12 @@ if __name__ == "__main__":
         EXT = ROOT / "target/udf-bench/loom.duckdb_extension"
     version = subprocess.check_output([DUCK, "--version"], text=True).strip()
     print(version)
-    check(args.bench, "loom_apply")
-    if args.jit:
-        check(args.bench, "loom_apply_jit")
-        check_jit_cache()
+    with tempfile.TemporaryDirectory() as directory:
+        fixtures = Path(directory)
+        generate_cases(fixtures)
+        check(args.bench, "loom_apply", fixtures)
+        if args.jit:
+            check(args.bench, "loom_apply_jit", fixtures)
+            check_jit_cache(fixtures)
     if args.bench:
         benchmark(args, version)

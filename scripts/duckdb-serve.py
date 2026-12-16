@@ -19,7 +19,7 @@ DUCK = os.getenv("DUCKDB_CLI") or (
 )
 ARGS = [DUCK, "-no-init", "-batch", "-unsigned", "-bail", "-jsonlines"]
 START = "CALL loom_serve('127.0.0.1', 0);"
-REGISTER = "CALL loom_register('score','assets/udf/clip.l2ir');"
+REGISTER = "CALL loom_register('score','assets/udf/clip.substrait');"
 ROUTE = "/v1/invoke/score"
 
 
@@ -109,10 +109,10 @@ def check(load, backend, port, samples):
     )
 
     with tempfile.TemporaryDirectory() as work, session(load) as sql:
-        artifact = Path(work) / "clip.l2ir"
-        artifact.write_bytes((ROOT / "assets/udf/clip.l2ir").read_bytes())
+        artifact = Path(work) / "clip.substrait"
+        artifact.write_bytes((ROOT / "assets/udf/clip.substrait").read_bytes())
         assert sql(
-            "PREPARE later AS SELECT * FROM loom_register('later','assets/udf/double.l2ir');"
+            "PREPARE later AS SELECT * FROM loom_register('later','assets/udf/double.substrait');"
             "SELECT count(*)::INT AS n FROM loom_services();"
         ) == {"n": 0}
         row = sql(f"CALL loom_register('score',{quote(artifact)});")
@@ -125,7 +125,7 @@ def check(load, backend, port, samples):
         assert len(endpoint["token"]) == 64
         reject(load, f"CALL loom_serve('127.0.0.1',{port});", "Cannot start")
         # Replacing the file cannot change an already published plan.
-        artifact.write_bytes((ROOT / "assets/udf/double.l2ir").read_bytes())
+        artifact.write_bytes((ROOT / "assets/udf/double.substrait").read_bytes())
         apply = "loom_apply_jit" if backend == "jit" else "loom_apply"
         assert sql(f"SELECT {apply}({quote(artifact)},3)::INT AS fresh;") == {
             "fresh": 6
@@ -155,7 +155,7 @@ def check(load, backend, port, samples):
             {"values": [3.5]},
             {"values": [0] * 1025},
             {**batch, "sql": "SELECT 42"},
-            {**batch, "ir": "other.l2ir"},
+            {**batch, "ir": "other.substrait"},
         ]:
             request(endpoint, bad, 400)
         assert int(sql("CALL loom_services();")["calls"]) == 3
