@@ -4,7 +4,11 @@ Loom accepts Substrait 0.110.0 Protobuf for physical reads and scalar expression
 Physical plans use typed read extensions. The verified internal Kernel model,
 interpreter, LLVM paths and scoped Lean and K checks remain in place.
 
-On 2026-12-17, quick task 261216-wy6 retired L2IR, LIX1 and the custom
+On 2026-12-17, quick task 261217-09b refined the original Loom logo and
+shortened both READMEs around the MiniLM query. The [guides](../docs/README.md)
+cover the CLI, DuckDB, plan format and runtime.
+
+Quick task 261216-wy6 retired L2IR, LIX1 and the custom
 scalar wire format. Regenerate old artifacts using the [producer guide](../docs/substrait.md).
 
 ### Quick Tasks Completed
@@ -41,3 +45,4 @@ scalar wire format. Regenerate old artifacts using the [producer guide](../docs/
 | 261216-wnx | FooZip and alternate decode programs on a frozen DuckDB JIT extension | 2026-12-16 | d3485dc | [Summary](quick/261216-wnx-foozip-substrait-decode-ir-jit-on-frozen/261216-wnx-SUMMARY.md) |
 | 261216-vxi | Substrait-only scalar functions | 2026-12-16 | bf25be7 | [Summary](quick/261216-vxi-use-only-substrait-for-scalar-udfs-and-r/261216-vxi-SUMMARY.md) |
 | 261216-wy6 | Typed physical plans, file bindings, verification and DuckDB | 2026-12-17 | 17a726d, e8f30fe | [Summary](quick/261216-wy6-unify-loom-public-wire-formats-on-substr/261216-wy6-SUMMARY.md) |
+| 261217-09b | Original logo refinement and short bilingual READMEs | 2026-12-17 | 68ed8d1, 02c91a3 | [Summary](quick/261217-09b-redesign-loom-logo-and-streamline-biling/261217-09b-SUMMARY.md) |
