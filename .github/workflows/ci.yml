@@ -74,6 +74,9 @@ jobs:
       - name: Check Lance snapshots and nullable AI columns in DuckDB
         run: python scripts/duckdb-ai.py
 
+      - name: Compare SafeTensors sidecars against the reference SDK
+        run: python scripts/duckdb-safetensors.py
+
       - name: Read today's sidecars with the pre-Lance DuckDB extension
         run: bash scripts/duckdb-frozen.sh
 
