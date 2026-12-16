@@ -73,3 +73,9 @@ image and host broker are trusted. The worker has no general shell, HTTP
 proxy or file API. There is no hardware attestation, protection from a
 malicious host, cross-invocation replay prevention, or guarantee against
 timing and omission channels.
+
+## Generate a request with Codex
+
+The [offline Codex trial](codex/README.md) runs the CLI and a local model
+in a separate network-isolated container. Only the resulting typed request
+crosses into this workflow. The agent has no access to the sensor snapshot.
