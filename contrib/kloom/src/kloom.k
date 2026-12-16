@@ -66,7 +66,7 @@ module LOOMCORE-SYNTAX
 
   syntax TraceEvent ::= "append-value" ":" Id ":" L2Ty
                       | "append-null"  ":" Id ":" L2Ty
-                      | "read"         ":" Id ":" String ":" String ":" String
+                      | "read"         ":" Id ":" Int ":" Int ":" String
                       | "fail-closed"  ":" String
                       | "terminal"     ":" "finished"
 endmodule
@@ -202,11 +202,11 @@ module LOOMCORE
   // -------------------------------------------------------------------------
   // Helper: scalar environment
   // -------------------------------------------------------------------------
-  syntax KItem ::= SetScalar(Id, ScalarType)
+  syntax KItem ::= SetScalar(Id, ScalarType, Int)
                  | RestoreScalars(Map)
 
-  rule <k> SetScalar(Name, T) => .K ... </k>
-       <scalars> M:Map => M[Name <- T] </scalars>
+  rule <k> SetScalar(Name, T, N) => .K ... </k>
+       <scalars> M:Map => M[Name <- T][addressOf(Name) <- N] </scalars>
 
   rule <k> RestoreScalars(M:Map) => .K ... </k>
        <scalars> _ => M </scalars>
@@ -255,186 +255,54 @@ module LOOMCORE
   // -------------------------------------------------------------------------
   // readInput
   // -------------------------------------------------------------------------
-  // In-bounds with known constants (int32)
-  rule <k> ExecStmt(readInput(Cap:Id, OffExpr:ScalarExpr, WidthExpr:ScalarExpr, Bind:Id))
-           => .K ...
-       </k>
-       <caps>... Cap |-> inputInfo(int32, CapOff:Int, CapLen:Int) ...</caps>
-       <scalars> M:Map => M[Bind <- int32Ty] </scalars>
-       <events> Es:List => Es ListItem(read : Cap : "expr" : "expr" : "true") </events>
-       <reads> Rs:List => Rs ListItem(read : Cap : "expr" : "expr" : "true") </reads>
-       <status> running </status>
-       requires EvalConst(OffExpr) >=Int 0
-        andBool EvalConst(WidthExpr) >=Int 0
-        andBool EvalConst(OffExpr) >=Int CapOff
-        andBool EvalConst(OffExpr) +Int EvalConst(WidthExpr) <=Int CapOff +Int CapLen
+  // The capability base belongs to the host. ReadInput indexes a slice
+  // already starting at that base. Only resolved, checked u64 addresses
+  // are allowed. A scalar loaded from opaque input has no known address.
+  syntax KItem ::= addressOf(Id)
+  syntax Int ::= Address(ScalarExpr, Map) [function]
+               | BoundAddress(Int, Int, Int) [function]
+               | AddressValue(K) [function]
+  rule AddressValue(N:Int) => N
+  rule AddressValue(_) => -1 [owise]
+  rule BoundAddress(A,B,C) => C
+       requires A >=Int 0 andBool B >=Int 0 andBool C >=Int 0 andBool C <=Int 18446744073709551615
+  rule BoundAddress(_,_,_) => -1 [owise]
+  rule Address(N:Int, _) => BoundAddress(0,0,N)
+  rule Address(X:Id, M) => AddressValue(M[addressOf(X)]) requires addressOf(X) in_keys(M)
+  rule Address(add(A,B), M) => BoundAddress(Address(A,M),Address(B,M),Address(A,M) +Int Address(B,M))
+  rule Address(sub(A,B), M) => BoundAddress(Address(A,M),Address(B,M),Address(A,M) -Int Address(B,M))
+  rule Address(mul(A,B), M) => BoundAddress(Address(A,M),Address(B,M),Address(A,M) *Int Address(B,M))
+  rule Address(min(A,B), M) => BoundAddress(Address(A,M),Address(B,M),minInt(Address(A,M),Address(B,M)))
+  rule Address(max(A,B), M) => BoundAddress(Address(A,M),Address(B,M),maxInt(Address(A,M),Address(B,M)))
+  rule Address(_, _) => -1 [owise]
 
-  // Out-of-bounds with known constants (int32)
-  rule <k> ExecStmt(readInput(Cap:Id, OffExpr:ScalarExpr, WidthExpr:ScalarExpr, _:Id))
-           => .K ...
-       </k>
-       <caps>... Cap |-> inputInfo(int32, CapOff:Int, CapLen:Int) ...</caps>
-       <events> Es:List => Es ListItem(read : Cap : "expr" : "expr" : "false") </events>
+  syntax ScalarType ::= InputType(L2Ty) [function]
+  rule InputType(int32) => int32Ty
+  rule InputType(int64) => int64Ty
+  rule InputType(float32) => float32Ty
+  rule InputType(float64) => float64Ty
+  rule InputType(bool) => boolTy
+  rule InputType(bytes) => bytesTy
+
+  syntax Bool ::= FitsSlice(Int,Int,Int) [function]
+  rule FitsSlice(Off,W,Len) => Off >=Int 0 andBool W >=Int 0
+        andBool Len <=Int 18446744073709551615 andBool Off +Int W <=Int Len
+
+  rule <k> ExecStmt(readInput(Cap:Id, Off:ScalarExpr, W:ScalarExpr, Bind:Id)) => .K ... </k>
+       <caps>... Cap |-> inputInfo(Ty, _, Len) ...</caps>
+       <scalars> M:Map => M[Bind <- InputType(Ty)][addressOf(Bind) <- -1] </scalars>
+       <events> Es:List => Es ListItem(read : Cap : Address(Off,M) : Address(W,M) : "true") </events>
+       <reads> Rs:List => Rs ListItem(read : Cap : Address(Off,M) : Address(W,M) : "true") </reads>
+       <status> running </status>
+       requires FitsSlice(Address(Off,M),Address(W,M),Len)
+
+  rule <k> ExecStmt(readInput(Cap:Id, Off:ScalarExpr, W:ScalarExpr, _:Id)) => .K ... </k>
+       <caps>... Cap |-> inputInfo(_, _, Len) ...</caps>
+       <scalars> M:Map </scalars>
+       <events> Es:List => Es ListItem(read : Cap : Address(Off,M) : Address(W,M) : "false") </events>
+       <reads> Rs:List => Rs ListItem(read : Cap : Address(Off,M) : Address(W,M) : "false") </reads>
        <status> running => failClosed </status>
-       <reads> Rs:List => Rs ListItem(read : Cap : "expr" : "expr" : "false") </reads>
-       requires EvalConst(OffExpr) >=Int 0
-        andBool EvalConst(WidthExpr) >=Int 0
-        andBool (EvalConst(OffExpr) <Int CapOff orBool EvalConst(OffExpr) +Int EvalConst(WidthExpr) >Int CapOff +Int CapLen)
-
-  // Unknown constants (int32)
-  rule <k> ExecStmt(readInput(Cap:Id, OffExpr:ScalarExpr, WidthExpr:ScalarExpr, Bind:Id))
-           => .K ...
-       </k>
-       <caps>... Cap |-> inputInfo(int32, _, _) ...</caps>
-       <scalars> M:Map => M[Bind <- int32Ty] </scalars>
-       <events> Es:List => Es ListItem(read : Cap : "expr" : "expr" : "true") </events>
-       <reads> Rs:List => Rs ListItem(read : Cap : "expr" : "expr" : "true") </reads>
-       <status> running </status>
-       requires EvalConst(OffExpr) <Int 0 orBool EvalConst(WidthExpr) <Int 0
-  // In-bounds with known constants (int64)
-  rule <k> ExecStmt(readInput(Cap:Id, OffExpr:ScalarExpr, WidthExpr:ScalarExpr, Bind:Id))
-           => .K ...
-       </k>
-       <caps>... Cap |-> inputInfo(int64, CapOff:Int, CapLen:Int) ...</caps>
-       <scalars> M:Map => M[Bind <- int64Ty] </scalars>
-       <events> Es:List => Es ListItem(read : Cap : "expr" : "expr" : "true") </events>
-       <reads> Rs:List => Rs ListItem(read : Cap : "expr" : "expr" : "true") </reads>
-       <status> running </status>
-       requires EvalConst(OffExpr) >=Int 0
-        andBool EvalConst(WidthExpr) >=Int 0
-        andBool EvalConst(OffExpr) >=Int CapOff
-        andBool EvalConst(OffExpr) +Int EvalConst(WidthExpr) <=Int CapOff +Int CapLen
-
-  // Out-of-bounds with known constants (int64)
-  rule <k> ExecStmt(readInput(Cap:Id, OffExpr:ScalarExpr, WidthExpr:ScalarExpr, _:Id))
-           => .K ...
-       </k>
-       <caps>... Cap |-> inputInfo(int64, CapOff:Int, CapLen:Int) ...</caps>
-       <events> Es:List => Es ListItem(read : Cap : "expr" : "expr" : "false") </events>
-       <status> running => failClosed </status>
-       <reads> Rs:List => Rs ListItem(read : Cap : "expr" : "expr" : "false") </reads>
-       requires EvalConst(OffExpr) >=Int 0
-        andBool EvalConst(WidthExpr) >=Int 0
-        andBool (EvalConst(OffExpr) <Int CapOff orBool EvalConst(OffExpr) +Int EvalConst(WidthExpr) >Int CapOff +Int CapLen)
-
-  // Unknown constants (int64)
-  rule <k> ExecStmt(readInput(Cap:Id, OffExpr:ScalarExpr, WidthExpr:ScalarExpr, Bind:Id))
-           => .K ...
-       </k>
-       <caps>... Cap |-> inputInfo(int64, _, _) ...</caps>
-       <scalars> M:Map => M[Bind <- int64Ty] </scalars>
-       <events> Es:List => Es ListItem(read : Cap : "expr" : "expr" : "true") </events>
-       <reads> Rs:List => Rs ListItem(read : Cap : "expr" : "expr" : "true") </reads>
-       <status> running </status>
-       requires EvalConst(OffExpr) <Int 0 orBool EvalConst(WidthExpr) <Int 0
-  // In-bounds with known constants (float32)
-  rule <k> ExecStmt(readInput(Cap:Id, OffExpr:ScalarExpr, WidthExpr:ScalarExpr, Bind:Id))
-           => .K ...
-       </k>
-       <caps>... Cap |-> inputInfo(float32, CapOff:Int, CapLen:Int) ...</caps>
-       <scalars> M:Map => M[Bind <- float32Ty] </scalars>
-       <events> Es:List => Es ListItem(read : Cap : "expr" : "expr" : "true") </events>
-       <reads> Rs:List => Rs ListItem(read : Cap : "expr" : "expr" : "true") </reads>
-       <status> running </status>
-       requires EvalConst(OffExpr) >=Int 0
-        andBool EvalConst(WidthExpr) >=Int 0
-        andBool EvalConst(OffExpr) >=Int CapOff
-        andBool EvalConst(OffExpr) +Int EvalConst(WidthExpr) <=Int CapOff +Int CapLen
-
-  // Out-of-bounds with known constants (float32)
-  rule <k> ExecStmt(readInput(Cap:Id, OffExpr:ScalarExpr, WidthExpr:ScalarExpr, _:Id))
-           => .K ...
-       </k>
-       <caps>... Cap |-> inputInfo(float32, CapOff:Int, CapLen:Int) ...</caps>
-       <events> Es:List => Es ListItem(read : Cap : "expr" : "expr" : "false") </events>
-       <status> running => failClosed </status>
-       <reads> Rs:List => Rs ListItem(read : Cap : "expr" : "expr" : "false") </reads>
-       requires EvalConst(OffExpr) >=Int 0
-        andBool EvalConst(WidthExpr) >=Int 0
-        andBool (EvalConst(OffExpr) <Int CapOff orBool EvalConst(OffExpr) +Int EvalConst(WidthExpr) >Int CapOff +Int CapLen)
-
-  // Unknown constants (float32)
-  rule <k> ExecStmt(readInput(Cap:Id, OffExpr:ScalarExpr, WidthExpr:ScalarExpr, Bind:Id))
-           => .K ...
-       </k>
-       <caps>... Cap |-> inputInfo(float32, _, _) ...</caps>
-       <scalars> M:Map => M[Bind <- float32Ty] </scalars>
-       <events> Es:List => Es ListItem(read : Cap : "expr" : "expr" : "true") </events>
-       <reads> Rs:List => Rs ListItem(read : Cap : "expr" : "expr" : "true") </reads>
-       <status> running </status>
-       requires EvalConst(OffExpr) <Int 0 orBool EvalConst(WidthExpr) <Int 0
-  // In-bounds with known constants (float64)
-  rule <k> ExecStmt(readInput(Cap:Id, OffExpr:ScalarExpr, WidthExpr:ScalarExpr, Bind:Id))
-           => .K ...
-       </k>
-       <caps>... Cap |-> inputInfo(float64, CapOff:Int, CapLen:Int) ...</caps>
-       <scalars> M:Map => M[Bind <- float64Ty] </scalars>
-       <events> Es:List => Es ListItem(read : Cap : "expr" : "expr" : "true") </events>
-       <reads> Rs:List => Rs ListItem(read : Cap : "expr" : "expr" : "true") </reads>
-       <status> running </status>
-       requires EvalConst(OffExpr) >=Int 0
-        andBool EvalConst(WidthExpr) >=Int 0
-        andBool EvalConst(OffExpr) >=Int CapOff
-        andBool EvalConst(OffExpr) +Int EvalConst(WidthExpr) <=Int CapOff +Int CapLen
-
-  // Out-of-bounds with known constants (float64)
-  rule <k> ExecStmt(readInput(Cap:Id, OffExpr:ScalarExpr, WidthExpr:ScalarExpr, _:Id))
-           => .K ...
-       </k>
-       <caps>... Cap |-> inputInfo(float64, CapOff:Int, CapLen:Int) ...</caps>
-       <events> Es:List => Es ListItem(read : Cap : "expr" : "expr" : "false") </events>
-       <status> running => failClosed </status>
-       <reads> Rs:List => Rs ListItem(read : Cap : "expr" : "expr" : "false") </reads>
-       requires EvalConst(OffExpr) >=Int 0
-        andBool EvalConst(WidthExpr) >=Int 0
-        andBool (EvalConst(OffExpr) <Int CapOff orBool EvalConst(OffExpr) +Int EvalConst(WidthExpr) >Int CapOff +Int CapLen)
-
-  // Unknown constants (float64)
-  rule <k> ExecStmt(readInput(Cap:Id, OffExpr:ScalarExpr, WidthExpr:ScalarExpr, Bind:Id))
-           => .K ...
-       </k>
-       <caps>... Cap |-> inputInfo(float64, _, _) ...</caps>
-       <scalars> M:Map => M[Bind <- float64Ty] </scalars>
-       <events> Es:List => Es ListItem(read : Cap : "expr" : "expr" : "true") </events>
-       <reads> Rs:List => Rs ListItem(read : Cap : "expr" : "expr" : "true") </reads>
-       <status> running </status>
-       requires EvalConst(OffExpr) <Int 0 orBool EvalConst(WidthExpr) <Int 0
-  // In-bounds with known constants (bool)
-  rule <k> ExecStmt(readInput(Cap:Id, OffExpr:ScalarExpr, WidthExpr:ScalarExpr, Bind:Id))
-           => .K ...
-       </k>
-       <caps>... Cap |-> inputInfo(bool, CapOff:Int, CapLen:Int) ...</caps>
-       <scalars> M:Map => M[Bind <- boolTy] </scalars>
-       <events> Es:List => Es ListItem(read : Cap : "expr" : "expr" : "true") </events>
-       <reads> Rs:List => Rs ListItem(read : Cap : "expr" : "expr" : "true") </reads>
-       <status> running </status>
-       requires EvalConst(OffExpr) >=Int 0
-        andBool EvalConst(WidthExpr) >=Int 0
-        andBool EvalConst(OffExpr) >=Int CapOff
-        andBool EvalConst(OffExpr) +Int EvalConst(WidthExpr) <=Int CapOff +Int CapLen
-
-  // Out-of-bounds with known constants (bool)
-  rule <k> ExecStmt(readInput(Cap:Id, OffExpr:ScalarExpr, WidthExpr:ScalarExpr, _:Id))
-           => .K ...
-       </k>
-       <caps>... Cap |-> inputInfo(bool, CapOff:Int, CapLen:Int) ...</caps>
-       <events> Es:List => Es ListItem(read : Cap : "expr" : "expr" : "false") </events>
-       <status> running => failClosed </status>
-       <reads> Rs:List => Rs ListItem(read : Cap : "expr" : "expr" : "false") </reads>
-       requires EvalConst(OffExpr) >=Int 0
-        andBool EvalConst(WidthExpr) >=Int 0
-        andBool (EvalConst(OffExpr) <Int CapOff orBool EvalConst(OffExpr) +Int EvalConst(WidthExpr) >Int CapOff +Int CapLen)
-
-  // Unknown constants (bool)
-  rule <k> ExecStmt(readInput(Cap:Id, OffExpr:ScalarExpr, WidthExpr:ScalarExpr, Bind:Id))
-           => .K ...
-       </k>
-       <caps>... Cap |-> inputInfo(bool, _, _) ...</caps>
-       <scalars> M:Map => M[Bind <- boolTy] </scalars>
-       <events> Es:List => Es ListItem(read : Cap : "expr" : "expr" : "true") </events>
-       <reads> Rs:List => Rs ListItem(read : Cap : "expr" : "expr" : "true") </reads>
-       <status> running </status>
-       requires EvalConst(OffExpr) <Int 0 orBool EvalConst(WidthExpr) <Int 0
+       requires notBool FitsSlice(Address(Off,M),Address(W,M),Len)
 
   // Missing input capability
   rule <k> ExecStmt(readInput(Cap:Id, _, _, _:Id)) => .K ... </k>
@@ -446,15 +314,15 @@ module LOOMCORE
   // -------------------------------------------------------------------------
   // letScalar
   // -------------------------------------------------------------------------
-  syntax KItem ::= LetScalarBind(Id)
+  syntax KItem ::= LetScalarBind(Id, ScalarExpr)
 
   rule <k> ExecStmt(letScalar(Name:Id, Expr:ScalarExpr))
-           => TypeOf(Expr) ~> LetScalarBind(Name)
+           => TypeOf(Expr) ~> LetScalarBind(Name, Expr)
            ...
        </k>
 
-  rule <k> TypeOfResult(T) ~> LetScalarBind(Name) => .K ... </k>
-       <scalars> M:Map => M[Name <- T] </scalars>
+  rule <k> TypeOfResult(T) ~> LetScalarBind(Name, Expr) => .K ... </k>
+       <scalars> M:Map => M[Name <- T][addressOf(Name) <- Address(Expr,M)] </scalars>
        <status> running </status>
 
   // -------------------------------------------------------------------------
@@ -536,15 +404,14 @@ module LOOMCORE
        </k>
        <scalars> Saved:Map </scalars>
        <maxRows> MaxR:Int </maxRows>
-       <rows> R:Int => R +Int (EndVal -Int StartVal) </rows>
        requires EvalConst(StartExpr) ==Int StartVal
         andBool EvalConst(EndExpr) ==Int EndVal
         andBool StartVal >=Int 0
         andBool EndVal >=Int StartVal
-        andBool (EndVal -Int StartVal) <=Int (MaxR -Int R)
+        andBool (EndVal -Int StartVal) <=Int MaxR
 
   rule <k> ExecForRangeLoop(Index, Cur, End, Body, Saved, Count, Max)
-           => RestoreScalars(Saved) ~> SetScalar(Index, rowIndexTy) ~> ExecBody(Body) ~> ExecForRangeLoop(Index, Cur +Int 1, End, Body, Saved, Count +Int 1, Max)
+           => RestoreScalars(Saved) ~> SetScalar(Index, rowIndexTy, Cur) ~> ExecBody(Body) ~> ExecForRangeLoop(Index, Cur +Int 1, End, Body, Saved, Count +Int 1, Max)
            ...
        </k>
        requires Cur <Int End
@@ -567,13 +434,12 @@ module LOOMCORE
   rule <k> ExecStmt(forRange(_:Id, StartExpr:ScalarExpr, EndExpr:ScalarExpr, _:Stmts)) => .K ... </k>
        <scalars> M:Map </scalars>
        <maxRows> MaxR:Int </maxRows>
-       <rows> R:Int </rows>
        <events> Es:List => Es ListItem(fail-closed : "resource-budget-exceeded") </events>
        <status> running => failClosed </status>
        requires EvalConst(StartExpr) >=Int 0
         andBool EvalConst(EndExpr) >=Int 0
         andBool EvalConst(EndExpr) >=Int EvalConst(StartExpr)
-        andBool (EvalConst(EndExpr) -Int EvalConst(StartExpr)) >Int (MaxR -Int R)
+        andBool (EvalConst(EndExpr) -Int EvalConst(StartExpr)) >Int MaxR
 
   // -------------------------------------------------------------------------
   // cursorLoop
@@ -592,14 +458,13 @@ module LOOMCORE
        </k>
        <scalars> Saved:Map </scalars>
        <maxRows> MaxR:Int </maxRows>
-       <rows> R:Int => R +Int LimitVal </rows>
        requires EvalConst(LimitExpr) ==Int LimitVal
         andBool LimitVal >=Int 0
-        andBool LimitVal <=Int (MaxR -Int R)
+        andBool LimitVal <=Int MaxR
         andBool Step >Int 0
 
   rule <k> ExecCursorLoopLoop(Cursor, Remaining, Step, Body, Saved, Count, Max)
-           => RestoreScalars(Saved) ~> SetScalar(Cursor, rowIndexTy) ~> ExecBody(Body) ~> ExecCursorLoopLoop(Cursor, Remaining -Int Step, Step, Body, Saved, Count +Int 1, Max)
+           => RestoreScalars(Saved) ~> SetScalar(Cursor, rowIndexTy, Count *Int Step) ~> ExecBody(Body) ~> ExecCursorLoopLoop(Cursor, Remaining -Int Step, Step, Body, Saved, Count +Int 1, Max)
            ...
        </k>
        requires Remaining >Int 0
@@ -620,11 +485,10 @@ module LOOMCORE
   rule <k> ExecStmt(cursorLoop(_:Id, LimitExpr:ScalarExpr, _:ScalarExpr, _:Stmts)) => .K ... </k>
        <scalars> M:Map </scalars>
        <maxRows> MaxR:Int </maxRows>
-       <rows> R:Int </rows>
        <events> Es:List => Es ListItem(fail-closed : "resource-budget-exceeded") </events>
        <status> running => failClosed </status>
        requires EvalConst(LimitExpr) >=Int 0
-        andBool EvalConst(LimitExpr) >Int (MaxR -Int R)
+        andBool EvalConst(LimitExpr) >Int MaxR
 
   // -------------------------------------------------------------------------
   // failClosed

@@ -1,46 +1,8 @@
 /-
-Lean mechanized checker for the Loom L2Core verifier slice.
-
-This file is a bounded mechanized checker for the static verifier surface in
-`crates/loom-core/src/full_verifier.rs`. It is still NOT a final Loom
-operational semantics or soundness theorem, but the covered checker now mirrors
-the Rust `ScalarExpr` / `LetScalar` shape instead of the older pre-resolved
-`Nat` projection.
-
-What Lean machine-checks now (real `Bool`-valued checkers wrapped as `_ = true`):
-  - `builder_events_typed` (via `checkTyped`): AppendValue output type match
-    derives the value type from `ScalarExpr` through a scalar type environment,
-    AppendNull output nullability is checked, and every appended-to builder is a
-    declared output builder. Mirrored reject vocabulary:
-    MissingOutputBuilder, UnknownVariable, OutputTypeMismatch, and
-    OutputNullabilityMismatch.
-  - `no_ambient_authority` (via `checkAuthority`): every ReadInput targets a
-    declared input capability (MissingInputCapability), ReadInput offset/width
-    expressions have known variables, concrete read ranges are spatially
-    in-range when offsets/widths are constants, and append targets are declared
-    output builders.
-  - `finite_bounds` (via `checkBounds`): ForRange constant bounds require
-    `end >= start` (InvalidLoopBounds) and `(end - start) <= maxRows`
-    (ResourceBudgetExceeded); CursorLoop requires monotone positive progress
-    of the form `cursor + positive-constant` (NonMonotoneCursorLoop) and a
-    constant `limit <= maxRows` (ResourceBudgetExceeded).
-
-Obligations that remain SMT-only:
-  - Integer overflow (`AddNoOverflow` / `MulNoOverflow`) and non-concrete read
-    range obligations are delegated to the Rust SMT path and Phase 19
-    Bitwuzla-backed `QF_BV` discharge. Lean records expression typing and known
-    variables for these expressions, but does not prove bitvector arithmetic.
-  - Non-row resource budgets (`max_steps`, `max_builder_events`, per-builder
-    `max_events`) remain executable Rust verifier checks unless later phases
-    explicitly lift them into the model.
-
-This is therefore Phase 37 correspondence evidence for the covered Rust
-verifier slice, not a claim of full L2Core soundness. Current load-bearing
-evidence also includes the Rust executable verifier and the Phase 19
-Bitwuzla-backed SMT discharge.
-
-Rocq remains the fallback if extraction or verified-checker lineage becomes
-mandatory for later milestones.
+L2Core preflight model. The structural pass checks capabilities, types and
+loop limits. The executable pass enumerates reads with slice-relative addresses
+and records typed output events under step and builder budgets. Its theorem
+concerns this Lean model. Cross-language examples exercise the shared subset.
 -/
 
 inductive L2Ty where
@@ -131,6 +93,8 @@ structure Program where
   capabilities : List Capability
   body : List Stmt
   maxRows : Nat
+  maxSteps : Option Nat := none
+  maxBuilderEvents : Option Nat := none
 deriving Repr
 
 abbrev ScalarEnv := List (String × L2Ty)
@@ -221,10 +185,12 @@ def isMonotoneProgress (cursor : String) : ScalarExpr -> Bool
         | none => false
   | _ => false
 
-def concreteReadInRange (sliceOffset sliceLen : Nat) (offset width : ScalarExpr) : Bool :=
+-- Only prune invalid literals here. Dynamic expressions are obligations
+-- for recordRead, which must resolve them before constructing a trace.
+def staticReadPossible (_sliceOffset sliceLen : Nat) (offset width : ScalarExpr) : Bool :=
   match constNat? offset, constNat? width with
   | some off, some len =>
-      decide (off >= sliceOffset) && decide (off + len <= sliceOffset + sliceLen)
+      decide (off + len ≤ sliceLen ∧ sliceLen < 2^64)
   | _, _ => true
 
 /- builder_events_typed checker: output type match + nullability + declared builder
@@ -275,7 +241,7 @@ mutual
         match inputSlice? caps cap with
         | some (sliceOffset, sliceLen) =>
             if exprWellTyped env offset && exprWellTyped env width &&
-              concreteReadInRange sliceOffset sliceLen offset width then
+              staticReadPossible sliceOffset sliceLen offset width then
               some (scalarInsert bind (scalarTypeForReadWidth width) env)
             else none
         | none => none
@@ -308,7 +274,7 @@ end
 def checkAuthority (caps : List Capability) (body : List Stmt) : Bool :=
   (checkAuthorityBody caps [] body).isSome
 
-theorem checked_readInput_concrete_in_range
+theorem checked_readInput_declared
     (caps : List Capability) (env : ScalarEnv) (cap : String)
     (offset width : ScalarExpr) (bind : String) (next : ScalarEnv) :
     checkAuthorityStmt caps env (.readInput cap offset width bind) = some next ->
@@ -316,7 +282,7 @@ theorem checked_readInput_concrete_in_range
         inputSlice? caps cap = some (sliceOffset, sliceLen) ∧
         exprWellTyped env offset = true ∧
         exprWellTyped env width = true ∧
-        concreteReadInRange sliceOffset sliceLen offset width = true := by
+        staticReadPossible sliceOffset sliceLen offset width = true := by
   intro h
   cases hSlice : inputSlice? caps cap with
   | none =>
@@ -326,7 +292,7 @@ theorem checked_readInput_concrete_in_range
       | mk sliceOffset sliceLen =>
           by_cases hOffset : exprWellTyped env offset
           · by_cases hWidth : exprWellTyped env width
-            · by_cases hRange : concreteReadInRange sliceOffset sliceLen offset width
+            · by_cases hRange : staticReadPossible sliceOffset sliceLen offset width
               · refine ⟨sliceOffset, sliceLen, rfl, hOffset, hWidth, hRange⟩
               · simp [checkAuthorityStmt, hSlice, hOffset, hWidth, hRange] at h
             · simp [checkAuthorityStmt, hSlice, hOffset, hWidth] at h
@@ -445,7 +411,7 @@ mutual
         match inputSlice? caps cap with
         | some (sliceOffset, sliceLen) =>
             if exprWellTyped env offset && exprWellTyped env width then
-              if concreteReadInRange sliceOffset sliceLen offset width then
+              if staticReadPossible sliceOffset sliceLen offset width then
                 (none, scalarInsert bind (scalarTypeForReadWidth width) env)
               else (some .MissingInputCapability, env)
             else (some .UnknownVariable, env)
@@ -480,37 +446,6 @@ mutual
         | (none, next) => classifyBody? caps maxRows next rest
 end
 
-def classifyProgram? (p : Program) : Option RejectCode :=
-  (classifyBody? p.capabilities p.maxRows [] p.body).fst
-
-def Verified (p : Program) : Prop :=
-  StaticVerified p /\ classifyProgram? p = none
-
-def classificationString (code : Option RejectCode) : String :=
-  match code with
-  | some reject => reject.asString
-  | none => "accepted"
-
-def correspondenceLine (id : String) (program : Program) : String :=
-  "correspondence:" ++ id ++ ":" ++ classificationString (classifyProgram? program)
-
-/- Modeled executor semantics for Phase 38.
-
-   This is a proof-friendly modeled executor, not a byte-accurate Rust
-   interpreter or Arrow buffer implementation. It records abstract reads and
-   typed builder events so the Lean theorem can talk about the modeled executor
-   safety obligations assigned to Phase 38. -/
-
-structure ModeledInput where
-  satisfiesCapabilities : Program -> Prop
-
-structure ModeledRead where
-  capability : String
-  offset : ScalarExpr
-  width : ScalarExpr
-  inBounds : Bool
-deriving Repr
-
 inductive ModeledEvent where
   | appendValue (builderId : String) (ty : L2Ty)
   | appendNull (builderId : String) (ty : L2Ty)
@@ -532,594 +467,262 @@ def eventWellTyped (caps : List Capability) : ModeledEvent -> Bool
       | some (expected, nullable) => nullable && expected == ty
       | none => false
 
-structure ModeledState where
-  caps : List Capability
-  maxRows : Nat
-  scalars : ScalarEnv
-  reads : List ModeledRead
-  events : List ModeledEvent
-  rowsUsed : Nat
+
+/- The executable checker tracks byte addresses, not the contents of a file.
+   A loaded scalar can be emitted but is opaque as an address. Unknown
+   addresses fail before creating a read. Induction variables and let-bound
+   address expressions use checked unsigned arithmetic at every node. -/
+abbrev Values := List (String × Option Nat)
+
+def checkedNat (n : Nat) : Option Nat :=
+  if n < 2^64 then some n else none
+
+def evalAddress (env : Values) : ScalarExpr → Option Nat
+  | .var id => (env.lookup id).join
+  | .const v => (constNat? (.const v)).bind checkedNat
+  | .add a b => do checkedNat ((← evalAddress env a) + (← evalAddress env b))
+  | .mul a b => do checkedNat ((← evalAddress env a) * (← evalAddress env b))
+  | .sub a b => do
+      let l ← evalAddress env a
+      let r ← evalAddress env b
+      guard (r ≤ l)
+      return l - r
+  | .min a b => do return min (← evalAddress env a) (← evalAddress env b)
+  | .max a b => do return max (← evalAddress env a) (← evalAddress env b)
+  | _ => none
+
+structure ModeledRead where
+  capability : String
+  offset : Nat
+  width : Nat
+deriving Repr
+
+def InSlice (p : Program) (r : ModeledRead) : Prop :=
+  ∃ base len, inputSlice? p.capabilities r.capability = some (base, len) ∧
+    r.offset + r.width ≤ len ∧ len < 2^64
+
+def Program.steps (p : Program) := p.maxSteps.getD (8 * p.maxRows + 16)
+def Program.eventLimit (p : Program) := p.maxBuilderEvents.getD p.maxRows
+
+def builderLimit (caps : List Capability) (builder : String) : Nat :=
+  (caps.findSome? fun c => match c with
+    | .outputBuilder id _ _ limit => if id == builder then some limit else none
+    | _ => none).getD 0
+
+def ModeledEvent.builder : ModeledEvent → String
+  | .appendValue id _ | .appendNull id _ => id
+
+/-- Reads and events are accumulated in reverse order. Each insertion must
+    preserve the invariants, including the per-builder emission budget. -/
+structure Machine (p : Program) where
+  types : ScalarEnv := []
+  values : Values := []
+  reads : List ModeledRead := []
+  events : List ModeledEvent := []
+  steps : Nat := 0
+  visits : Nat := 0
+  safeReads : ∀ r ∈ reads, InSlice p r
+  typed : events.all (eventWellTyped p.capabilities) = true
+  bounded : events.length ≤ p.eventLimit
+  perBuilder : ∀ b, events.countP (fun e => e.builder == b) ≤ builderLimit p.capabilities b
+  stepBound : steps ≤ p.steps
+
+def initialMachine (p : Program) : Machine p :=
+  { safeReads := by simp, typed := by simp, bounded := by simp,
+    perBuilder := by simp, stepBound := by simp }
+
+abbrev Action (p : Program) := Machine p → Except RejectCode (Machine p)
+
+def chargeStep {p : Program} (s : Machine p) : Except RejectCode (Machine p) :=
+  if h : s.steps + 1 ≤ p.steps then
+    .ok { s with steps := s.steps + 1, stepBound := h }
+  else .error .ResourceBudgetExceeded
+
+def emit {p : Program} (s : Machine p) (e : ModeledEvent) : Except RejectCode (Machine p) := do
+  if ht : eventWellTyped p.capabilities e = true then
+    if hn : s.events.length + 1 ≤ p.eventLimit then
+      if hb : s.events.countP (fun x => x.builder == e.builder) + 1 ≤
+          builderLimit p.capabilities e.builder then
+        return { s with
+          events := e :: s.events
+          typed := by simp [ht, s.typed]
+          bounded := hn
+          perBuilder := by
+            intro b
+            by_cases he : e.builder = b
+            · subst b
+              simpa [List.countP_cons] using hb
+            · simpa [List.countP_cons, he] using s.perBuilder b }
+      else throw .ResourceBudgetExceeded
+    else throw .ResourceBudgetExceeded
+  else throw .OutputTypeMismatch
+
+def recordRead {p : Program} (s : Machine p) (cap : String)
+    (offset width : ScalarExpr) (bind : String) : Except RejectCode (Machine p) := do
+  let some off := evalAddress s.values offset | throw .MissingInputCapability
+  let some w := evalAddress s.values width | throw .MissingInputCapability
+  match h : inputSlice? p.capabilities cap with
+  | none => throw .MissingInputCapability
+  | some (base, len) =>
+    if fits : off + w ≤ len ∧ len < 2^64 then
+      return { s with
+        types := scalarInsert bind (scalarTypeForReadWidth width) s.types
+        values := (bind, none) :: s.values
+        reads := ⟨cap, off, w⟩ :: s.reads
+        safeReads := by
+          intro r hr
+          rcases List.mem_cons.mp hr with eq | earlier
+          · subst r
+            exact ⟨base, len, h, fits⟩
+          · exact s.safeReads r earlier }
+    else throw .MissingInputCapability
+
+/-- Each nonempty iteration runs the entire body. The outer environment
+    is restored between iterations. The trace and budgets are cumulative. -/
+def runLoop {p : Program} (name : String) (step : Nat) (body : Action p)
+    : Nat → Nat → Action p
+  | 0, _, s => .ok s
+  | count+1, i, s => do
+    let after ← body { s with
+      types := scalarInsert name .rowIndex s.types
+      values := (name, some i) :: s.values
+      visits := s.visits + 1 }
+    runLoop name step body count (i + step)
+      { after with types := s.types, values := s.values }
+
+/-- Fixed-cost loop bodies multiply their observable effects by the number
+    of iterations. The nested visit count excludes the outer induction step. -/
+theorem loop_effects {p : Program} (name : String) (step : Nat) (body : Action p)
+    (nested emitted : Nat)
+    (cost : ∀ s t, body s = .ok t →
+      t.visits = s.visits + nested ∧ t.events.length = s.events.length + emitted)
+    (count start : Nat) (s t : Machine p)
+    (ok : runLoop name step body count start s = .ok t) :
+    t.visits = s.visits + count * (1 + nested) ∧
+    t.events.length = s.events.length + count * emitted := by
+  induction count generalizing start s with
+  | zero =>
+    simp [runLoop] at ok
+    subst t; simp
+  | succ count ih =>
+    simp only [runLoop, bind, Except.bind] at ok
+    split at ok
+    · contradiction
+    next mid stepOK =>
+      have effect := cost _ mid stepOK
+      have rest := ih _ _ ok
+      simp only [Nat.succ_mul] at *
+      omega
+
+mutual
+  def execStmt (p : Program) : Stmt → Action p
+    | .readInput cap off width bind, s => recordRead s cap off width bind
+    | .letScalar name expr, s => do
+      let some ty := typeOfExpr? s.types expr | throw .UnknownVariable
+      return { s with
+        types := scalarInsert name ty s.types
+        values := (name, evalAddress s.values expr) :: s.values }
+    | .appendValue b expr, s => do
+      let some ty := typeOfExpr? s.types expr | throw .UnknownVariable
+      emit s (.appendValue b ty)
+    | .appendNull b, s => do
+      let some (ty, _) := builderInfo? p.capabilities b | throw .MissingOutputBuilder
+      emit s (.appendNull b ty)
+    | .forRange name start stop body, s => do
+      let some lo := constNat? start | throw .InvalidLoopBounds
+      let some hi := constNat? stop | throw .InvalidLoopBounds
+      if lo > hi || hi ≥ 2^64 then throw .InvalidLoopBounds
+      if hi - lo > p.maxRows then throw .ResourceBudgetExceeded
+      if body.isEmpty then return s
+      runLoop name 1 (execBody p body) (hi - lo) lo s
+    | .cursorLoop name limit progress body, s => do
+      let some n := constNat? limit | throw .InvalidLoopBounds
+      let .add (.var id) delta := progress | throw .NonMonotoneCursorLoop
+      let some step := constNat? delta | throw .NonMonotoneCursorLoop
+      if id != name || step == 0 || step ≥ 2^64 then throw .NonMonotoneCursorLoop
+      if n > p.maxRows || n ≥ 2^64 then throw .ResourceBudgetExceeded
+      if body.isEmpty then return s
+      runLoop name step (execBody p body) ((n + step - 1) / step) 0 s
+    | .failClosed _, _ => .error .ExplicitFailClosed
+
+  def execBody (p : Program) : List Stmt → Action p
+    | [], s => .ok s
+    | stmt :: rest, s => do
+      let next ← execStmt p stmt (← chargeStep s)
+      execBody p rest next
+end
+
+/-- Structural checks also cover dead bodies. The second pass resolves each
+    dynamic range and charges the actual visits before acceptance. -/
+def checkRun (p : Program) : Except RejectCode (Machine p) :=
+  match (classifyBody? p.capabilities p.maxRows [] p.body).fst with
+  | some reason => .error reason
+  | none => execBody p p.body (initialMachine p)
+
+def classifyProgram? (p : Program) : Option RejectCode :=
+  match checkRun p with
+  | .ok _ => none
+  | .error code => some code
+
+def Verified (p : Program) : Prop :=
+  StaticVerified p ∧ classifyProgram? p = none
+
+structure Execution where
   status : ExecutionStatus
-  readSafety : status = .failClosed \/ reads.all (fun read => read.inBounds) = true
-  eventsTyped : events.all (eventWellTyped caps) = true
-  rowsWithinMax : rowsUsed <= maxRows
+  reads : List ModeledRead := []
+  events : List ModeledEvent := []
+  steps : Nat := 0
+  visits : Nat := 0
 
-def initialModeledState (caps : List Capability) (maxRows : Nat) : ModeledState :=
-  {
-    caps := caps,
-    maxRows := maxRows,
-    scalars := [],
-    reads := [],
-    events := [],
-    rowsUsed := 0,
-    status := .running,
-    readSafety := by
-      right
-      simp,
-    eventsTyped := by simp,
-    rowsWithinMax := Nat.zero_le maxRows
-  }
-
-def modeledFailClosed (state : ModeledState) : ModeledState :=
-  {
-    state with
-    status := .failClosed,
-    readSafety := by
-      left
-      rfl
-  }
-
-def modeledFinished (state : ModeledState) (running : state.status = .running) : ModeledState :=
-  {
-    state with
-    status := .finished,
-    readSafety := by
-      cases state.readSafety with
-      | inl failed =>
-          rw [running] at failed
-          cases failed
-      | inr safe =>
-          right
-          exact safe
-  }
-
-def finalizeModeledState (state : ModeledState) : ModeledState :=
-  if state.status == .running then modeledFailClosed state else state
-
-theorem finalized_status_terminal (state : ModeledState) :
-    (finalizeModeledState state).status = .finished \/
-      (finalizeModeledState state).status = .failClosed := by
-  cases h : state.status
-  · right
-    simp [finalizeModeledState, modeledFailClosed, h]
-  · left
-    simp [finalizeModeledState, h]
-  · right
-    simp [finalizeModeledState, h]
-
-def appendModeledReadInBounds (state : ModeledState) (cap : String) (offset width : ScalarExpr) : ModeledState :=
-  {
-    state with
-    reads := state.reads ++ [{ capability := cap, offset := offset, width := width, inBounds := true }],
-    readSafety := by
-      cases state.readSafety with
-      | inl failed =>
-          left
-          exact failed
-      | inr safe =>
-          right
-          simp [List.all_append, safe]
-  }
-
-def appendModeledReadOutOfBoundsFailed (state : ModeledState) (cap : String) (offset width : ScalarExpr) : ModeledState :=
-  {
-    state with
-    reads := state.reads ++ [{ capability := cap, offset := offset, width := width, inBounds := false }],
-    status := .failClosed,
-    readSafety := by
-      left
-      rfl
-  }
-
-def appendModeledEvent (state : ModeledState) (event : ModeledEvent)
-    (h : eventWellTyped state.caps event = true) : ModeledState :=
-  {
-    state with
-    events := state.events ++ [event],
-    eventsTyped := by
-      simp [List.all_append, state.eventsTyped, h]
-  }
-
-def appendModeledAppendValueEventKnown (state : ModeledState) (builder : String)
-    (expected : L2Ty) (nullable : Bool)
-    (h : builderInfo? state.caps builder = some (expected, nullable)) : ModeledState :=
-  appendModeledEvent state (.appendValue builder expected) (by
-    simp [eventWellTyped, h])
-
-def appendModeledAppendNullEventKnown (state : ModeledState) (builder : String)
-    (ty : L2Ty) (nullable : Bool)
-    (h : builderInfo? state.caps builder = some (ty, nullable)) (hn : nullable = true) :
-    ModeledState :=
-  appendModeledEvent state (.appendNull builder ty) (by
-    simp [eventWellTyped, h, hn])
-
-def appendModeledAppendValueEvent (state : ModeledState) (builder : String) : ModeledState :=
-  match h : builderInfo? state.caps builder with
-  | some (expected, _) =>
-      appendModeledEvent state (.appendValue builder expected) (by
-        simp [eventWellTyped, h])
-  | none => modeledFailClosed state
-
-def appendModeledAppendNullEvent (state : ModeledState) (builder : String) : ModeledState :=
-  match h : builderInfo? state.caps builder with
-  | some (ty, nullable) =>
-      if hn : nullable then
-        appendModeledEvent state (.appendNull builder ty) (by
-          simp [eventWellTyped, h, hn])
-      else modeledFailClosed state
-  | none => modeledFailClosed state
-
-def addModeledRows (state : ModeledState) (rows : Nat) : ModeledState :=
-  if h : rows <= state.maxRows then
-    {
-      state with
-      rowsUsed := max state.rowsUsed rows,
-      rowsWithinMax := by
-        rw [Nat.max_le]
-        exact And.intro state.rowsWithinMax h
-    }
-  else modeledFailClosed state
-
-def restoreScalars (before after : ModeledState) : ModeledState :=
-  { after with scalars := before.scalars }
-
-def NoOutOfBoundsRead (p : Program) (state : ModeledState) : Prop :=
-  state.status = .finished /\
-    state.reads.all (fun read => read.inBounds) = true /\
-    no_ambient_authority p /\
-    (∀ caps env cap offset width bind next,
-      checkAuthorityStmt caps env (.readInput cap offset width bind) = some next ->
-        ∃ sliceOffset sliceLen,
-          inputSlice? caps cap = some (sliceOffset, sliceLen) ∧
-          exprWellTyped env offset = true ∧
-          exprWellTyped env width = true ∧
-          concreteReadInRange sliceOffset sliceLen offset width = true)
-
-def BuilderEventsWellTyped (p : Program) (state : ModeledState) : Prop :=
-  state.events.all (eventWellTyped state.caps) = true /\
-    builder_events_typed p
-
-def TerminatesWithinMaxRows (p : Program) (state : ModeledState) : Prop :=
-  state.rowsUsed <= state.maxRows /\
-    (state.status = .finished \/ state.status = .failClosed) /\
-    finite_bounds p
-
-def ArrowWellFormedByConstruction (p : Program) (state : ModeledState) : Prop :=
-  state.events.all (eventWellTyped state.caps) = true /\
-    builder_events_typed p
-
-def ModeledRunSafe (p : Program) (state : ModeledState) : Prop :=
-  NoOutOfBoundsRead p state /\
-    BuilderEventsWellTyped p state /\
-    TerminatesWithinMaxRows p state /\
-    ArrowWellFormedByConstruction p state
-
-def modeledExecutorScopeNote : String :=
-  "Phase 38 theorem scope: modeled executor only; Rust interpreter consistency is Phase 39 and native/model validation is Phase 40."
-
-mutual
-  def execStmtFuel (fuel : Nat) (stmt : Stmt) (state : ModeledState) : ModeledState :=
-    match fuel with
-    | 0 => modeledFailClosed state
-    | fuel' + 1 =>
-        if state.status != .running then state else
-        match stmt with
-        | .readInput cap offset width bind =>
-            match inputSlice? state.caps cap with
-            | none => modeledFailClosed state
-            | some (sliceOffset, sliceLen) =>
-                if exprWellTyped state.scalars offset && exprWellTyped state.scalars width then
-                  let inBounds := concreteReadInRange sliceOffset sliceLen offset width
-                  if inBounds then
-                    let next := appendModeledReadInBounds state cap offset width
-                    { next with scalars := scalarInsert bind (scalarTypeForReadWidth width) state.scalars }
-                  else appendModeledReadOutOfBoundsFailed state cap offset width
-                else modeledFailClosed state
-        | .letScalar name expr =>
-            match typeOfExpr? state.scalars expr with
-            | some ty =>
-                if exprVarsKnown state.scalars expr then
-                  { state with scalars := scalarInsert name ty state.scalars }
-                else modeledFailClosed state
-            | none => modeledFailClosed state
-        | .appendValue builder value =>
-            match builderInfo? state.caps builder with
-            | some (expected, _) =>
-                match typeOfExpr? state.scalars value with
-                | some actual =>
-                    if exprVarsKnown state.scalars value && expected == actual then
-                      state
-                    else modeledFailClosed state
-                | none => modeledFailClosed state
-            | none => modeledFailClosed state
-        | .appendNull builder =>
-            match builderInfo? state.caps builder with
-            | some (_, nullable) =>
-                if nullable then
-                  state
-                else modeledFailClosed state
-            | none => modeledFailClosed state
-        | .forRange index start end_ body =>
-            match constNat? start, constNat? end_ with
-            | some s, some e =>
-                if decide (e >= s) && decide (e - s <= state.maxRows) then
-                  let countedState := addModeledRows state (e - s)
-                  if countedState.status == .running then
-                    let loopState := { countedState with scalars := scalarInsert index .rowIndex state.scalars }
-                    restoreScalars state (execBodyFuel fuel' body loopState)
-                  else countedState
-                else modeledFailClosed state
-            | _, _ => modeledFailClosed state
-        | .cursorLoop cursor limit progress body =>
-            match constNat? limit with
-            | some n =>
-                if isMonotoneProgress cursor progress && decide (n <= state.maxRows) then
-                  let countedState := addModeledRows state n
-                  if countedState.status == .running then
-                    let loopState := { countedState with scalars := scalarInsert cursor .rowIndex state.scalars }
-                    restoreScalars state (execBodyFuel fuel' body loopState)
-                  else countedState
-                else modeledFailClosed state
-            | none => modeledFailClosed state
-        | .failClosed _ => modeledFailClosed state
-
-  def execBodyFuel (fuel : Nat) (body : List Stmt) (state : ModeledState) : ModeledState :=
-    match fuel with
-    | 0 => modeledFailClosed state
-    | fuel' + 1 =>
-        match body with
-        | [] =>
-            match h : state.status with
-            | .running => modeledFinished state h
-            | .finished => state
-            | .failClosed => state
-        | stmt :: rest =>
-            let next := execStmtFuel fuel' stmt state
-            if next.status == .running then execBodyFuel fuel' rest next else next
-end
-
-mutual
-  def execStmt (stmt : Stmt) (state : ModeledState) : ModeledState :=
-    if state.status != .running then state else
-    match stmt with
-    | .readInput cap offset width bind =>
-        match inputSlice? state.caps cap with
-        | none => modeledFailClosed state
-        | some (sliceOffset, sliceLen) =>
-            if exprWellTyped state.scalars offset && exprWellTyped state.scalars width then
-              let inBounds := concreteReadInRange sliceOffset sliceLen offset width
-              if inBounds then
-                let next := appendModeledReadInBounds state cap offset width
-                { next with scalars := scalarInsert bind (scalarTypeForReadWidth width) state.scalars }
-              else appendModeledReadOutOfBoundsFailed state cap offset width
-            else modeledFailClosed state
-    | .letScalar name expr =>
-        match typeOfExpr? state.scalars expr with
-        | some ty =>
-            if exprVarsKnown state.scalars expr then
-              { state with scalars := scalarInsert name ty state.scalars }
-            else modeledFailClosed state
-        | none => modeledFailClosed state
-    | .appendValue builder value =>
-        match builderInfo? state.caps builder with
-        | some (expected, _) =>
-            match typeOfExpr? state.scalars value with
-            | some actual =>
-                if exprVarsKnown state.scalars value && expected == actual then
-                  state
-                else modeledFailClosed state
-            | none => modeledFailClosed state
-        | none => modeledFailClosed state
-    | .appendNull builder =>
-        match builderInfo? state.caps builder with
-        | some (_, nullable) =>
-            if nullable then
-              state
-            else modeledFailClosed state
-        | none => modeledFailClosed state
-    | .forRange index start end_ body =>
-        match constNat? start, constNat? end_ with
-        | some s, some e =>
-            if decide (e >= s) && decide (e - s <= state.maxRows) then
-              let countedState := addModeledRows state (e - s)
-              if countedState.status == .running then
-                let loopState := { countedState with scalars := scalarInsert index .rowIndex state.scalars }
-                restoreScalars state (execBody body loopState)
-              else countedState
-            else modeledFailClosed state
-        | _, _ => modeledFailClosed state
-    | .cursorLoop cursor limit progress body =>
-        match constNat? limit with
-        | some n =>
-            if isMonotoneProgress cursor progress && decide (n <= state.maxRows) then
-              let countedState := addModeledRows state n
-              if countedState.status == .running then
-                let loopState := { countedState with scalars := scalarInsert cursor .rowIndex state.scalars }
-                restoreScalars state (execBody body loopState)
-              else countedState
-            else modeledFailClosed state
-        | none => modeledFailClosed state
-    | .failClosed _ => modeledFailClosed state
-
-  def execBody (body : List Stmt) (state : ModeledState) : ModeledState :=
-    match body with
-    | [] =>
-        match h : state.status with
-        | .running => modeledFinished state h
-        | .finished => state
-        | .failClosed => state
-    | stmt :: rest =>
-        let next := execStmt stmt state
-        if next.status == .running then execBody rest next else next
-end
-
-def execProgram (p : Program) : ModeledState :=
-  finalizeModeledState (execBody p.body (initialModeledState p.capabilities p.maxRows))
+def execProgram (p : Program) : Execution :=
+  match checkRun p with
+  | .error _ => {status := .failClosed}
+  | .ok s => { status := .finished, reads := s.reads.reverse, events := s.events.reverse,
+               steps := s.steps, visits := s.visits }
 
 def ModeledExecutionSafe (p : Program) : Prop :=
-  ModeledRunSafe p (execProgram p)
+  let out := execProgram p
+  out.status = .finished ∧
+  (∀ r ∈ out.reads, InSlice p r) ∧
+  out.events.all (eventWellTyped p.capabilities) = true ∧
+  out.events.length ≤ p.eventLimit ∧ out.steps ≤ p.steps ∧
+  (∀ b, out.events.countP (fun e => e.builder == b) ≤ builderLimit p.capabilities b) ∧
+  finite_bounds p ∧ no_ambient_authority p ∧ builder_events_typed p
 
-theorem execBody_nil_running (state : ModeledState) :
-    state.status = .running -> (execBody [] state).status = .finished := by
-  intro hStatus
-  cases state with
-  | mk caps maxRows scalars reads events rowsUsed status readSafety eventsTyped rowsWithinMax =>
-      cases status <;> simp [execBody, modeledFinished] at *
-
-mutual
-  theorem classified_stmt_exec_progress
-      (caps : List Capability) (maxRows : Nat) (env nextEnv : ScalarEnv)
-      (stmt : Stmt) (state : ModeledState) :
-      state.caps = caps ->
-      state.maxRows = maxRows ->
-      state.scalars = env ->
-      state.status = .running ->
-      classifyStmt? caps maxRows env stmt = (none, nextEnv) ->
-        ((execStmt stmt state).status = .running /\
-          (execStmt stmt state).caps = caps /\
-          (execStmt stmt state).maxRows = maxRows /\
-          (execStmt stmt state).scalars = nextEnv) \/
-        (execStmt stmt state).status = .finished := by
-    intro hCaps hRows hScalars hStatus hClassified
-    subst hCaps
-    subst hRows
-    subst hScalars
-    cases stmt
-    · rename_i cap offset width bind
-      cases hSlice : inputSlice? state.caps cap with
-      | none =>
-          simp [classifyStmt?, hSlice] at hClassified
-      | some slice =>
-          cases slice with
-          | mk sliceOffset sliceLen =>
-              by_cases hWell : exprWellTyped state.scalars offset && exprWellTyped state.scalars width
-              · by_cases hRange : concreteReadInRange sliceOffset sliceLen offset width
-                · simp [classifyStmt?, hSlice, hWell, hRange] at hClassified
-                  subst nextEnv
-                  left
-                  simp [execStmt, hStatus, hSlice, hWell, hRange, appendModeledReadInBounds]
-                · simp [classifyStmt?, hSlice, hWell, hRange] at hClassified
-              · simp [classifyStmt?, hSlice, hWell] at hClassified
-    · rename_i name expr
-      cases hTy : typeOfExpr? state.scalars expr with
-      | none =>
-          simp [classifyStmt?, hTy] at hClassified
-      | some ty =>
-          by_cases hKnown : exprVarsKnown state.scalars expr
-          · simp [classifyStmt?, hTy, hKnown] at hClassified
-            subst nextEnv
-            left
-            simp [execStmt, hStatus, hTy, hKnown]
-          · simp [classifyStmt?, hTy, hKnown] at hClassified
-    · rename_i builder value
-      cases hBuilder : builderInfo? state.caps builder with
-      | none =>
-          simp [classifyStmt?, hBuilder] at hClassified
-      | some builderInfo =>
-          cases builderInfo with
-          | mk expected nullable =>
-              cases hTy : typeOfExpr? state.scalars value with
-              | none =>
-                  simp [classifyStmt?, hBuilder, hTy] at hClassified
-              | some actual =>
-                  by_cases hOk : exprVarsKnown state.scalars value && expected == actual
-                  · simp [classifyStmt?, hBuilder, hTy, hOk] at hClassified
-                    subst nextEnv
-                    left
-                    simp [execStmt, hStatus, hBuilder, hTy, hOk]
-                  · simp [classifyStmt?, hBuilder, hTy, hOk] at hClassified
-    · rename_i builder
-      cases hBuilder : builderInfo? state.caps builder with
-      | none =>
-          simp [classifyStmt?, hBuilder] at hClassified
-      | some builderInfo =>
-          cases builderInfo with
-          | mk ty nullable =>
-              by_cases hNullable : nullable
-              · simp [classifyStmt?, hBuilder, hNullable] at hClassified
-                subst nextEnv
-                left
-                simp [execStmt, hStatus, hBuilder, hNullable]
-              · simp [classifyStmt?, hBuilder, hNullable] at hClassified
-    · rename_i index start end_ body
-      cases hStart : constNat? start with
-      | none =>
-          simp [classifyStmt?, hStart] at hClassified
-      | some s =>
-          cases hEnd : constNat? end_ with
-          | none =>
-              simp [classifyStmt?, hStart, hEnd] at hClassified
-          | some e =>
-              by_cases hGe : e >= s
-              · by_cases hRowsOk : e - s <= state.maxRows
-                · cases hBody : classifyBody? state.caps state.maxRows (scalarInsert index .rowIndex state.scalars) body with
-                  | mk code bodyEnv =>
-                      cases code with
-                      | none =>
-                          simp [classifyStmt?, hStart, hEnd, hGe, hRowsOk, hBody] at hClassified
-                          right
-                          have hCountedRunning :
-                              (addModeledRows state (e - s)).status = .running := by
-                            simp [addModeledRows, hRowsOk, hStatus]
-                          have hBodyFinished :=
-                            classified_body_exec_finishes state.caps state.maxRows
-                              (scalarInsert index .rowIndex state.scalars) bodyEnv body
-                              { addModeledRows state (e - s) with scalars := scalarInsert index .rowIndex state.scalars }
-                              (by simp [addModeledRows, hRowsOk])
-                              (by simp [addModeledRows, hRowsOk])
-                              rfl hCountedRunning hBody
-                          simpa [execStmt, hStatus, hStart, hEnd, hGe, hRowsOk, hCountedRunning,
-                            restoreScalars] using hBodyFinished
-                      | some reject =>
-                          simp [classifyStmt?, hStart, hEnd, hGe, hRowsOk, hBody] at hClassified
-                · simp [classifyStmt?, hStart, hEnd, hGe, hRowsOk] at hClassified
-              · simp [classifyStmt?, hStart, hEnd, hGe] at hClassified
-    · rename_i cursor limit progress body
-      by_cases hMono : isMonotoneProgress cursor progress
-      · cases hLimit : constNat? limit with
-        | none =>
-            simp [classifyStmt?, hMono, hLimit] at hClassified
-        | some n =>
-            by_cases hRowsOk : n <= state.maxRows
-            · cases hBody : classifyBody? state.caps state.maxRows (scalarInsert cursor .rowIndex state.scalars) body with
-              | mk code bodyEnv =>
-                  cases code with
-                  | none =>
-                      simp [classifyStmt?, hMono, hLimit, hRowsOk, hBody] at hClassified
-                      right
-                      have hCountedRunning :
-                          (addModeledRows state n).status = .running := by
-                        simp [addModeledRows, hRowsOk, hStatus]
-                      have hBodyFinished :=
-                        classified_body_exec_finishes state.caps state.maxRows
-                          (scalarInsert cursor .rowIndex state.scalars) bodyEnv body
-                          { addModeledRows state n with scalars := scalarInsert cursor .rowIndex state.scalars }
-                          (by simp [addModeledRows, hRowsOk])
-                          (by simp [addModeledRows, hRowsOk])
-                          rfl hCountedRunning hBody
-                      simpa [execStmt, hStatus, hMono, hLimit, hRowsOk, hCountedRunning,
-                        restoreScalars] using hBodyFinished
-                  | some reject =>
-                      simp [classifyStmt?, hMono, hLimit, hRowsOk, hBody] at hClassified
-            · simp [classifyStmt?, hMono, hLimit, hRowsOk] at hClassified
-      · simp [classifyStmt?, hMono] at hClassified
-    · rename_i code
-      simp [classifyStmt?] at hClassified
-
-  theorem classified_body_exec_finishes
-      (caps : List Capability) (maxRows : Nat) (env nextEnv : ScalarEnv)
-      (body : List Stmt) (state : ModeledState) :
-      state.caps = caps ->
-      state.maxRows = maxRows ->
-      state.scalars = env ->
-      state.status = .running ->
-      classifyBody? caps maxRows env body = (none, nextEnv) ->
-        (execBody body state).status = .finished := by
-    intro hCaps hRows hScalars hStatus hClassified
-    subst hCaps
-    subst hRows
-    subst hScalars
-    cases body with
-    | nil =>
-        simp [classifyBody?] at hClassified
-        exact execBody_nil_running state hStatus
-    | cons stmt rest =>
-        cases hStmt : classifyStmt? state.caps state.maxRows state.scalars stmt with
-        | mk code stmtEnv =>
-            cases code with
-            | none =>
-                simp [classifyBody?, hStmt] at hClassified
-                have hProgress :=
-                  classified_stmt_exec_progress state.caps state.maxRows state.scalars stmtEnv stmt state
-                    rfl rfl rfl hStatus hStmt
-                cases hProgress with
-                | inl running =>
-                    rcases running with ⟨hRunning, hCapsNext, hRowsNext, hScalarsNext⟩
-                    have hRest :=
-                      classified_body_exec_finishes state.caps state.maxRows stmtEnv nextEnv rest
-                        (execStmt stmt state) hCapsNext hRowsNext hScalarsNext hRunning hClassified
-                    simp [execBody, hRunning, hRest]
-                | inr finished =>
-                    simp [execBody, finished]
-            | some reject =>
-                simp [classifyBody?, hStmt] at hClassified
-end
-
-theorem classified_program_finishes (p : Program) :
-    classifyProgram? p = none -> (execProgram p).status = .finished := by
-  intro h
-  unfold execProgram classifyProgram? at *
-  cases hBody : classifyBody? p.capabilities p.maxRows [] p.body with
-  | mk code env =>
-      cases code with
-      | none =>
-          have hFinished :=
-            classified_body_exec_finishes p.capabilities p.maxRows [] env p.body
-              (initialModeledState p.capabilities p.maxRows)
-              rfl rfl rfl (by simp [initialModeledState]) hBody
-          simp [hBody] at h
-          simp [hFinished, finalizeModeledState]
-      | some reject =>
-          simp [hBody] at h
-
-theorem verified_program_finishes (p : Program) :
-    Verified p -> (execProgram p).status = .finished := by
-  intro h
-  exact classified_program_finishes p h.right
-
-theorem finished_state_reads_in_bounds (state : ModeledState) :
-    state.status = .finished ->
-    (state.status = .failClosed \/ state.reads.all (fun read => read.inBounds) = true) ->
-      state.reads.all (fun read => read.inBounds) = true := by
-  intro hFinished hSafety
-  cases hSafety with
-  | inl failed =>
-      rw [hFinished] at failed
-      cases failed
-  | inr safe =>
-      exact safe
-
-theorem verified_program_reads_in_bounds (p : Program) :
-    Verified p -> (execProgram p).reads.all (fun read => read.inBounds) = true := by
-  intro h
-  exact finished_state_reads_in_bounds (execProgram p)
-    (verified_program_finishes p h)
-    (execProgram p).readSafety
-
-/-- Semantic soundness theorem for the modeled executor only.
-
-    This theorem is scoped to the Lean modeled executor defined above. It does
-    not prove Rust interpreter consistency, native correctness, source
-    correctness, or performance; those seams remain Phase 39/40 or TCB work.
--/
+/-- The preflight model proves properties of the actual enumerated reads and
+    append events. It makes no statement about native pointers or Arrow bytes. -/
 theorem accepted_program_safe (p : Program) :
-    Verified p -> ModeledExecutionSafe p := by
-  intro h
-  have hFinished := verified_program_finishes p h
-  have hReadsInBounds := verified_program_reads_in_bounds p h
-  unfold ModeledExecutionSafe ModeledRunSafe
-  exact And.intro
-    (And.intro hFinished
-      (And.intro hReadsInBounds
-        (And.intro h.left.right.right
-        (by
-          intro caps env cap offset width bind next hRead
-          exact checked_readInput_concrete_in_range caps env cap offset width bind next hRead))))
-    (And.intro (And.intro (execProgram p).eventsTyped h.left.right.left)
-      (And.intro
-        (And.intro (execProgram p).rowsWithinMax
-          (And.intro (Or.inl hFinished) h.left.left))
-        (And.intro (execProgram p).eventsTyped h.left.right.left)))
+    Verified p → ModeledExecutionSafe p := by
+  rintro ⟨⟨hf, ht, ha⟩, h⟩
+  unfold classifyProgram? at h
+  unfold ModeledExecutionSafe execProgram
+  cases run : checkRun p with
+  | error code => simp [run] at h
+  | ok s =>
+    refine ⟨rfl, ?_, ?_, ?_, s.stepBound, ?_, hf, ha, ht⟩
+    · simpa using s.safeReads
+    · simpa [List.all_reverse] using s.typed
+    · simpa using s.bounded
+    · simpa using s.perBuilder
+
+theorem verified_program_finishes (p : Program) (h : Verified p) :
+    (execProgram p).status = .finished :=
+  (accepted_program_safe p h).1
+
+theorem verified_program_reads_in_bounds (p : Program) (h : Verified p)
+    (r : ModeledRead) (hr : r ∈ (execProgram p).reads) :
+    ∃ base len, inputSlice? p.capabilities r.capability = some (base, len) ∧
+      base ≤ base + r.offset ∧ base + r.offset + r.width ≤ base + len := by
+  obtain ⟨base, len, lookup, bound, _⟩ := (accepted_program_safe p h).2.1 r hr
+  exact ⟨base, len, lookup, by omega, by omega⟩
+
+def classificationString (code : Option RejectCode) : String :=
+  match code with
+  | some reject => reject.asString
+  | none => "accepted"
+
+def correspondenceLine (id : String) (program : Program) : String :=
+  "correspondence:" ++ id ++ ":" ++ classificationString (classifyProgram? program)
 
 def validLetScalarAppendProgram : Program :=
   {
@@ -1318,7 +921,7 @@ example : classifyProgram? nonMonotoneCursorProgram = some .NonMonotoneCursorLoo
 example : (execProgram sampleCopyProgram).status = .finished := by
   native_decide
 
-example : (execProgram sampleCopyProgram).reads.all (fun read => read.inBounds) = true := by
+example : (execProgram sampleCopyProgram).reads.map (·.offset) = [0, 1, 2, 3] := by
   native_decide
 
 def outOfBoundsReadProgram : Program :=
@@ -1332,13 +935,13 @@ def outOfBoundsReadProgram : Program :=
 example : (execProgram outOfBoundsReadProgram).status = .failClosed := by
   native_decide
 
-example : (execProgram outOfBoundsReadProgram).reads.all (fun read => read.inBounds) = false := by
+example : (execProgram outOfBoundsReadProgram).events.isEmpty = true := by
   native_decide
 
 example : (execProgram sampleCopyProgram).events.all (eventWellTyped sampleCopyProgram.capabilities) = true := by
   native_decide
 
-example : (execProgram sampleCopyProgram).rowsUsed <= sampleCopyProgram.maxRows := by
+example : (execProgram sampleCopyProgram).events.length = 4 := by
   native_decide
 
 example : (execProgram failClosedProgram).status = .failClosed := by

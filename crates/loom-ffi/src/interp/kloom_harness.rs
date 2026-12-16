@@ -447,9 +447,7 @@ fn run_kloom(text: &str) -> Result<KOracleOutcome, KloomHarnessError> {
         Ok(d) => d,
         Err(e) => {
             if allow_k_oracle_skip() {
-                return Ok(KOracleOutcome::SkippedRefereeAbsent {
-                    reason: e.message,
-                });
+                return Ok(KOracleOutcome::SkippedRefereeAbsent { reason: e.message });
             }
             return Err(e);
         }
@@ -516,14 +514,12 @@ fn run_kloom(text: &str) -> Result<KOracleOutcome, KloomHarnessError> {
     let mut stdout_buf = Vec::new();
     let mut stderr_buf = Vec::new();
     if let Some(mut out) = child.stdout.take() {
-        std::io::Read::read_to_end(&mut out, &mut stdout_buf).map_err(|e| {
-            KloomHarnessError::new(format!("failed to read krun stdout: {e}"))
-        })?;
+        std::io::Read::read_to_end(&mut out, &mut stdout_buf)
+            .map_err(|e| KloomHarnessError::new(format!("failed to read krun stdout: {e}")))?;
     }
     if let Some(mut err) = child.stderr.take() {
-        std::io::Read::read_to_end(&mut err, &mut stderr_buf).map_err(|e| {
-            KloomHarnessError::new(format!("failed to read krun stderr: {e}"))
-        })?;
+        std::io::Read::read_to_end(&mut err, &mut stderr_buf)
+            .map_err(|e| KloomHarnessError::new(format!("failed to read krun stderr: {e}")))?;
     }
 
     if !status.success() {
@@ -534,7 +530,21 @@ fn run_kloom(text: &str) -> Result<KOracleOutcome, KloomHarnessError> {
     }
 
     let stdout = String::from_utf8_lossy(&stdout_buf);
-    let trace = parse_trace(&stdout)?;
+    let mut trace = parse_trace(&stdout)?;
+    // krun exits successfully for stuck configurations too.
+    let status = stdout
+        .split_once("<status>")
+        .and_then(|(_, rest)| rest.split_once("</status>"))
+        .map(|(value, _)| value.trim());
+    match status {
+        Some("finished") if trace.last().is_some_and(|s| s == "terminal:finished") => {}
+        Some("failClosed") => trace.push("terminal:failClosed".into()),
+        _ => {
+            return Err(KloomHarnessError::new(format!(
+                "unexpected K status: {status:?}"
+            )))
+        }
+    }
     Ok(KOracleOutcome::ProducedTrace(trace))
 }
 

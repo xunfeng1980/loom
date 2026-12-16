@@ -1,6 +1,6 @@
 // test-010: cursorLoop with monotone progress
 // Expected trace:
-//   read:src0:expr:expr:true (x4)
+//   read:src0:<offset>:4:"true" (offsets 0, 1, 2, 3)
 //   append-value:col0:int32 (x4)
 //   terminal:finished
 

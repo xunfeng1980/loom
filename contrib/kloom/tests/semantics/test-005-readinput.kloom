@@ -1,6 +1,6 @@
 // test-005: readInput with in-bounds access
 // Expected trace:
-//   read:src0:expr:expr:true
+//   read:src0:0:4:"true"
 //   append-value:col0:int32
 //   terminal:finished
 
