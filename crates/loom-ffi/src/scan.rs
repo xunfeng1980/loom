@@ -107,30 +107,8 @@ impl LoomScanPlan {
             columns,
             rows: program.resource_budget.max_rows,
         };
-        plan.check_snapshot()?;
+        check_snapshot(&plan.file, &plan.snapshot)?;
         Ok(Some((plan, Schema::new(fields))))
-    }
-
-    // Detect in-place writes, including between PREPARE and EXECUTE. Renames
-    // can never redirect reads to another inode because the descriptor is held.
-    fn check_snapshot(&self) -> Result<()> {
-        let now = self.file.metadata().map_err(|_| IoError)?;
-        if now.len() != self.snapshot.len()
-            || now.modified().map_err(|_| IoError)?
-                != self.snapshot.modified().map_err(|_| IoError)?
-        {
-            return Err(VerificationFailed);
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            if (now.ctime(), now.ctime_nsec())
-                != (self.snapshot.ctime(), self.snapshot.ctime_nsec())
-            {
-                return Err(VerificationFailed);
-            }
-        }
-        Ok(())
     }
 
     fn read(&self, column: usize, mut row: u64, count: u64, out: &mut [u8]) -> Result<()> {
@@ -152,26 +130,7 @@ impl LoomScanPlan {
             let offset = w.offset + (row - w.start_row) * col.width;
             let size = ((stop - row) * col.width) as usize;
             let buf = &mut out[written..written + size];
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::FileExt;
-                self.file.read_exact_at(buf, offset).map_err(|_| IoError)?;
-            }
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::FileExt;
-                let mut done = 0;
-                while done < size {
-                    let n = self
-                        .file
-                        .seek_read(&mut buf[done..], offset + done as u64)
-                        .map_err(|_| IoError)?;
-                    if n == 0 {
-                        return Err(IoError);
-                    }
-                    done += n;
-                }
-            }
+            read_at(&self.file, buf, offset)?;
             #[cfg(target_endian = "big")]
             for value in buf.chunks_exact_mut(col.width as usize) {
                 value.reverse();
@@ -182,11 +141,11 @@ impl LoomScanPlan {
         if written != out.len() {
             return Err(VerificationFailed);
         }
-        self.check_snapshot()
+        check_snapshot(&self.file, &self.snapshot)
     }
 }
 
-fn status(f: impl FnOnce() -> Result<()>) -> i32 {
+pub(crate) fn status(f: impl FnOnce() -> Result<()>) -> i32 {
     catch_unwind(AssertUnwindSafe(f))
         .unwrap_or(Err(Panicked))
         .err()
@@ -260,4 +219,45 @@ pub unsafe extern "C" fn loom_scan_close(plan: *mut LoomScanPlan) {
     if !plan.is_null() {
         let _ = catch_unwind(AssertUnwindSafe(|| drop(Box::from_raw(plan))));
     }
+}
+// Detect in-place writes, including between PREPARE and EXECUTE. Renames
+// can never redirect reads to another inode because the descriptor is held.
+pub(crate) fn check_snapshot(file: &File, snapshot: &Metadata) -> Result<()> {
+    let now = file.metadata().map_err(|_| IoError)?;
+    if now.len() != snapshot.len()
+        || now.modified().map_err(|_| IoError)? != snapshot.modified().map_err(|_| IoError)?
+    {
+        return Err(VerificationFailed);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (now.ctime(), now.ctime_nsec()) != (snapshot.ctime(), snapshot.ctime_nsec()) {
+            return Err(VerificationFailed);
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn read_at(file: &File, buf: &mut [u8], offset: u64) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        file.read_exact_at(buf, offset).map_err(|_| IoError)?;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        let mut done = 0;
+        while done < buf.len() {
+            let n = file
+                .seek_read(&mut buf[done..], offset + done as u64)
+                .map_err(|_| IoError)?;
+            if n == 0 {
+                return Err(IoError);
+            }
+            done += n;
+        }
+    }
+    Ok(())
 }

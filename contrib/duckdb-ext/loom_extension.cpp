@@ -56,6 +56,7 @@ static bool ReadFileBytes(const string &path, std::vector<uint8_t> &out) {
 // instead own the schema and a materialized Arrow array.
 struct ScanSource {
     LoomScanPlan *plan = nullptr;
+    LoomIndex *index = nullptr;
     ArrowSchema schema;
     ArrowArray array;
 
@@ -64,6 +65,7 @@ struct ScanSource {
         array.release = nullptr;
     }
     ~ScanSource() {
+        loom_index_close(index);
         loom_scan_close(plan);
         if (array.release) {
             array.release(&array);
@@ -78,7 +80,8 @@ struct ScanSource {
 
 // Map an Arrow C Data Interface format string to a DuckDB LogicalType.
 // Covers the types the Loom interpreter currently emits.
-static bool ArrowFormatToLogicalType(const char *format, LogicalType &out) {
+static bool ArrowFormatToLogicalType(const ArrowSchema &schema, LogicalType &out) {
+    auto format = schema.format;
     if (format == nullptr) {
         return false;
     }
@@ -89,6 +92,13 @@ static bool ArrowFormatToLogicalType(const char *format, LogicalType &out) {
     if (f == "g") { out = LogicalType::DOUBLE; return true; }    // float64
     if (f == "b") { out = LogicalType::BOOLEAN; return true; }   // bool
     if (f == "u") { out = LogicalType::VARCHAR; return true; }   // utf8
+    if (f == "z") { out = LogicalType::BLOB; return true; }
+    if (f.rfind("+w:", 0) == 0 && schema.n_children == 1) {
+        LogicalType item;
+        if (!ArrowFormatToLogicalType(*schema.children[0], item)) return false;
+        out = LogicalType::ARRAY(item, std::stoull(f.substr(3)));
+        return true;
+    }
     return false;
 }
 
@@ -197,6 +207,14 @@ static void FillVector(Vector &vec, const LogicalType &type, const ArrowArray *c
         mark_nulls();
         break;
     }
+    case LogicalTypeId::ARRAY: {
+        const auto dim = ArrayType::GetSize(type);
+        FillVector(ArrayVector::GetEntry(vec), ArrayType::GetChildType(type),
+                   child->children[0], base * dim, n * dim);
+        mark_nulls();
+        break;
+    }
+    case LogicalTypeId::BLOB:
     case LogicalTypeId::VARCHAR: {
         auto offsets = static_cast<const int32_t *>(child->buffers[1]);
         auto chars = static_cast<const char *>(child->buffers[2]);
@@ -205,8 +223,8 @@ static void FillVector(Vector &vec, const LogicalType &type, const ArrowArray *c
             int64_t k = base + static_cast<int64_t>(i);
             int32_t start = offsets[k];
             int32_t end = offsets[k + 1];
-            dst[i] = StringVector::AddString(vec, chars + start,
-                                             static_cast<idx_t>(end - start));
+            dst[i] = StringVector::AddStringOrBlob(vec, end == start ? "" : chars + start,
+                                                   static_cast<idx_t>(end - start));
         }
         mark_nulls();
         break;
@@ -232,10 +250,19 @@ static unique_ptr<FunctionData> SidecarBind(
         throw BinderException("loom_scan requires a path without embedded NULs");
     }
 
+    auto &path = bind_data->file_path;
+    while (path.size() > 1 && path.back() == '/') path.pop_back();
+    uint64_t version = 0;
+    auto arg = input.named_parameters.find("version");
+    if (arg != input.named_parameters.end()) {
+        if (arg->second.IsNull() || !(version = arg->second.GetValue<uint64_t>())) {
+            throw BinderException("loom_scan requires a positive snapshot version");
+        }
+    }
+    auto lookup = version ? path + ".v" + std::to_string(version) : path;
     uint8_t *overlay_bytes = nullptr;
     uintptr_t overlay_len = 0;
-    int32_t extract_rc = loom_extract(bind_data->file_path.c_str(),
-                                              &overlay_bytes, &overlay_len);
+    int32_t extract_rc = loom_extract(lookup.c_str(), &overlay_bytes, &overlay_len);
 
     auto release_overlay = [overlay_len](uint8_t *ptr) { loom_free_bytes(ptr, overlay_len); };
     std::unique_ptr<uint8_t, decltype(release_overlay)> overlay(overlay_bytes, release_overlay);
@@ -250,8 +277,12 @@ static unique_ptr<FunctionData> SidecarBind(
 
     auto decoded = make_shared_ptr<ScanSource>();
     uint64_t rows = 0;
-    int32_t rc = loom_scan_open(bind_data->file_path.c_str(), overlay_bytes, overlay_len,
-                                &decoded->plan, &rows, &decoded->schema);
+    int32_t rc = loom_index_open(path.c_str(), version, overlay_bytes, overlay_len,
+                                 &decoded->index, &rows, &decoded->schema);
+    if (rc == 0 && !decoded->index) {
+        rc = loom_scan_open(path.c_str(), overlay_bytes, overlay_len,
+                            &decoded->plan, &rows, &decoded->schema);
+    }
     if (rc == 2) {
         throw IOException("loom_scan[host/read-failed]: cannot read '%s'", bind_data->file_path);
     }
@@ -262,7 +293,7 @@ static unique_ptr<FunctionData> SidecarBind(
     if (rc != 0) {
         throw BinderException("loom_scan[plan/failed]: code %d for '%s'", rc, bind_data->file_path);
     }
-    if (!decoded->plan) {
+    if (!decoded->plan && !decoded->index) {
         std::vector<uint8_t> host;
         if (!ReadFileBytes(bind_data->file_path, host)) {
             throw IOException("loom_scan[host/read-failed]: cannot read '%s'", bind_data->file_path);
@@ -289,7 +320,7 @@ static unique_ptr<FunctionData> SidecarBind(
     for (int64_t c = 0; c < n_children; c++) {
         const ArrowSchema *child = decoded->schema.children[c];
         LogicalType type;
-        if (!ArrowFormatToLogicalType(child->format, type)) {
+        if (!ArrowFormatToLogicalType(*child, type)) {
             throw BinderException("loom_scan[decode/unsupported-type]: column '%s' has Arrow format '%s'",
                                   CStringOrEmpty(child->name), CStringOrEmpty(child->format));
         }
@@ -311,7 +342,8 @@ static unique_ptr<GlobalTableFunctionState> SidecarInit(
     auto state = make_uniq<SidecarScanState>();
     auto &bind = input.bind_data->Cast<SidecarBindData>();
     state->columns = input.column_ids;
-    state->partitions = bind.decoded->plan ? (bind.row_count + PARTITION_ROWS - 1) / PARTITION_ROWS : 1;
+    state->partitions = bind.row_count && (bind.decoded->plan || bind.decoded->index)
+        ? (bind.row_count + PARTITION_ROWS - 1) / PARTITION_ROWS : 1;
     return std::move(state);
 }
 
@@ -345,6 +377,15 @@ static void SidecarScan(ClientContext &, TableFunctionInput &data, DataChunk &ou
             continue;
         } else if (id >= bind.col_types.size()) {
             throw InternalException("loom_scan invalid projected column");
+        } else if (source.index) {
+            ArrowArray array {};
+            auto rc = loom_index_read(source.index, id, local.pos, n, &array);
+            if (rc != 0 || !array.release) {
+                throw IOException("loom_scan[index/read-failed]: '%s' (code %d)", bind.file_path, rc);
+            }
+            auto release = [](ArrowArray *a) { a->release(a); };
+            std::unique_ptr<ArrowArray, decltype(release)> guard(&array, release);
+            FillVector(vec, bind.col_types[id], &array, 0, n);
         } else if (source.plan) {
             auto bytes = n * GetTypeIdSize(vec.GetType().InternalType());
             auto rc = loom_scan_read(source.plan, id, local.pos, n, FlatVector::GetData(vec), bytes);
@@ -364,6 +405,7 @@ static void LoadInternal(ExtensionLoader &loader) {
     TableFunction fn("loom_scan", {LogicalType::VARCHAR}, SidecarScan, SidecarBind,
                      SidecarInit, SidecarLocalInit);
     fn.projection_pushdown = true;
+    fn.named_parameters["version"] = LogicalType::UBIGINT;
     fn.cardinality = [](ClientContext &, const FunctionData *data) {
         return make_uniq<NodeStatistics>(data->Cast<SidecarBindData>().row_count);
     };

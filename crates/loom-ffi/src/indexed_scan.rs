@@ -1,0 +1,315 @@
+//! Projection and window execution for verified indexed-copy plans. The
+//! reader knows Arrow types and bounded file ranges, never Parquet or Lance
+//! encodings. Every input is pinned and checked before any rows are visible.
+use crate::ffi::LoomSidecarError::{self as Error, *};
+use crate::scan::{check_snapshot, read_at, status};
+use arrow::ffi::{FFI_ArrowArray, FFI_ArrowSchema};
+use arrow_buffer::{Buffer, NullBuffer};
+use arrow_data::ArrayData;
+use arrow_schema::{DataType, Field, Schema};
+use loom_ir_core::indexed::{Kind, Plan, Span, MAGIC, MAX_VECTOR_BYTES};
+use loom_ir_core::sidecar::SidecarOverlay;
+use std::{
+    ffi::{c_char, c_void, CStr},
+    fs::{self, File, Metadata},
+    panic::{catch_unwind, AssertUnwindSafe},
+    path::Path,
+};
+
+type Result<T> = std::result::Result<T, Error>;
+
+struct Run {
+    file: usize,
+    start: u64,
+    end: u64,
+    offset: Option<u64>,
+    width: u64,
+    tail: Vec<(u64, u64)>,
+}
+
+struct Column {
+    runs: Vec<Run>,
+    ty: DataType,
+    width: Option<u64>,
+}
+
+pub struct LoomIndex {
+    files: Vec<(File, Metadata)>,
+    columns: Vec<Column>,
+    rows: u64,
+}
+
+fn latest(root: &Path) -> Result<u64> {
+    let mut latest = 0;
+    for entry in fs::read_dir(root.join("_versions")).map_err(|_| IoError)? {
+        let name = entry.map_err(|_| IoError)?.file_name();
+        let Some(stem) = name.to_str().and_then(|s| s.strip_suffix(".manifest")) else {
+            continue;
+        };
+        if !stem.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let n = stem.parse::<u64>().map_err(|_| VerificationFailed)?;
+        latest = latest.max(if stem.len() == 20 { u64::MAX - n } else { n });
+    }
+    Ok(latest)
+}
+
+impl LoomIndex {
+    fn open(path: &Path, version: u64, overlay: SidecarOverlay) -> Result<(Self, Schema)> {
+        let (plan, rows) = Plan::verified(&overlay).map_err(|_| VerificationFailed)?;
+        let root = path.canonicalize().map_err(|_| IoError)?;
+        if plan.version.is_some() != root.is_dir()
+            || (version != 0 && plan.version != Some(version))
+        {
+            return Err(VerificationFailed);
+        }
+        let mut files = vec![];
+        for (name, binding) in plan.sources.iter().zip(overlay.bindings) {
+            let input = if name.is_empty() {
+                root.clone()
+            } else {
+                root.join(name)
+            };
+            // All relative paths are limited to the three dataset subdirectories.
+            // Disallow links in either the subdirectory or the filename.
+            if input.canonicalize().map_err(|_| IoError)? != input {
+                return Err(VerificationFailed);
+            }
+            let mut file = File::open(input).map_err(|_| IoError)?;
+            let stamp = file.metadata().map_err(|_| IoError)?;
+            if !stamp.is_file() || stamp.len() != binding.host_data_range.1 {
+                return Err(VerificationFailed);
+            }
+            let mut hasher = blake3::Hasher::new();
+            std::io::copy(&mut file, &mut hasher).map_err(|_| IoError)?;
+            if binding.content_hash != format!("blake3:{}", hasher.finalize()) {
+                return Err(VerificationFailed);
+            }
+            check_snapshot(&file, &stamp)?;
+            files.push((file, stamp));
+        }
+        // A pinned sidecar survives appends. An unversioned sidecar must still
+        // identify the current head at bind, including after a delete-only commit.
+        if version == 0 && root.is_dir() && Some(latest(&root)?) != plan.version {
+            return Err(VerificationFailed);
+        }
+        let mut columns = vec![];
+        let mut fields = vec![];
+        for field in plan.fields {
+            let width = field.width();
+            let mut ty = match field.kind {
+                Kind::I32 => DataType::Int32,
+                Kind::I64 => DataType::Int64,
+                Kind::F32 => DataType::Float32,
+                Kind::F64 => DataType::Float64,
+                Kind::Utf8 => DataType::Utf8,
+                Kind::Binary => DataType::Binary,
+            };
+            if field.dimension != 0 {
+                ty = DataType::FixedSizeList(
+                    Field::new("item", ty, false).into(),
+                    field.dimension as i32,
+                );
+            }
+            fields.push(Field::new(field.name, ty.clone(), field.nullable));
+            columns.push(Column {
+                runs: vec![],
+                ty,
+                width,
+            });
+        }
+        let mut base = 0;
+        for group in plan.groups {
+            for (column, spans) in columns.iter_mut().zip(group.columns) {
+                let mut start = base;
+                for Span(offset, width, n, tail) in spans {
+                    column.runs.push(Run {
+                        file: group.file,
+                        start,
+                        end: start + n,
+                        offset,
+                        width,
+                        tail,
+                    });
+                    start += n;
+                }
+            }
+            base += group.rows;
+        }
+        Ok((
+            Self {
+                files,
+                columns,
+                rows,
+            },
+            Schema::new(fields),
+        ))
+    }
+
+    fn read(&self, id: usize, mut row: u64, n: u64) -> Result<ArrayData> {
+        let column = self.columns.get(id).ok_or(VerificationFailed)?;
+        let end = row
+            .checked_add(n)
+            .filter(|&v| v <= self.rows && n <= 65536)
+            .ok_or(VerificationFailed)?;
+        let first = column.runs.partition_point(|r| r.end <= row);
+        let mut valid = Vec::with_capacity(n as usize);
+        let mut offsets = vec![0i32];
+        let mut values = Vec::<u8>::new();
+        let mut last_file = None;
+        for run in &column.runs[first..] {
+            if row == end {
+                break;
+            }
+            let take = end.min(run.end) - row;
+            let width = column.width.unwrap_or(run.width);
+            let old = values.len();
+            let len = old as u64 + width * take;
+            if len > MAX_VECTOR_BYTES {
+                return Err(VerificationFailed);
+            }
+            values.resize(len as usize, 0);
+            if let Some(offset) = run.offset {
+                if last_file != Some(run.file) {
+                    if let Some(idx) = last_file {
+                        self.check(idx)?;
+                    }
+                    last_file = Some(run.file);
+                }
+                let file = &self.files[run.file].0;
+                let mut cursor = old + (run.width * take) as usize;
+                read_at(
+                    file,
+                    &mut values[old..cursor],
+                    offset + (row - run.start) * width,
+                )?;
+                for &(pos, size) in &run.tail {
+                    let next = cursor + size as usize;
+                    read_at(file, &mut values[cursor..next], pos)?;
+                    cursor = next;
+                }
+            }
+            valid.extend(std::iter::repeat_n(run.offset.is_some(), take as usize));
+            if column.width.is_none() {
+                offsets.extend((1..=take).map(|j| (old as u64 + width * j) as i32));
+            }
+            row += take;
+        }
+        if let Some(idx) = last_file {
+            self.check(idx)?;
+        }
+        if row != end {
+            return Err(VerificationFailed);
+        }
+        let len = n as usize;
+        let mut builder = ArrayData::builder(column.ty.clone())
+            .len(len)
+            .nulls(Some(NullBuffer::from(valid)));
+        #[cfg(target_endian = "big")]
+        if let Some(width) = column.width {
+            let size = match &column.ty {
+                DataType::FixedSizeList(_, d) => width / (*d as u64),
+                _ => width,
+            };
+            for v in values.chunks_exact_mut(size as usize) {
+                v.reverse();
+            }
+        }
+        match &column.ty {
+            DataType::FixedSizeList(item, d) => {
+                let child = ArrayData::builder(item.data_type().clone())
+                    .len(len * (*d as usize))
+                    .add_buffer(Buffer::from(values))
+                    .build()
+                    .map_err(|_| DecodeFailed)?;
+                builder = builder.add_child_data(child);
+            }
+            DataType::Binary | DataType::Utf8 => {
+                builder = builder
+                    .add_buffer(Buffer::from_vec(offsets))
+                    .add_buffer(Buffer::from(values));
+            }
+            _ => builder = builder.add_buffer(Buffer::from(values)),
+        }
+        let array = builder.build().map_err(|_| DecodeFailed)?;
+        array.validate_full().map_err(|_| DecodeFailed)?;
+        Ok(array)
+    }
+
+    fn check(&self, id: usize) -> Result<()> {
+        let (file, stamp) = &self.files[id];
+        check_snapshot(file, stamp)
+    }
+}
+
+/// Open an indexed plan for a local host. Version zero selects the head.
+/// A successful null plan delegates a non-indexed single file to L2Core.
+/// # Safety
+/// Provide a valid C string, readable bytes and disjoint writable outputs.
+/// Release a returned Arrow schema and index independently.
+#[no_mangle]
+pub unsafe extern "C" fn loom_index_open(
+    path: *const c_char,
+    version: u64,
+    bytes: *const u8,
+    len: usize,
+    out: *mut *mut LoomIndex,
+    rows: *mut u64,
+    schema: *mut c_void,
+) -> i32 {
+    status(|| {
+        if path.is_null() || bytes.is_null() || out.is_null() || rows.is_null() || schema.is_null()
+        {
+            return Err(NullPointer);
+        }
+        out.write(std::ptr::null_mut());
+        let bytes = std::slice::from_raw_parts(bytes, len);
+        let path = Path::new(CStr::from_ptr(path).to_str().map_err(|_| IoError)?);
+        if bytes.get(4..8) != Some(MAGIC) {
+            return if version != 0 || path.is_dir() {
+                Err(VerificationFailed)
+            } else {
+                Ok(())
+            };
+        }
+        let overlay = SidecarOverlay::decode(bytes).map_err(|_| DecodeFailed)?;
+        let (index, fields) = LoomIndex::open(path, version, overlay)?;
+        let arrow = FFI_ArrowSchema::try_from(&fields).map_err(|_| DecodeFailed)?;
+        schema.cast::<FFI_ArrowSchema>().write(arrow);
+        rows.write(index.rows);
+        out.write(Box::into_raw(Box::new(index)));
+        Ok(())
+    })
+}
+
+/// Read one projected range as a caller-owned Arrow C Data Interface array.
+/// # Safety
+/// The index must stay live and the caller must release the returned array.
+#[no_mangle]
+pub unsafe extern "C" fn loom_index_read(
+    index: *const LoomIndex,
+    column: usize,
+    row: u64,
+    count: u64,
+    out: *mut c_void,
+) -> i32 {
+    status(|| {
+        if index.is_null() || out.is_null() {
+            return Err(NullPointer);
+        }
+        let array = (*index).read(column, row, count)?;
+        out.cast::<FFI_ArrowArray>()
+            .write(FFI_ArrowArray::new(&array));
+        Ok(())
+    })
+}
+
+/// # Safety
+/// Pass null or a unique live index after all reads complete.
+#[no_mangle]
+pub unsafe extern "C" fn loom_index_close(index: *mut LoomIndex) {
+    if !index.is_null() {
+        let _ = catch_unwind(AssertUnwindSafe(|| drop(Box::from_raw(index))));
+    }
+}

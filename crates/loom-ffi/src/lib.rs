@@ -81,6 +81,7 @@ pub use jit::toolchain;
 // --- C ABI surface ---
 pub mod ffi;
 pub mod scan;
+pub mod indexed_scan;
 
 // --- Re-export loom-ir-core modules ---
 pub use loom_ir_core::error;

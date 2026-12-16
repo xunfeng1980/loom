@@ -13,6 +13,8 @@
 
 #define EXPECTED_MLIR_MAJOR 22
 
+typedef struct LoomIndex LoomIndex;
+
 typedef struct LoomScanPlan LoomScanPlan;
 
 typedef struct RuntimeAbiVersion RuntimeAbiVersion;
@@ -293,5 +295,37 @@ int32_t loom_scan_read(const struct LoomScanPlan *plan,
  * Pass null or the unique plan from loom_scan_open after all readers finish.
  */
 void loom_scan_close(struct LoomScanPlan *plan);
+
+/**
+ * Open an indexed plan for a local host. Version zero selects the head.
+ * A successful null plan delegates a non-indexed single file to L2Core.
+ * # Safety
+ * Provide a valid C string, readable bytes and disjoint writable outputs.
+ * Release a returned Arrow schema and index independently.
+ */
+int32_t loom_index_open(const char *path,
+                        uint64_t version,
+                        const uint8_t *bytes,
+                        uintptr_t len,
+                        struct LoomIndex **out,
+                        uint64_t *rows,
+                        void *schema);
+
+/**
+ * Read one projected range as a caller-owned Arrow C Data Interface array.
+ * # Safety
+ * The index must stay live and the caller must release the returned array.
+ */
+int32_t loom_index_read(const struct LoomIndex *index,
+                        uintptr_t column,
+                        uint64_t row,
+                        uint64_t count,
+                        void *out);
+
+/**
+ * # Safety
+ * Pass null or a unique live index after all reads complete.
+ */
+void loom_index_close(struct LoomIndex *index);
 
 #endif  /* LOOM_SIDECAR_H */

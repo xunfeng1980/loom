@@ -1,0 +1,275 @@
+"""Native-oracle regressions for typed physical copies and Lance snapshot selection."""
+
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+import lance
+import lance.file as lf
+import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+ROOT = Path(__file__).resolve().parents[1]
+CLI = ROOT / "target/release/loom"
+EXT = ROOT / "contrib/duckdb-ext/build/loom.duckdb_extension"
+DUCKDB = os.environ.get("DUCKDB_CLI") or (
+    ROOT / ".tools/duckdb" if (ROOT / ".tools/duckdb").exists() else "duckdb"
+)
+
+
+def run(args, error=None):
+    result = subprocess.run(
+        args,
+        text=True,
+        capture_output=True,
+        env={**os.environ, "LOOM_PYTHON": sys.executable},
+    )
+    if error and result.returncode and error in result.stderr:
+        return
+    if not error and result.returncode == 0:
+        return result.stdout
+    raise AssertionError(
+        f"expected {error or 'success'}: {result.stdout} {result.stderr}"
+    )
+
+
+def q(value):
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+def sql(query, error=None):
+    return run(
+        [
+            DUCKDB,
+            "-unsigned",
+            "-bail",
+            "-csv",
+            "-noheader",
+            "-c",
+            f"LOAD {q(EXT)}; SET threads=4; {query}",
+        ],
+        error,
+    )
+
+
+def generate(path, version=None, error=None):
+    args = [CLI, "sidecar", "generate", path]
+    if version is not None:
+        args.extend(["--version", str(version)])
+    run(args, error)
+
+
+def scan(path, version=None):
+    opt = "" if version is None else f", version={version}"
+    return f"loom_scan({q(path)}{opt})"
+
+
+def compare(path, reference, version=None):
+    source = scan(path, version)
+    # Collect only the query result through DuckDB's Parquet writer. The input
+    # to loom_scan is always the actual original host file or dataset directory.
+    output = path.parent / "result.parquet"
+    # DuckDB 1.5.3 writes invalid Parquet list offsets for null ARRAYs, even
+    # for a SQL literal. Cast only the result being exported to a LIST.
+    columns = (
+        "* REPLACE (embedding::FLOAT[] AS embedding)"
+        if "embedding" in reference.column_names
+        else "*"
+    )
+    sql(
+        f"COPY (SELECT {columns} FROM {source} WITH ORDINALITY) TO {q(output)} (FORMAT PARQUET)"
+    )
+    result = pq.read_table(output)
+    assert result.column_names == [*reference.column_names, "ordinality"]
+    np.testing.assert_array_equal(
+        result["ordinality"].to_numpy(), np.arange(1, len(reference) + 1)
+    )
+    for field in reference.schema:
+        got = result[field.name]
+        wanted = reference[field.name]
+        if pa.types.is_fixed_size_list(field.type):
+            # Parquet exports arrays as lists, so check the actual SQL type too.
+            if len(reference):
+                assert (
+                    sql(f'SELECT typeof("{field.name}") FROM {source} LIMIT 1').strip()
+                    == f"FLOAT[{field.type.list_size}]"
+                )
+            assert got.to_pylist() == wanted.to_pylist(), (path, field)
+        else:
+            assert got.equals(wanted), (path, field)
+    assert sql(f"SELECT count(*) FROM {source}").strip() == str(len(reference))
+    print(f"PASS {path.name} version={version or 'head'} rows={len(reference)}")
+
+
+def sample():
+    return pa.table(
+        {
+            "id": pa.array([9, 1, 7, 3, 2, 5, 11], pa.int64()),
+            "caption": ["cat", None, "中文", "", "ab", "cd", "🦆"],
+            "payload": [b"\x00\xff", b"t", None, b"", b"abc", b"X", b"Z"],
+            "score": pa.array([None, 0.5, 2, 4, 1, 5, None], pa.float32()),
+            "embedding": pa.array(
+                [
+                    [1, 2, 3],
+                    [0, 1, 2],
+                    [2, 3, 4],
+                    [1, 0, 0],
+                    [1, 3, 7],
+                    [4, 5, 6],
+                    [1, 1, 1],
+                ],
+                pa.list_(pa.float32(), 3),
+            ),
+        }
+    )
+
+
+def data_files(work):
+    table = sample()
+    for v in ["1.0", "2.0"]:
+        path = work / f"mixed-{v}.parquet"
+        pq.write_table(
+            table,
+            path,
+            compression=None,
+            use_dictionary=False,
+            data_page_version=v,
+            row_group_size=4,
+            write_page_checksum=True,
+        )
+        generate(path)
+        compare(path, pq.read_table(path))
+    for v in ["2.0", "2.1", "2.2"]:
+        path = work / f"mixed-{v}.lance"
+        with lf.LanceFileWriter(str(path), table.schema, version=v) as writer:
+            writer.write_batch(table)
+        generate(path)
+        compare(path, lf.LanceFileReader(str(path)).read_all().to_table())
+        source = scan(path)
+        assert (
+            sql(
+                f"SELECT array_inner_product(embedding,[1,2,3]::FLOAT[3]) FROM {source} WHERE id=9"
+            ).strip()
+            == "14.0"
+        )
+        assert (
+            sql(
+                f"SELECT typeof(payload),typeof(caption),hex(payload) FROM {source} WHERE id=9"
+            ).strip()
+            == "BLOB,VARCHAR,00FF"
+        )
+    # Empty, null and binary data must stay distinct across a vector and a
+    # worker boundary. Use a V1 page smaller than a whole record batch.
+    n = 33777
+    rng = np.random.default_rng(17)
+    batch = pa.table(
+        {
+            "id": rng.integers(-(2**63), 2**63, n, dtype=np.int64),
+            "caption": [None if i % 17 == 0 else f"abc🎈{i}" for i in range(n)],
+            "payload": [
+                None if i % 7 == 0 else i.to_bytes(4, "little") for i in range(n)
+            ],
+            "score": pa.array(rng.standard_normal(n), mask=rng.random(n) < 0.2),
+            "embedding": pa.FixedSizeListArray.from_arrays(
+                pa.array(rng.random(n * 8, dtype=np.float32)), 8
+            ),
+        }
+    )
+    path = work / "multi.parquet"
+    pq.write_table(
+        batch,
+        path,
+        compression=None,
+        use_dictionary=False,
+        row_group_size=17003,
+        data_page_size=8192,
+    )
+    generate(path)
+    compare(path, batch)
+    # Wide vectors use Lance FullZip. A Parquet V1 row may span pages.
+    wide = pa.table(
+        {
+            "embedding": pa.FixedSizeListArray.from_arrays(
+                pa.array(rng.random(2111 * 768, dtype=np.float32)), 768
+            )
+        }
+    )
+    path = work / "wide.parquet"
+    pq.write_table(
+        wide, path, compression=None, use_dictionary=False, data_page_size=8192
+    )
+    generate(path)
+    compare(path, wide)
+    for v in ["2.1", "2.2"]:
+        path = work / f"wide-{v}.lance"
+        with lf.LanceFileWriter(str(path), wide.schema, version=v) as writer:
+            writer.write_batch(wide)
+        generate(path)
+        compare(path, wide)
+    nullable = pa.table(
+        {"embedding": pa.array([[1, 2, 3], None, [4, 5, 6]], pa.list_(pa.float32(), 3))}
+    )
+    path = work / "nullable.lance"
+    with lf.LanceFileWriter(str(path), nullable.schema, version="2.1") as writer:
+        writer.write_batch(nullable)
+    generate(path)
+    compare(path, nullable)
+
+
+def changed_file(path, source):
+    saved = path.read_bytes()
+    try:
+        path.write_bytes(bytes([saved[0] ^ 1]) + saved[1:])
+        sql(f"SELECT count(*) FROM {source}", "HashMismatch")
+    finally:
+        path.write_bytes(saved)
+
+
+def snapshots(work):
+    path = work / "points.lance"
+    table = sample()
+    ds = lance.write_dataset(
+        table, path, max_rows_per_file=4, data_storage_version="2.1"
+    )
+    assert len(ds.get_fragments()) == 2
+    generate(path)
+    generate(path, 1)
+    compare(path, table)
+    ds.delete("id=1")
+    assert ds.version == 2
+    sql(f"SELECT count(*) FROM {scan(path)}", "HashMismatch")
+    generate(path)
+    generate(path, 2)
+    compare(path, ds.to_table())
+    compare(path, table, 1)
+    assert sql(f"SELECT count(*) FROM {scan(path)} WHERE id=1").strip() == "0"
+    deletion = next(f.deletion_file() for f in ds.get_fragments() if f.deletion_file())
+    changed_file(path / deletion, scan(path, 2))
+    changed_file(path / "_versions" / f"{(1 << 64) - 3:020d}.manifest", scan(path))
+    changed_file(next((path / "data").glob("*.lance")), scan(path, 1))
+    # Version binding is independent of the adjacent sidecar's filename.
+    Path(f"{path}.v99.loomsidecar").write_bytes(
+        Path(f"{path}.v1.loomsidecar").read_bytes()
+    )
+    sql(f"SELECT count(*) FROM {scan(path, 99)}", "HashMismatch")
+    ds = lance.write_dataset(table, path, mode="append")
+    sql(f"SELECT count(*) FROM {scan(path)}", "HashMismatch")
+    generate(path)
+    compare(path, ds.to_table())
+    compare(path, lance.dataset(path, version=2).to_table(), 2)
+    ds.delete("true")
+    generate(path)
+    compare(path, ds.to_table())
+    compare(path, table, 1)
+    print(
+        "PASS stale heads, corrupt manifest/deletion/fragment, swapped snapshot, empty head"
+    )
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory(prefix="loom-ai-") as directory:
+        data_files(Path(directory))
+        snapshots(Path(directory))
