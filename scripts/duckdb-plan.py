@@ -2,7 +2,7 @@
 # requires-python = ">=3.10"
 # dependencies = ["substrait-protobuf==0.110.0"]
 # ///
-"""Compare official Substrait 0.110.0 binary plans with native DuckDB queries."""
+"""Validate Substrait 0.110.0 binary plans and compare executable plans with DuckDB."""
 
 import argparse
 import os
@@ -17,6 +17,7 @@ from substrait.plan_pb2 import ExecutionBehavior, Plan
 from substrait.type_pb2 import Type
 
 ROOT = Path(__file__).resolve().parents[1]
+CLI = ROOT / "target/release/loom"
 EXTENSION = ROOT / "contrib/duckdb-ext/build/loom.duckdb_extension"
 LOCAL = ROOT / ".tools/duckdb"
 DUCK = os.getenv("DUCKDB_CLI") or (LOCAL if LOCAL.exists() else "duckdb")
@@ -26,6 +27,9 @@ ASC = SortField.SORT_DIRECTION_ASC_NULLS_LAST
 DESC = SortField.SORT_DIRECTION_DESC_NULLS_LAST
 
 SETUP = (ROOT / "assets/plans/orders.sql").read_text()
+SNAPSHOT = "SELECT * FROM orders ORDER BY ALL;"
+OPAQUE = {"extension_leaf", "extension_single", "extension_multi"}
+VALIDATION_ONLY = {"write", "update", "ddl", "exchange"} | OPAQUE
 
 
 def quote(value):
@@ -42,40 +46,56 @@ def run(sql):
     )
 
 
+def verify(file, *flags, error=None):
+    result = subprocess.run(
+        [CLI, "verify-plan", file, *flags], capture_output=True, text=True, timeout=30
+    )
+    if result.returncode != int(error is not None) or (
+        error and not re.search(error, result.stderr, re.I | re.S)
+    ):
+        raise AssertionError(f"{file.name}: expected {error or 'success'}, got {result}")
+    return result.stdout
+
+
 class Suite:
     def __init__(self, work, extension):
         self.work = work
         self.load = f"LOAD {quote(extension)};\n"
         self.passed = self.rejected = 0
-        self.branches = {Rel: set(), Expression: set()}
+        self.validated = {Rel: set(), Expression: set()}
+        self.executed = {Rel: set(), Expression: set()}
+        self.opaque = set()
+        baseline = run(SNAPSHOT)
+        baseline.check_returncode()
+        self.orders = baseline.stdout
 
-    def record(self, message):
-        # This measures oneof forms exercised by successful plans, not semantic coverage.
-        if type(message) in self.branches:
-            self.branches[type(message)].add(message.WhichOneof(message.DESCRIPTOR.oneofs[0].name))
+    def record(self, message, branches):
+        # A successful use of a oneof does not imply complete semantic coverage.
+        if type(message) in branches:
+            branches[type(message)].add(message.WhichOneof(message.DESCRIPTOR.oneofs[0].name))
         for field, value in message.ListFields():
             if field.message_type:
                 for child in value if field.is_repeated else [value]:
-                    self.record(child)
+                    self.record(child, branches)
+
+    def validate(self, file, plan, root=None):
+        # Never pass host grants to the specification check.
+        selection = () if root is None else ("--root", str(root))
+        output = verify(file, "--stage", "validate", *selection)
+        self.record(plan, self.validated)
+        return output
 
     def check_branches(self):
-        for message, seen in self.branches.items():
+        assert self.opaque == OPAQUE, self.opaque ^ OPAQUE
+        for message, seen in self.validated.items():
             defined = {field.name for field in message.DESCRIPTOR.oneofs[0].fields}
-            excluded = (
-                {
-                    "update",
-                    "write",
-                    "ddl",
-                    "exchange",
-                    "extension_leaf",
-                    "extension_single",
-                    "extension_multi",
-                }
-                if message is Rel
-                else set()
-            )
-            assert seen == defined - excluded, (message.__name__, seen ^ (defined - excluded))
-            print(f"{message.__name__} forms in accepted plans: {len(seen)}/{len(defined)}")
+            assert seen == defined, (message.__name__, seen ^ defined)
+            note = f" ({len(self.opaque)} opaque envelopes)" if message is Rel else ""
+            print(f"{message.__name__} forms validated: {len(seen)}/{len(defined)}{note}")
+            expected = defined - VALIDATION_ONLY if message is Rel else defined
+            executed = self.executed[message]
+            assert executed == expected, (message.__name__, executed ^ expected)
+            print(f"{message.__name__} forms executed: {len(executed)}/{len(defined)}")
 
     def check(
         self, label, plan, sql=None, *, error=None, tables=(), path=None, root=None, ordered=False
@@ -91,14 +111,22 @@ class Suite:
             args.append(f"root := {root}")
         actual = f"SELECT * FROM loom_plan({', '.join(args)})"
         if error:
-            result = run(self.load + actual + ";")
+            # Keep this connection alive after the error to catch a write, update
+            # or drop that changed the temporary table before reporting failure.
+            result = run(self.load + f".bail off\n{actual};\n{SNAPSHOT}")
             # DuckDB echoes the plan filename below the diagnostic. A matching
             # fixture name must never make an unrelated error look correct.
             diagnostic = result.stderr.partition("\nLINE ")[0]
-            if result.returncode != 1 or result.stdout or not re.search(error, diagnostic, re.I):
+            if (
+                result.returncode != 1
+                or result.stdout != self.orders
+                or not re.search(error, diagnostic, re.I | re.S)
+            ):
                 raise AssertionError(f"{label}: expected {error!r}, got {result}")
             self.rejected += 1
-            return
+            return file
+
+        self.validate(file, plan, root)
 
         def query(statement, load=""):
             # DESCRIBE also checks names and widths for zero-row results.
@@ -114,8 +142,9 @@ class Suite:
         expected, got = query(sql), query(actual, self.load)
         if got != expected:
             raise AssertionError(f"{label}: {sql}\nexpected:\n{expected}got:\n{got}")
-        self.record(plan)
+        self.record(plan, self.executed)
         self.passed += 1
+        return file
 
 
 def new_plan():
@@ -283,7 +312,7 @@ def pipeline(check):
         p.SerializeToString(deterministic=True)
         == (ROOT / "assets/plans/orders.substrait").read_bytes()
     )
-    check(
+    file = check(
         "pipeline",
         p,
         """
@@ -296,6 +325,12 @@ def pipeline(check):
         tables=["orders", "customers"],
         ordered=True,
     )
+    verify(file, "--stage", "capabilities")
+    verify(file, "--stage", "authorize", error="denied.*table")
+    grants = ("--table", "orders", "--table", "customers")
+    verify(file, "--stage", "authorize", *grants)
+    verify(file, "--stage", "all", *grants)
+    verify(file, "--table", "orders", error="denied.*table")
     check("ungranted_right", p, tables=["orders"], error="denied.*table")
 
 
@@ -707,12 +742,47 @@ def files(check, work):
     source = orders()
     source.read.local_files.items.add(uri_file=str(path), parquet={})
     p = single(source, "customer", "amount", "paid")
-    check("parquet", p, "SELECT * FROM orders", path=path)
+    file = check("parquet", p, "SELECT * FROM orders", path=path)
+    verify(file, "--stage", "capabilities")
+    verify(file, "--stage", "authorize", error="denied.*input")
+    verify(file, "--stage", "authorize", "--input", path)
     check("no_input", p, error="denied.*input")
     check("different_file", p, path=work / "other.parquet", error="denied.*URI")
     item = p.relations[0].root.input.read.local_files.items[0]
     item.uri_path_glob = str(work / "*.parquet")
     check("glob", p, path=path, error="denied.*glob")
+
+    # The grant is valid even for an unsupported encoding. Neither stage
+    # should need the file to exist.
+    orc = work / "unopened.orc"
+    item.uri_file = str(orc)
+    item.orc.SetInParent()
+    unsupported = r"^(?!.*denied).*unsupported"
+    file = check("orc", p, path=orc, error=unsupported)
+    verify(file, "--stage", "validate")
+    verify(file, "--stage", "authorize", "--input", orc)
+    verify(file, "--stage", "capabilities", error=unsupported)
+    verify(file, "--input", orc, error=unsupported)
+    assert not orc.exists()
+
+    item.extension.type_url = "malformed"
+    check("invalid_format_extension", p, path=orc, error="invalid Any.type_url")
+    item.extension.type_url = "type.googleapis.com/example.Reader"
+    file = check("format_extension", p, path=orc, error="unsupported.*denied")
+    assert "opaque" in verify(file, "--stage", "validate").lower()
+    verify(file, "--stage", "authorize", "--input", orc, error="denied.*opaque")
+
+    source = orders()
+    source.read.iceberg_table.direct.metadata_uri = "s3://example/metadata.json"
+    iceberg = single(source, "customer", "amount", "paid")
+    file = check("iceberg", iceberg, error="unsupported.*Iceberg.*denied")
+    verify(file, "--stage", "validate")
+    verify(file, "--stage", "capabilities", error="unsupported.*Iceberg")
+
+    source.read.extension_table.detail.type_url = "type.googleapis.com/example.Source"
+    other = single(source, "customer", "amount", "paid")
+    file = check("custom_table", other, error="unsupported.*denied")
+    assert "opaque" in verify(file, "--stage", "validate").lower()
 
     csv = work / "values.csv"
     csv.write_text('key|value\na|NA\nb|"x|y"\n')
@@ -734,6 +804,9 @@ def files(check, work):
         "SELECT * FROM (VALUES ('a',NULL),('b','x|y')) t(k,v)",
         path=csv,
     )
+    # Later items are checked even when the backend supports one file only.
+    source.read.local_files.items.add(uri_file=str(csv), text={})
+    check("invalid_later_csv", single(source, "k", "v"), path=csv, error="invalid CSV")
 
 
 def edge_cases(check):
@@ -881,16 +954,105 @@ def remaining_forms(check):
     check("per_plan", p, "SELECT current_date AS today")
     p.execution_behavior.variable_eval_mode = ExecutionBehavior.VARIABLE_EVALUATION_MODE_PER_RECORD
     check("per_record", p, error="per-plan")
-    for op in [
-        "write",
-        "update",
-        "ddl",
-        "exchange",
-        "extension_single",
-        "extension_multi",
-        "extension_leaf",
+
+
+def insert_orders():
+    return Rel(
+        write=dict(
+            named_table=dict(names=["orders"]),
+            table_schema=orders().read.base_schema,
+            input=orders(),
+            op=algebra.WriteRel.WRITE_OP_INSERT,
+            output=algebra.WriteRel.OUTPUT_MODE_NO_OUTPUT,
+        )
+    )
+
+
+def validation_only(suite):
+    table = dict(names=["orders"])
+    write = insert_orders()
+    assert (
+        single(write).SerializeToString(deterministic=True)
+        == (ROOT / "assets/plans/insert-orders.substrait").read_bytes()
+    )
+    update = Rel(
+        update=dict(
+            named_table=table,
+            table_schema=orders().read.base_schema,
+            condition=col(2),
+            transformations=[dict(column_target=0, transformation=lit(i32=0))],
+        )
+    )
+    drop = Rel(
+        ddl=dict(
+            named_object=table,
+            object=algebra.DdlRel.DDL_OBJECT_TABLE,
+            op=algebra.DdlRel.DDL_OP_DROP,
+        )
+    )
+    target = suite.work / "exchange.bin"
+    exchange = Rel(
+        exchange=dict(
+            input=values(1),
+            partition_count=2,
+            broadcast={},
+            targets=[dict(partition_id=[0, 1], uri=target.as_uri())],
+        )
+    )
+    detail = dict(type_url="type.googleapis.com/example.Relation", value=b"\x08\x01")
+    blocked = r"^(?=.*\bunsupported\b)(?=.*\bdenied\b)"
+    for rel, *names in [
+        (write,),
+        (update, "modified"),
+        (drop,),
+        (exchange, "x"),
+        (Rel(extension_leaf=dict(detail=detail)),),
+        (Rel(extension_single=dict(input=values(1), detail=detail)),),
+        (Rel(extension_multi=dict(inputs=[values(1), values(2)], detail=detail)),),
     ]:
-        check("unsupported_" + op, single(Rel(**{op: {}}), "x"), error="denied|unsupported")
+        op = rel.WhichOneof("rel_type")
+        plan = single(rel, *names)
+        file = suite.check(op, plan, tables=["orders"], error=blocked)
+        output = suite.validate(file, plan)
+        if "opaque" in output.lower():
+            suite.opaque.add(op)
+        # Independent stages must report only their own finding.
+        verify(file, "--stage", "capabilities", error=r"^(?!.*denied).*unsupported")
+        verify(
+            file, "--stage", "authorize", "--table", "orders", error=r"^(?!.*unsupported).*denied"
+        )
+        verify(file, "--table", "orders", error=blocked)
+
+        malformed = single(Rel(**{op: {}}))
+        invalid = r"^(?!.*denied).*invalid plan:"
+        file = suite.check("empty_" + op, malformed, error=invalid)
+        verify(file, "--stage", "validate", error=invalid)
+
+    assert not target.exists(), "exchange opened its target"
+
+    leaf = Rel(extension_leaf=dict(detail=detail))
+    unresolved = single(Rel(project=dict(input=leaf, expressions=[col(0)])), "x")
+    incomplete = "incomplete validation:.*extension validator"
+    file = suite.check("depends_on_opaque", unresolved, error=incomplete)
+    verify(file, "--stage", "validate", error=incomplete)
+    root(unresolved, Rel(filter=dict(input=values(1), condition=col(0))), "x")
+    file = suite.check(
+        "opaque_then_broken", unresolved, error=r"invalid plan:.*relations\[1\].*boolean"
+    )
+    verify(file, "--stage", "validate", error=r"invalid plan:.*relations\[1\].*boolean")
+
+    for statement in (drop, write):
+        bad = single(Rel(project=dict(input=statement, expressions=[lit(i32=1)])), "x")
+        suite.check("statement_as_input", bad, error="invalid plan:.*no output")
+
+    # The first root is unsupported and its named read lacks a grant. A broken
+    # later root must still be diagnosed at its own field in every stage.
+    plan = single(write)
+    root(plan, Rel(filter=dict(input=values(1), condition=col(0))), "x")
+    error = r"invalid plan:.*relations\[1\].*boolean"
+    file = suite.check("later_root", plan, error=error)
+    for stage in ("validate", "capabilities", "authorize", "all"):
+        verify(file, "--stage", stage, error=error)
 
 
 def invalid(check):
@@ -965,15 +1127,7 @@ def invalid(check):
     check("unused_cycle", p, error=r"relations\[1\].*cyclic")
     extra.reference.subtree_ordinal = 2
     check("unknown_reference", p, error="reference.*range")
-    extra.write.CopyFrom(
-        algebra.WriteRel(
-            named_table=dict(names=["orders"]),
-            table_schema=orders().read.base_schema,
-            input=orders(),
-            op=algebra.WriteRel.WRITE_OP_INSERT,
-            output=algebra.WriteRel.OUTPUT_MODE_NO_OUTPUT,
-        )
-    )
+    extra.CopyFrom(insert_orders())
     check("unused_write", p, tables=["orders"], error=r"relations\[1\].*denied")
 
     bad = Rel(filter=dict(input=values(2), condition=col(0)))
@@ -1011,6 +1165,7 @@ def main():
         lambdas(suite.check)
         nested_names(suite.check)
         remaining_forms(suite.check)
+        validation_only(suite)
         invalid(suite.check)
         suite.check_branches()
         print(f"Substrait plans: {suite.passed} SQL comparisons, {suite.rejected} expected errors")

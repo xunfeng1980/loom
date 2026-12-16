@@ -164,6 +164,14 @@ pub fn decode(bytes: &[u8]) -> Result<Projection, String> {
     })
 }
 
+/// Validate logical and physical subtrees without resolving any grants.
+pub fn validate_plan(
+    bytes: &[u8],
+    root: usize,
+) -> Result<loom_ir_core::substrait::plan::ValidatedPlan, String> {
+    loom_ir_core::substrait::plan::validate(bytes, root, verify_leaf)
+}
+
 /// Check all relational branches, including physical programs in unselected
 /// roots. The binder still checks live files and their digests when opened.
 pub fn compile_plan(
@@ -172,7 +180,7 @@ pub fn compile_plan(
     input: Option<&str>,
     root: usize,
 ) -> Result<String, String> {
-    loom_ir_core::substrait::plan::compile(bytes, tables, input, root, verify_leaf)
+    validate_plan(bytes, root)?.bind(tables, input)
 }
 
 fn verify_leaf(bytes: &[u8]) -> Result<(), String> {

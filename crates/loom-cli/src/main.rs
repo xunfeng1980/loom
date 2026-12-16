@@ -76,7 +76,7 @@ fn usage() -> String {
     s.push_str("  loom sidecar embed-external <parquet_file> [program.substrait] Write external .substrait file\n");
     s.push_str("  loom gen-ir <output.substrait|output.ron>                 Generate a Substrait Kernel or its RON source\n");
     s.push_str("  loom convert <input> <output>                         Convert between a Substrait Kernel and RON source\n");
-    s.push_str("  loom verify-plan <plan.substrait> [--table NAME]... [--input FILE] [--root N]\n");
+    s.push_str("  loom verify-plan <plan.substrait> [--stage validate|capabilities|authorize|all] [--table NAME]... [--input FILE] [--root N]\n");
     s.push_str("  loom verify-l2core <program.ron|program.substrait|--sample>  Verify a Substrait Kernel or RON source\n");
     s.push_str("  loom help                                            Print this message\n");
     s
@@ -87,11 +87,13 @@ fn verify_plan(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     let mut tables = Vec::new();
     let mut input = None;
     let mut root = None;
+    let mut stage = None;
     while let Some(flag) = args.next() {
         let value = args.next().ok_or_else(usage)?;
         match flag.as_str() {
             "--input" if input.is_none() => input = Some(value),
             "--table" => tables.push(value),
+            "--stage" if stage.is_none() => stage = Some(value),
             "--root" if root.is_none() => {
                 root = Some(
                     value
@@ -111,8 +113,31 @@ fn verify_plan(mut args: impl Iterator<Item = String>) -> Result<(), String> {
         .read_to_end(&mut bytes)
         .map_err(|e| e.to_string())?;
     let root = root.unwrap_or(0);
-    loom_ffi::plan::compile_plan(&bytes, &tables, input.as_deref(), root)?;
-    println!("Validated Substrait Plan (root {root}). Catalog, file access and content checks occur in DuckDB.");
+    let plan = loom_ffi::plan::validate_plan(&bytes, root)?;
+    match stage.as_deref().unwrap_or("all") {
+        "validate" => {
+            if plan.has_opaque_extensions() {
+                println!("Validated Substrait structure (root {root}). Opaque extension semantics remain unchecked.");
+            } else {
+                println!("Validated Substrait Plan (root {root}). Capabilities and authorization not checked.");
+            }
+        }
+        "capabilities" => {
+            plan.check_capabilities()?;
+            println!(
+                "DuckDB operator capabilities satisfied (root {root}). Authorization not checked."
+            );
+        }
+        "authorize" => {
+            plan.authorize(&tables, input.as_deref())?;
+            println!("Read-only grants satisfied (root {root}). Capabilities not checked.");
+        }
+        "all" => {
+            plan.bind(&tables, input.as_deref())?;
+            println!("Validated Substrait Plan (root {root}). Catalog, file access and content checks occur in DuckDB.");
+        }
+        _ => return Err("expected --stage validate, capabilities, authorize or all".into()),
+    }
     Ok(())
 }
 
