@@ -2,7 +2,7 @@
 
 DuckDB reads local Lance snapshots, Parquet and Lance columns including FSST, and SafeTensors matrices through the existing indexed reader. CI checks nine fixed-width files with the current and frozen DuckDB consumers. The Lean and K jobs use a shared Rust corpus for reads and loops. The indexed Lean model covers FSST row and output bounds.
 
-On 2026-12-16, quick task 261216-p6y tested the standalone Loom MCP server with the native Codex CLI.
+On 2026-12-16, quick task 261216-ri5 separated the MCP gateway from DuckDB and tested one HTTP order status.
 
 ### Quick Tasks Completed
 
@@ -27,3 +27,4 @@ On 2026-12-16, quick task 261216-p6y tested the standalone Loom MCP server with 
 | 261216-iju | Offline Codex CLI in front of the isolated Loom worker | 2026-12-16 | 1adc54f | [Summary](quick/261216-iju-run-codex-cli-inside-a-network-isolated-/261216-iju-SUMMARY.md) |
 | 261216-oty | Standalone MCP order gateway and 26 cases on Parquet and Lance | 2026-12-16 | 33d8bcc | [Summary](quick/261216-oty-build-standalone-loom-mcp-server-and-run/261216-oty-SUMMARY.md) |
 | 261216-p6y | Live Codex MCP trial with synthetic orders and five recorded scenarios | 2026-12-16 | a3af6c5 | [Summary](quick/261216-p6y-trial-native-codex-cli-against-loom-mcp-/261216-p6y-SUMMARY.md) |
+| 261216-ri5 | Optional DuckDB backend and one HTTP order status over MCP | 2026-12-16 | 971d214 | [Summary](quick/261216-ri5-decouple-mcp-core-and-test-a-read-only-h/261216-ri5-SUMMARY.md) |
