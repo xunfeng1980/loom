@@ -21,7 +21,6 @@ set(DUCKDB_VERSION v1.5.3)
 # ---------------------------------------------------------------------------
 # Step 1: cargo build trigger — ensures the sidecar staticlib is fresh before link.
 # D-03: the staticlib must be rebuilt before the C++ extension links against it.
-# Phase 101: sidecar-only mode is now the only code path.
 # ---------------------------------------------------------------------------
 add_custom_target(loom_ffi_build ALL
     BYPRODUCTS "${LIBLOOM_FFI}"
@@ -36,7 +35,6 @@ add_custom_target(loom_ffi_build ALL
 # Step 2: The DuckDB extension shared library.
 # The UDF lowering and the existing scan share one Rust static library.
 # Includes: duckdb.hpp (amalgam) and loom.h (sidecar FFI header).
-# Phase 101: LOOM_SIDECAR_ONLY is always defined — the only code path.
 # ---------------------------------------------------------------------------
 add_library(loom_loadable_extension SHARED
     "${CMAKE_SOURCE_DIR}/loom_extension.cpp"
@@ -73,7 +71,6 @@ target_include_directories(loom_loadable_extension PRIVATE
     "${CMAKE_SOURCE_DIR}/vendor/duckdb-src"
     "${WORKSPACE_ROOT}/crates/loom-ffi/include"
 )
-target_compile_definitions(loom_loadable_extension PRIVATE LOOM_SIDECAR_ONLY)
 
 # Link the Rust decoder on both platforms.
 target_link_libraries(loom_loadable_extension PRIVATE
