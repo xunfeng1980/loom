@@ -1,7 +1,7 @@
 //! One task per pipe. Input is eight snapshot bytes followed by one canonical
 //! Substrait Kernel plan through EOF. No names, URLs, access tokens or host policy.
 use arrow_array::{Array, StringArray};
-use loom_interp::l2core_interp::{interpret_l2core, InputSlices};
+use loom_ffi::interp::l2core_interp::{interpret_l2core, InputSlices};
 use loom_ir_core::full_verifier::verify_l2_core;
 use loom_ir_core::l2_core::{Capability, L2CoreProgram, L2DataType};
 use loom_ir_core::substrait::{decode_l2core_program, encode_l2core_program};

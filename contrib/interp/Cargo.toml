@@ -1,8 +1,0 @@
-[package]
-name = "loom-interp"
-version = "0.1.0"
-edition = "2021"
-description = "Loom offline verification interpreter — thin re-export of loom-ffi::interp"
-
-[dependencies]
-loom-ffi = { path = "../../crates/loom-ffi", default-features = false }

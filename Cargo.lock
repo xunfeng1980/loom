@@ -3577,7 +3577,7 @@ dependencies = [
  "arrow",
  "hex",
  "libc",
- "loom-interp",
+ "loom-ffi",
  "loom-ir-core",
  "loom-lance-layout",
  "loom-parquet-ingress",
@@ -3622,13 +3622,6 @@ dependencies = [
  "substrait-prost",
  "tempfile",
  "tokio",
-]
-
-[[package]]
-name = "loom-interp"
-version = "0.1.0"
-dependencies = [
- "loom-ffi",
 ]
 
 [[package]]
@@ -3718,7 +3711,7 @@ version = "0.1.0"
 dependencies = [
  "arrow-array",
  "libc",
- "loom-interp",
+ "loom-ffi",
  "loom-ir-core",
  "ron",
  "seccompiler",

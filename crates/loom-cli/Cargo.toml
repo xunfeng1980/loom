@@ -12,10 +12,10 @@ path = "src/main.rs"
 arrow = { workspace = true }
 hex = "0.4.3"
 loom-sensor = { path = "../loom-sensor" }
-loom-interp = { path = "../../contrib/interp" }
+loom-ffi = { path = "../loom-ffi", default-features = false }
 loom-ir-core = { path = "../loom-ir-core" }
 loom-parquet-ingress = { path = "../loom-parquet-ingress" }
-loom-lance-layout = { path = "../loom-lance-ingress/layout" }
+loom-lance-layout = { path = "../loom-lance-layout" }
 loom-safetensors-layout = { path = "../loom-safetensors-layout" }
 reqwest = { version = "0.12.28", default-features = false, features = ["blocking", "rustls-tls-native-roots"] }
 ron = { workspace = true }

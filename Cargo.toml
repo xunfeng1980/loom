@@ -9,11 +9,10 @@ members = [
     "crates/loom-vortex-ingress",
     "crates/loom-source-ingress",
     "crates/loom-lance-ingress",
-    "crates/loom-lance-ingress/layout",
+    "crates/loom-lance-layout",
     "crates/loom-parquet-ingress",
     "crates/loom-safetensors-layout",
     "crates/loom-substrait-scan",
-    "contrib/interp",
 ]
 
 # Shared dependency versions — all downstream crates reference these via `.workspace = true`.

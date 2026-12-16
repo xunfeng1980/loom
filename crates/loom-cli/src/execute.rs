@@ -4,7 +4,7 @@ use std::io;
 use std::ops::Range;
 
 use arrow::{array::make_array, json, record_batch::RecordBatch};
-use loom_interp::l2core_interp::{interpret_l2core, schema_from_columns};
+use loom_ffi::interp::l2core_interp::{interpret_l2core, schema_from_columns};
 use loom_ir_core::l2_core::{Capability, L2CoreProgram};
 
 mod operation;

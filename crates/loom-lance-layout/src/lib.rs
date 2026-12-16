@@ -296,7 +296,7 @@ mod tests {
     #[test]
     fn old_writer_and_corrupted_layouts() {
         let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../tests/fixtures/legacy/legacy-v1.lance/data");
+            .join("../loom-lance-ingress/tests/fixtures/legacy/legacy-v1.lance/data");
         let path = std::fs::read_dir(directory)
             .unwrap()
             .map(|e| e.unwrap().path())

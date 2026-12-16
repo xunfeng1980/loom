@@ -9,12 +9,12 @@ bytes = "1"
 arrow-array = { workspace = true }
 arrow-schema = { workspace = true }
 base64 = "0.22.1"
-loom-ir-core = { path = "../../crates/loom-ir-core" }
+loom-ir-core = { path = "../loom-ir-core" }
 loom-source-ingress = { path = "../loom-source-ingress" }
 parquet = { workspace = true }
 thrift = { version = "0.17", default-features = false }
 crc32fast = "1.5"
 
 [dev-dependencies]
-loom-ffi = { path = "../../crates/loom-ffi", default-features = false }
+loom-ffi = { path = "../loom-ffi", default-features = false }
 tempfile = { workspace = true }

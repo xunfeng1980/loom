@@ -6,7 +6,7 @@ description = "Single-use L2Core sensor interpreter for the Loom isolation exper
 
 [dependencies]
 arrow-array = { workspace = true }
-loom-interp = { path = "../../contrib/interp" }
+loom-ffi = { path = "../loom-ffi", default-features = false }
 loom-ir-core = { path = "../loom-ir-core" }
 serde = { workspace = true }
 
