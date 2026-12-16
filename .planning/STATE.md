@@ -2,7 +2,7 @@
 
 DuckDB reads local Lance snapshots, Parquet and Lance columns including FSST, and SafeTensors matrices through the existing indexed reader. CI checks nine fixed-width files with the current and frozen DuckDB consumers. The Lean and K jobs use a shared Rust corpus for reads and loops. The indexed Lean model covers FSST row and output bounds.
 
-On 2026-12-16, quick task 261216-vmx added direct Substrait scalar expressions to the DuckDB vector and LLVM UDFs and measured clip against handwritten C++.
+On 2026-12-16, quick task 261216-w74 added a Substrait extension table for SafeTensors and compared MiniLM token queries with LIX1 in DuckDB.
 
 ### Quick Tasks Completed
 
@@ -34,3 +34,4 @@ On 2026-12-16, quick task 261216-vmx added direct Substrait scalar expressions t
 | 261216-uln | Fused LLVM scalar UDFs and cached DuckDB performance | 2026-12-16 | 058f348 | [Summary](quick/261216-uln-jit-fused-duckdb-scalar-udf-benchmark/261216-uln-SUMMARY.md) |
 | 261216-v41 | DuckDB SQL service with loopback HTTP and pinned UDF plans | 2026-12-16 | 056c0e5 | [Summary](quick/261216-v41-duckdb-sql-register-serve-services-stop-/261216-v41-SUMMARY.md) |
 | 261216-vmx | Direct Substrait scalar UDFs and LLVM clip comparison | 2026-12-16 | 25bc10d | [Summary](quick/261216-vmx-direct-substrait-clip-udf-llvm-jit-and-n/261216-vmx-SUMMARY.md) |
+| 261216-w74 | SafeTensors via Substrait extension tables and LIX1 in DuckDB | 2026-12-16 | 26b9c16 | [Summary](quick/261216-w74-substrait-extensiontable-safetensors-duc/261216-w74-SUMMARY.md) |

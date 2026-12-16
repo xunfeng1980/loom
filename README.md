@@ -150,16 +150,21 @@ Keep the local files immutable during use.
 
 ## Query SafeTensors with the same DuckDB extension
 
-The current CLI can select a tensor from a checkpoint and generate an adjacent
-sidecar. An existing LIX1 reader can then query weights in the original file.
+Choose a tensor and write a Substrait extension table next to the checkpoint.
+Load the current Loom DuckDB extension and pass the plan explicitly.
 
 ```sh
-target/release/loom sidecar generate model.safetensors --tensor embeddings.word_embeddings.weight
+target/release/loom sidecar generate model.safetensors --tensor embeddings.word_embeddings.weight --format substrait
+```
+
+```sql
+SELECT * FROM loom_scan('model.safetensors', substrait := 'model.safetensors.substrait') LIMIT 1;
 ```
 
 For MiniLM this projects one of 104 tensors as 30,522 rows of `FLOAT[384]`.
+Omit both `--format substrait` and the SQL option for the original LIX1 path.
 The [worked example](docs/duckdb-safetensors.md) includes model download,
-SQL nearest neighbors and a byte-for-byte comparison with the reference reader.
+SQL nearest neighbors, SDK byte checks and timings for both paths.
 
 ## Apply an IR function to a DuckDB column
 

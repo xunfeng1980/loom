@@ -115,14 +115,19 @@ SELECT * FROM loom_scan('values.parquet') LIMIT 5;"
 
 ## 用同一个 DuckDB 扩展读取 SafeTensors
 
-用新版 CLI 为本地模型选择一个张量，生成相邻的 sidecar。已有的 LIX1 扩展可以直接从原文件中读取权重。
+用 CLI 选择一个张量，生成 Substrait 扩展表计划。加载新版 Loom DuckDB 扩展后，在 SQL 中指定计划文件。
 
 ```sh
-target/release/loom sidecar generate model.safetensors --tensor embeddings.word_embeddings.weight
+target/release/loom sidecar generate model.safetensors --tensor embeddings.word_embeddings.weight --format substrait
+```
+
+```sql
+SELECT * FROM loom_scan('model.safetensors', substrait := 'model.safetensors.substrait') LIMIT 1;
 ```
 
 在 MiniLM 的 104 个张量中，这个矩阵对应 30,522 行 `FLOAT[384]`。
-[完整示例](docs/duckdb-safetensors.md)包含模型下载、SQL 近邻查询和逐字节对照。
+同时省略 CLI 的 `--format substrait` 和 SQL 的 `substrait` 参数即可沿用 LIX1。
+[完整示例](docs/duckdb-safetensors.md)包含模型下载、SQL 近邻查询、SDK 逐字节校验和两条路径的性能对照。
 
 ## 用 IR 对 DuckDB 的列做计算
 
