@@ -27,7 +27,7 @@ The sidecar is strippable metadata carried alongside host data:
 Engines that understand Loom take the verifiable-native fast path; engines that
 don't keep reading with their own host-native reader.
 
-## Read physical Parquet integer pages in DuckDB
+## Read Parquet and Lance data files in DuckDB
 
 Run from the repository root with Rust, CMake, a C++17 compiler and DuckDB CLI
 v1.5.3. The script builds and loads the extension, writes 10,000 temporary rows,
@@ -56,12 +56,22 @@ LOAD '$(pwd)/contrib/duckdb-ext/build/loom.duckdb_extension';
 SELECT * FROM loom_scan('values.parquet') LIMIT 5;"
 ```
 
-The generator accepts one nonempty row group with one V1 data page per column.
-Every column must be a flat, required, uncompressed PLAIN signed INT32 or INT64
-without a dictionary. Unsupported columns reject the whole file. The generator
-parses file and page metadata, then the interpreter reads values from slices of
-the original file. The extension currently loads the entire file and materializes
-the Arrow result at bind time.
+The same commands accept a standalone `values.lance` data file. Use one
+`loom_scan` extension for both formats. The [file version test](docs/duckdb-file-versions.md)
+compares nine files against their native readers and includes an older reader
+that cannot load the tested Lance 2.1 and 2.2 files.
+
+- Parquet supports multiple row groups and V1/V2 PLAIN pages, required,
+  uncompressed and without dictionaries.
+- Lance supports flat buffers in 2.0 and all-valid flat mini-blocks in 2.1
+  and 2.2. Supply an individual data file from the dataset.
+- All columns must be signed 32/64-bit integers or 32/64-bit floats.
+  Unsupported layouts reject the whole file.
+
+Generation reads the original file offline and writes an adjacent sidecar.
+At bind, the extension verifies the IR and streams through all byte ranges
+to check their BLAKE3 hashes. Execution reads projected columns directly
+into DuckDB vectors in parallel. Keep the local file immutable during use.
 
 ## Handwritten IR demo
 
@@ -150,14 +160,18 @@ bash scripts/e2e-full.sh
 
 ## FFI Surface
 
-Seven C ABI entry points provide the complete sidecar lifecycle:
+The sidecar C ABI supports both Arrow output and direct vector scans.
 
 ```
 loom_extract       → read sidecar (external file first, then embedded)
 loom_verify        → semantic verification + BLAKE3 content hash
 loom_verify_json   → structured facts/diagnostics JSON
 loom_route         → 4-gate routing decision
-loom_decode         → full decode loop (route → verify → decode)
+loom_decode        → verified Arrow IPC output
+loom_decode_carray → verified Arrow C Data Interface output
+loom_scan_open     → verify a physical scan plan and expose its Arrow schema
+loom_scan_read     → fill one fixed-width vector from a projected column
+loom_scan_close    → release the plan and file descriptor
 loom_free_cstr     → free returned strings
 loom_free_bytes    → free returned byte buffers
 ```
@@ -197,6 +211,8 @@ loom_free_bytes    → free returned byte buffers
 
  Host data + sidecar
     │
+    ├──→ Verified fixed-width copy loops (loom_scan_open)
+    │      → projected windows → DuckDB vectors (loom_scan_read)
     └──→ L2Core interpreter  (loom_decode)
            extract → verify → 4-gate route → interpret
            → Arrow RecordBatch (IPC + C Data Interface)

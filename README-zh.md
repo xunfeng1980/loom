@@ -20,7 +20,7 @@ Sidecar 是携带在宿主数据旁的可剥离元数据：
 
 理解 Loom 的引擎走可验证的原生快速路径；不理解的引擎继续用自己的原生 reader 读取。
 
-## 用 DuckDB 直接读取 Parquet 整数页
+## 用 DuckDB 直接读取 Parquet 和 Lance 数据文件
 
 在仓库根目录运行下面的脚本。需要 Rust、CMake、C++17 编译器和 DuckDB CLI v1.5.3。
 脚本会在临时目录生成一万行数据，构建并加载扩展，用 DuckDB 原生读取器逐行核对
@@ -48,10 +48,16 @@ LOAD '$(pwd)/contrib/duckdb-ext/build/loom.duckdb_extension';
 SELECT * FROM loom_scan('values.parquet') LIMIT 5;"
 ```
 
-支持单个非空行组，每列恰好一个 V1 数据页，列必须是非嵌套、必填、无压缩、
-无字典的 PLAIN 有符号 INT32 或 INT64。任一列不满足条件，整个文件都会被拒绝。
-生成器只解析文件和页的元数据。解释器直接从原始文件的字节切片读值。
-当前扩展会在绑定时读取整份文件，并将结果完整物化到 Arrow。
+将上述命令的文件名换成 `values.lance` 即可加载 Lance 数据文件。两种格式共用同一个
+`loom_scan` 扩展。[跨版本加载测试](docs/duckdb-file-versions.md) 用九个文件逐行核对原生读取器的输出，
+并复现了旧版 PyLance 无法加载所测 Lance 2.1 和 2.2 文件的情况。
+
+- Parquet 支持多行组、多页和 V1/V2 数据页。列必须为必填、无压缩、无字典的 PLAIN 编码。
+- Lance 支持 2.0 的连续定宽列和 2.1、2.2 的全有效定宽小块。输入为单个数据文件，不处理数据集目录。
+- 两种格式均支持 32 位和 64 位有符号整数、单精度和双精度浮点数。任一列超出范围，生成器就会拒绝整个文件。
+
+生成器离线读取原文件，写出相邻的 sidecar。绑定查询时，扩展验证 IR，并分块读取完整文件核对 BLAKE3。
+执行时只读取所需列，按行区间并行写入 DuckDB 向量。扫描期间请保持本地文件不变。
 
 ## 手写 IR 演示
 
@@ -138,14 +144,18 @@ bash scripts/e2e-full.sh
 
 ## FFI 接口
 
-七个 C ABI 入口点提供完整的 sidecar 生命周期：
+sidecar 的 C ABI 支持 Arrow 输出和直接写入向量。
 
 ```
 loom_extract       → 读取 sidecar（先外部文件，再内嵌元数据）
 loom_verify        → 语义验证 + BLAKE3 内容哈希
 loom_verify_json   → 结构化 facts/diagnostics JSON
 loom_route         → 4 关路由决策
-loom_decode         → 完整解码闭环（route → verify → decode）
+loom_decode        → 验证后输出 Arrow IPC
+loom_decode_carray → 验证后输出 Arrow C Data Interface 数组
+loom_scan_open     → 验证物理扫描计划，返回 Arrow 模式
+loom_scan_read     → 将指定列的行区间写入定宽向量
+loom_scan_close    → 释放扫描计划和文件描述符
 loom_free_cstr     → 释放返回的字符串
 loom_free_bytes    → 释放返回的字节缓冲
 ```
@@ -185,6 +195,8 @@ loom_free_bytes    → 释放返回的字节缓冲
 
  宿主数据 + sidecar
     │
+    ├──→ 已验证的定宽复制循环（loom_scan_open）
+    │      → 所需列的字节区间 → DuckDB 向量（loom_scan_read）
     └──→ L2Core 解释器（loom_decode）
            extract → verify → 4 门路由 → 解释执行
            → Arrow RecordBatch（IPC + C Data Interface）
