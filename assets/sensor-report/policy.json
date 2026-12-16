@@ -1,0 +1,15 @@
+{
+  "files": {
+    "sensor": {"path": "sensor.bin", "access": "read", "offset": 0, "length": 8}
+  },
+  "network": {
+    "monitor": {
+      "url": "http://127.0.0.1:8080/report",
+      "method": "POST",
+      "max_requests": 1,
+      "allow_redirect": false,
+      "body": {"status": ["OK", "ALERT"]}
+    }
+  },
+  "compute": {"max_steps": 100, "max_rows": 1}
+}

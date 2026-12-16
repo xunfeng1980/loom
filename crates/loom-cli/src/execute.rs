@@ -90,7 +90,7 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
 
 // ReadInput is slice-relative. The host separately checks absolute endpoints
 // for every declared input before opening the data source.
-fn authorize(
+pub(crate) fn authorize(
     program: &L2CoreProgram,
     limit: usize,
 ) -> Result<HashMap<String, Range<usize>>, String> {

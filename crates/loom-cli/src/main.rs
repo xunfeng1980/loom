@@ -1,5 +1,6 @@
 #![allow(deprecated)]
 mod execute;
+mod report;
 
 use std::env;
 use std::fs;
@@ -25,6 +26,7 @@ fn run() -> Result<(), String> {
     let command = args.next().ok_or_else(usage)?;
 
     match command.as_str() {
+        "verify" | "execute" => report::run(&command, args),
         "run" => execute::run(args),
         "sidecar" => {
             let mode = args.next().ok_or_else(sidecar_usage)?;
@@ -58,6 +60,9 @@ fn usage() -> String {
     let mut s = String::new();
     s.push_str("loom — L2Core and sidecar CLI\n\n");
     s.push_str("USAGE:\n");
+    s.push_str("  ");
+    s.push_str(report::USAGE);
+    s.push_str("\n      Verify or execute the two-reading sensor report with a local monitor.\n");
     s.push_str("  ");
     s.push_str(execute::USAGE);
     s.push_str("\n      Grant the first N input bytes and emit JSON lines.\n");
