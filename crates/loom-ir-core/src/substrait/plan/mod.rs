@@ -25,7 +25,23 @@ fn ident(s: &str) -> Result<String> {
 
 mod compiler;
 mod expr;
+mod policy;
 mod wire;
+
+pub use policy::ValidatedPlan;
+
+/// Validate a complete Plan using the pinned Substrait schema and Loom's
+/// typed expression profile. No database, file or execution grant is needed.
+pub fn validate(
+    bytes: &[u8],
+    root: usize,
+    verify_leaf: fn(&[u8]) -> Result<()>,
+) -> Result<ValidatedPlan> {
+    match compiler::validate(bytes, root, verify_leaf).map_err(|e| format!("invalid plan: {e}"))? {
+        compiler::Analysis::Checked(plan) => Ok(plan),
+        compiler::Analysis::Incomplete(reason) => Err(format!("incomplete validation: {reason}")),
+    }
+}
 
 /// Compile an entire bounded, read-only Plan for the DuckDB binder. The
 /// caller, never the Plan, grants catalog and file access.
@@ -36,5 +52,5 @@ pub fn compile(
     root: usize,
     verify_leaf: fn(&[u8]) -> Result<()>,
 ) -> Result<String> {
-    compiler::compile(bytes, tables, input, root, verify_leaf)
+    validate(bytes, root, verify_leaf)?.bind(tables, input)
 }

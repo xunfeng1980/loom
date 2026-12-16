@@ -26,7 +26,7 @@ fn union_sql(pieces: Vec<Query>, op: &str) -> Result<Query> {
     }
     let sql = parts.join(&format!(" {op} "));
     check_len(sql.len())?;
-    Ok(Query { sql, types })
+    Ok(Query::known(sql, types))
 }
 
 impl Planner<'_> {

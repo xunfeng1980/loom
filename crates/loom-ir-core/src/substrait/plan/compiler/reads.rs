@@ -12,6 +12,18 @@ impl Planner<'_> {
             .base_schema
             .as_ref()
             .ok_or("missing ReadRel.base_schema")?;
+        let types = self.schema_types(schema)?;
+        let fields = names::source(&types, &schema.names, alias)?;
+        self.read_source(r, alias, schema, types, fields)
+    }
+
+    pub(super) fn schema(&self, schema: &NamedStruct) -> Result<Vec<Type>> {
+        let types = self.schema_types(schema)?;
+        names::source(&types, &schema.names, "t")?;
+        Ok(types)
+    }
+
+    fn schema_types(&self, schema: &NamedStruct) -> Result<Vec<Type>> {
         let row = schema
             .r#struct
             .as_ref()
@@ -20,31 +32,29 @@ impl Planner<'_> {
             return Err("expected required row struct".into());
         }
         check_width(row.types.len())?;
-        let types = row
-            .types
+        row.types
             .iter()
             .map(|t| self.functions.resolve_type(t))
-            .collect::<Result<Vec<_>>>()?;
-        let fields = names::source(&types, &schema.names, alias)?;
+            .collect()
+    }
+
+    fn read_source(
+        &mut self,
+        r: &ReadRel,
+        alias: &str,
+        schema: &NamedStruct,
+        types: Vec<Type>,
+        fields: Vec<String>,
+    ) -> Result<Query> {
         let mut q = match r.read_type.as_ref().ok_or("missing read type")? {
             ReadType::VirtualTable(v) => self.values(v, &types)?,
             other => {
                 let source = match other {
                     ReadType::NamedTable(t) => {
-                        if t.names.is_empty()
-                            || t.names.len() > 3
-                            || t.names.iter().any(|n| {
-                                n.is_empty()
-                                    || n.contains(['.', '/', '\\', ':', '*', '?', '[', ']'])
-                                    || n.to_ascii_lowercase().starts_with("__loom_")
-                            })
-                        {
-                            return Err("invalid catalog identifier".into());
+                        if t.names.is_empty() {
+                            return Err("missing catalog identifier".into());
                         }
-                        let name = t.names.join(".");
-                        if !self.tables.contains(&name) {
-                            return Err("denied: named table not granted in tables".into());
-                        }
+                        self.require(Need::Table(t.names.clone()));
                         t.names
                             .iter()
                             .map(|n| ident(n))
@@ -53,7 +63,24 @@ impl Planner<'_> {
                     }
                     ReadType::LocalFiles(files) => self.local(files, schema)?,
                     ReadType::ExtensionTable(ext) => self.physical(schema, ext)?,
-                    ReadType::IcebergTable(_) => return Err("unsupported Iceberg catalog".into()),
+                    ReadType::IcebergTable(iceberg) => {
+                        use read_rel::iceberg_table::{metadata_file_read::Snapshot, TableType};
+                        let TableType::Direct(file) = iceberg
+                            .table_type
+                            .as_ref()
+                            .ok_or("missing Iceberg metadata source")?;
+                        if file.metadata_uri.trim().is_empty() || file.metadata_uri.contains('\0') {
+                            return Err("invalid Iceberg metadata URI".into());
+                        }
+                        if matches!(&file.snapshot, Some(Snapshot::SnapshotId(id)) if id.trim().is_empty())
+                        {
+                            return Err("missing Iceberg snapshot ID".into());
+                        }
+                        // The metadata can reference further resources. A local
+                        // path grant does not authorize those transitive reads.
+                        self.require(Need::Iceberg);
+                        String::new()
+                    }
                     ReadType::VirtualTable(_) => unreachable!(),
                 };
                 let mut cols = Vec::new();
@@ -154,45 +181,70 @@ impl Planner<'_> {
                 .join(",");
             format!("SELECT * FROM (VALUES {}) AS v({names})", rows.join(","))
         };
-        Ok(Query {
-            sql,
-            types: types.to_vec(),
-        })
+        Ok(Query::known(sql, types.to_vec()))
     }
 
-    fn file(&self) -> Result<&str> {
-        let path = self
-            .input
-            .ok_or("denied: file read requires explicit input")?;
-        if path.is_empty() || path.contains(['\0', '*', '?', '[', ']']) || path.contains("://") {
-            return Err("denied: expected a single local input path".into());
+    fn local(&mut self, files: &read_rel::LocalFiles, schema: &NamedStruct) -> Result<String> {
+        if files.items.is_empty() {
+            return Err("missing local file".into());
         }
-        Ok(path)
-    }
-
-    fn local(&self, files: &read_rel::LocalFiles, schema: &NamedStruct) -> Result<String> {
-        let path = self.file()?;
-        let [f] = files.items.as_slice() else {
-            return Err("expected one granted local file".into());
+        if files.items.len() != 1 {
+            self.require(Need::Unsupported("multiple file inputs"));
+        }
+        for f in &files.items {
+            let uri = match f.path_type.as_ref().ok_or("missing file path")? {
+                PathType::UriFile(uri) | PathType::UriPath(uri) => {
+                    self.require(Need::File(Some(uri.clone())));
+                    uri
+                }
+                PathType::UriFolder(uri) | PathType::UriPathGlob(uri) => {
+                    self.require(Need::FolderOrGlob);
+                    uri
+                }
+            };
+            if uri.is_empty() || uri.contains('\0') {
+                return Err("invalid file URI".into());
+            }
+            if f.start != 0 || f.length != 0 || f.partition_index != 0 {
+                self.require(Need::Unsupported("file slice or partition"));
+            }
+            match f
+                .file_format
+                .as_ref()
+                .ok_or("missing LocalFiles encoding")?
+            {
+                FileFormat::Parquet(_) => (),
+                FileFormat::Text(t) => {
+                    if t.field_delimiter.is_empty()
+                        || t.max_line_size > 16 << 20
+                        || [&t.field_delimiter, &t.quote, &t.escape]
+                            .iter()
+                            .any(|s| s.contains('\0'))
+                        || t.value_treated_as_null
+                            .as_ref()
+                            .is_some_and(|s| s.contains('\0'))
+                    {
+                        return Err("invalid CSV options or line budget".into());
+                    }
+                }
+                FileFormat::Extension(detail) => {
+                    self.require(Need::Extension(any_url(Some(detail))?.to_owned()));
+                }
+                FileFormat::Orc(_) | FileFormat::Dwrf(_) | FileFormat::Arrow(_) => {
+                    self.require(Need::Unsupported("LocalFiles encoding"));
+                }
+            }
+        }
+        // Validate the entire list, but render the schema at most once.
+        let [file] = files.items.as_slice() else {
+            return Ok(String::new());
         };
-        let Some(PathType::UriFile(uri) | PathType::UriPath(uri)) = &f.path_type else {
-            return Err("denied: folder or glob".into());
-        };
-        if uri != path && !(path.starts_with('/') && uri == &format!("file://{path}")) {
-            return Err("denied: URI differs from granted input".into());
-        }
-        if f.start != 0 || f.length != 0 || f.partition_index != 0 {
-            return Err("unsupported file slice or partition".into());
-        }
-        let path = quote(path)?;
-        match &f.file_format {
+        let path = FILE_SLOT;
+        match &file.file_format {
             Some(FileFormat::Parquet(_)) => {
                 Ok(format!("read_parquet({path},hive_partitioning=false)"))
             }
             Some(FileFormat::Text(t)) => {
-                if t.field_delimiter.is_empty() || t.max_line_size > 16 << 20 {
-                    return Err("invalid CSV delimiter or line budget".into());
-                }
                 let columns = schema
                     .names
                     .iter()
@@ -225,11 +277,22 @@ impl Planner<'_> {
                     t.header_lines_to_skip
                 ))
             }
-            _ => Err("unsupported LocalFiles encoding".into()),
+            _ => Ok(String::new()), // capability recorded above
         }
     }
 
     fn physical(&mut self, schema: &NamedStruct, ext: &read_rel::ExtensionTable) -> Result<String> {
+        let url = any_url(ext.detail.as_ref())?;
+        if !matches!(
+            url,
+            INDEXED
+                | KERNEL
+                | "type.googleapis.com/loom.scan.v1.FixedWidthScan"
+                | "type.googleapis.com/loom.scan.v1.DecodeScan"
+        ) {
+            self.require(Need::Extension(url.to_owned()));
+            return Ok(String::new());
+        }
         if schema.names.len() != schema.r#struct.as_ref().unwrap().types.len() {
             return Err("unsupported nested struct in physical schema".into());
         }
@@ -247,24 +310,19 @@ impl Planner<'_> {
             self.plan.version.as_ref().unwrap().producer.clone(),
             &detail.type_url,
         );
-        match detail.type_url.as_str() {
-            INDEXED | KERNEL => {
-                let binding = self
-                    .plan
-                    .advanced_extensions
-                    .as_ref()
-                    .and_then(|x| x.enhancement.clone())
-                    .ok_or("physical read requires Bindings")?;
-                leaf.advanced_extensions = Some(extensions::AdvancedExtension {
-                    enhancement: Some(binding),
-                    optimization: vec![],
-                });
-                leaf.expected_type_urls.push(BINDINGS.into());
-                self.bound_reads += 1;
-            }
-            "type.googleapis.com/loom.scan.v1.FixedWidthScan"
-            | "type.googleapis.com/loom.scan.v1.DecodeScan" => (),
-            _ => return Err("unsupported extension table".into()),
+        if matches!(url, INDEXED | KERNEL) {
+            let binding = self
+                .plan
+                .advanced_extensions
+                .as_ref()
+                .and_then(|x| x.enhancement.clone())
+                .ok_or("physical read requires Bindings")?;
+            leaf.advanced_extensions = Some(extensions::AdvancedExtension {
+                enhancement: Some(binding),
+                optimization: vec![],
+            });
+            leaf.expected_type_urls.push(BINDINGS.into());
+            self.bound_reads += 1;
         }
         // Reuse loom_scan's verifier, file checks, and JIT. It receives exactly
         // the original physical leaf, without the outer relational operators.
@@ -275,9 +333,9 @@ impl Planner<'_> {
             write!(out, "{b:02x}").unwrap();
             out
         });
+        self.require(Need::File(None));
         Ok(format!(
-            "system.main.loom_scan({},substrait_bytes := system.main.from_hex('{hex}'))",
-            quote(self.file()?)?
+            "system.main.loom_scan({FILE_SLOT},substrait_bytes := system.main.from_hex('{hex}'))"
         ))
     }
 }
@@ -327,9 +385,6 @@ impl Planner<'_> {
             "SELECT CAST(v AS {cast}) AS c0 FROM system.main.generate_series({}) AS g(v)",
             args.join(",")
         );
-        Ok(Query {
-            sql,
-            types: vec![ty],
-        })
+        Ok(Query::known(sql, vec![ty]))
     }
 }

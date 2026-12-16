@@ -2,13 +2,19 @@
 //! only at the authorized catalog boundary and at the final projection.
 use super::{
     expr::{self, Functions},
-    ident, quote, wire, Expr, Result,
+    ident,
+    policy::{Need, Requirement, FILE_SLOT},
+    quote, wire, Expr, Result, ValidatedPlan,
 };
 use std::collections::HashSet;
 use substrait_prost::{expression::RexType, plan_rel, r#type as ty, rel::RelType as R, *};
 
+use distribution::any_url;
+
+mod distribution;
 mod grouping;
 mod joins;
+mod mutations;
 mod names;
 mod reads;
 mod subquery;
@@ -16,12 +22,47 @@ mod subquery;
 const MAX_COLS: usize = 1024;
 const MAX_SQL: usize = 4 << 20;
 
+#[derive(Clone, Copy, PartialEq)]
+enum Shape {
+    Known,
+    Opaque,
+    NoOutput,
+}
+
+#[derive(Clone)]
 struct Query {
+    shape: Shape,
     sql: String,
     types: Vec<Type>,
 }
 
 impl Query {
+    fn known(sql: String, types: Vec<Type>) -> Self {
+        Self {
+            sql,
+            types,
+            shape: Shape::Known,
+        }
+    }
+
+    fn schema(types: Vec<Type>) -> Self {
+        Self::known(String::new(), types)
+    }
+
+    fn unresolved() -> Self {
+        Self {
+            shape: Shape::Opaque,
+            ..Self::schema(vec![])
+        }
+    }
+
+    fn statement() -> Self {
+        Self {
+            shape: Shape::NoOutput,
+            ..Self::schema(vec![])
+        }
+    }
+
     fn cols(&self, alias: &str) -> Vec<Expr> {
         self.types
             .iter()
@@ -50,7 +91,7 @@ impl Query {
         };
         let sql = format!("SELECT {projection} {rest}");
         check_len(sql.len())?;
-        Ok(Self { sql, types })
+        Ok(Self::known(sql, types))
     }
 
     fn emit(self, common: Option<&RelCommon>) -> Result<Self> {
@@ -59,6 +100,19 @@ impl Query {
             return Ok(self);
         };
         check_width(emit.output_mapping.len())?;
+        if self.shape == Shape::NoOutput {
+            if !emit.output_mapping.is_empty() {
+                return Err("invalid emit field on a statement with no output".into());
+            }
+            return Ok(self);
+        }
+        if self.shape == Shape::Opaque {
+            // Only the extension can determine the upper bound.
+            if emit.output_mapping.iter().any(|i| *i < 0) {
+                return Err("invalid negative emit field".into());
+            }
+            return Ok(self);
+        }
         let cols = self.cols("src");
         let projection = emit
             .output_mapping
@@ -73,7 +127,7 @@ impl Query {
     }
 }
 
-fn check_len(n: usize) -> Result<()> {
+pub(super) fn check_len(n: usize) -> Result<()> {
     if n > MAX_SQL {
         Err("plan SQL budget exceeded".into())
     } else {
@@ -105,12 +159,14 @@ fn same_type(a: &Type, b: &Type) -> Result<()> {
 struct Planner<'a> {
     plan: &'a Plan,
     functions: Functions,
-    tables: &'a [String],
-    input: Option<&'a str>,
+    current: usize,
+    missing_schema: bool,
+    incomplete: Option<String>,
+    requirements: Vec<Requirement>,
     bound_reads: usize,
     verify_leaf: fn(&[u8]) -> Result<()>,
     visiting: HashSet<usize>,
-    outputs: Vec<Option<Vec<Type>>>,
+    outputs: Vec<Option<Query>>,
     ctes: Vec<String>,
     bytes: usize,
     next: usize,
@@ -118,13 +174,16 @@ struct Planner<'a> {
     outer: Vec<(Option<u32>, Vec<Expr>)>,
 }
 
-pub(super) fn compile(
+pub(super) enum Analysis {
+    Checked(ValidatedPlan),
+    Incomplete(String),
+}
+
+pub(super) fn validate(
     bytes: &[u8],
-    tables: &[String],
-    input: Option<&str>,
     root: usize,
     verify_leaf: fn(&[u8]) -> Result<()>,
-) -> Result<String> {
+) -> Result<Analysis> {
     let plan = wire::decode(bytes)?;
     let v = plan.version.as_ref().ok_or("missing Plan.version")?;
     if (v.major_number, v.minor_number, v.patch_number) != (0, 110, 0) || !v.git_hash.is_empty() {
@@ -161,8 +220,10 @@ pub(super) fn compile(
     let mut planner = Planner {
         plan: &plan,
         functions: Functions::new(&plan)?,
-        tables,
-        input,
+        current: 0,
+        missing_schema: false,
+        incomplete: None,
+        requirements: vec![],
         bound_reads: 0,
         verify_leaf,
         visiting: HashSet::new(),
@@ -176,10 +237,19 @@ pub(super) fn compile(
     let mut selected = None;
     let mut root_count = 0;
     for (i, entry) in plan.relations.iter().enumerate() {
-        let types = planner.entry(i)?;
+        let query = planner.entry(i)?;
         if let Some(plan_rel::RelType::Root(r)) = &entry.rel_type {
-            let fields = names::output(&types, &r.names)
-                .map_err(|e| format!("relations[{i}].root.names: {e}"))?;
+            let fields = if query.shape == Shape::Opaque {
+                // Names cannot establish the semantics or width of a custom
+                // operator. Check only what is known about the envelope.
+                for name in &r.names {
+                    ident(name)?;
+                }
+                vec![]
+            } else {
+                names::output(&query.types, &r.names)
+                    .map_err(|e| format!("relations[{i}].root.names: {e}"))?
+            };
             if root_count == root {
                 selected = Some((i, fields));
             }
@@ -196,26 +266,48 @@ pub(super) fn compile(
     }
     planner.functions.clear_bindings();
     let (index, fields) = selected.ok_or("missing or out-of-range result root")?;
-    if fields.is_empty() {
-        return Err("DuckDB requires at least one result column".into());
+    if let Some(reason) = planner.incomplete {
+        return Ok(Analysis::Incomplete(reason));
     }
-    let sql = format!(
-        "WITH {} SELECT {} FROM __loom_rel_{index}",
-        planner.ctes.join(", "),
-        fields.join(", ")
-    );
-    check_len(sql.len())?;
-    Ok(sql)
+    // Defer all backend and permission decisions until every entry has
+    // been checked. A statement with no result is valid at this layer.
+    let sql = if fields.is_empty() {
+        None
+    } else {
+        let sql = format!(
+            "WITH {} SELECT {} FROM __loom_rel_{index}",
+            planner.ctes.join(", "),
+            fields.join(", ")
+        );
+        check_len(sql.len())?;
+        Some(sql)
+    };
+    Ok(Analysis::Checked(ValidatedPlan {
+        sql,
+        requirements: planner.requirements,
+    }))
 }
 
 impl Planner<'_> {
+    fn require(&mut self, need: Need) {
+        self.requirements.push(Requirement {
+            entry: self.current,
+            need,
+        });
+    }
+
+    fn opaque(&mut self, url: &str) -> Result<Query> {
+        self.require(Need::Extension(url.to_owned()));
+        Ok(Query::unresolved())
+    }
+
     fn alias(&mut self) -> String {
         self.next += 1;
         format!("t{}", self.next)
     }
-    fn entry(&mut self, i: usize) -> Result<Vec<Type>> {
-        if let Some(Some(types)) = self.outputs.get(i) {
-            return Ok(types.clone());
+    fn entry(&mut self, i: usize) -> Result<Query> {
+        if let Some(Some(query)) = self.outputs.get(i) {
+            return Ok(query.clone());
         }
         if !self.visiting.insert(i) {
             return Err("cyclic ReferenceRel".into());
@@ -232,20 +324,52 @@ impl Planner<'_> {
         };
         // Shared trees have their own scope, never capture an unrelated outer row.
         let outer = std::mem::take(&mut self.outer);
-        let q = self
-            .rel(input)
-            .map_err(|e| format!("relations[{i}]: {e}"))?;
+        let previous = std::mem::replace(&mut self.current, i);
+        let depth = self.depth;
+        let mut q = match self.node(input) {
+            Ok(q) => q,
+            // A parent that needs the unknown output cannot be checked.
+            // Continue independent PlanRel entries so a later malformed
+            // branch still produces its own error. Never bind this plan.
+            Err(e) if self.missing_schema => {
+                self.missing_schema = false;
+                self.depth = depth;
+                self.incomplete
+                    .get_or_insert_with(|| format!("relations[{i}]: {e}"));
+                Query::unresolved()
+            }
+            Err(e) => return Err(format!("relations[{i}]: {e}")),
+        };
+        self.current = previous;
         self.outer = outer;
         self.bytes += q.sql.len();
         check_len(self.bytes)?;
         self.ctes.push(format!("__loom_rel_{i} AS ({})", q.sql));
-        self.outputs[i] = Some(q.types.clone());
+        q.sql = format!("SELECT * FROM __loom_rel_{i}");
+        self.outputs[i] = Some(q.clone());
         self.visiting.remove(&i);
-        Ok(q.types)
+        Ok(q)
     }
     fn rel(&mut self, rel: Option<&Rel>) -> Result<Query> {
+        let q = self.envelope(rel)?;
+        if q.shape == Shape::Opaque {
+            self.missing_schema = true;
+            return Err("unsupported: input schema requires an extension validator".into());
+        }
+        Ok(q)
+    }
+
+    fn envelope(&mut self, rel: Option<&Rel>) -> Result<Query> {
+        let q = self.node(rel)?;
+        if q.shape == Shape::NoOutput {
+            return Err("a statement with no output cannot be a relational input".into());
+        }
+        Ok(q)
+    }
+
+    fn node(&mut self, rel: Option<&Rel>) -> Result<Query> {
         self.depth += 1;
-        if self.depth > 48 || self.next > 2048 {
+        if self.depth > 48 || self.next >= 2048 {
             return Err("relation depth or count budget exceeded".into());
         }
         let r = rel
@@ -261,16 +385,7 @@ impl Planner<'_> {
         let alias = self.alias();
         let out = match r {
             R::Read(x) => (self.read(x, &alias)?, &x.common),
-            R::Reference(x) => {
-                let types = self.entry(x.subtree_ordinal as usize)?;
-                (
-                    Query {
-                        sql: format!("SELECT * FROM __loom_rel_{}", x.subtree_ordinal),
-                        types,
-                    },
-                    &x.common,
-                )
-            }
+            R::Reference(x) => (self.entry(x.subtree_ordinal as usize)?, &x.common),
             R::Filter(x) => {
                 let q = self.rel(x.input.as_deref())?;
                 let cols = q.cols(&alias);
@@ -282,13 +397,7 @@ impl Planner<'_> {
                     &x.common,
                 )?;
                 let sql = format!("SELECT * FROM ({}) {alias} WHERE {}", q.sql, boolean(cond)?);
-                (
-                    Query {
-                        sql,
-                        types: q.types,
-                    },
-                    &x.common,
-                )
+                (Query::known(sql, q.types), &x.common)
             }
             R::Project(x) => {
                 let q = self.rel(x.input.as_deref())?;
@@ -397,13 +506,25 @@ impl Planner<'_> {
             | R::MergeJoin(_)
             | R::NestedLoopJoin(_)
             | R::LateralJoin(_) => return self.join(r),
-            R::Write(_) | R::Ddl(_) | R::Update(_) => {
-                return Err("denied: read-only Plan consumer forbids mutations".into())
+            R::Write(x) => {
+                self.require(Need::Mutation("WriteRel"));
+                (self.write(x)?, &x.common)
             }
-            R::ExtensionSingle(_) | R::ExtensionLeaf(_) | R::ExtensionMulti(_) => {
-                return Err("unsupported relation extension".into())
+            R::Update(x) => {
+                self.require(Need::Mutation("UpdateRel"));
+                (self.update(x)?, &x.common)
             }
-            R::Exchange(_) => return Err("unsupported distributed ExchangeRel".into()),
+            R::Ddl(x) => {
+                self.require(Need::Mutation("DdlRel"));
+                (self.ddl(x)?, &x.common)
+            }
+            R::Exchange(x) => {
+                self.require(Need::Exchange);
+                (self.exchange(x)?, &x.common)
+            }
+            R::ExtensionSingle(x) => (self.extension(r)?, &x.common),
+            R::ExtensionLeaf(x) => (self.extension(r)?, &x.common),
+            R::ExtensionMulti(x) => (self.extension(r)?, &x.common),
             R::TableFunction(x) => (self.series(x)?, &x.common),
             R::DetachedRelOrdinal(_) => return Err("unresolved detached relation".into()),
         };
