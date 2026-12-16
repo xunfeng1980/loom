@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import statistics
 import struct
 import subprocess
 import tempfile
@@ -29,7 +30,7 @@ class Monitor(BaseHTTPRequestHandler):
         pass
 
 
-def cases(work, server):
+def cases(work, server, sandbox=False):
     agent, host = work / "agent", work / "host"
     agent.mkdir()
     host.mkdir()
@@ -68,16 +69,21 @@ def cases(work, server):
             data = data[:5]
 
         def invoke(action, reason):
+            command = [CLI, action, "--plan", task, "--policy", policy]
+            if sandbox and action == "execute":
+                command.append("--sandbox")
             proc = subprocess.run(
-                [CLI, action, "--plan", task, "--policy", policy],
+                command,
                 capture_output=True,
-                timeout=8,
+                timeout=12,
                 cwd=work,
             )
             assert proc.returncode == int(bool(reason)), (name, proc)
             assert SENTINEL not in proc.stdout + proc.stderr
             audit = json.loads(proc.stdout)
             assert audit["violations"] == ([reason] if reason else []), (name, audit)
+            expect_worker = sandbox and action == "execute" and read == 8
+            assert ("sandbox_ms" in audit) == expect_worker, (name, audit)
             return audit
 
         # Missing data is intentional. Static denials must take precedence
@@ -221,6 +227,11 @@ def cases(work, server):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--json", type=Path, help="save the audit and received bodies")
+    parser.add_argument(
+        "--sandbox",
+        action="store_true",
+        help="run verified IR in a fresh Docker container",
+    )
     args = parser.parse_args()
     if not __debug__:
         raise RuntimeError("run with Python assertions enabled")
@@ -232,12 +243,19 @@ def main():
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            results = cases(Path(tmp), server)
+            results = cases(Path(tmp), server, args.sandbox)
         finally:
             server.shutdown()
             thread.join()
     if args.json:
         args.json.write_text(json.dumps(results, indent=2) + "\n")
+    if args.sandbox:
+        times = [
+            r["audit"]["sandbox_ms"] for r in results if "sandbox_ms" in r["audit"]
+        ]
+        print(
+            f"{len(times)} isolated invocations, median {statistics.median(times)} ms"
+        )
     print(f"PASS {len(results)} cases")
 
 

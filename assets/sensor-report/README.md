@@ -65,3 +65,10 @@ An unsuccessful request can still have reached the receiver.
 Keep the staged directories stable and isolated from other data. Only the
 trusted host may choose the policy or launch the CLI. A process with its
 own shell, network or filesystem access can bypass this experiment.
+
+## Run the interpreter in Docker
+
+The optional [sandbox experiment](../../sandbox/README.md) runs the same 25
+cases with `loom execute --sandbox`. The host keeps the file and HTTP grants.
+It sends only the eight authorized bytes and verified L2IR to a fresh worker
+and checks its single-byte reply before releasing any status.
