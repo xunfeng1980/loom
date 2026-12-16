@@ -2,7 +2,7 @@
 
 DuckDB reads local Lance snapshots, Parquet and Lance columns including FSST, and SafeTensors matrices through the existing indexed reader. CI checks nine fixed-width files with the current and frozen DuckDB consumers. The Lean and K jobs use a shared Rust corpus for reads and loops. The indexed Lean model covers FSST row and output bounds.
 
-On 2026-12-16, quick task 261216-sx6 added live registration and revocation of host-granted HTTP reads to the standalone MCP server.
+On 2026-12-16, quick task 261216-tpf explored 20 registration and reply schedules against the standalone MCP server.
 
 ### Quick Tasks Completed
 
@@ -29,3 +29,4 @@ On 2026-12-16, quick task 261216-sx6 added live registration and revocation of h
 | 261216-p6y | Live Codex MCP trial with synthetic orders and five recorded scenarios | 2026-12-16 | a3af6c5 | [Summary](quick/261216-p6y-trial-native-codex-cli-against-loom-mcp-/261216-p6y-SUMMARY.md) |
 | 261216-ri5 | Optional DuckDB backend and one HTTP order status over MCP | 2026-12-16 | 971d214 | [Summary](quick/261216-ri5-decouple-mcp-core-and-test-a-read-only-h/261216-ri5-SUMMARY.md) |
 | 261216-sx6 | Live MCP operation registry, scoped provider tokens and in-flight revocation | 2026-12-16 | 068ba55 | [Summary](quick/261216-sx6-register-read-only-http-operations-at-ru/261216-sx6-SUMMARY.md) |
+| 261216-tpf | Bounded exploration and replay of 20 MCP revocation schedules | 2026-12-16 | cbb5697 | [Summary](quick/261216-tpf-explore-deterministic-mcp-revocation/261216-tpf-SUMMARY.md) |
