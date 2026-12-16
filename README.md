@@ -161,6 +161,13 @@ For MiniLM this projects one of 104 tensors as 30,522 rows of `FLOAT[384]`.
 The [worked example](docs/duckdb-safetensors.md) includes model download,
 SQL nearest neighbors and a byte-for-byte comparison with the reference reader.
 
+## Apply an IR function to a DuckDB column
+
+After loading the extension, use `loom_apply('assets/udf/double.l2ir', amount)`
+on any `BIGINT` column. DuckDB binds the verified program once and executes it
+on vectors. See the [scalar UDF example and C++ comparison](docs/duckdb-udf.md)
+for supported operations and benchmark commands.
+
 ## Handwritten IR demo
 
 The separate example below runs a constant program to demonstrate Arrow output.
@@ -263,6 +270,7 @@ loom_scan_close    → release the plan and file descriptor
 loom_index_open    → validate an indexed plan and bind its local inputs
 loom_index_read    → return a projected Arrow column window
 loom_index_close   → release the indexed plan and its files
+loom_udf_compile   → verify a scalar program and emit bounded vector instructions
 loom_free_cstr     → free returned strings
 loom_free_bytes    → free returned byte buffers
 ```

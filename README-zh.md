@@ -124,6 +124,12 @@ target/release/loom sidecar generate model.safetensors --tensor embeddings.word_
 在 MiniLM 的 104 个张量中，这个矩阵对应 30,522 行 `FLOAT[384]`。
 [完整示例](docs/duckdb-safetensors.md)包含模型下载、SQL 近邻查询和逐字节对照。
 
+## 用 IR 对 DuckDB 的列做计算
+
+加载扩展后，可以在任意 `BIGINT` 列上调用 `loom_apply('assets/udf/double.l2ir', amount)`。
+DuckDB 在绑定时验证程序，执行时直接处理向量。更换 IR 文件即可更换计算逻辑。
+[标量 UDF 示例与性能对照](docs/duckdb-udf.md)列出了支持的运算和原生 C++ UDF 的复测命令。
+
 ## 手写 IR 演示
 
 下面的独立示例运行常量程序，演示 IR 到 Arrow 的转换。`assets/data.parquet`
@@ -224,6 +230,7 @@ loom_scan_close    → 释放扫描计划和文件描述符
 loom_index_open    → 验证索引计划并绑定本地输入文件
 loom_index_read    → 返回所选列指定行范围内的 Arrow 数组
 loom_index_close   → 释放索引计划和文件描述符
+loom_udf_compile   → 验证标量程序并生成条数受限的向量指令
 loom_free_cstr     → 释放返回的字符串
 loom_free_bytes    → 释放返回的字节缓冲
 ```
