@@ -169,6 +169,13 @@ on vectors. The optional `loom_apply_jit` compiles the same IR into one
 checked loop using LLVM ORC. See the [scalar UDF example and C++ comparison](docs/duckdb-udf.md)
 for build instructions, supported operations and benchmark commands.
 
+## Serve a verified function from DuckDB
+
+Run `CALL loom_register('score', 'assets/udf/clip.l2ir');` followed by
+`CALL loom_serve('127.0.0.1', 8080);` in a persistent DuckDB session.
+The [HTTP example](docs/duckdb-serve.md) uses the returned token to send
+integer batches, inspect call counts and stop the listener.
+
 ## Handwritten IR demo
 
 The separate example below runs a constant program to demonstrate Arrow output.

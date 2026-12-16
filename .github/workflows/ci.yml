@@ -78,6 +78,7 @@ jobs:
             -DLOOM_UDF_JIT=ON -DLOOM_UDF_BENCHMARK=ON
           cmake --build target/udf-jit --parallel 2
           python scripts/duckdb-udf.py --jit --bench --rows 100000 --rounds 2
+          python scripts/duckdb-serve.py --jit
 
       - name: Compare Parquet and Lance file versions with their native readers
         run: |

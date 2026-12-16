@@ -131,6 +131,12 @@ DuckDB 在绑定时验证程序，执行时直接处理向量。更换 IR 文件
 可选的 `loom_apply_jit` 通过 LLVM ORC 把同一份 IR 编译为一次循环，保留每一步的溢出检查。
 [标量 UDF 示例与性能对照](docs/duckdb-udf.md)列出了支持的运算和原生 C++ UDF 的复测命令。
 
+## 在 DuckDB 里启动本地 HTTP 服务
+
+保持 DuckDB 连接打开，依次运行 `CALL loom_register('score', 'assets/udf/clip.l2ir');`
+和 `CALL loom_serve('127.0.0.1', 8080);`。用返回的令牌调用已注册的函数。
+[完整示例](docs/duckdb-serve.md)包含批量请求、调用计数和停止服务的方法。
+
 ## 手写 IR 演示
 
 下面的独立示例运行常量程序，演示 IR 到 Arrow 的转换。`assets/data.parquet`

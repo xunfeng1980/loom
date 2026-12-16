@@ -186,7 +186,7 @@ also matched the C++ clamp on all 30,522 rows, with the same sum.
 ## Compare with native C++ and SQL
 
 Build a separate extension with two handwritten vectorized C++ controls.
-The default build only registers `loom_scan` and `loom_apply`.
+The default build includes the [local HTTP service](duckdb-serve.md) and omits the benchmark controls.
 
 ```sh
 cmake -S contrib/duckdb-ext -B target/udf-bench \
