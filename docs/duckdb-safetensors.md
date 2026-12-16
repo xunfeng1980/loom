@@ -128,49 +128,6 @@ The 90,868,376-byte MiniLM checkpoint uses a 548-byte IndexedScan plan
 and a 267-byte FixedWidthScan plan. Both passed the full value comparison
 and the nearest-neighbor query in DuckDB v1.5.3 on macOS ARM64.
 
-## Historical LIX1 and FixedWidthScan timings
-
-This comparison predates the retirement of LIX1. The Substrait column
-refers to FixedWidthScan. The current script compares IndexedScan with
-FixedWidthScan. These numbers do not measure IndexedScan.
-
-The benchmark uses a warm filesystem cache, four DuckDB threads, one
-release extension and alternating AB and BA pairs. Generation and fresh
-CLI runs use wall time and include startup. Each fresh query loads the
-extension, verifies the file and runs the original Top 5 SQL with the CSV
-vocabulary. Same-session results use DuckDB's detailed JSON profiles
-after two warm-ups per path. Bind and scan are components of a query.
-Operator time can accumulate across threads.
-
-For prepared queries the script materializes only the vocabulary in a
-temporary table before `PREPARE`. This avoids the rebind observed with
-`read_csv` on `EXECUTE`. The weights are read again on every execution.
-The prepared timing excludes setup, the initial file hash and CSV parsing.
-
-The table gives pooled medians from three runs of the script on Apple M1,
-macOS arm64, DuckDB v1.5.3, revision `26b9c16`. Each run collected 16
-pairs per stage and 32 prepared pairs. A positive delta means more time
-with Substrait. The LIX1 sidecar matched the original MiniLM sidecar byte
-for byte.
-
-| Stage | Samples per path | LIX1 (ms) | Substrait (ms) | Delta |
-| --- | ---: | ---: | ---: | ---: |
-| Generate plan, including file hash | 48 | 116.95 | 114.63 | −1.98% |
-| Fresh CLI Top 5 | 48 | 128.83 | 129.01 | +0.14% |
-| Same session, new SQL bind and Top 5 | 48 | 91.52 | 92.13 | +0.67% |
-| Binding within that query | 48 | 69.12 | 68.82 | −0.42% |
-| Loom scan within that query | 48 | 6.96 | 7.08 | +1.71% |
-| Prepared Top 5, cached vocabulary | 96 | 21.23 | 20.85 | −1.82% |
-| Loom scan within prepared execution | 96 | 6.79 | 6.63 | −2.29% |
-
-The fresh CLI medians differed by 0.18 ms. The middle 50% of prepared
-times overlapped almost completely (19.49–23.26 ms for LIX1 and
-19.49–23.23 ms for Substrait). The faster path changed across runs.
-The smaller descriptor saves 113 bytes, with no consistent query speed
-advantage. Binding, including full-file verification, accounts for roughly
-three quarters of the same-session query time. Both formats reuse the
-same scan implementation after binding.
-
 ## Layout and cost
 
 - The adapter reads the bounded JSON header, checks tensor names, shapes,

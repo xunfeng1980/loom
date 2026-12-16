@@ -171,22 +171,21 @@ The adapter materializes selected rows before evaluating a dictionary vector.
 Those cases have different costs from the dense benchmark. The JIT follows
 the same arithmetic contract and has no independent formal equivalence proof.
 
-### Historical clip comparison with handwritten C++
+### Historical clip benchmark on Apple M1
 
-These measurements predate the removal of the L2IR reader. They preserve
-the original comparison. The current benchmark uses Substrait as its only
-input format and compares both backends against C++ and SQL.
+These measurements predate the switch to Substrait-only inputs. The table
+retains the three paths still available in the current benchmark.
 
 On Apple M1, macOS 26.5.2, DuckDB v1.5.3 (14eca11bd9) and LLVM 22.1.7,
 the checked `min(max(3*x + 7, 0), 100)` produced `sum = 428727193` for
-all four implementations in every run. The SQL correctness check also
+each implementation in every run. The SQL correctness check also
 matched 400,002 filtered rows including 36,364 NULLs. Separate cases
 triggered multiplication and addition overflow before the clamp.
 
-| Threads | Substrait JIT | Native C++ | L2IR JIT | Substrait vector |
-| ---: | ---: | ---: | ---: | ---: |
-| 1 | 22.32 ms | 24.50 ms | 21.92 ms | 28.13 ms |
-| 4 | 8.43 ms | 8.48 ms | 7.97 ms | 10.65 ms |
+| Threads | Substrait JIT | Native C++ | Substrait vector |
+| ---: | ---: | ---: | ---: |
+| 1 | 22.32 ms | 24.50 ms | 28.13 ms |
+| 4 | 8.43 ms | 8.48 ms | 10.65 ms |
 
 These are warm query times for `SUM(f(x))` over 10 million non-null values
 from `(hash(i) % 201)::BIGINT - 100`, including scan and aggregation. Each
@@ -194,8 +193,7 @@ cell is the median of five independent process medians, with two warmups
 and 24 prepared executions per implementation in rotating order. Substrait
 JIT took 8.9% less time than C++ at one thread in the aggregate and won
 all five trials. At four threads its per-trial difference ranged from
-3.1% less to 7.2% more time. Treat that result as a tie. Both inputs produced the same four steps at the time. Prepared queries
-reused the result of binding.
+3.1% less to 7.2% more time. Treat that result as a tie. Prepared queries reused the result of binding.
 
 | Threads | First Substrait JIT query | First C++ query | JIT first bind | JIT rebind |
 | ---: | ---: | ---: | ---: | ---: |
@@ -215,48 +213,6 @@ for trial in 1 2 3 4 5; do
   done
 done
 ```
-
-### Historical L2IR JIT results against the two baselines
-
-This earlier experiment used the retired L2IR input. The same process
-loaded all four implementations for each trial.
-
-DuckDB v1.5.3 (14eca11bd9), LLVM 22.1.7, macOS 26.5.2 ARM64, release build.
-Each cell is the median of three independent process medians in milliseconds,
-each from 24 rotating prepared runs after two warmups. Queries aggregate
-10 million rows as described below. Deltas use the unrounded medians.
-
-| Threads | Expression | Vector | JIT | C++ UDF | SQL | JIT vs vector | JIT vs C++ |
-| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | x × 2 | 19.06 | 15.56 | 14.87 | 9.38 | −18.4% | +4.6% |
-| 1 | clamp(3x + 7, 0, 100) | 27.94 | 21.94 | 24.33 | 115.42 | −21.5% | −9.8% |
-| 4 | x × 2 | 6.91 | 6.04 | 5.07 | 3.81 | −12.6% | +19.1% |
-| 4 | clamp(3x + 7, 0, 100) | 10.70 | 7.58 | 7.77 | 33.30 | −29.2% | −2.5% |
-
-The JIT reduced single-thread clamp projection time from 17.59 to
-11.93 ms. The C++ projection took 14.35 ms. The JIT beat the C++ clamp
-in all three single-thread trials by 7.3% to 10.6%. At four threads the
-relative difference ranged from −3.1% to +4.6%. The parallel clamp results
-overlap. The native double UDF won in all six trials. Both native controls
-already fuse their operations, so the comparison with them also reflects
-differences in generated machine code.
-
-| Threads | Expression | First JIT query | First C++ query | First JIT bind | Cached JIT bind |
-| ---: | --- | ---: | ---: | ---: | ---: |
-| 1 | Double | 19.93 | 14.71 | 3.78 | 0.16 |
-| 1 | Clamp | 24.52 | 24.65 | 2.44 | 0.13 |
-| 4 | Double | 9.66 | 4.69 | 3.12 | 0.15 |
-| 4 | Clamp | 10.67 | 6.89 | 2.50 | 0.12 |
-
-Binding times come from DuckDB's `planner_binding` field and are included
-in the first query. They include file I/O, verification, code generation and
-other binder work. Double was the first expression to initialize LLVM in
-each process. A second direct query rereads the file and reuses the code.
-The benchmark excludes process startup and loading libLLVM. Short, one-off
-queries can spend more time binding than evaluating rows.
-
-All sums matched the controls. The MiniLM query above with `score_jit`
-also matched the C++ clamp on all 30,522 rows, with the same sum.
 
 ## Compare with native C++ and SQL
 
@@ -291,30 +247,3 @@ also executes a second direct query to measure binding with a warm cache.
 By default the hot result is the median of 18 prepared runs after two
 warmups per query, rotating the execution order. First runs are single
 observations in fixed order and do not isolate verification time.
-
-### Historical vector-only results with L2IR
-
-DuckDB v1.5.3 (14eca11bd9), release build, macOS 26.5.2 on ARM64.
-Each pair is **first / hot median** in milliseconds. The last column uses
-only the two hot medians. Both thread settings returned sums of 142,266
-for double and 428,727,193 for clip in every run.
-
-| Threads | Expression | Loom | C++ UDF | SQL | Extra elapsed time vs C++ |
-| ---: | --- | ---: | ---: | ---: | ---: |
-| 1 | x × 2 | 21.76 / 20.25 | 15.34 / 14.84 | 10.32 / 9.28 | +36.5% |
-| 1 | clamp(3x + 7, 0, 100) | 28.92 / 28.07 | 27.24 / 24.53 | 119.53 / 116.94 | +14.4% |
-| 4 | x × 2 | 6.41 / 7.52 | 5.79 / 5.73 | 3.39 / 4.12 | +31.2% |
-| 4 | clamp(3x + 7, 0, 100) | 11.10 / 10.05 | 6.36 / 7.33 | 35.64 / 33.60 | +37.2% |
-
-The single-thread projection medians were 9.91 vs 5.00 ms for double and
-17.80 vs 14.42 ms for clip (Loom vs C++). The projection accounts for most
-of the elapsed difference. The C++ multiplier is known at build time, and
-the C++ clamp is fused. Loom gets literals from its plan and runs four
-vector passes for the clamp. The profiler does not separate these costs.
-Parallel projection timings accumulate across workers and can exceed wall time.
-
-An earlier build measured four-thread overheads of 52% and 50%. The parallel
-ratios varied across runs. Treat the numbers as local observations. The SQL
-results depend on the exact expression and the optimizer's aggregate plan.
-In particular, the `least` and `greatest` result only covers that spelling of
-the clamp. The handwritten C++ UDF is the primary comparison.

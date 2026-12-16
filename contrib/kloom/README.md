@@ -51,26 +51,13 @@ before JIT execution and before any krun invocation, falling back to the
 interpreter (or fail-closed per policy). Disabled shapes are never admitted to
 the runtime cache or replay evidence.
 
-## Trust Model
+## Reproduce the checks
 
-kloom is **outside the production TCB**. It runs in CI / offline only.
-Its value is **statistical independence** — bugs in kloom and bugs in the Rust
-implementation have low correlation, making simultaneous failure unlikely.
+Follow [the verification guide](docs/SEMANTICS.md) to run the K corpus and
+compare the Rust interpreter against K and Lean. The [Lean models](formal)
+and [K definition](src/kloom.k) run offline. The [expected traces](tests/semantics/expected.txt)
+describe the standalone K cases.
 
-## Directory Layout
-
-```
-kloom/
-├── src/
-│   └── kloom.k                     # Main K definition (syntax + semantics) v4
-├── tests/
-│   ├── syntax/                     # Parse-only tests
-│   └── semantics/                  # krun execution tests with expected traces
-├── scripts/
-│   ├── kloom-diff.sh               # Differential gate: K vs native (strict)
-│   └── kloom-llvm-feasibility.sh   # LLVM-backend kompile + trace parity (skip-aware)
-├── docs/
-│   ├── SEMANTICS.md                # Semantic design notes and Lean alignment
-│   └── LLVM-BACKEND-FEASIBILITY.md # Findings doc for LLVM backend evidence
-└── README.md                       # This file
-```
+The optional [LLVM backend comparison](scripts/kloom-llvm-feasibility.sh)
+writes a local report to `.tmp/LLVM-BACKEND-FEASIBILITY.md`. It compares
+two backends for the K specification, separately from Loom's LLVM JIT.
