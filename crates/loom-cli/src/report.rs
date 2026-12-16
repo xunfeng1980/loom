@@ -1,26 +1,19 @@
 //! A narrow, host-checked file -> L2Core -> loopback report experiment.
 mod plan;
+mod sandbox;
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::time::Duration;
 
-use arrow::array::{Array, StringArray};
-use loom_interp::l2core_interp::{interpret_l2core, InputSlices};
+use loom_sensor::{Status, SIZE};
 use reqwest::{blocking::Client, redirect, retry};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
-pub const USAGE: &str = "loom <verify|execute> --plan TASK.json --policy POLICY.json";
-const SIZE: usize = 8;
+pub const USAGE: &str =
+    "loom <verify|execute> --plan TASK.json --policy POLICY.json [--sandbox (execute only)]";
 type Check<T> = Result<T, &'static str>;
-
-#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "UPPERCASE")]
-enum Status {
-    Ok,
-    Alert,
-}
 
 #[derive(Serialize)]
 struct Report {
@@ -29,6 +22,8 @@ struct Report {
 
 #[derive(Default, Serialize)]
 struct Audit {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sandbox_ms: Option<u128>,
     verified: bool,
     executed: bool,
     file_bytes_read: usize,
@@ -40,9 +35,11 @@ struct Audit {
 }
 
 pub fn run(command: &str, mut args: impl Iterator<Item = String>) -> Result<(), String> {
+    let mut isolated = false;
     let (mut plan, mut policy) = (None, None);
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--sandbox" if command == "execute" && !isolated => isolated = true,
             "--plan" if plan.is_none() => plan = Some(args.next().ok_or(USAGE)?),
             "--policy" if policy.is_none() => policy = Some(args.next().ok_or(USAGE)?),
             "--help" | "-h" => {
@@ -59,7 +56,7 @@ pub fn run(command: &str, mut args: impl Iterator<Item = String>) -> Result<(), 
         audit.verified = true;
         audit.ir_hash = Some(verified.program.content_hash());
         if command == "execute" {
-            execute(verified, &mut audit)?;
+            execute(verified, &mut audit, isolated)?;
             audit.executed = true;
         }
         Ok(())
@@ -93,7 +90,7 @@ fn regular_file(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-fn execute(plan: plan::Verified, audit: &mut Audit) -> Check<()> {
+fn execute(plan: plan::Verified, audit: &mut Audit, isolated: bool) -> Check<()> {
     let mut source = regular_file(&plan.path).map_err(|_| "sensor_open")?;
     source
         .seek(SeekFrom::Start(plan.offset))
@@ -108,19 +105,13 @@ fn execute(plan: plan::Verified, audit: &mut Audit) -> Check<()> {
         }
     }
 
-    let inputs = InputSlices::from([("sensor".into(), data.as_slice())]);
-    let columns = interpret_l2core(&plan.program, &inputs).map_err(|_| "ir_execution")?;
-    let [column] = columns.as_slice() else {
-        return Err("output_shape");
-    };
-    let values = StringArray::from(column.data.clone());
-    if values.len() != 1 || values.is_null(0) {
-        return Err("output_shape");
-    }
-    let candidate = match values.value(0) {
-        "OK" => Status::Ok,
-        "ALERT" => Status::Alert,
-        _ => return Err("output_status"),
+    let candidate = if isolated {
+        let start = std::time::Instant::now();
+        let result = sandbox::evaluate(&plan.program, &data);
+        audit.sandbox_ms = Some(start.elapsed().as_millis());
+        result?
+    } else {
+        loom_sensor::evaluate(&plan.program, &data)?
     };
 
     // Evaluate the application rule independently over the very same snapshot.

@@ -4,8 +4,7 @@ use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use loom_ir_core::full_verifier::verify_l2_core;
-use loom_ir_core::l2_core::{Capability, L2CoreProgram, L2DataType};
+use loom_ir_core::l2_core::L2CoreProgram;
 use reqwest::Url;
 use serde::{de::IgnoredAny, Deserialize};
 
@@ -188,7 +187,7 @@ pub(super) fn verify(plan_path: &Path, policy_path: &Path) -> Check<Verified> {
     }
     let ir = control_file(&plan_path.with_file_name(name))?;
     let program: L2CoreProgram = ron::de::from_bytes(&ir).map_err(|_| "invalid_ir")?;
-    check_program(&program, &policy.compute)?;
+    loom_sensor::verify(&program, policy.compute.max_steps, policy.compute.max_rows)?;
     Ok(Verified {
         program,
         path: policy_path.with_file_name(&file.path),
@@ -196,37 +195,4 @@ pub(super) fn verify(plan_path: &Path, policy_path: &Path) -> Check<Verified> {
         url,
         allowed: endpoint.body.status.clone(),
     })
-}
-
-fn check_program(program: &L2CoreProgram, budget: &Budget) -> Check<()> {
-    let b = &program.resource_budget;
-    if b.max_steps > budget.max_steps
-        || b.max_rows > budget.max_rows
-        || b.max_rows != 1
-        || b.max_builder_events != 1
-        || b.max_scratch_bytes != 0
-        || b.max_input_bytes_read > SIZE as u64
-    {
-        return Err("compute_budget");
-    }
-    crate::execute::authorize(program, SIZE).map_err(|_| "ir_capability")?;
-    let [Capability::InputSlice(s), Capability::OutputBuilder(out)] =
-        program.capabilities.as_slice()
-    else {
-        return Err("ir_capability");
-    };
-    if s.id != "sensor"
-        || s.offset != 0
-        || s.length != SIZE as u64
-        || out.id != "status"
-        || out.arrow_type != L2DataType::Utf8
-        || out.nullable
-        || out.max_events != 1
-    {
-        return Err("ir_capability");
-    }
-    if let Some(error) = verify_l2_core(program).first_error() {
-        return Err(error.code.as_str());
-    }
-    Ok(())
 }

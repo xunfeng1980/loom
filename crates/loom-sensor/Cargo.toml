@@ -1,0 +1,18 @@
+[package]
+name = "loom-sensor"
+version = "0.1.0"
+edition = "2021"
+description = "Single-use L2Core sensor interpreter for the Loom isolation experiment"
+
+[dependencies]
+arrow-array = { workspace = true }
+loom-interp = { path = "../../contrib/interp" }
+loom-ir-core = { path = "../loom-ir-core" }
+serde = { workspace = true }
+
+[dev-dependencies]
+ron = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+seccompiler = "=0.5.0"
