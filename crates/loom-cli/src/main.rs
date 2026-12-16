@@ -54,7 +54,6 @@ fn usage() -> String {
     let mut s = String::new();
     s.push_str("loom — Loom sidecar CLI (Phase 101)\n\n");
     s.push_str("USAGE:\n");
-    s.push_str("  loom sidecar encode <input.parquet> <output.bin>     Encode streaming vector data and sidecar\n");
     s.push_str("  loom sidecar generate <parquet_file>                 Generate physical PLAIN integer sidecar\n");
     s.push_str("  loom sidecar embed <parquet_file> [ir_file]          Embed sidecar inline (dev only)\n");
     s.push_str("  loom sidecar embed-external <parquet_file> [ir_file] Write external .loomsidecar file\n");
@@ -73,15 +72,6 @@ fn sidecar_usage() -> String {
 
 fn sidecar(mode: &str, args: Vec<String>) -> Result<(), String> {
     match mode {
-        "encode" => match args.as_slice() {
-            [source, dest] => {
-                let rows = loom_parquet_ingress::vector_encoder::encode(source.as_ref(), dest.as_ref())
-                    .map_err(|e| e.to_string())?;
-                println!("Encoded {rows} rows into {dest} and {dest}.loomsidecar");
-                Ok(())
-            }
-            _ => Err("USAGE: loom sidecar encode <input.parquet> <output.bin>".into()),
-        },
         "generate" => match args.as_slice() {
             [path] => sidecar_generate(path),
             _ => Err(sidecar_usage()),
