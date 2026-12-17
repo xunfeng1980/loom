@@ -23,7 +23,7 @@ struct Compiled {
 // use catalog.schema.table. Only trusted export can shorten plan identifiers
 // to the original names resolved by preflight and derive grants from the reads.
 Compiled CompileBound(ClientContext &context, unique_ptr<SQLStatement> statement, const Tables &grants,
-                      bool export_plan, const ExportNames &exports = {});
+                      bool export_plan, const ExportNames &exports);
 
 struct Report {
     string status;

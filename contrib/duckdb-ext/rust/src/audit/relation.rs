@@ -49,7 +49,7 @@ pub(super) type Node = Object<RelOp>;
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum RelOp {
     Read {
-        table: [String; 3],
+        table: Vec<String>,
         columns: Vec<Object<Column>>,
     },
     Project {
@@ -166,6 +166,13 @@ impl Node {
         }
         let (node, fields) = match self.0 {
             RelOp::Read { table, columns } => {
+                // Portable exports use the original spelling. Bound inline
+                // reads and audit use the full catalog, schema and table.
+                if !(1..=3).contains(&table.len())
+                    || table.iter().any(|s| s.is_empty() || s.contains('.'))
+                {
+                    return Err(c"invalid bound table name");
+                }
                 width(columns.len())?;
                 let mut fields = Vec::new();
                 let mut names = Vec::new();
@@ -183,7 +190,7 @@ impl Node {
                         }),
                     }),
                     read_type: Some(ReadType::NamedTable(NamedTable {
-                        names: Vec::from(table),
+                        names: table,
                         ..Default::default()
                     })),
                     ..Default::default()

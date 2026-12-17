@@ -63,14 +63,11 @@ static vector<string> Identity(const TableCatalogEntry &table) {
 
 // Only shorten names reviewed by the SQL preflight. Derive the grant and
 // wire representation together so that the verifier sees the exported names.
-static Tables ExportGrants(const Tables &tables, const ExportNames &exports, ExportNames &wire_names) {
+static Tables ExportGrants(const Tables &tables, const ExportNames &exports) {
     Tables granted;
     for (const auto &name : tables) {
         auto entry = exports.find(name);
-        if (entry == exports.end()) {
-            granted.insert(name);
-            continue;
-        }
+        Require(entry != exports.end(), "unexpected table in bound export");
         const auto &parts = entry->second;
         Require(!parts.empty() && parts.size() <= 3, "invalid export identifier");
         for (const auto &part : parts) {
@@ -79,10 +76,6 @@ static Tables ExportGrants(const Tables &tables, const ExportNames &exports, Exp
                     "invalid export identifier");
         }
         granted.insert(StringUtil::Join(parts, "."));
-        // Rust strips the empty prefix from this fixed-width JSON array.
-        auto &wire = wire_names[name];
-        wire.resize(3 - parts.size());
-        wire.insert(wire.end(), parts.begin(), parts.end());
     }
     Require(granted.size() == tables.size(), "ambiguous export identifiers");
     return granted;
@@ -748,7 +741,7 @@ struct Result {
 Compiled CompileBound(ClientContext &context, unique_ptr<SQLStatement> statement, const Tables &grants,
                       bool export_plan, const ExportNames &exports) {
     if (!statement || statement->type != StatementType::SELECT_STATEMENT || !statement->named_param_map.empty()) {
-        throw BinderException("Loom rejected SELECT: expected one SELECT without parameters");
+        throw BinderException("expected one SELECT without parameters");
     }
     // Stop at the same tree seen by the post-bind audit hook. Calling the
     // planner would also run hooks and decorrelate subqueries before inspection.
@@ -756,36 +749,29 @@ Compiled CompileBound(ClientContext &context, unique_ptr<SQLStatement> statement
     auto bound = binder->Bind(*statement);
     auto &properties = binder->GetStatementProperties();
     if (!bound.plan || !properties.IsReadOnly() || properties.return_type != StatementReturnType::QUERY_RESULT) {
-        throw BinderException("Loom rejected SELECT: expected a read-only query");
+        throw BinderException("expected a read-only query");
     }
     try {
         Inventory reads;
         reads.Walk(*bound.plan);
         Require(!reads.control, "audit control scan");
         Result result;
-        int status;
-        if (export_plan) {
-            ExportNames wire_names;
-            auto granted = ExportGrants(reads.tables, exports, wire_names);
-            status = result.Verify(context, bound, granted, wire_names);
-        } else {
-            for (const auto &name : reads.tables) {
-                if (!grants.count(name)) {
-                    throw BinderException("Loom rejected SELECT: denied ungranted base table");
-                }
-            }
-            status = result.Verify(context, bound, grants);
+        for (const auto &name : reads.tables) {
+            Require(grants.count(name), "denied ungranted base table");
         }
+        const auto status = export_plan
+            ? result.Verify(context, bound, ExportGrants(reads.tables, exports), exports)
+            : result.Verify(context, bound, grants);
         const auto &plan = result.value;
         // Audit can return verified bytes for denied queries too. Never let
         // those bytes reach either the execution or the export path.
         if (status != 0 || !plan.bytes || !plan.len || plan.len > LOOM_PLAN_MAX_BYTES) {
-            throw BinderException("Loom rejected SELECT: %s%s", status == 2 ? "denied " : "",
+            throw BinderException("%s%s", status == 2 ? "denied " : "",
                                   plan.text ? plan.text : "bound plan verification failed");
         }
         return {vector<uint8_t>(plan.bytes, plan.bytes + plan.len), std::move(reads.tables)};
     } catch (const Unsupported &e) {
-        throw BinderException("Loom rejected SELECT: %s", e.reason);
+        throw BinderException("%s", e.reason);
     }
 }
 

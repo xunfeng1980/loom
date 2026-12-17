@@ -67,6 +67,32 @@ fn lit(ty: &str, value: &str) -> Value {
 }
 
 #[test]
+fn portable_exports_require_exact_grants_and_complete_identifiers() {
+    let mut request = json!({"names":["id","amount"],"types":["INTEGER","DOUBLE"],
+        "grants":[],"root": read("orders")});
+    for parts in [
+        vec!["orders"],
+        vec!["main", "orders"],
+        vec!["temp", "main", "orders"],
+    ] {
+        request["root"]["table"] = json!(parts);
+        request["grants"] = json!([]);
+        let denied = inspect(&request, 2);
+        request["grants"] = json!([parts.join(".")]);
+        assert_eq!(denied, inspect(&request, 0));
+    }
+    for parts in [
+        json!([]),
+        json!(["main.orders"]),
+        json!(["temp", "", "orders"]),
+        json!(["remote", "temp", "main", "orders"]),
+    ] {
+        request["root"]["table"] = parts;
+        inspect(&request, 1);
+    }
+}
+
+#[test]
 fn whole_tree_preserves_join_group_projection_and_grant_boundaries() {
     let join = json!({"op":"join","left":read("orders"),"right":read("customers"),
         "condition":{"op":"call","name":"equal","ty":"BOOLEAN","args":[col(0),col(2)]}});

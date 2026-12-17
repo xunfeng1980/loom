@@ -3600,7 +3600,6 @@ dependencies = [
  "prost",
  "serde",
  "serde_json",
- "sqlparser",
  "substrait-prost",
 ]
 

@@ -14,7 +14,6 @@ loom-ffi = { path = "../../../crates/loom-ffi", default-features = false }
 prost = "0.14"
 serde = { workspace = true }
 serde_json = { workspace = true }
-sqlparser = { version = "=0.61.0", default-features = false, features = ["std"] }
 substrait-prost = { version = "=0.110.0", features = ["protox"] }
 
 [build-dependencies]

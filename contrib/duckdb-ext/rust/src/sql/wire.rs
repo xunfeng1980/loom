@@ -1,6 +1,5 @@
 //! Small constructors for the pinned Substrait 0.110.0 wire format.
 
-use super::{Kind, Result};
 use loom_ffi::plan::NUMERIC_URN;
 use substrait_prost::{
     expression::{self, field_reference, reference_segment, RexType},
@@ -9,54 +8,9 @@ use substrait_prost::{
         SimpleExtensionDeclaration, SimpleExtensionUrn,
     },
     function_argument::ArgType,
-    r#type as ty,
     rel::RelType,
-    Expression, FunctionArgument, Plan, Rel, Type,
+    Expression, FunctionArgument, Plan, Rel,
 };
-
-impl Kind {
-    pub(crate) fn from_catalog(name: &str) -> Result<Self> {
-        match name {
-            "INTEGER" => Ok(Self::I32),
-            "BIGINT" => Ok(Self::I64),
-            "BOOLEAN" => Ok(Self::Bool),
-            "DOUBLE" => Ok(Self::F64),
-            "VARCHAR" => Ok(Self::String),
-            _ => Err(format!("unsupported DuckDB column type {name}")),
-        }
-    }
-
-    pub(crate) fn ty(self, nullable: bool) -> Type {
-        let nullability = if nullable {
-            ty::Nullability::Nullable
-        } else {
-            ty::Nullability::Required
-        } as i32;
-        let kind = match self {
-            Self::Bool => ty::Kind::Bool(ty::Boolean {
-                nullability,
-                ..Default::default()
-            }),
-            Self::I32 => ty::Kind::I32(ty::I32 {
-                nullability,
-                ..Default::default()
-            }),
-            Self::I64 => ty::Kind::I64(ty::I64 {
-                nullability,
-                ..Default::default()
-            }),
-            Self::F64 => ty::Kind::Fp64(ty::Fp64 {
-                nullability,
-                ..Default::default()
-            }),
-            Self::String => ty::Kind::String(ty::String {
-                nullability,
-                ..Default::default()
-            }),
-        };
-        Type { kind: Some(kind) }
-    }
-}
 
 pub(crate) fn rel(node: RelType) -> Rel {
     Rel {
