@@ -51,12 +51,18 @@ jobs:
           sudo apt-get install -y qemu-user
           cargo test --release --locked -p loom-sql --no-default-features --features portable
           bash scripts/program-distribution.sh
+          sh conformance/rebuild.sh "$RUNNER_TEMP/loom-plans"
+          for plan in conformance/v1/plans/*.substrait; do cmp "$plan" "$RUNNER_TEMP/loom-plans/${plan##*/}"; done
           mkdir -p "$RUNNER_TEMP/loom-device"
           tar -xzf target/program-demo/loom-aarch64-linux.tar.gz -C "$RUNNER_TEMP/loom-device"
           cd "$RUNNER_TEMP/loom-device"
           sha256sum --check SHA256SUMS
           qemu-aarch64 ./loom run analyze.substrait --input sensor.bin | grep -F '[[3,20,31,75,25.0]]'
           qemu-aarch64 ./loom run analyze.substrait --input sensor2.bin | grep -F '[[4,21,50,132,33.0]]'
+          qemu-aarch64 ./loom run temperature.substrait --input sensor.bin --allow decode | grep -F '[[-5],[18],[20],[24],[31]]'
+          if qemu-aarch64 ./loom run temperature.substrait --input missing.bin --allow none > rows 2> errors; then exit 1; fi
+          test ! -s rows
+          grep -F 'capability denied: decode' errors
           head -c 19 sensor.bin > short.bin
           if qemu-aarch64 ./loom run analyze.substrait --input short.bin > rows 2> errors; then exit 1; fi
           test ! -s rows

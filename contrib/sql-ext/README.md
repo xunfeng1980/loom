@@ -74,8 +74,8 @@ target/release/loom-sql contrib/sql-ext/examples/fused.sql \
 
 - `--backend interp` always uses the interpreter.
 - `--backend jit` (or `--jit`) requires native execution. The [emitter](src/jit)
-  fuses an INTEGER/BOOLEAN VALUES scan, a little-endian i32 decoder or
-  a signed byte decoder with filters, projections, CASE and optional
+  fuses an INTEGER/BOOLEAN VALUES scan, a fixed-width integer decoder or
+  a signed delta decoder with filters, projections, CASE and optional
   global SUM, COUNT, MIN, MAX and AVG. AVG accepts i32 converted to DOUBLE.
   A fused aggregate keeps state in the loop and writes only the final
   measures. An unsupported plan fails in this mode.

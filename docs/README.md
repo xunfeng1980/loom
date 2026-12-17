@@ -14,6 +14,8 @@ or [build the DuckDB extension](duckdb.md) to query files with SQL.
 
 ## Run computations
 
+- [Compile a Kaitai Struct sensor layout](program-distribution.md#compile-a-kaitai-struct-schema) and [inspect its requirements](program-distribution.md#check-host-permissions-and-data-errors).
+- [Check a portable executor against the conformance suite](../conformance/README.md).
 - [Distribute a program to ARM64 Linux](program-distribution.md) and run it on two sensor files.
 - [Run SQL without a database](../contrib/sql-ext/README.md) covers grouped reports, hash joins, bounded recursion and a verified FooZip decoder with optional LLVM execution.
 - [Audit ordinary DuckDB queries](../contrib/duckdb-ext/README.md) shows session grants, whole-query checks and measured TPC-H coverage.

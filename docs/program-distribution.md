@@ -30,6 +30,95 @@ and `rows`.
 | [sensor.bin](../assets/program-distribution/sensor.bin) | −5, 18, 20, 24, 31 | 3 | 20 | 31 | 75 | 25.0 |
 | [sensor2.bin](../assets/program-distribution/sensor2.bin) | 33, 16, 28, 50, 21, 19 | 4 | 21 | 50 | 132 | 33.0 |
 
+## Compile a Kaitai Struct schema
+
+[Sensor.ksy](../assets/program-distribution/sensor.ksy) describes a sequence
+of signed 32-bit little-endian temperatures. Compile it on the development
+machine without data. From the repository root, use a fresh destination.
+
+```sh
+loom=target/release/loom
+work=$(mktemp -d)
+"$loom" compile assets/program-distribution/sensor.ksy -o "$work/temperature.substrait"
+"$loom" inspect "$work/temperature.substrait"
+"$loom" run "$work/temperature.substrait" --allow decode --input assets/program-distribution/sensor.bin
+```
+
+The 168-byte plan returns
+`{"columns":["temperature"],"rows":[[-5],[18],[20],[24],[31]]}`.
+The [frontend](../contrib/sql-ext/src/distribution/kaitai.rs) lowers
+directly to a portable `DecodeInput` read. The schema field id names the
+output column. Repeated values keep their order. The SQL example above
+independently describes a filter and summary over the same input.
+
+The accepted [Kaitai Struct](https://doc.kaitai.io/user_guide.html)
+subset consists of a single YAML document up to 16 KiB with `meta.id`,
+optional `meta.endian: le`, and exactly one `seq` field containing `id`,
+`type` and `repeat: eos`. Identifiers match `[a-z][a-z0-9_]{0,63}`.
+Types are `s1`, `u1`, `s2le`, `s4le` and, with inherited little-endian
+order, `s2` and `s4`. All yield required i32 values. The portable runtime
+requires at least one complete record. Empty input and trailing fragments
+fail. Unsupported layouts, extra fields, aliases and duplicate keys fail
+at compilation.
+
+## Check host permissions and data errors
+
+`loom inspect` reports the portable program's verified input contract,
+required capabilities, exact function signatures, possible failures and
+nullable output fields. It runs on the development machine without an input
+buffer or database. It describes requirements and never grants them.
+
+```sh
+plan=contrib/sql-ext/tests/fixtures/analyze.substrait
+input=assets/program-distribution/sensor.bin
+target/release/loom inspect "$plan"
+target/release/loom run "$plan" --input "$input" --allow decode,compare,aggregate
+# Each of the following fails before the input file is opened.
+target/release/loom run "$plan" --input "$input" --allow decode,compare
+target/release/loom run "$plan" --input "$input" --allow-functions count:,gte:any_any,min:i32,max:i32,sum:i32
+target/release/loom run "$plan" --input "$input" --on-error reject
+target/release/loom run "$plan" --input "$input" --reject-nullable
+```
+
+The [host policy](../contrib/sql-ext/src/distribution/policy.rs) is
+rechecked on every call. The host owns the CLI flags or API arguments.
+An untrusted producer should supply only the program. Keep the file path,
+backend choice, executable, grants and limits under host control.
+
+| Capability | Operations in the portable profile |
+| --- | --- |
+| `decode` | Read an anonymous byte buffer provided separately by the host |
+| `arithmetic` | Scalar add, subtract and multiply, plus decoder add, subtract and XOR |
+| `compare` | Comparisons, least, greatest and NULL tests |
+| `boolean` | AND, OR and NOT |
+| `aggregate` | Grouping, count, min, max, sum and average |
+| `join`, `sort` | Join and sort relations respectively |
+
+Omitting `--allow` preserves the existing seven portable capabilities.
+`--allow none` drops them all. Constants, field selection, casts, CASE,
+projection, filtering and limits remain available subject to the operations
+inside them. Authorization includes both sides of a join and every branch
+of CASE. Optional `--allow-functions` further restricts named Substrait
+calls to exact signatures. Pass `none` for an empty list. Decoder
+instructions are covered by capabilities. Every data read still requires
+a separate buffer. The closed profile offers no file or network functions.
+
+`--on-error abort` is the default. An invalid record, overflow or non-finite
+calculation aborts the whole result. `--on-error reject` refuses even a
+potential data error before execution. [Analysis](../contrib/sql-ext/src/distribution/fallibility.rs)
+is conservative and includes guarded operations. For example, any external
+buffer may be incomplete. A successful analysis leaves resource checks
+and backend support to execution. SQL NULL remains a valid value.
+`--reject-nullable` independently requires a non-nullable output schema.
+Both strict checks also work at compile time. Compile-time choices leave
+the serialized plan unchanged. Consumers enforce their own policies.
+
+Embedded Rust hosts use `Program::requirements()`, `Program::fallibility()`
+and `Program::run_authorized(input, backend, &limits, &policy)`.
+`HostPolicy::default()` grants no capabilities. `HostPolicy::only(&["decode"])?`
+allows just the simple sensor read. Authorization errors can be downcast to
+`PolicyDenial`. Existing `run` and `run_with_backend` use `HostPolicy::portable()`.
+
 ## Choose an executor on the development machine
 
 From the repository root, build the developer CLI with LLVM enabled.
@@ -52,13 +141,13 @@ for a particular executor never retries on a different one.
 | Executor | Portable execution boundary |
 | --- | --- |
 | `interp` (default) | Full supported standalone profile, including bounded joins, groups and sorts |
-| `jit` | LLVM integer and boolean pipelines, fixed-width i32 or supported signed deltas, and global integer aggregates. AVG accepts an exact i32 to DOUBLE conversion. Non-identity aggregate output mappings are rejected. |
-| `duckdb` | Host adapter for a single global aggregate over up to 1,024 decoded i32 values or literal integer rows, direct field projections and simple comparisons. No joins, grouped results, arbitrary expressions or free-form result names. |
+| `jit` | LLVM integer and boolean pipelines, fixed-width i8, u8, i16 or i32 and supported signed deltas, and global integer aggregates. AVG accepts an exact i32 to DOUBLE conversion. Non-identity aggregate output mappings are rejected. |
+| `duckdb` | Host adapter for a direct decoded scan in input order or a single global aggregate with simple comparisons and field projections. Up to 1,024 decoded i32 values or literal integer rows. No joins, grouped results, arbitrary expressions or free-form result names. |
 
 The portable DuckDB adapter passes verified integers as a generated
 `VALUES` relation to a fresh, safe-mode, in-memory DuckDB CLI process.
-The host decodes the input. DuckDB evaluates the filter, projection and
-aggregate. The process receives no source file path. Process startup and
+The host decodes the input. DuckDB orders raw scans by record number
+or evaluates the filter, projection and aggregate. The process receives no source file path. Process startup and
 the extra copy make this a correctness exercise. The separate database
 extension continues to require a pinned file for its physical scans.
 
@@ -74,7 +163,9 @@ outside this byte counter. The shared plan walker still uses transient
 SQL fragments for some type checks. Only the DuckDB adapter assembles
 the final query after authorization.
 
-The [differential tests](../contrib/sql-ext/tests/backend_parity.rs)
+The [independent conformance suite](../conformance/README.md) provides
+versioned wire fixtures, inputs, grants and expected outcomes for a new
+executor. The [differential tests](../contrib/sql-ext/tests/backend_parity.rs)
 execute the same loaded object with all three backends, including NULLs,
 empty groups, integer extremes, stateful decoding, reordered output,
 repeated calls and denied runs.
@@ -94,19 +185,20 @@ bash scripts/program-distribution.sh
 
 The [script](../scripts/program-distribution.sh) builds the CLI and the
 device binary separately. It checks the device dependency tree, recompiles
-the example, compares the resulting bytes with the versioned fixture and
-packages the runtime, program, two sample files and SHA-256 checksums.
+both examples, checks the bytes against the versioned fixtures and packages
+the runtime, both programs, two sample files and SHA-256 checksums.
 Copy `target/program-demo/loom-aarch64-linux.tar.gz` to the device and
 extract it into an empty directory.
 
 ```sh
 tar -xzf loom-aarch64-linux.tar.gz
 sha256sum --check SHA256SUMS
+./loom run temperature.substrait --input sensor.bin --allow decode
 ./loom run analyze.substrait --input sensor.bin
 ./loom run analyze.substrait --input sensor2.bin
 ```
 
-The runtime uses a bounded interpreter. The device needs no SQL parser,
+The runtime uses a bounded interpreter. The device needs no SQL or YAML parser,
 Python, DuckDB, LLVM, shared libraries or compiler. For another supported
 query, transfer just the new program. For another compatible data file,
 change only `--input`.

@@ -18,6 +18,12 @@ and a loopback HTTP receiver.
 
 Use [`loom compile` and `loom run`](program-distribution.md) to ship a reusable query to an ARM64 Linux device without a SQL parser. On a development host, [compare the same plan](program-distribution.md#choose-an-executor-on-the-development-machine) with `--backend interp|jit|duckdb`.
 
+The developer CLI can also [compile a Kaitai Struct schema](program-distribution.md#compile-a-kaitai-struct-schema).
+Use [`loom inspect`](program-distribution.md#check-host-permissions-and-data-errors)
+to list functions, grants, possible errors and nullable fields before running
+a portable program. The host can restrict `loom run` with `--allow`,
+`--allow-functions`, `--on-error reject` and `--reject-nullable`.
+
 ## Choose an input
 
 `--ir` selects an unbound Substrait Kernel. The host chooses an operation
