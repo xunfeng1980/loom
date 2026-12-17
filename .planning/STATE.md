@@ -5,6 +5,12 @@ physical reads and scalar expressions.
 Physical plans use typed read extensions. The verified internal Kernel model,
 interpreter, LLVM paths and scoped Lean and K checks remain in place.
 
+Quick task 261217-dnj on 2026-12-17 added opt-in
+[recursive SQL decoding](../docs/duckdb-foozip.md#write-the-decoder-as-a-recursive-duckdb-query).
+The DuckDB extension can compile a bounded byte recurrence to a verified
+DecodeScan and run it with LLVM. Unmatched trusted queries use DuckDB.
+Both builds matched native results for all 22 TPC-H queries at SF 0.01.
+
 Quick task 261217-cyo on 2026-12-17 unified [public DuckDB SQL](../docs/duckdb-sql.md)
 with the bound audit producer. All 22 TPC-H queries matched native results
 through inline and exported plans at SF 0.01 and 0.1. The
@@ -99,3 +105,4 @@ scalar wire format. Regenerate old artifacts using the [producer guide](../docs/
 | 261217-c7a | Add a lazy pandas frontend and replay SQL and pandas plans | 2026-12-17 | 534f1c6, d8d211c, 908944e | [Summary](quick/261217-c7a-add-a-lazy-pandas-ext-frontend-with-veri/261217-c7a-SUMMARY.md) |
 | 261217-cmv | Verify all 22 DuckDB TPC-H queries with exact numeric results | 2026-12-17 | 1547b93, 115486d | [Summary](quick/261217-cmv-verify-remaining-duckdb-tpc-h-decimal-mu/261217-cmv-SUMMARY.md) |
 | 261217-cyo | Unify bound SQL, enforce current grants and fix Linux DuckDB linking | 2026-12-17 | 4c1c6a1, 42d9710, 6c9e192, 9f1354c | [Summary](quick/261217-cyo-unify-duckdb-bound-sql-plans-enforce-rev/261217-cyo-SUMMARY.md) |
+| 261217-dnj | Compile trusted recursive decoder SQL with native DuckDB fallback | 2026-12-17 | 87676ef, 073c6b9, 2e4599a | [Summary](quick/261217-dnj-try-duckdb-sql-recursive-foozip-decoding/261217-dnj-SUMMARY.md) |
