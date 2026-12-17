@@ -557,7 +557,14 @@ fn project(plan: &mut Plan, s: &Select, scope: &mut Scope) -> Result<Table> {
                     .context("column must occur in GROUP BY")? as i32,
             );
         }
-        out.push(Column::new(label, ty.kind.concrete().ty(ty.nullable)));
+        let mut c = Column::new(label, ty.kind.concrete().ty(ty.nullable));
+        if matches!(
+            item,
+            SelectItem::UnnamedExpr(Expr::Identifier(_) | Expr::CompoundIdentifier(_))
+        ) {
+            c.source = columns[resolve(&columns, x)?].source.clone();
+        }
+        out.push(c);
     }
     check_columns(&out)?;
     let node = if !keys.is_empty() || !measures.is_empty() {

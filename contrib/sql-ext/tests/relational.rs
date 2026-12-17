@@ -178,3 +178,37 @@ fn reject_unbound_and_unbounded_shapes() {
         );
     }
 }
+
+#[test]
+fn limited_sort_keeps_only_top_rows_and_preserves_ties() {
+    let sql="SELECT t.k, t.id FROM (VALUES (1,0),(1,1),(NULL,2),(5,3),(5,4),(NULL,5),(8,6)) AS t(k,id) ORDER BY t.k DESC NULLS FIRST";
+    let all = run(sql);
+    for n in 0..=7 {
+        let q = compile(&format!("{sql} LIMIT {n}"), None).unwrap();
+        let rows = q
+            .execute_with(&Limits {
+                max_sort_rows: n,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(json!(rows), json!(&all.as_array().unwrap()[..n]));
+    }
+    assert_eq!(run("SELECT x, count(*) FROM (VALUES (CAST(NULL AS VARCHAR)), ('x')) AS t(x) GROUP BY x ORDER BY x"),json!([["x",1],[null,1]]));
+    let mut data = 1_i32.to_le_bytes().to_vec();
+    data.extend(std::iter::repeat_n(1, 999_999));
+    let sql = FOO.replace(
+        "SELECT sum(val) AS total FROM decoded WHERE val > 103;",
+        "SELECT val FROM decoded ORDER BY val DESC LIMIT 3",
+    );
+    let q = compile(&sql, Some(&data)).unwrap();
+    assert_eq!(
+        json!(q
+            .execute_with(&Limits {
+                max_sort_rows: 3,
+                max_bytes: 1024,
+                ..Default::default()
+            })
+            .unwrap()),
+        json!([[1000000], [999999], [999998]])
+    );
+}

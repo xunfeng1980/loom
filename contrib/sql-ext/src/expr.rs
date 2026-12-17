@@ -227,7 +227,34 @@ pub(crate) fn lit(value: LiteralType) -> Expression {
         ..Default::default()
     }))
 }
+fn widen(bound: Bound, data_type: &DataType) -> Result<Bound> {
+    let k = match data_type {
+        DataType::BigInt(None) => K::I64,
+        DataType::Integer(None) | DataType::Int(None) => K::I32,
+        DataType::Double(ExactNumberInfo::None) | DataType::DoublePrecision => K::Double,
+        DataType::Boolean => K::Bool,
+        DataType::Varchar(None) => K::Text,
+        _ => bail!("unsupported CAST target"),
+    };
+    ensure!(
+        bound.1.kind.merge(k)? == k,
+        "only widening casts are supported"
+    );
+    let ty = k.ty(bound.1.nullable);
+    Ok((cast(bound, ty), ty))
+}
+
 pub(crate) fn constant(x: &Expr) -> Result<Bound> {
+    if let Expr::Cast {
+        kind: CastKind::Cast,
+        expr,
+        data_type,
+        array: false,
+        format: None,
+    } = x
+    {
+        return widen(constant(expr)?, data_type);
+    }
     use LiteralType as L;
     let (v, negative) = match x {
         Expr::UnaryOp {
@@ -424,22 +451,7 @@ impl Binder<'_> {
                 format: None,
             } => {
                 let bound = self.scalar(expr, depth + 1)?;
-                let k = match data_type {
-                    DataType::BigInt(None) => K::I64,
-                    DataType::Integer(None) | DataType::Int(None) => K::I32,
-                    DataType::Double(ExactNumberInfo::None) | DataType::DoublePrecision => {
-                        K::Double
-                    }
-                    DataType::Boolean => K::Bool,
-                    DataType::Varchar(None) => K::Text,
-                    _ => bail!("unsupported CAST target"),
-                };
-                ensure!(
-                    bound.1.kind.merge(k)? == k,
-                    "only widening casts are supported"
-                );
-                let ty = k.ty(bound.1.nullable);
-                Ok((cast(bound, ty), ty))
+                widen(bound, data_type)
             }
             Expr::BinaryOp { left, op, right } => {
                 let op = match op {

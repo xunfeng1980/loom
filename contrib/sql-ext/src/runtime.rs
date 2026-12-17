@@ -7,7 +7,11 @@ use crate::{
 use anyhow::{bail, ensure, Context, Result};
 use loom_substrait_scan::program::{self, Op};
 use prost::Message;
-use std::{cell::Cell as Counter, cmp::Ordering, collections::HashMap};
+use std::{
+    cell::Cell as Counter,
+    cmp::Ordering,
+    collections::{BinaryHeap, HashMap},
+};
 use substrait_prost::{
     self as pb,
     expression::RexType,
@@ -43,18 +47,68 @@ impl Budget<'_> {
         charge(&self.steps, n, self.limits.max_steps, "step")
     }
     fn store(&self, row: &[Cell], extra: usize) -> Result<()> {
-        let text: usize = row
-            .iter()
-            .map(|c| if let Text(t) = c { t.len() } else { 0 })
-            .sum();
         charge(
             &self.bytes,
-            64 + std::mem::size_of_val(row) + text + extra,
+            row_cost(row) + extra,
             self.limits.max_bytes,
             "materialization byte",
         )
     }
 }
+fn row_cost(row: &[Cell]) -> usize {
+    let text: usize = row
+        .iter()
+        .map(|c| if let Text(t) = c { t.len() } else { 0 })
+        .sum();
+    64 + std::mem::size_of_val(row) + text
+}
+
+struct SortKey {
+    index: usize,
+    descending: bool,
+    nulls_first: bool,
+}
+fn compare(keys: &[SortKey], a: &[Cell], b: &[Cell]) -> Ordering {
+    for k in keys {
+        let (l, r) = (&a[k.index], &b[k.index]);
+        let reverse = if *l == Null || *r == Null {
+            !k.nulls_first
+        } else {
+            k.descending
+        };
+        let order = if reverse { r.cmp(l) } else { l.cmp(r) };
+        if order != Ordering::Equal {
+            return order;
+        }
+    }
+    Ordering::Equal
+}
+
+// A full heap exposes the worst retained row. Break ties by input
+// position so a limited sort agrees with truncating the stable full sort.
+struct Ranked<'a> {
+    keys: &'a [SortKey],
+    row: Vec<Cell>,
+    position: usize,
+    reserved: usize,
+}
+impl Ord for Ranked<'_> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        compare(self.keys, &self.row, &other.row).then(self.position.cmp(&other.position))
+    }
+}
+impl PartialOrd for Ranked<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl PartialEq for Ranked<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+impl Eq for Ranked<'_> {}
+
 fn mapping(a: &pb::AggregateRel) -> Result<&[i32]> {
     let Some(EmitKind::Emit(e)) = a.common.as_ref().and_then(|c| c.emit_kind.as_ref()) else {
         bail!("missing aggregate mapping")
@@ -319,18 +373,61 @@ impl Query<'_> {
         })
     }
 
-    fn sort(&self, s: &pb::SortRel, b: &Budget, emit: &mut Sink<'_>) -> Result<()> {
+    fn sort(
+        &self,
+        s: &pb::SortRel,
+        b: &Budget,
+        limit: Option<usize>,
+        emit: &mut Sink<'_>,
+    ) -> Result<()> {
         let mut keys = vec![];
         for field in &s.sorts {
             let Some(SortKind::Direction(d)) = field.sort_kind else {
                 bail!("missing direction")
             };
             let d = D::try_from(d)?;
-            keys.push((
-                index(field.expr.as_ref().context("missing sort key")?)?,
-                matches!(d, D::DescNullsFirst | D::DescNullsLast),
-                matches!(d, D::DescNullsFirst | D::AscNullsFirst),
-            ));
+            keys.push(SortKey {
+                index: index(field.expr.as_ref().context("missing sort key")?)?,
+                descending: matches!(d, D::DescNullsFirst | D::DescNullsLast),
+                nulls_first: matches!(d, D::DescNullsFirst | D::AscNullsFirst),
+            });
+        }
+        if let Some(n) = limit {
+            let mut heap = BinaryHeap::new();
+            let mut position = 0;
+            self.visit(child(s.input.as_deref())?, b, &mut |row| {
+                position += 1;
+                if heap.len() < n {
+                    charge(&b.sort, 1, b.limits.max_sort_rows, "sort row")?;
+                    b.store(row, 0)?;
+                    heap.push(Ranked {
+                        keys: &keys,
+                        row: row.to_vec(),
+                        position,
+                        reserved: row_cost(row),
+                    });
+                } else if let Some(mut worst) = heap.peek_mut() {
+                    if compare(&keys, row, &worst.row) == Ordering::Less {
+                        let size = row_cost(row);
+                        if size > worst.reserved {
+                            charge(
+                                &b.bytes,
+                                size - worst.reserved,
+                                b.limits.max_bytes,
+                                "materialization byte",
+                            )?;
+                            worst.reserved = size;
+                        }
+                        worst.row.clone_from_slice(row);
+                        worst.position = position;
+                    }
+                }
+                Ok(())
+            })?;
+            for item in heap.into_sorted_vec() {
+                emit(&item.row)?
+            }
+            return Ok(());
         }
         let mut rows = vec![];
         self.visit(child(s.input.as_deref())?, b, &mut |row| {
@@ -339,26 +436,7 @@ impl Query<'_> {
             rows.push(row.to_vec());
             Ok(())
         })?;
-        rows.sort_by(|a, c| {
-            for &(i, desc, first) in &keys {
-                let (l, r) = (&a[i], &c[i]);
-                let order = if *l == Null || *r == Null {
-                    if first {
-                        l.cmp(r)
-                    } else {
-                        r.cmp(l)
-                    }
-                } else if desc {
-                    r.cmp(l)
-                } else {
-                    l.cmp(r)
-                };
-                if order != Ordering::Equal {
-                    return order;
-                }
-            }
-            Ordering::Equal
-        });
+        rows.sort_by(|a, b| compare(&keys, a, b));
         for row in rows {
             emit(&row)?
         }
@@ -407,7 +485,7 @@ impl Query<'_> {
                 })
             }
             R::Aggregate(a) => self.aggregate(a, b, emit),
-            R::Sort(s) => self.sort(s, b, emit),
+            R::Sort(s) => self.sort(s, b, None, emit),
             R::Join(j) => self.join(j, b, emit),
             R::Fetch(f) => {
                 let Int(mut n) =
@@ -415,7 +493,11 @@ impl Query<'_> {
                 else {
                     bail!("invalid limit")
                 };
-                self.visit(child(f.input.as_deref())?, b, &mut |row| {
+                let input = child(f.input.as_deref())?;
+                if let Some(R::Sort(s)) = &input.rel_type {
+                    return self.sort(s, b, Some(usize::try_from(n)?), emit);
+                }
+                self.visit(input, b, &mut |row| {
                     if n > 0 {
                         n -= 1;
                         emit(row)?
