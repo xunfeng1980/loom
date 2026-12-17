@@ -39,7 +39,7 @@ pub struct Execution {
 pub struct Query<'a> {
     checked: std::sync::Arc<loom_substrait_scan::ValidatedPlan>,
     // Only portable programs have a pre-verified anonymous input.
-    decoder: Option<&'a loom_substrait_scan::program::Input>,
+    decoder: Option<&'a distribution::Decoder>,
     input: Option<&'a [u8]>,
 }
 
@@ -140,7 +140,8 @@ impl Query<'_> {
         self.checked
             .authorize_buffer(self.input.is_some())
             .map_err(anyhow::Error::msg)?;
-        if let (Some(decoder), Some(data)) = (self.decoder, self.input) {
+        if let (Some(distribution::Decoder::Fold(decoder)), Some(data)) = (self.decoder, self.input)
+        {
             let rows = decoder
                 .rows_for_len(data.len())
                 .map_err(anyhow::Error::msg)?;

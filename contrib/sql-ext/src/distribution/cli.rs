@@ -8,7 +8,7 @@ use std::{
 
 pub const USAGE: &str = "loom run PROGRAM.substrait [--input FILE] [--backend interp|jit|duckdb] [--allow CAP,...|none] [--allow-functions SIG,...|none] [--on-error abort|reject] [--reject-nullable] [--max-steps N] [--max-cells N] [--max-bytes N]";
 #[cfg(feature = "frontend")]
-pub const COMPILE_USAGE: &str = "loom compile QUERY.sql|FORMAT.ksy -o PROGRAM.substrait [--on-error abort|reject] [--reject-nullable]";
+pub const COMPILE_USAGE: &str = "loom compile (QUERY.sql [--schema FORMAT.ksy] | FORMAT.ksy) -o PROGRAM.substrait [--on-error abort|reject] [--reject-nullable]";
 #[cfg(feature = "frontend")]
 pub const INSPECT_USAGE: &str = "loom inspect PROGRAM.substrait";
 
@@ -47,6 +47,7 @@ pub fn compile_cli(mut args: impl Iterator<Item = String>) -> Result<()> {
         return Ok(());
     }
     let mut output = None;
+    let mut schema = None;
     let mut policy = HostPolicy::portable();
     let mut seen = std::collections::HashSet::new();
     while let Some(flag) = args.next() {
@@ -55,6 +56,7 @@ pub fn compile_cli(mut args: impl Iterator<Item = String>) -> Result<()> {
             "-o" | "--output" if output.is_none() => {
                 output = Some(args.next().context(COMPILE_USAGE)?)
             }
+            "--schema" => schema = Some(args.next().context(COMPILE_USAGE)?),
             "--on-error" => policy = error_policy(policy, &args.next().context(COMPILE_USAGE)?)?,
             "--reject-nullable" => policy = policy.reject_nullable(),
             _ => bail!(COMPILE_USAGE),
@@ -63,7 +65,11 @@ pub fn compile_cli(mut args: impl Iterator<Item = String>) -> Result<()> {
     let output = output.context(COMPILE_USAGE)?;
     let source = read(&path, crate::MAX_SQL)?;
     let text = std::str::from_utf8(&source)?;
-    let bytes = if path.ends_with(".ksy") {
+    let bytes = if let Some(name) = schema {
+        ensure!(!path.ends_with(".ksy"), "--schema needs a SQL query");
+        let spec = read(&name, crate::MAX_SQL)?;
+        super::compile_with_schema(text, std::str::from_utf8(&spec)?)?
+    } else if path.ends_with(".ksy") {
         super::kaitai::compile(text)?
     } else {
         super::compile(text)?
@@ -87,13 +93,32 @@ pub fn inspect_cli(mut args: impl Iterator<Item = String>) -> Result<()> {
         return Ok(());
     }
     let program = Program::load(&read(&path, MAX_PROGRAM)?)?;
-    let input = program.decoder.as_ref().map(|decoder| {
-        let (first, next) = decoder.instructions();
-        serde_json::json!({
-            "kind": "buffer", "max_bytes": decoder.max_bytes(),
-            "first": first.iter().map(|op| op.as_str_name()).collect::<Vec<_>>(),
-            "next": next.iter().map(|op| op.as_str_name()).collect::<Vec<_>>(),
-        })
+    let input = program.decoder.as_ref().map(|decoder| match decoder {
+        super::Decoder::Record(input) => {
+            let layout = input.layout();
+            let (header_steps, row_steps) = input.step_cost();
+            let fields = |slice: &[loom_substrait_scan::record::RecordField]| {
+                slice.iter().map(|f| serde_json::json!({
+                    "name": f.name, "kind": f.kind().as_str_name(), "hidden": f.hidden,
+                    "conditional": f.when.is_some(), "validated": f.valid.is_some() || !f.contents.is_empty(),
+                    "children": f.children, "sized": f.size.is_some() || f.size_eos,
+                })).collect::<Vec<_>>()
+            };
+            serde_json::json!({
+                "kind": "record", "max_bytes": input.max_bytes(),
+                "repeat": layout.repeat().as_str_name(),
+                "header_steps": header_steps, "row_steps": row_steps,
+                "prefix": fields(&layout.prefix), "row": fields(&layout.row),
+            })
+        }
+        super::Decoder::Fold(decoder) => {
+            let (first, next) = decoder.instructions();
+            serde_json::json!({
+                "kind": "buffer", "max_bytes": decoder.max_bytes(),
+                "first": first.iter().map(|op| op.as_str_name()).collect::<Vec<_>>(),
+                "next": next.iter().map(|op| op.as_str_name()).collect::<Vec<_>>(),
+            })
+        }
     });
     let report = serde_json::json!({
         "profile": super::PRODUCER,

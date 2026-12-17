@@ -1,6 +1,6 @@
 //! Data-dependent failures of an already verified portable program.
 //! Grants, host budgets and backend support are separate preconditions.
-use super::{Capability, PolicyDenial, Program};
+use super::{Capability, Decoder, PolicyDenial, Program};
 use crate::Cell;
 use anyhow::{ensure, Result};
 use loom_substrait_scan::program::Op;
@@ -14,7 +14,7 @@ use std::collections::BTreeSet;
 pub enum Risk {
     /// A byte buffer must satisfy the decoder's length and row contract.
     InvalidInput,
-    /// The decoder performs checked i32 addition or subtraction.
+    /// A checked decoder operation can overflow its integer representation.
     DecoderOverflow,
     /// Checked scalar i32 or i64 arithmetic.
     IntegerOverflow,
@@ -71,10 +71,22 @@ impl Program {
         let mut risks = BTreeSet::new();
         if let Some(decoder) = &self.decoder {
             risks.insert(Risk::InvalidInput);
-            if decoder
-                .operations()
-                .any(|op| matches!(op, Op::Add | Op::Sub))
-            {
+            let may_overflow = match decoder {
+                Decoder::Fold(d) => d.operations().any(|op| matches!(op, Op::Add | Op::Sub)),
+                Decoder::Record(d) => {
+                    use loom_substrait_scan::record::{record_field::Kind, RecordOp::*};
+                    let fields = || d.layout().prefix.iter().chain(&d.layout().row);
+                    if fields().any(|f| {
+                        matches!(f.kind(), Kind::F4le | Kind::F4be | Kind::F8le | Kind::F8be)
+                    }) {
+                        risks.insert(Risk::NonFiniteFloat);
+                    }
+                    fields().any(|f| matches!(f.kind(), Kind::U8le | Kind::U8be) || f.bits == 64)
+                        || d.operations()
+                            .any(|op| matches!(op, Add | Sub | Mul | Div | Mod | Shl | Negate))
+                }
+            };
+            if may_overflow {
                 risks.insert(Risk::DecoderOverflow);
             }
         }

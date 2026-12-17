@@ -13,13 +13,38 @@ pub use policy::{Capability, HostPolicy, PolicyDenial, Requirements};
 
 use crate::{Backend, Cell, Execution, Limits, Query};
 use anyhow::{ensure, Context, Result};
+use loom_substrait_scan::{program, record};
 use prost::Message;
+
+pub(crate) enum Decoder {
+    Fold(program::Input),
+    Record(record::Input),
+}
+
+impl Decoder {
+    fn max_bytes(&self) -> usize {
+        match self {
+            Self::Fold(d) => d.max_bytes(),
+            Self::Record(d) => d.max_bytes(),
+        }
+    }
+}
 
 const PRODUCER: &str = "loom-program/1";
 pub const MAX_PROGRAM: usize = 64 * 1024;
 #[cfg(feature = "frontend")]
 pub fn compile(sql: &str) -> Result<Vec<u8>> {
     finish(crate::frontend::build(sql, crate::decode::Input::Deferred)?)
+}
+
+/// Compile one schema as an anonymous read. The SQL table is named by
+/// meta.id, while the caller supplies fresh bytes at execution time.
+#[cfg(feature = "frontend")]
+pub fn compile_with_schema(sql: &str, ksy: &str) -> Result<Vec<u8>> {
+    finish(crate::frontend::build_with_schema(
+        sql,
+        kaitai::schema(ksy)?,
+    )?)
 }
 
 /// Both frontends produce the same versioned, revalidated wire format.
@@ -36,7 +61,7 @@ fn finish(mut plan: substrait_prost::Plan) -> Result<Vec<u8>> {
 pub struct Program {
     query: Query<'static>,
     needs: Requirements,
-    decoder: Option<loom_substrait_scan::program::Input>,
+    decoder: Option<Decoder>,
 }
 
 impl Program {

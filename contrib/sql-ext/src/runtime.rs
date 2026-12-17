@@ -1,6 +1,7 @@
 //! Stream the closed subset checked by the frontend or the portable loader. Materializing operators
 //! share a cumulative budget, including both inputs and all output rows.
 use crate::{
+    distribution::Decoder,
     value::{argument, index},
     Cell, Limits, Query,
 };
@@ -199,7 +200,14 @@ impl Query<'_> {
     pub(crate) fn leaf(&self, rel: &Rel) -> Vec<u8> {
         let root = RelRoot {
             input: Some(rel.clone()),
-            names: vec!["value".into()],
+            names: match &rel.rel_type {
+                Some(R::Read(r)) => r
+                    .base_schema
+                    .as_ref()
+                    .map(|s| s.names.clone())
+                    .unwrap_or_default(),
+                _ => vec![],
+            },
         };
         let leaf = Plan {
             version: self.checked.plan().version.clone(),
@@ -215,7 +223,7 @@ impl Query<'_> {
 
     pub(crate) fn program(&self, rel: &Rel) -> Result<program::Program> {
         let input = self.input.context("missing input")?;
-        if let Some(decoder) = self.decoder {
+        if let Some(Decoder::Fold(decoder)) = self.decoder {
             return decoder.bind(input).map_err(anyhow::Error::msg);
         }
         let p = program::verify(&self.leaf(rel)).map_err(anyhow::Error::msg)?;
@@ -224,6 +232,36 @@ impl Query<'_> {
             "DecodeScan input digest mismatch"
         );
         Ok(p)
+    }
+
+    fn records(
+        &self,
+        input: &loom_substrait_scan::record::Input,
+        b: &Budget,
+        emit: &mut Sink<'_>,
+    ) -> Result<()> {
+        use loom_substrait_scan::record::Value;
+        let mut row = Vec::with_capacity(input.columns().len());
+        let data = self.input.context("missing input")?;
+        let text_limit = b.limits.max_bytes.saturating_sub(b.bytes.get());
+        let (header_steps, row_steps) = input.step_cost();
+        b.steps(header_steps)?;
+        input
+            .visit(data, b.limits.max_steps, text_limit, |values| {
+                b.steps(row_steps).map_err(|e| e.to_string())?;
+                row.clear();
+                for v in values {
+                    row.push(match v {
+                        Value::Null => Null,
+                        Value::Int(i) => Int(*i),
+                        Value::Bool(v) => Bool(*v),
+                        Value::Float(v) => Cell::double(*v).map_err(|e| e.to_string())?,
+                        Value::Text(s) => Text(s.as_str().into()),
+                    });
+                }
+                emit(&row).map_err(|e| e.to_string())
+            })
+            .map_err(anyhow::Error::msg)
     }
 
     fn aggregate(&self, a: &pb::AggregateRel, b: &Budget, emit: &mut Sink<'_>) -> Result<()> {
@@ -466,6 +504,9 @@ impl Query<'_> {
                     Ok(())
                 }
                 ReadType::ExtensionTable(_) => {
+                    if let Some(Decoder::Record(input)) = self.decoder {
+                        return self.records(input, b, emit);
+                    }
                     let p = self.program(rel)?;
                     b.steps(p.rows as usize)?;
                     decode(&p, self.input.context("missing input")?, emit)

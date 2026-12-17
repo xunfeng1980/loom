@@ -1,13 +1,13 @@
 //! The common verifier checks Substrait types and schema. The interpreter
 //! only implements a subset of those semantics. Reject any additional
 //! fields (e.g. offset, post-join filters, distinct aggregates) here.
-use super::{Capability, Requirements};
+use super::{Capability, Decoder, Requirements};
 use crate::{
     value::{argument, index},
     Query,
 };
 use anyhow::{bail, ensure, Context, Result};
-use loom_substrait_scan::program;
+use loom_substrait_scan::{program, record};
 use substrait_prost::{
     self as pb,
     expression::{self as e, literal::LiteralType as L, RexType as X},
@@ -32,7 +32,7 @@ macro_rules! only {
     }}
 }
 
-pub(super) fn check(q: &Query, needs: &mut Requirements) -> Result<Option<program::Input>> {
+pub(super) fn check(q: &Query, needs: &mut Requirements) -> Result<Option<Decoder>> {
     let p = q.checked.plan();
     only!(
         p,
@@ -91,20 +91,37 @@ pub(super) fn check(q: &Query, needs: &mut Requirements) -> Result<Option<progra
         "result width mismatch"
     );
     ensure!(
-        if input.is_some() {
-            p.expected_type_urls == [program::INPUT_URL]
-        } else {
-            p.expected_type_urls.is_empty()
+        match &input {
+            Some(Decoder::Fold(_)) => p.expected_type_urls == [program::INPUT_URL],
+            Some(Decoder::Record(_)) => p.expected_type_urls == [record::URL],
+            None => p.expected_type_urls.is_empty(),
         },
         "unexpected input declarations"
     );
     if let Some(decoder) = &input {
         needs.capabilities.insert(Capability::Decode);
-        if decoder
-            .operations()
-            .any(|op| matches!(op, program::Op::Add | program::Op::Sub | program::Op::Xor))
-        {
-            needs.capabilities.insert(Capability::Arithmetic);
+        match decoder {
+            Decoder::Fold(d) => {
+                if d.operations()
+                    .any(|op| matches!(op, program::Op::Add | program::Op::Sub | program::Op::Xor))
+                {
+                    needs.capabilities.insert(Capability::Arithmetic);
+                }
+            }
+            Decoder::Record(d) => {
+                use record::RecordOp::*;
+                for op in d.operations() {
+                    let cap = match op {
+                        Invalid => bail!("unknown record operator"),
+                        Current | Index | Position | Length | True | False | ToInt => continue,
+                        Add | Sub | Mul | Div | Mod | Shl | Shr | BitAnd | BitOr | BitXor
+                        | Negate | BitNot => Capability::Arithmetic,
+                        Eq | Ne | Lt | Le | Gt | Ge => Capability::Compare,
+                        And | Or | Not | Choose => Capability::Boolean,
+                    };
+                    needs.capabilities.insert(cap);
+                }
+            }
         }
     }
     Ok(input)
@@ -241,7 +258,7 @@ fn mapping(c: Option<&pb::RelCommon>) -> Result<&[i32]> {
 fn relation(
     q: &Query,
     r: Option<&Rel>,
-    input: &mut Option<program::Input>,
+    input: &mut Option<Decoder>,
     needs: &mut Requirements,
     depth: usize,
 ) -> Result<Vec<Ty>> {
@@ -252,12 +269,28 @@ fn relation(
         R::Read(read) => {
             only!(read, base_schema, read_type);
             match read.read_type.as_ref().context("missing read")? {
-                ReadType::ExtensionTable(_) => {
+                ReadType::ExtensionTable(table) => {
                     ensure!(input.is_none(), "multiple inputs");
-                    let decoder =
-                        program::verify_input(&q.leaf(rel)).map_err(anyhow::Error::msg)?;
-                    *input = Some(decoder);
-                    vec!["i32"]
+                    let leaf = q.leaf(rel);
+                    if table
+                        .detail
+                        .as_ref()
+                        .is_some_and(|d| d.type_url == record::URL)
+                    {
+                        let decoder = record::verify_input(&leaf).map_err(anyhow::Error::msg)?;
+                        let types = decoder
+                            .columns()
+                            .iter()
+                            .map(|(_, t)| ty(Some(t)))
+                            .collect::<Result<_>>()?;
+                        *input = Some(Decoder::Record(decoder));
+                        types
+                    } else {
+                        *input = Some(Decoder::Fold(
+                            program::verify_input(&leaf).map_err(anyhow::Error::msg)?,
+                        ));
+                        vec!["i32"]
+                    }
                 }
                 ReadType::VirtualTable(v) => {
                     let schema = read.base_schema.as_ref().context("missing schema")?;

@@ -165,6 +165,9 @@ fn cell(v: i64, boolean: bool) -> Cell {
     }
 }
 pub(super) fn run(q: &Query, limits: &Limits) -> Result<Execution> {
+    if matches!(q.decoder, Some(crate::distribution::Decoder::Record(_))) {
+        return Err(Unsupported.into());
+    }
     let mut rel = q
         .checked
         .root()

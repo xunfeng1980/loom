@@ -8,6 +8,7 @@ use substrait_prost::{self as pb, expression::nested, r#type as ty, rel::RelType
 struct Scope<'a> {
     tables: HashMap<String, Table>,
     input: decode::Input<'a>,
+    schema: bool,
 }
 
 pub(crate) struct Table {
@@ -25,8 +26,11 @@ fn aliases(a: &TableAlias) -> Result<Vec<String>> {
         .collect()
 }
 
-fn check_columns(cols: &Columns) -> Result<()> {
-    ensure!((1..=16).contains(&cols.len()), "expected 1..16 columns");
+fn check_columns(cols: &Columns, limit: usize) -> Result<()> {
+    ensure!(
+        (1..=limit).contains(&cols.len()),
+        "expected 1..{limit} columns"
+    );
     let mut names = HashSet::new();
     ensure!(
         cols.iter().all(|c| names.insert(&c.name)),
@@ -120,7 +124,7 @@ fn virtual_table(names: Vec<String>, rows: Vec<Vec<Bound>>) -> Result<Table> {
         .map(|n| Column::new(n, K::Unknown.ty(false)))
         .collect();
     if !columns.is_empty() {
-        check_columns(&columns)?
+        check_columns(&columns, 16)?
     }
     ensure!(!rows.is_empty(), "empty VALUES");
     for row in &rows {
@@ -304,7 +308,7 @@ fn rename(t: &mut Table, labels: Vec<String>) -> Result<()> {
         for (c, n) in t.columns.iter_mut().zip(labels) {
             c.name = n
         }
-        check_columns(&t.columns)?;
+        check_columns(&t.columns, 32)?;
     }
     Ok(())
 }
@@ -332,10 +336,13 @@ fn source(plan: &mut Plan, f: &TableFactor, scope: &mut Scope<'_>) -> Result<Tab
                 &[loom_substrait_scan::program::Op::ReadI32Le],
             )?
         } else {
-            scope
-                .tables
-                .remove(&n)
-                .with_context(|| format!("unknown or reused CTE {n}"))?
+            scope.tables.remove(&n).with_context(|| {
+                if scope.schema {
+                    format!("unknown or reused table {n}, check the schema meta.id")
+                } else {
+                    format!("unknown or reused CTE {n}")
+                }
+            })?
         };
         let q = if let Some(a) = a {
             rename(&mut t, aliases(a)?)?;
@@ -513,11 +520,11 @@ fn project(plan: &mut Plan, s: &Select, scope: &mut Scope<'_>) -> Result<Table> 
         ensure!(
             group.is_empty()
                 && !columns.is_empty()
-                && b.plan.expected_type_urls.is_empty()
+                && (scope.schema || b.plan.expected_type_urls.is_empty())
                 && opts == &WildcardAdditionalOptions::default(),
             "unsupported wildcard"
         );
-        check_columns(&columns)?;
+        check_columns(&columns, if scope.schema { 32 } else { 16 })?;
         return Ok(Table { rel, columns });
     }
     ensure!(
@@ -579,7 +586,7 @@ fn project(plan: &mut Plan, s: &Select, scope: &mut Scope<'_>) -> Result<Table> 
         }
         out.push(c);
     }
-    check_columns(&out)?;
+    check_columns(&out, 16)?;
     let node = if !keys.is_empty() || !measures.is_empty() {
         ensure!(
             expressions.is_empty(),
@@ -686,6 +693,58 @@ fn finish(mut t: Table, q: &Query) -> Result<Table> {
 }
 
 pub(crate) fn build(sql: &str, input: decode::Input<'_>) -> Result<Plan> {
+    build_inner(sql, input, None)
+}
+
+pub(crate) fn build_with_schema(sql: &str, schema: (String, Plan)) -> Result<Plan> {
+    build_inner(sql, decode::Input::Deferred, Some(schema))
+}
+
+// The physical read retains its original schema. Logical field names (e.g.
+// temperature for a one-column DecodeInput) exist only in the SQL scope.
+fn schema_table(mut reader: Plan, plan: &mut Plan) -> Result<Table> {
+    let Some(pb::plan_rel::RelType::Root(root)) = reader.relations.pop().and_then(|r| r.rel_type)
+    else {
+        bail!("missing schema read")
+    };
+    let rel = root.input.context("missing schema relation")?;
+    let Some(R::Read(read)) = &rel.rel_type else {
+        bail!("expected schema read")
+    };
+    let types = &read
+        .base_schema
+        .as_ref()
+        .and_then(|s| s.r#struct.as_ref())
+        .context("missing schema types")?
+        .types;
+    ensure!(root.names.len() == types.len(), "schema width mismatch");
+    let mut names = HashSet::new();
+    let mut columns = Vec::new();
+    for (label, t) in root.names.into_iter().zip(types) {
+        let name = label.to_ascii_lowercase();
+        ensure!(names.insert(name.clone()), "ambiguous schema field {name}");
+        let (k, n) = match &t.kind {
+            Some(ty::Kind::I32(x)) => (K::I32, x.nullability),
+            Some(ty::Kind::I64(x)) => (K::I64, x.nullability),
+            Some(ty::Kind::Fp64(x)) => (K::Double, x.nullability),
+            Some(ty::Kind::String(x)) => (K::Text, x.nullability),
+            Some(ty::Kind::Bool(x)) => (K::Bool, x.nullability),
+            _ => bail!("unsupported schema field {name}"),
+        };
+        columns.push(Column::new(
+            name,
+            k.ty(n == ty::Nullability::Nullable as i32),
+        ));
+    }
+    plan.expected_type_urls = reader.expected_type_urls;
+    Ok(Table { rel, columns })
+}
+
+fn build_inner(
+    sql: &str,
+    input: decode::Input<'_>,
+    schema: Option<(String, Plan)>,
+) -> Result<Plan> {
     ensure!(
         sql.len() <= crate::MAX_SQL && !sql.contains('\0'),
         "invalid SQL size or NUL byte"
@@ -716,8 +775,18 @@ pub(crate) fn build(sql: &str, input: decode::Input<'_>) -> Result<Plan> {
     let mut scope = Scope {
         tables: HashMap::new(),
         input,
+        schema: schema.is_some(),
     };
     let mut seen = HashSet::new();
+    if let Some((name, reader)) = schema {
+        let name = name.to_ascii_lowercase();
+        ensure!(
+            !matches!(name.as_str(), "source_bytes" | "input_i32le"),
+            "reserved schema table {name}"
+        );
+        seen.insert(name.clone());
+        scope.tables.insert(name, schema_table(reader, &mut plan)?);
+    }
     if let Some(w) = &q.with {
         ensure!(w.cte_tables.len() <= 12, "CTE depth budget exceeded");
         for cte in &w.cte_tables {
@@ -773,7 +842,7 @@ pub(crate) fn build(sql: &str, input: decode::Input<'_>) -> Result<Plan> {
         }
     }
     let t = finish(project(&mut plan, select(&q.body, true)?, &mut scope)?, &q)?;
-    ensure!(scope.tables.is_empty(), "unused CTE");
+    ensure!(scope.tables.is_empty(), "unused CTE or schema table");
     let root = pb::RelRoot {
         input: Some(t.rel),
         names: t.columns.into_iter().map(|c| c.name).collect(),

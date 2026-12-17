@@ -172,6 +172,9 @@ fn lower(q: &Query, limits: &Limits) -> Result<(String, usize)> {
 }
 
 pub(super) fn run(q: &Query, limits: &Limits) -> Result<Execution> {
+    if matches!(q.decoder, Some(crate::distribution::Decoder::Record(_))) {
+        bail!(UNSUPPORTED)
+    }
     let (sql, expected) = lower(q, limits)?;
     // Only the host selects the executable. A plan cannot opt into this backend.
     let bin = std::env::var_os("DUCKDB_CLI").unwrap_or_else(|| "duckdb".into());
