@@ -5,6 +5,12 @@ physical reads and scalar expressions.
 Physical plans use typed read extensions. The verified internal Kernel model,
 interpreter, LLVM paths and scoped Lean and K checks remain in place.
 
+Quick task 261217-fhu on 2026-12-17 separated checked plans from DuckDB SQL.
+[Portable programs](../docs/program-distribution.md#choose-an-executor-on-the-development-machine)
+support explicit execution on the interpreter, LLVM JIT and a bounded DuckDB
+host adapter. Each call checks its input and budgets. The ARM64 Linux package
+keeps the interpreter alone.
+
 Quick task 261217-f2t on 2026-12-17 added [program distribution](../docs/program-distribution.md).
 A 648-byte Substrait program compiled on macOS ran unchanged against two
 sensor files in an ARM64 Linux VM. The static interpreter requires no SQL
@@ -136,3 +142,4 @@ scalar wire format. Regenerate old artifacts using the [producer guide](../docs/
 | 261217-e52 | Run a bounded SQL subset through verified Substrait without DuckDB | 2026-12-17 | 4208862, e987673 | [Summary](quick/261217-e52-run-trino-style-sql-as-verified-substrai/261217-e52-SUMMARY.md) |
 | 261217-ejr | Extend standalone SQL with reports, resource bounds and LLVM execution | 2026-12-17 | aa4bb51, 55e67d1, 9e3e80e, af1f7b0 | [Summary](quick/261217-ejr-extend-standalone-sql-grouping-joins-rec/261217-ejr-SUMMARY.md) |
 | 261217-f2t | Distribute verified SQL programs to a parser-free ARM64 Linux runtime | 2026-12-17 | c862b5a, d29f1dd, 88f6717 | [Summary](quick/261217-f2t-distribute-verified-sql-programs-to-pars/261217-f2t-SUMMARY.md) |
+| 261217-fhu | Separate plan validation and enforce per-run grants across three executors | 2026-12-17 | d93cf1b, f64fc35, a5e3f32 | [Summary](quick/261217-fhu-separate-verified-plans-from-duckdb-lowe/261217-fhu-SUMMARY.md) |
