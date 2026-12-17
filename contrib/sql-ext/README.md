@@ -5,6 +5,8 @@ then validate, authorize and execute it locally. The default Rust binary
 needs no database or LLVM. An optional LLVM ORC backend compiles integer
 pipelines. Both paths execute the same verified plan.
 
+Use [`loom compile` and `loom run`](../../docs/program-distribution.md) to ship a reusable query to an ARM64 Linux device without a SQL parser.
+
 ## Run from the repository root
 
 ```sh

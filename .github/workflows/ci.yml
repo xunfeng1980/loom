@@ -45,6 +45,23 @@ jobs:
       - name: Clippy
         run: cargo clippy --release --locked --workspace --no-default-features --features loom-mcp/duckdb -- -D warnings
 
+      - name: Run the packaged ARM64 Linux interpreter on two inputs
+        run: |
+          rustup target add aarch64-unknown-linux-musl
+          sudo apt-get install -y qemu-user
+          cargo test --release --locked -p loom-sql --no-default-features --features portable
+          bash scripts/program-distribution.sh
+          mkdir -p "$RUNNER_TEMP/loom-device"
+          tar -xzf target/program-demo/loom-aarch64-linux.tar.gz -C "$RUNNER_TEMP/loom-device"
+          cd "$RUNNER_TEMP/loom-device"
+          sha256sum --check SHA256SUMS
+          qemu-aarch64 ./loom run analyze.substrait --input sensor.bin | grep -F '[[3,20,31,75,25.0]]'
+          qemu-aarch64 ./loom run analyze.substrait --input sensor2.bin | grep -F '[[4,21,50,132,33.0]]'
+          head -c 19 sensor.bin > short.bin
+          if qemu-aarch64 ./loom run analyze.substrait --input short.bin > rows 2> errors; then exit 1; fi
+          test ! -s rows
+          grep -F 'incomplete input row' errors
+
       - name: Check decoder dependencies and FFI invariants
         run: |
           bash scripts/check-core-invariants.sh

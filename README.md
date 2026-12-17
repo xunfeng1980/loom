@@ -35,6 +35,7 @@ The result is **30,522 tokens × 384 dimensions**. You can now use SQL to
 
 ## Explore Loom
 
+- [Compile SQL once and run it on ARM64 Linux](docs/program-distribution.md) with a standalone interpreter.
 - [Read Parquet and Lance](docs/duckdb.md) with the same DuckDB extension.
 - [Run a scalar expression](docs/duckdb-udf.md) on a column, optionally with LLVM JIT.
 - [Run a Substrait query plan](docs/substrait.md#run-a-complete-query-plan) and see [what Loom verifies](docs/runtime.md).
