@@ -35,6 +35,7 @@ The result is **30,522 tokens × 384 dimensions**. You can now use SQL to
 
 ## Explore Loom
 
+- [Query binary records with SQL and a Kaitai schema](docs/kaitai.md).
 - [Compile SQL once and run it on ARM64 Linux](docs/program-distribution.md) with a standalone interpreter.
 - [Run one verified program on the interpreter, LLVM JIT and DuckDB](docs/program-distribution.md#choose-an-executor-on-the-development-machine).
 - [Read Parquet and Lance](docs/duckdb.md) with the same DuckDB extension.

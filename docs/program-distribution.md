@@ -46,20 +46,21 @@ work=$(mktemp -d)
 
 The 168-byte plan returns
 `{"columns":["temperature"],"rows":[[-5],[18],[20],[24],[31]]}`.
-The [frontend](../contrib/sql-ext/src/distribution/kaitai.rs) lowers
-directly to a portable `DecodeInput` read. The schema field id names the
-output column. Repeated values keep their order. The SQL example above
-independently describes a filter and summary over the same input.
+Use the same schema as a SQL table by passing `--schema`. The table name
+comes from `meta.id`. The [query](../assets/program-distribution/kaitai/analyze.sql)
+computes count, average and maximum for temperatures of at least 20.
 
-The accepted [Kaitai Struct](https://doc.kaitai.io/user_guide.html)
-subset consists of a single YAML document up to 16 KiB with `meta.id`,
-optional `meta.endian: le`, and exactly one `seq` field containing `id`,
-`type` and `repeat: eos`. Identifiers match `[a-z][a-z0-9_]{0,63}`.
-Types are `s1`, `u1`, `s2le`, `s4le` and, with inherited little-endian
-order, `s2` and `s4`. All yield required i32 values. The portable runtime
-requires at least one complete record. Empty input and trailing fragments
-fail. Unsupported layouts, extra fields, aliases and duplicate keys fail
-at compilation.
+```sh
+examples=assets/program-distribution
+"$loom" compile "$examples/kaitai/analyze.sql" --schema "$examples/sensor.ksy" -o "$work/combined.substrait"
+"$loom" run "$work/combined.substrait" --input "$examples/sensor.bin"
+"$loom" run "$work/combined.substrait" --input "$examples/sensor2.bin"
+```
+
+Expect `[[3,25.0,31]]` and `[[4,33.0,50]]`. The same SQL also works
+with a [nested record schema](kaitai.md) containing packed bits, mixed byte
+orders, conditional fields and variable-length text. That page lists the
+supported [Kaitai Struct](https://doc.kaitai.io/user_guide.html) subset and limits.
 
 ## Check host permissions and data errors
 
@@ -88,9 +89,9 @@ backend choice, executable, grants and limits under host control.
 | Capability | Operations in the portable profile |
 | --- | --- |
 | `decode` | Read an anonymous byte buffer provided separately by the host |
-| `arithmetic` | Scalar add, subtract and multiply, plus decoder add, subtract and XOR |
+| `arithmetic` | Scalar add, subtract and multiply, plus decoder arithmetic and bitwise operations |
 | `compare` | Comparisons, least, greatest and NULL tests |
-| `boolean` | AND, OR and NOT |
+| `boolean` | AND, OR, NOT and conditional expressions in record layouts |
 | `aggregate` | Grouping, count, min, max, sum and average |
 | `join`, `sort` | Join and sort relations respectively |
 
@@ -185,8 +186,8 @@ bash scripts/program-distribution.sh
 
 The [script](../scripts/program-distribution.sh) builds the CLI and the
 device binary separately. It checks the device dependency tree, recompiles
-both examples, checks the bytes against the versioned fixtures and packages
-the runtime, both programs, two sample files and SHA-256 checksums.
+the examples, compares the versioned fixtures and packages the runtime,
+four programs, three sample files and SHA-256 checksums.
 Copy `target/program-demo/loom-aarch64-linux.tar.gz` to the device and
 extract it into an empty directory.
 
@@ -196,6 +197,8 @@ sha256sum --check SHA256SUMS
 ./loom run temperature.substrait --input sensor.bin --allow decode
 ./loom run analyze.substrait --input sensor.bin
 ./loom run analyze.substrait --input sensor2.bin
+./loom run combined.substrait --input sensor2.bin
+./loom run packets.substrait --input packets.bin
 ```
 
 The runtime uses a bounded interpreter. The device needs no SQL or YAML parser,
@@ -222,11 +225,12 @@ CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
    accepts one result and at most one runtime input. It rejects unsupported
    fields, sources, functions, versions and extensions before opening data.
 2. **Bind.** The caller supplies a single regular file for
-   [DecodeInput](../crates/loom-substrait-scan/scan.proto). The plan cannot
-   choose a path or initiate network requests. The verifier derives the
-   first record width and subsequent stride from the decoder instructions.
-   The runtime checks exact consumption and derives the row count for each
-   buffer. An empty file or a partial record fails.
+   [DecodeInput or RecordInput](../crates/loom-substrait-scan/scan.proto).
+   The plan cannot choose a path or initiate network requests. DecodeInput
+   uses a checked first record width and stride and requires a complete
+   first record. RecordInput supports variable layouts and checks sizes,
+   repetition, progress and expressions against each buffer. Partial
+   records and trailing bytes fail.
 3. **Execute.** The interpreter enforces arithmetic and resource checks.
    Programs are capped at 64 KiB and decoders at 4,194,304 rows and 64 MiB
    of input. This i32 example therefore accepts at most 16 MiB. The

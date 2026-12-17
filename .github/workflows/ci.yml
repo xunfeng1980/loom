@@ -45,7 +45,7 @@ jobs:
       - name: Clippy
         run: cargo clippy --release --locked --workspace --no-default-features --features loom-mcp/duckdb -- -D warnings
 
-      - name: Run the packaged ARM64 Linux interpreter on two inputs
+      - name: Run the packaged ARM64 Linux interpreter on three inputs
         run: |
           rustup target add aarch64-unknown-linux-musl
           sudo apt-get install -y qemu-user
@@ -60,6 +60,9 @@ jobs:
           qemu-aarch64 ./loom run analyze.substrait --input sensor.bin | grep -F '[[3,20,31,75,25.0]]'
           qemu-aarch64 ./loom run analyze.substrait --input sensor2.bin | grep -F '[[4,21,50,132,33.0]]'
           qemu-aarch64 ./loom run temperature.substrait --input sensor.bin --allow decode | grep -F '[[-5],[18],[20],[24],[31]]'
+          qemu-aarch64 ./loom run combined.substrait --input sensor.bin | grep -F '[[3,25.0,31]]'
+          qemu-aarch64 ./loom run combined.substrait --input sensor2.bin | grep -F '[[4,33.0,50]]'
+          qemu-aarch64 ./loom run packets.substrait --input packets.bin | grep -F '[[3,25.0,31]]'
           if qemu-aarch64 ./loom run temperature.substrait --input missing.bin --allow none > rows 2> errors; then exit 1; fi
           test ! -s rows
           grep -F 'capability denied: decode' errors

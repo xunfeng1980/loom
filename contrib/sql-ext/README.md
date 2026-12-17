@@ -41,6 +41,8 @@ and timings go to stderr. Pass `-` for SQL or `--input -` for binary stdin.
 | [foozip](examples/foozip.sql) | DecodeScan, filter and SUM | 214 |
 | [fused](examples/fused.sql) | DecodeScan, filter, project and SUM | 656 |
 
+To query binary records, use [`loom compile QUERY.sql --schema FORMAT.ksy`](../../docs/kaitai.md). The schema defines the input table and columns. The runtime needs only the verified plan and input buffer.
+
 ## Decode bytes and export a plan
 
 ```sh

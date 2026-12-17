@@ -29,6 +29,7 @@ FROM loom_scan(
 
 ## 继续探索
 
+- [用 Kaitai 描述二进制记录，再用 SQL 查询](docs/kaitai.md)。
 - [把 SQL 编译成程序，在 ARM64 Linux 上重复执行](docs/program-distribution.md)。设备只需独立运行时和输入数据。
 - [用解释器、LLVM JIT 和 DuckDB 执行同一份计划](docs/program-distribution.md#choose-an-executor-on-the-development-machine)，对照结果与拒绝条件。
 - 用同一个 DuckDB 扩展[读取 Parquet 和 Lance](docs/duckdb.md)。

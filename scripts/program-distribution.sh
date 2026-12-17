@@ -15,7 +15,13 @@ cargo build --locked --release -p loom-cli
 cmp "$stage/analyze.substrait" contrib/sql-ext/tests/fixtures/analyze.substrait
 "$CARGO_TARGET_DIR/release/loom" compile assets/program-distribution/sensor.ksy -o "$stage/temperature.substrait"
 cmp "$stage/temperature.substrait" conformance/v1/plans/temperature.substrait
-cp assets/program-distribution/{sensor,sensor2}.bin "$stage/"
+examples=assets/program-distribution
+"$CARGO_TARGET_DIR/release/loom" compile "$examples/kaitai/analyze.sql" \
+    --schema "$examples/sensor.ksy" -o "$stage/combined.substrait"
+"$CARGO_TARGET_DIR/release/loom" compile "$examples/kaitai/analyze.sql" \
+    --schema "$examples/kaitai/sensor.ksy" -o "$stage/packets.substrait"
+cmp "$stage/packets.substrait" conformance/v1/plans/packets.substrait
+cp "$examples"/{sensor,sensor2}.bin "$examples/kaitai/packets.bin" "$stage/"
 
 runtime=(--locked --target "$target" -p loom-sql --no-default-features --features portable)
 cargo tree "${runtime[@]}" --edges normal --prefix none > "$stage/dependencies"
@@ -28,7 +34,7 @@ cargo rustc "${runtime[@]}" --release --bin loom-runtime -- -C strip=symbols
 cp "$CARGO_TARGET_DIR/$target/release/loom-runtime" "$stage/loom"
 (
     cd "$stage"
-    files=(loom analyze.substrait temperature.substrait sensor.bin sensor2.bin)
+    files=(loom analyze.substrait temperature.substrait combined.substrait packets.substrait sensor.bin sensor2.bin packets.bin)
     if command -v sha256sum >/dev/null; then
         sha256sum "${files[@]}" > SHA256SUMS
     else

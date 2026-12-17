@@ -35,6 +35,10 @@ DUCKDB_CLI="$PWD/.tools/duckdb" cargo test --locked --release -p loom-sql --feat
 2. For each backend, load each entry in `programs` once, verify the
    ordered column names and run its cases in order. The sensor and
    temperature plans use the same signed little-endian 32-bit samples.
+   The packets plan composes a nested Kaitai layout and SQL. The interpreter
+   decodes mixed-endian, bit-packed, conditional and variable-width fields.
+   Its computed field requires an arithmetic grant even though the SQL only
+   aggregates temperatures.
    Temperature returns raw readings in input order. Sensor filters and
    aggregates. Delta reads one signed little-endian 32-bit word followed
    by signed one-byte changes.

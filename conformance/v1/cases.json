@@ -6,6 +6,24 @@
   ],
   "programs": [
     {
+      "plan": "packets",
+      "columns": ["column_1", "column_2", "column_3"],
+      "cases": [
+        {
+          "id": "nested-kaitai-packets",
+          "grants": ["decode", "arithmetic", "compare", "boolean", "aggregate"],
+          "input": [76, 77, 0, 5, 1, 251, 255, 3, 229, 140, 151, 130, 18, 0, 91, 3, 108, 97, 98, 129, 20, 0, 99, 3, 229, 140, 151, 2, 24, 0, 3, 108, 97, 98, 131, 31, 0, 93, 7, 111, 117, 116, 100, 111, 111, 114],
+          "expect": { "rows": [[3, 25.0, 31]] },
+          "unsupported": ["jit", "duckdb"]
+        },
+        {
+          "id": "reject-omitted-computed-field-grant",
+          "grants": ["decode", "compare", "boolean", "aggregate"],
+          "expect": { "capability_denied": ["arithmetic"] }
+        }
+      ]
+    },
+    {
       "plan": "sensor",
       "columns": ["samples", "low", "high", "total", "mean"],
       "cases": [
