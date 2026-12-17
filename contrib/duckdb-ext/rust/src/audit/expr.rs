@@ -2,9 +2,10 @@
 //! Substrait requires a different decimal intermediate or nullability.
 use super::{decimal::Decimal, Field, Kind, Object, Result};
 use crate::sql::{
-    wire::{arg, col, declare, lit},
+    wire::{arg, col, declare, declare_i128, lit},
     MAX_COLUMNS,
 };
+use loom_ffi::plan::NUMERIC_URN;
 use serde::Deserialize;
 use substrait_prost::{
     aggregate_function::AggregationInvocation,
@@ -259,19 +260,14 @@ impl Expr {
             if let (Kind::Decimal(x), Kind::Decimal(y), Kind::Decimal(bound)) =
                 (kind, args[1].1.kind, field.kind)
             {
-                let intermediate = x.intermediate(y, name == "multiply", bound, bound_casts)?;
+                let (intermediate, library) =
+                    x.intermediate(y, name == "multiply", bound, bound_casts)?;
                 let output = Field {
                     kind: Kind::Decimal(intermediate),
                     nullable,
                 };
                 let arguments = args.into_iter().map(|(e, _)| arg(e)).collect();
-                let call = function(
-                    plan,
-                    "arithmetic_decimal",
-                    &format!("{name}:dec_dec"),
-                    arguments,
-                    output,
-                );
+                let call = function(plan, library, &format!("{name}:dec_dec"), arguments, output);
                 // Restore DuckDB's checked width without changing scale.
                 return Ok((
                     if intermediate == bound {
@@ -408,7 +404,11 @@ impl Expr {
                     true,
                 )
             }
-            ("avg", Some(Kind::Decimal(_))) => return Err(c"unsupported decimal AVG"),
+            ("avg_decimal_native", Some(Kind::Decimal(d)))
+                if (5..=18).contains(&d.precision) && d.scale <= 17 =>
+            {
+                (NUMERIC_URN, "avg:dec".into(), Kind::F64, true)
+            }
             ("min" | "max", Some(k)) => {
                 let sig = k.numeric().map_err(|_| c"expected numeric aggregate")?;
                 ("arithmetic", format!("{name}:{sig}"), k, true)
@@ -416,17 +416,25 @@ impl Expr {
             ("sum" | "avg", Some(Kind::F64)) => {
                 ("arithmetic", format!("{name}:fp64"), Kind::F64, true)
             }
-            // DuckDB's integer SUM produces HUGEINT. Integer AVG in the
-            // Substrait profile truncates to integer, unlike DuckDB's AVG.
-            ("sum" | "avg", Some(Kind::I32 | Kind::I64)) => {
-                return Err(c"unsupported integer SUM or AVG")
+            // A standard sum:i32 or sum:i64 would narrow the result to i64.
+            ("sum", Some(k @ (Kind::I32 | Kind::I64))) => {
+                declare_i128(plan);
+                (
+                    NUMERIC_URN,
+                    format!("sum:{}", k.numeric()?),
+                    Kind::I128,
+                    true,
+                )
             }
             _ => return Err(c"unsupported bound aggregate overload"),
         };
-        let field = Field::new(&ty, nullable)?;
-        if field.kind != output {
+        if Kind::from_catalog(&ty)? != output {
             return Err(c"bound aggregate result type mismatch");
         }
+        let field = Field {
+            kind: output,
+            nullable,
+        };
         measures.push(measure(
             plan,
             library,

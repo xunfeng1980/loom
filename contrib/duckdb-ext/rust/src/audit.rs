@@ -70,6 +70,9 @@ struct Field {
 impl Field {
     fn new(ty: &str, nullable: bool) -> Result<Self> {
         let kind = Kind::from_catalog(ty)?;
+        if kind == Kind::I128 {
+            return Err(c"HUGEINT only supported as integer SUM output");
+        }
         Ok(Self { kind, nullable })
     }
 

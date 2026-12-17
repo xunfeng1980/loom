@@ -63,11 +63,42 @@ fn distinct_scales_and_width_limits_use_only_exact_overloads() {
         &["DECIMAL(18,4)", "DECIMAL(18,6)", "DOUBLE"],
     );
 
-    for (op, ty) in [("multiply", "DECIMAL(38,12)"), ("add", "DECIMAL(38,8)")] {
+    let wide = literal("DECIMAL(38,8)", "1.00000000");
+    project(
+        &[call("multiply", "DECIMAL(38,12)", &[wide, fee.clone()])],
+        &["DECIMAL(38,12)"],
+    );
+    for (op, ty) in [
+        ("multiply", "DECIMAL(38,6)"),
+        ("multiply", "DECIMAL(37,12)"),
+        ("add", "DECIMAL(38,8)"),
+    ] {
         let wide = literal("DECIMAL(38,8)", "1.00000000");
         let expr = call(op, ty, &[wide, fee.clone()]);
         let root = json!({"op":"project","input":read(),"exprs":[expr]});
         assert!(matches!(inspect(root, &[ty]), Outcome::Unsupported(_)));
+    }
+}
+
+#[test]
+fn native_decimal_avg_retains_the_backend_finalizer_only_for_supported_shapes() {
+    let mut root = json!({"op":"aggregate","input":read(),"groups":[],
+        "measures":[{"op":"measure","name":"avg_decimal_native","ty":"DOUBLE",
+        "distinct":false,"args":[col(0)]}]});
+    let Outcome::Verified(bytes) = inspect(root.clone(), &["DOUBLE"]) else {
+        panic!("expected a native AVG");
+    };
+    let sql = validate_plan(&bytes, 0)
+        .unwrap()
+        .bind(&["db.main.t".into()], None)
+        .unwrap();
+    assert!(sql.contains("avg("));
+    for ty in ["INTEGER", "DECIMAL(38,2)", "DECIMAL(18,18)", "DECIMAL(4,1)"] {
+        root["input"]["columns"][0]["ty"] = json!(ty);
+        assert!(matches!(
+            inspect(root.clone(), &["DOUBLE"]),
+            Outcome::Unsupported(_)
+        ));
     }
 }
 

@@ -118,7 +118,7 @@ static void CheckType(const LogicalType &type) {
     case LogicalTypeId::DECIMAL:
     case LogicalTypeId::DOUBLE: return;
     case LogicalTypeId::VARCHAR: Require(StringType::GetCollation(type).empty(), "column collation"); return;
-    case LogicalTypeId::HUGEINT: throw Unsupported{"HUGEINT type"};
+    case LogicalTypeId::HUGEINT: return;
     default: throw Unsupported{"column or expression type"};
     }
 }
@@ -322,12 +322,13 @@ class Writer {
                                      agg.children[0]->return_type.id() == LogicalTypeId::DECIMAL;
             Require(!agg.filter && !agg.order_bys && (!agg.bind_info || decimal_avg), "aggregate modifier");
             if (decimal_avg) {
-                // IntegerAverageOperationHugeint finalizes in long double. The
-                // Substrait fp64 expression must have the same rounding boundary.
-                Require(agg.bind_info && LDBL_MANT_DIG == DBL_MANT_DIG, "decimal AVG finalizer precision");
+                Require(agg.bind_info != nullptr, "missing decimal AVG binding");
             }
             Put(R"({"op":"measure","name":)");
-            Quote(decimal_avg ? "avg_decimal_fp64" : agg.function.name);
+            // Wider long double finalizers need the native numeric extension
+            // to preserve DuckDB's single rounding step.
+            const auto avg = LDBL_MANT_DIG == DBL_MANT_DIG ? "avg_decimal_fp64" : "avg_decimal_native";
+            Quote(decimal_avg ? avg : agg.function.name);
             Put(R"(,"distinct":)");
             Put(agg.IsDistinct() ? "true" : "false");
             Put(R"(,"ty":)");

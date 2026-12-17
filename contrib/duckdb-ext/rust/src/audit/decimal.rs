@@ -1,4 +1,5 @@
 use super::Result;
+use loom_ffi::plan::NUMERIC_URN;
 use substrait_prost::expression::literal;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -59,7 +60,7 @@ impl Decimal {
         multiply: bool,
         bound: Self,
         bound_casts: [bool; 2],
-    ) -> Result<Self> {
+    ) -> Result<(Self, &'static str)> {
         let (digits, scale) = if multiply {
             (self.precision + rhs.precision, self.scale + rhs.scale)
         } else {
@@ -69,12 +70,22 @@ impl Decimal {
                 scale,
             )
         };
-        if digits + 1 > 38 && (multiply || scale > 6) {
+        if scale > 38 {
             return Err(c"unsupported widened decimal intermediate");
         }
+        let library = if digits + 1 > 38 && scale > 6 {
+            // Standard Substrait would borrow fractional digits here.
+            // DuckDB preserves the scale and checks overflow instead.
+            if !multiply {
+                return Err(c"unsupported widened decimal intermediate");
+            }
+            NUMERIC_URN
+        } else {
+            "arithmetic_decimal"
+        };
         let precision = (digits + 1).min(38);
         let max_input = self.precision.max(rhs.precision);
-        let mut width = if multiply { digits } else { precision };
+        let mut width = if multiply { digits.min(38) } else { precision };
         if max_input <= 18 && (!multiply || scale < 18) {
             width = width.min(18);
         }
@@ -86,6 +97,6 @@ impl Decimal {
         if bound.scale != scale || (bound.precision != width && !widened) {
             return Err(c"bound decimal result type mismatch");
         }
-        Ok(Self { precision, scale })
+        Ok((Self { precision, scale }, library))
     }
 }

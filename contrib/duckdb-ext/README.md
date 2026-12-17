@@ -98,8 +98,13 @@ comparisons, `BETWEEN`, `CASE`, `IN`, `LIKE` and selected string functions.
   multiplication and restores the DuckDB result width with a checked cast.
   It also maps `SUM`, `MIN` and `MAX`. For precision 5–18 and scale up to
   17, [decimal AVG](rust/src/audit/expr/average.rs) divides the unscaled
-  sum by the non-null count times the scale factor. This mapping requires
-  the same mantissa precision for C++ `long double` and `double`.
+  sum by the non-null count times the scale factor when C++ `long double`
+  and `double` have the same mantissa precision. Other hosts emit the
+  native `avg:dec` overload to preserve the platform's final rounding.
+- **Integer sums.** DuckDB returns a nullable `HUGEINT` for `SUM(INTEGER)`
+  and `SUM(BIGINT)`. The plan declares a signed 128-bit result using
+  [Loom's numeric extension](numeric.yaml). Standalone `HUGEINT` literals,
+  base columns and casts to `HUGEINT` remain outside the audit profile.
 - **Joins.** The adapter maps inner, cross, outer, semi, anti, mark and
   single joins. Mark joins retain three-valued membership tests. Correlated
   `EXISTS` and scalar subqueries use explicit outer references.
@@ -134,24 +139,25 @@ python3 contrib/duckdb-ext/tests/audit.py --tpch
 ```
 
 The optional test uses [DuckDB's TPC-H extension](https://duckdb.org/docs/stable/core_extensions/tpch.html)
-at SF 0.01. It checks every result row with audit off and on, then times
+at SF 0.01. It requires all 22 decisions to be `verified`, checks the
+base tables and every result row with audit off and on, then times
 eight warm pairs in alternating order on one thread. Set `DUCKDB_CLI` and
 `DUCKDB_EXTENSION_DIRECTORY` to override the executable and extension cache.
 
 ### Local results on macOS arm64
 
-Both builds matched all 22 native results and all 22 expected base-table
-inventories. Complete verification rose from **1/22 to 18/22**. Q11, Q14
-and Q20 require a decimal multiplication intermediate wider than the
-current verifier permits. Q12 returns a DuckDB `HUGEINT` from integer
-`SUM`. All four record `unsupported`. On hosts with wider `long double`,
-Q1, Q17 and Q22 also encounter the decimal AVG restriction.
+Both builds verified **22/22** queries, up from 18/22. Every native result
+and expected base-table inventory matched. Q14 and Q20 use standard
+Substrait decimal multiplication with the precision capped at 38.
+Q11 uses the Loom product to keep all 12 fractional digits. Q12 uses
+the Loom integer sums for both conditional counts.
 
 | Extension build | Audit off | Audit on | Median paired increase |
 | --- | ---: | ---: | ---: |
-| Default | 31.0 ms | 45.5 ms | 14.5 ms |
-| LLVM enabled | 31.5 ms | 45.0 ms | 13.5 ms |
+| Default | 35.0 ms | 51.5 ms | 17.5 ms |
+| LLVM enabled | 31.5 ms | 48.5 ms | 17.0 ms |
 
 Times are CLI estimates for the full 22-query suite. DuckDB executes the
 original SQL in both modes. The timings include planning and audit work.
-The CLI rounds each query time and four mappings stop early.
+The CLI rounds each query time. The paired increase is the median of
+the eight differences. These measurements exclude plan replay.

@@ -1,5 +1,6 @@
 //! Types observed after binding. The SQL frontend has a smaller type profile.
 use super::{decimal::Decimal, Result};
+use crate::sql::wire::I128_ANCHOR;
 use substrait_prost::{expression::literal::LiteralType as L, r#type as ty, Type};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -7,6 +8,7 @@ pub(super) enum Kind {
     Bool,
     I32,
     I64,
+    I128,
     F64,
     String,
     Date,
@@ -18,6 +20,7 @@ impl Kind {
         Ok(match name {
             "INTEGER" => Self::I32,
             "BIGINT" => Self::I64,
+            "HUGEINT" => Self::I128,
             "BOOLEAN" => Self::Bool,
             "DOUBLE" => Self::F64,
             "VARCHAR" => Self::String,
@@ -42,6 +45,11 @@ impl Kind {
                 ..Default::default()
             }),
             Self::I64 => ty::Kind::I64(ty::I64 {
+                nullability,
+                ..Default::default()
+            }),
+            Self::I128 => ty::Kind::UserDefined(ty::UserDefined {
+                type_reference: I128_ANCHOR,
                 nullability,
                 ..Default::default()
             }),
@@ -73,6 +81,7 @@ impl Kind {
             Self::Bool => L::Boolean(value.parse().map_err(|_| invalid)?),
             Self::I32 => L::I32(value.parse().map_err(|_| invalid)?),
             Self::I64 => L::I64(value.parse().map_err(|_| invalid)?),
+            Self::I128 => return Err(c"unsupported HUGEINT literal"),
             Self::F64 => {
                 let v: f64 = value.parse().map_err(|_| invalid)?;
                 if !v.is_finite() {

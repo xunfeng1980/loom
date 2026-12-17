@@ -139,7 +139,7 @@ fn rejects_unknown_children_lossy_types_and_incomplete_metadata() {
             1,
         );
     }
-    for (name, ty) in [("sum", "HUGEINT"), ("sum", "BIGINT"), ("avg", "DOUBLE")] {
+    for (name, ty) in [("sum", "BIGINT"), ("avg", "DOUBLE")] {
         inspect(
             &json!({"names":["s"],"types":[ty],"grants":[],"root":{
             "op":"aggregate","groups":[],"input":read("orders"),"measures":[
@@ -153,6 +153,33 @@ fn rejects_unknown_children_lossy_types_and_incomplete_metadata() {
         &json!({"names":["secret","SECRET"],"types":["INTEGER","DOUBLE"],"grants":[],"root":read("orders")}),
         3,
     );
+}
+
+#[test]
+fn integer_sums_share_one_declared_i128_and_still_require_grants() {
+    let sum = |index| {
+        json!({"op":"measure","name":"sum","ty":"HUGEINT",
+        "args":[col(index)],"distinct":false})
+    };
+    let mut input = read("orders");
+    input["columns"][1]["ty"] = json!("BIGINT");
+    let mut request = json!({"names":["a","b"],"types":["HUGEINT","HUGEINT"],
+        "grants":[],"root":{"op":"aggregate","input":input,"groups":[],
+        "measures":[sum(0),sum(1)]}});
+    let denied = inspect(&request, 2);
+    request["grants"] = json!(["temp.main.orders"]);
+    let bytes = inspect(&request, 0);
+    assert_eq!(denied, bytes);
+    let plan = Plan::decode(bytes.as_slice()).unwrap();
+    assert_eq!(plan.extensions.len(), 3);
+    assert!(validate_plan(&bytes, 0).unwrap().bind(&[], None).is_err());
+    let sql = validate_plan(&bytes, 0)
+        .unwrap()
+        .bind(&["temp.main.orders".into()], None)
+        .unwrap();
+    assert!(sql.contains(" AS HUGEINT)"));
+    request["types"][1] = json!("BIGINT");
+    inspect(&request, 1);
 }
 
 #[test]

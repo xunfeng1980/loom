@@ -2,7 +2,6 @@
 
 import argparse
 from collections import Counter
-import ctypes
 import json
 import os
 from pathlib import Path
@@ -17,9 +16,6 @@ LOCAL = ROOT / ".tools/duckdb"
 DUCK = os.getenv("DUCKDB_CLI") or (LOCAL if LOCAL.exists() else "duckdb")
 LOG = "SELECT * FROM loom_audit_log() ORDER BY id;"
 OFF = ".mode trash\nCALL loom_audit('off');\n.mode json"
-# The pinned DuckDB decimal AVG finalizer divides in long double.
-# Only require the fp64 lowering on hosts with the same precision.
-FP64_AVG = ctypes.sizeof(ctypes.c_longdouble) == ctypes.sizeof(ctypes.c_double)
 STATUSES = ("verified", "denied", "unsupported", "rejected", "error")
 
 
@@ -295,12 +291,12 @@ INSERT INTO rates VALUES (11, 1), (12, 1), (13, 3), (14, NULL);
         (
             """SELECT AVG(amount) AS mean, COUNT(*) AS n, AVG(DISTINCT amount) AS dedup
                FROM ledger""",
-            "verified" if FP64_AVG else "unsupported",
+            "verified",
             [(2986 / 300, 4, 2986 / 300)],
         ),
         (
             "SELECT AVG(amount) AS mean FROM ledger WHERE id = 4",
-            "verified" if FP64_AVG else "unsupported",
+            "verified",
             [(None,)],
         ),
         (
@@ -326,8 +322,42 @@ INSERT INTO rates VALUES (11, 1), (12, 1), (13, 3), (14, NULL);
         (
             """SELECT CAST(amount AS DECIMAL(38,8)) * CAST(fee AS DECIMAL(38,8)) AS wide
                FROM ledger WHERE id = 1""",
-            "unsupported",
+            "verified",
             [("-6.1500000000000000",)],
+        ),
+        (
+            """SELECT SUM(amount) * 0.0001000000 AS threshold,
+                      100.00 * SUM(amount) AS pct, 0.5 * SUM(amount) AS half
+               FROM ledger""",
+            "verified",
+            [("0.002986000000", "2986.0000", "14.930")],
+        ),
+        (
+            """SELECT SUM(CASE WHEN acct = 1 THEN 1 ELSE 0 END) AS tally,
+                      SUM(DISTINCT acct) AS unique_total,
+                      SUM(9223372036854775807::BIGINT) AS wide FROM ledger""",
+            "verified",
+            [("2", "3", "36893488147419103228")],
+        ),
+        (
+            "SELECT SUM(acct) AS n, SUM(amount) * 0.5 AS v FROM ledger WHERE id = 4",
+            "verified",
+            [(None, None)],
+        ),
+        (
+            "SELECT SUM(id) AS n FROM ledger WHERE id = 0",
+            "verified",
+            [(None,)],
+        ),
+        (
+            "SELECT SUM(id)::BIGINT AS n FROM ledger",
+            "verified",
+            [(10,)],
+        ),
+        (
+            "SELECT amount::HUGEINT AS n FROM ledger WHERE id = 1",
+            "unsupported",
+            [("-12",)],
         ),
         (
             "SELECT DISTINCT acct FROM ledger ORDER BY acct",
@@ -562,18 +592,14 @@ def tpch(load):
         " ".join(f"{s}={counts[s]}" for s in STATUSES),
     )
     print("Verified queries,", ", ".join(f"Q{nr}" for nr in sorted(verified)))
-    required_verified = {2, 3, 4, 5, 6, 7, 8, 9, 10, 13, 15, 16, 18, 19, 21}
-    if FP64_AVG:
-        required_verified.update({1, 17, 22})
-    assert (
-        required_verified <= verified
-    ), f"Lost verification for {required_verified - verified}"
     reasons = Counter(row["reason"] for row in log if row["status"] == "unsupported")
     if reasons:
         print(
             "Unsupported by first reason,",
             ", ".join(f"{k}={v}" for k, v in reasons.items()),
         )
+    missing = set(range(1, 23)) - verified
+    assert not missing, f"Unverified TPC-H queries: {sorted(missing)}"
     audit_us = [int(row["audit_us"]) for row in log]
     print(
         f"First audit pass across 22 queries took {sum(audit_us)} us, median {median(audit_us)} us"
