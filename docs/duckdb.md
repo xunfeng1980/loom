@@ -15,6 +15,13 @@ rows and compares their values, order, types and a filtered aggregate with
 DuckDB's native reader. It checks that invalid, missing or stale plans cause
 a SQL error even under `COUNT(*)`. Use `read_parquet` for the native reader.
 
+The [whole-query observer](../contrib/duckdb-ext/README.md) uses planner
+headers missing from the public amalgamation. On first configuration,
+CMake verifies and extracts the DuckDB 1.5.3 source distribution (about
+18 MB). Only its C++ headers are used. For offline builds set
+`-DFETCHCONTENT_SOURCE_DIR_DUCKDB_HEADERS=/path/to/duckdb-1.5.3` to a
+local extraction containing `external/duckdb/src/include`.
+
 On Linux x86-64 and ARM64, CMake downloads DuckDB v1.5.3 static libraries
 from GitHub and verifies their SHA-256 digest. The extension links them
 privately. For offline builds, extract the matching `static-libs-linux-amd64.zip`

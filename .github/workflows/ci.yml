@@ -46,7 +46,9 @@ jobs:
         run: cargo clippy --release --locked --workspace --no-default-features --features loom-mcp/duckdb -- -D warnings
 
       - name: Check decoder dependencies and FFI invariants
-        run: bash scripts/check-core-invariants.sh
+        run: |
+          bash scripts/check-core-invariants.sh
+          bash contrib/duckdb-ext/tests/check-abi.sh
 
       - uses: actions/setup-python@v5
         with:
@@ -69,7 +71,7 @@ jobs:
           echo "DUCKDB_CLI=$(pwd)/duckdb" >> "$GITHUB_ENV"
 
       - name: Install Substrait test dependencies
-        run: python -m pip install substrait-protobuf==0.110.0 blake3==1.0.12
+        run: python -m pip install substrait-protobuf==0.110.0 blake3==1.0.12 duckdb==1.5.3
 
       - name: Run interpreter tests and DuckDB SQL regression checks
         run: bash scripts/duckdb-smoke-test.sh
@@ -77,12 +79,15 @@ jobs:
       - name: Compare whole Substrait plans with native DuckDB SQL
         run: |
           python scripts/duckdb-plan.py
-          python scripts/duckdb-sql.py
+          python contrib/duckdb-ext/tests/sql.py
+          python contrib/duckdb-ext/tests/audit.py
+          python contrib/duckdb-ext/tests/connections.py
 
       - name: Compare LLVM scalar UDFs with C++ and SQL
         run: |
           sudo apt-get install -y llvm-dev
           cmake -S contrib/duckdb-ext -B target/udf-jit -DCMAKE_BUILD_TYPE=Release \
+            -DFETCHCONTENT_SOURCE_DIR_DUCKDB_HEADERS="$PWD/contrib/duckdb-ext/build/_deps/duckdb_headers-src" \
             -DLOOM_UDF_JIT=ON -DLOOM_UDF_BENCHMARK=ON
           cmake --build target/udf-jit --parallel 2
           python scripts/duckdb-udf.py --jit --bench --rows 100000 --rounds 2
@@ -91,7 +96,8 @@ jobs:
       - name: Check whole plans on the LLVM build
         run: |
           python scripts/duckdb-plan.py --extension target/udf-jit/loom.duckdb_extension
-          python scripts/duckdb-sql.py --extension target/udf-jit/loom.duckdb_extension
+          python contrib/duckdb-ext/tests/sql.py --extension target/udf-jit/loom.duckdb_extension
+          python contrib/duckdb-ext/tests/audit.py --extension target/udf-jit/loom.duckdb_extension
 
       - name: Load the JIT extension before generating Substrait decode programs
         run: python scripts/duckdb-foozip.py --no-jit contrib/duckdb-ext/build/loom.duckdb_extension

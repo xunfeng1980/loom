@@ -40,7 +40,7 @@ north 3 and west 2. Omitting either grant rejects the query.
 
 ## What runs today
 
-The [Rust frontend](../crates/loom-ffi/src/plan/sql.rs) parses the string with
+The [Rust frontend](../contrib/duckdb-ext/rust/src/sql.rs) parses the string with
 `sqlparser`'s DuckDB dialect, requests base-table schemas from the active
 DuckDB catalog and emits a binary Substrait 0.110.0 Plan. Both paths run
 [Loom's verifier](substrait.md#check-each-stage-separately). No community
@@ -57,7 +57,8 @@ contains no grants or result rows. Treat it as potentially sensitive because it
 contains schema names and query literals. Keep the outer statement, connection
 settings, grants and destination path under host control. Anyone able to submit
 arbitrary DuckDB SQL can also query tables directly. These functions check
-their argument, with no global query interception.
+their argument. For surrounding SQL, enable [whole-query audit](../contrib/duckdb-ext/README.md)
+on that connection.
 
 ### Supported SQL subset
 
@@ -80,55 +81,6 @@ their argument, with no global query interception.
   No CTEs, nested SELECTs, windows, DDL, writes or statement batches inside
   the string.
 
-Run `uv run scripts/duckdb-sql.py` to compare native SQL with both paths and
+Run `uv run contrib/duckdb-ext/tests/sql.py` to compare native SQL with both paths and
 check denied access, export side effects, independent Protobuf decoding and
 CLI verification. The optional `--extension` selects a different build.
-
-## Design proposal for whole-query checks
-
-Move the join from the earlier example into the surrounding SQL. With only
-`orders` granted to Loom, this returns the same three groups because DuckDB
-handles the separate `customers` read. Moving the join inside `loom_query` with
-that single grant produces a denial. A connection-wide policy should see both
-reads in either spelling.
-
-```sql
-SELECT c.region, COUNT(*) AS paid_orders
-FROM loom_query('SELECT customer FROM orders WHERE paid', tables := ['orders']) o
-JOIN customers c ON o.customer = c.id
-GROUP BY c.region ORDER BY paid_orders DESC, c.region LIMIT 3;
-```
-
-```text
-ordinary SQL → host entry policy → DuckDB bind → bound logical plan
-                                                        │
-                                    complete in-memory Substrait mapping
-                                                        │
-                                    Loom verification + session policy
-                                           │                    │
-                                         reject               allow
-                                                                │
-                                      DuckDB optimizes and runs the same plan
-```
-
-1. **Constrain the connection before binding.** The host supplies grants,
-   controls extensions, settings and file access, and restricts statement
-   classes. DuckDB can [inspect CSV data during binding](https://github.com/duckdb/duckdb/blob/v1.5.3/src/execution/operator/csv_scanner/table_function/csv_multi_file_info.cpp#L147-L195).
-   Even `EXPLAIN` of a missing CSV triggers a file lookup.
-2. **Observe the complete bound tree.** DuckDB 1.5.3 calls
-   [post_bind_function](https://github.com/duckdb/duckdb/blob/v1.5.3/src/planner/planner.cpp#L33-L57)
-   after resolving names and types, before optimization. Translate every
-   relevant scan, function overload, cast and expression, including joins
-   introduced by the outer SQL. Preserve object identity and dependencies.
-   Any unmapped operation must be visible to the policy.
-3. **Separate checking from SQL emission.** Reuse the typed verifier and
-   authorization logic. Check faithful mapping of native semantics, then let
-   DuckDB optimize the same bound tree. Regenerating SQL and binding again
-   would repeat work and could resolve different objects. Trust only approved
-   later rewrites. Recheck policy on [prepared execution](https://github.com/duckdb/duckdb/blob/v1.5.3/src/include/duckdb/main/client_context_state.hpp#L70-L86)
-   and invalidate decisions on rebind, catalog changes or grant revocation.
-4. **Start in audit mode.** Measure translation coverage and latency with
-   ordinary read-only queries. Test denied outer joins, shadowed tables,
-   revoked prepared statements and blocked external reads. Enable enforcement
-   only for fully mapped operations, rejecting all others. Host-controlled
-   commands such as LOAD, ATTACH, SET and COPY need separate policies.

@@ -15,7 +15,7 @@ import tempfile
 from substrait.algebra_pb2 import Rel
 from substrait.plan_pb2 import Plan
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[3]
 EXTENSION = ROOT / "contrib/duckdb-ext/build/loom.duckdb_extension"
 LOCAL = ROOT / ".tools/duckdb"
 DUCK = os.getenv("DUCKDB_CLI") or (LOCAL if LOCAL.exists() else "duckdb")
