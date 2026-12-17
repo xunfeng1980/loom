@@ -190,6 +190,8 @@ fn verify_leaf(bytes: &[u8]) -> Result<(), String> {
         let read = read_table(&plan).ok_or("missing physical read")?;
         if detail(read, TYPE_URL).is_ok() {
             decode(bytes)?;
+        } else if detail(read, program::INPUT_URL).is_ok() {
+            program::verify_input(bytes)?;
         } else {
             program::verify(bytes)?;
         }

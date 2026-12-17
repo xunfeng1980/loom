@@ -1,7 +1,9 @@
 //! A bounded fold over an immutable byte stream. The loop, input cursor and
 //! output index belong to the runtime. Programs can only operate on i32s.
 pub use super::wire::decode_scan::Op;
+use super::wire::DecodeInput;
 use super::{check_envelope, detail, parse, read_table, wire::DecodeScan, Field, Kind};
+pub use loom_ir_core::substrait::plan::DECODE_INPUT as INPUT_URL;
 use prost::Message;
 
 const URL: &str = "type.googleapis.com/loom.scan.v1.DecodeScan";
@@ -55,6 +57,76 @@ fn field() -> Field {
         dimension: 0,
         nullable: false,
     }
+}
+
+/// A verified input contract. Neither a path nor a data digest is stored
+/// in a distributed program. Only the host can supply the buffer.
+pub struct Input {
+    first: Vec<Op>,
+    next: Vec<Op>,
+    head: u64,
+    stride: u64,
+}
+
+impl Input {
+    pub fn max_bytes(&self) -> usize {
+        (self.head + (MAX_ROWS - 1) * self.stride).min(MAX_INPUT) as usize
+    }
+
+    pub fn bind(&self, bytes: &[u8]) -> Result<Program, String> {
+        let size = bytes.len() as u64;
+        if bytes.len() > self.max_bytes() {
+            return Err("input exceeds decoder budget".into());
+        }
+        if size < self.head || !(size - self.head).is_multiple_of(self.stride) {
+            return Err("incomplete input row".into());
+        }
+        Ok(Program {
+            first: self.first.clone(),
+            next: self.next.clone(),
+            size,
+            rows: 1 + (size - self.head) / self.stride,
+            hash: blake3::hash(bytes),
+        })
+    }
+}
+
+pub fn encode_input(first: &[Op], next: &[Op]) -> Result<Vec<u8>, String> {
+    if first.len() > MAX_OPS || next.len() > MAX_OPS {
+        return Err("program exceeds budget".into());
+    }
+    let template = DecodeInput {
+        first: first.iter().map(|v| *v as i32).collect(),
+        next: next.iter().map(|v| *v as i32).collect(),
+    };
+    let bytes = super::envelope(
+        &[field()],
+        template.encode_to_vec(),
+        "loom".into(),
+        INPUT_URL,
+    )
+    .encode_to_vec();
+    verify_input(&bytes)?;
+    Ok(bytes)
+}
+
+pub fn verify_input(bytes: &[u8]) -> Result<Input, String> {
+    let plan = parse(bytes)?;
+    let read = read_table(&plan).ok_or("missing root read")?;
+    let any = detail(read, INPUT_URL)?;
+    check_envelope(&plan, &[field()], any)?;
+    let input = DecodeInput::decode(&any.value[..]).map_err(|e| e.to_string())?;
+    if input.encode_to_vec() != any.value {
+        return Err("noncanonical DecodeInput".into());
+    }
+    let (first, head) = verify_row(&input.first, false)?;
+    let (next, stride) = verify_row(&input.next, true)?;
+    Ok(Input {
+        first,
+        next,
+        head,
+        stride,
+    })
 }
 
 /// Produce the same bounded, digest-bound extension table accepted by the
@@ -129,6 +201,29 @@ mod tests {
 
     fn bytes(scan: DecodeScan) -> Vec<u8> {
         envelope(&[field()], scan.encode_to_vec(), "fixture".into(), URL).encode_to_vec()
+    }
+
+    #[test]
+    fn input_contracts_are_reusable_but_never_replace_pinned_scans() {
+        use Op::*;
+        let first = [ReadI32Le];
+        let next = [Previous, ReadI16Le, Add];
+        let bytes = encode_input(&first, &next).unwrap();
+        let contract = verify_input(&bytes).unwrap();
+        assert!(verify(&bytes).is_err());
+        let data = [4_u8, 0, 0, 0, 1, 0, 1, 0];
+        assert!(verify_input(&encode(&data, &first, &next).unwrap()).is_err());
+        assert!(contract.bind(&data[..3]).is_err());
+        assert!(contract.bind(&data[..7]).is_err());
+        assert_eq!(contract.bind(&data[..4]).unwrap().rows, 1);
+        assert_eq!(contract.bind(&data).unwrap().rows, 3);
+        assert_eq!(contract.max_bytes(), 4 + 2 * (MAX_ROWS as usize - 1));
+        assert_ne!(
+            contract.bind(&data).unwrap().hash,
+            contract.bind(&[0; 8]).unwrap().hash
+        );
+        assert!(encode_input(&[Previous], &next).is_err());
+        assert!(encode_input(&first, &[Previous]).is_err());
     }
 
     #[test]

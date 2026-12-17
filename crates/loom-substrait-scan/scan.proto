@@ -36,3 +36,11 @@ message DecodeScan {
     XOR = 8;
   }
 }
+
+// Distribution profile. A caller grants one input at execution time.
+// Both programs have a statically verified, positive byte consumption.
+// This is a different type from a file-bound DecodeScan.
+message DecodeInput {
+  repeated DecodeScan.Op first = 1;
+  repeated DecodeScan.Op next = 2;
+}

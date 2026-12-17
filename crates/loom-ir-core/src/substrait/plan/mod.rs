@@ -30,6 +30,10 @@ mod wire;
 
 pub use policy::ValidatedPlan;
 
+/// The portable runtime supplies a buffer after validation. DuckDB requires
+/// a file-bound scan and must never turn this into a generic file grant.
+pub const DECODE_INPUT: &str = "type.googleapis.com/loom.scan.v1.DecodeInput";
+
 /// Explicit overloads for numeric results outside the standard function profile.
 pub const NUMERIC_URN: &str = "extension:io.loom:numeric";
 

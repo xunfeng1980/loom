@@ -289,6 +289,7 @@ impl Planner<'_> {
                 | KERNEL
                 | "type.googleapis.com/loom.scan.v1.FixedWidthScan"
                 | "type.googleapis.com/loom.scan.v1.DecodeScan"
+                | super::super::DECODE_INPUT
         ) {
             self.require(Need::Extension(url.to_owned()));
             return Ok(String::new());
@@ -328,6 +329,13 @@ impl Planner<'_> {
         // the original physical leaf, without the outer relational operators.
         let bytes = leaf.encode_to_vec();
         (self.verify_leaf)(&bytes)?;
+        if url == super::super::DECODE_INPUT {
+            self.require(Need::File(None));
+            self.require(Need::Unsupported(
+                "DecodeInput requires the standalone runtime",
+            ));
+            return Ok(String::new());
+        }
         let hex = bytes.into_iter().fold(String::new(), |mut out, b| {
             use std::fmt::Write;
             write!(out, "{b:02x}").unwrap();
