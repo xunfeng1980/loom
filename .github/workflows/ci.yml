@@ -103,9 +103,13 @@ jobs:
       - name: Compare pandas and Loom plans on DuckDB
         run: python -m unittest discover -s contrib/pandas-ext/tests -v
 
-      - name: Compare LLVM scalar UDFs with C++ and SQL
+      - name: Compare standalone SQL with its LLVM backend
         run: |
           sudo apt-get install -y llvm-dev
+          cargo test --release --locked -p loom-sql --features jit
+
+      - name: Compare LLVM scalar UDFs with C++ and SQL
+        run: |
           cmake -S contrib/duckdb-ext -B target/udf-jit -DCMAKE_BUILD_TYPE=Release \
             -DFETCHCONTENT_SOURCE_DIR_DUCKDB_HEADERS="$PWD/contrib/duckdb-ext/build/_deps/duckdb_headers-src" \
             -DLOOM_UDF_JIT=ON -DLOOM_UDF_BENCHMARK=ON

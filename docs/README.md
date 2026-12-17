@@ -14,7 +14,7 @@ or [build the DuckDB extension](duckdb.md) to query files with SQL.
 
 ## Run computations
 
-- [Run SQL without a database](../contrib/sql-ext/README.md) covers bounded CTEs, scalar expressions and a verified FooZip decoder.
+- [Run SQL without a database](../contrib/sql-ext/README.md) covers grouped reports, hash joins, bounded recursion and a verified FooZip decoder with optional LLVM execution.
 - [Audit ordinary DuckDB queries](../contrib/duckdb-ext/README.md) shows session grants, whole-query checks and measured TPC-H coverage.
 - [Enforce revocable table grants](../contrib/duckdb-ext/host/README.md) accepts binary plans on a private DuckDB connection.
 - [Compile SQL to Substrait](duckdb-sql.md) shows how to export a SELECT or use it as a subquery.
