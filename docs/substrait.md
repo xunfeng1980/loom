@@ -7,7 +7,7 @@ prefix, JSON body or fallback to a retired decoder.
 | Entry point | Top-level message | Required content |
 | --- | --- | --- |
 | [`loom_compile`, `loom_query`](duckdb-sql.md) | `Plan` | Produce a Plan from a restricted SELECT for export or inline execution |
-| `loom verify-plan`, `loom_plan` | `Plan` | A read-only relational query and explicit grants |
+| `loom verify-plan`, `loom_plan`, [`loom_plan_bytes`](../contrib/duckdb-ext/host/README.md) | `Plan` | A read-only relational query and explicit grants |
 | `loom run`, `loom verify-l2core` | `Plan` | Unbound `Kernel` |
 | `loom_scan` | `Plan` | A supported, file-bound read |
 | `loom_apply`, `loom_apply_jit`, `loom_register` | `ExtendedExpression` | [One supported scalar expression](duckdb-udf.md) |
@@ -174,7 +174,7 @@ default build. Use `--extension PATH` to test a separate LLVM build.
 
 ### Numeric extension
 
-The [DuckDB audit adapter](../contrib/duckdb-ext/README.md) uses the
+The [DuckDB bound plan adapter](../contrib/duckdb-ext/README.md) uses the
 [numeric extension](../contrib/duckdb-ext/numeric.yaml) for operations
 whose result types differ from the standard Substrait overloads. Declare
 `extension:io.loom:numeric` in the Plan and reference it by its local URN

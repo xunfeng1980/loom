@@ -15,6 +15,7 @@ or [build the DuckDB extension](duckdb.md) to query files with SQL.
 ## Run computations
 
 - [Audit ordinary DuckDB queries](../contrib/duckdb-ext/README.md) shows session grants, whole-query checks and measured TPC-H coverage.
+- [Enforce revocable table grants](../contrib/duckdb-ext/host/README.md) accepts binary plans on a private DuckDB connection.
 - [Compile SQL to Substrait](duckdb-sql.md) shows how to export a SELECT or use it as a subquery.
 - [Substrait query execution](substrait.md#run-a-complete-query-plan) covers table grants, joins, aggregates, windows and execution limits.
 - [DuckDB scalar functions](duckdb-udf.md) covers `loom_apply`, LLVM JIT and the C++ benchmark.

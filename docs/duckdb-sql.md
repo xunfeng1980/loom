@@ -38,49 +38,81 @@ SELECT * FROM loom_query(
 This counts paid orders with matching customers. The result is east 3,
 north 3 and west 2. Omitting either grant rejects the query.
 
-## What runs today
+## How the same query reaches DuckDB
 
-The [Rust frontend](../contrib/duckdb-ext/rust/src/sql.rs) parses the string with
-`sqlparser`'s DuckDB dialect, requests base-table schemas from the active
-DuckDB catalog and emits a binary Substrait 0.110.0 Plan. Both paths run
-[Loom's verifier](substrait.md#check-each-stage-separately). No community
-Substrait extension is required. Unsupported input returns an error.
+```text
+SELECT string → DuckDB parser → Loom preflight → DuckDB binder
+                                                     │
+ordinary SELECT → DuckDB binder → audit hook ────────┤
+                                                     ↓
+                              bound operators, expressions and tables
+                                                     ↓
+                                   Substrait 0.110.0 → Loom checks
+```
 
-| Interface | Behavior |
+[Preflight](../contrib/duckdb-ext/sql_preflight.hpp) checks the explicit
+string before binding. It walks nested SELECTs, CTE definitions and query
+modifiers. It rejects file readers, table functions, views, generated
+columns and calls outside a small list of built-ins. Inline queries require
+the exact table spelling in `tables` before catalog lookup.
+
+The [bound plan producer](../contrib/duckdb-ext/audit/bound.cpp) collects
+every actual scan, checks its identity against the resolved tables and
+passes typed operators to the [Rust adapter](../contrib/duckdb-ext/rust/src/audit.rs).
+The adapter builds a binary Plan and checks output types, structure,
+execution capabilities and grants. An unsupported explicit query fails
+without executing its input SQL. No community Substrait extension is required.
+
+| Interface | What happens after verification |
 | --- | --- |
-| `CALL loom_compile(sql, path)` | Reads catalog metadata and checks execution support. Creates a new local file only at execution and returns its path and byte count. Existing paths, unavailable external access and remote URLs fail. |
-| `loom_query(sql, tables := [...])` | Checks exact table grants before schema lookup, qualifies each resolved catalog object to avoid outer CTE shadowing, and checks the in-memory Plan against those objects. DuckDB binds the verified generated SELECT in the current transaction. |
-| `loom_plan(path, tables := [...])` | Rechecks the saved Plan and the host's current grants. Export preserves portable names. The destination SQL scope resolves them, so use a trusted catalog and avoid conflicting CTE names. |
+| `CALL loom_compile(sql, path)` | Creates a new local file at execution time and returns its path and byte count. Existing paths, disabled external access and remote URLs fail. The file retains the input table spelling. |
+| `loom_query(sql, tables := [...])` | Pins each base table to its catalog, schema and name so outer CTEs cannot shadow it. DuckDB binds the SELECT generated from the Plan in the current transaction. |
+| `loom_plan(path, tables := [...])` | Reads a saved Plan and checks it against the supplied grants. The destination SQL scope resolves portable names. |
+| `loom_plan_bytes(blob, tables := [...])` | Checks a Plan in memory. This entry point takes no file input and works with external access disabled. |
+| [Ordinary SQL audit](../contrib/duckdb-ext/README.md) | Logs the decision. DuckDB executes its original statement even on denial. |
 
-Export requires a trusted caller with catalog and filesystem access. A file
-contains no grants or result rows. Treat it as potentially sensitive because it
-contains schema names and query literals. Keep the outer statement, connection
-settings, grants and destination path under host control. Anyone able to submit
-arbitrary DuckDB SQL can also query tables directly. These functions check
-their argument. For surrounding SQL, enable [whole-query audit](../contrib/duckdb-ext/README.md)
-on that connection.
+Export requires a trusted caller with catalog and filesystem access.
+A file carries no grants or result rows. It may contain schema names and
+sensitive literals. Keep the outer SQL, grants, destination path and
+catalog under host control. Anyone able to submit arbitrary SQL can
+query tables directly or choose their own grants.
+
+For an agent that must obey revocation, expose only the
+[plan host](../contrib/duckdb-ext/host/README.md). It uses a private
+read-only connection, supplies the current grants on every request and
+withholds results if the policy changes during execution.
 
 ### Supported SQL subset
 
-- One `SELECT` from a DuckDB base table, including temporary tables, with up
-  to eight inner joins on column equality. Use `[schema.]table` and aliases.
-  All source fields must use BOOLEAN, INTEGER, BIGINT, DOUBLE or VARCHAR.
-  Views, generated columns, column collations, file readers and table
-  functions are excluded.
-- Plain wildcards, columns, aliased expressions, integer, boolean and string
-  literals, `+`, `-`, `*`, comparisons, boolean operators and null tests.
-  Output names must be unique. Use explicit aliases for computed expressions.
-- Group by columns. Use COUNT, numeric MIN/MAX, DOUBLE SUM/AVG or
-  `SUM(integer_column)::BIGINT`. The explicit cast accounts for DuckDB's
-  wider integer SUM. Use ORDER BY projected columns or aliases and
-  `LIMIT n [OFFSET m]`. The frontend defaults to ASC NULLS LAST. Spell out
-  ordering when using different session defaults.
-- Limits include 16 KiB of SQL, 256 non-whitespace tokens, eight levels of
-  parentheses, 32 operators, 1,024 input columns in total and a 1 MiB Plan.
-  The SQL producer covers a subset of [executable plans](substrait.md).
-  No CTEs, nested SELECTs, windows, DDL, writes or statement batches inside
-  the string.
+- One read-only SELECT, including temporary base tables, joins, nonrecursive
+  CTEs, supported subqueries, DISTINCT, aggregates, ordering and limits.
+  Use one spelling per exported table, such as `orders`, `main.orders` or
+  `temp.main.orders`. Only the first two travel across catalog names.
+- The [bound mappings](../contrib/duckdb-ext/README.md#what-maps-to-a-complete-plan)
+  cover DATE and DECIMAL, selected casts and functions, and integer sums
+  with DuckDB's 128-bit result. Some plans need the
+  [Loom numeric extension](substrait.md#numeric-extension).
+- Limits include 16 KiB per SQL string, 1,024 columns per input table,
+  64 distinct bound tables and 1 MiB per Plan. Recursive CTEs, window
+  expressions, set operations, statement batches, parameters inside the
+  string, DDL and writes are outside this SQL frontend.
 
-Run `uv run contrib/duckdb-ext/tests/sql.py` to compare native SQL with both paths and
-check denied access, export side effects, independent Protobuf decoding and
-CLI verification. The optional `--extension` selects a different build.
+### Reproduce the comparison
+
+```sh
+uv run contrib/duckdb-ext/tests/sql.py
+# Requires the matching DuckDB tpch extension
+uv run contrib/duckdb-ext/tests/sql.py --tpch
+uv run contrib/duckdb-ext/tests/sql.py --tpch --scale 0.1
+```
+
+Use `--extension PATH` for a separate build. Set `DUCKDB_CLI` and
+`DUCKDB_EXTENSION_DIRECTORY` to override the executable and extension cache.
+
+At SF 0.01 and 0.1 on macOS arm64, **22/22** queries matched native
+DuckDB 1.5.3 for column names, types and ordered rows through both
+`loom_query` and `loom_compile` followed by `loom_plan` in a fresh database.
+The test decodes each export independently and runs `loom verify-plan`
+with full grants and one grant removed. This measures correctness.
+The [audit timings](../contrib/duckdb-ext/README.md#local-results-on-macos-arm64)
+exclude replay.

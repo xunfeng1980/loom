@@ -5,6 +5,10 @@ it in another SQL function. **Audit records a decision and lets DuckDB run
 the original query, including when the decision is `denied`.** It starts
 off on each connection.
 
+To enforce current table grants for untrusted plans, use the
+[plan-only host](host/README.md). To compile a SELECT or run a verified
+Plan inside a trusted SQL session, see [the SQL interfaces](../../docs/duckdb-sql.md).
+
 ## Try an order query
 
 [Build the extension](../../docs/duckdb.md#build-and-test) and run this
@@ -70,10 +74,11 @@ SQL → DuckDB binder → bound tree → DuckDB optimizer → native execution
   in-memory JSON bridge, produces a Protobuf Plan, checks its output schema
   and calls the existing Loom verifier. No generated SQL is submitted to
   DuckDB for audit. The observer never replaces the bound tree.
-- [The SQL string frontend](rust/src/sql.rs) serves the explicit
-  [loom_compile and loom_query interfaces](../../docs/duckdb-sql.md).
-  These use a separate SQL subset. The adapter depends on `loom-ffi`, which
-  has no dependency on the adapter or its SQL parser.
+- [The explicit SQL entry points](loom_sql.cpp) run a
+  [preflight](sql_preflight.hpp) before binding the input with DuckDB.
+  They share the observer's bound visitor and Rust adapter. Export writes
+  verified bytes. Inline execution submits the query generated from those
+  bytes. Neither path falls back to running unverified SQL.
 
 | Decision | Meaning |
 | --- | --- |
@@ -125,20 +130,25 @@ versions. A user with SQL access can change this session's audit settings.
 Binding can already access files, for example while
 [detecting CSV types](https://github.com/duckdb/duckdb/blob/v1.5.3/src/execution/operator/csv_scanner/table_function/csv_multi_file_info.cpp#L147-L195).
 Keep filesystem restrictions, extension loading and resource limits under
-host control. Enforcement would also require trusted grants and fresh
-checks on every execution and rebind.
+host control. The [plan host](host/README.md) accepts binary plans through
+a separate interface. It rechecks grants on every request, including
+repeated use of the same bytes, and discards pending results on revocation.
 
 ```sh
 bash scripts/check-core-invariants.sh
 bash contrib/duckdb-ext/tests/check-abi.sh
 uv run contrib/duckdb-ext/tests/sql.py
 uv run contrib/duckdb-ext/tests/connections.py
+uv run contrib/duckdb-ext/host/test_host.py
 python3 contrib/duckdb-ext/tests/audit.py
 # Optional with the DuckDB tpch extension available
 python3 contrib/duckdb-ext/tests/audit.py --tpch
+uv run contrib/duckdb-ext/tests/sql.py --tpch
 ```
 
-The optional test uses [DuckDB's TPC-H extension](https://duckdb.org/docs/stable/core_extensions/tpch.html)
+The [SQL comparison](../../docs/duckdb-sql.md#reproduce-the-comparison)
+checks native results against inline and exported plans in separate
+sessions. The audit test uses [DuckDB's TPC-H extension](https://duckdb.org/docs/stable/core_extensions/tpch.html)
 at SF 0.01. It requires all 22 decisions to be `verified`, checks the
 base tables and every result row with audit off and on, then times
 eight warm pairs in alternating order on one thread. Set `DUCKDB_CLI` and
