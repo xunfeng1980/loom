@@ -83,12 +83,33 @@ SQL → DuckDB binder → bound tree → DuckDB optimizer → native execution
 | `rejected` | Loom rejected a generated Substrait Plan. |
 | `error` | The observer encountered an internal error. |
 
-The initial mapping covers base scans, filters, projections, inner, left
-and cross joins, grouped counts, selected numeric aggregates, ordering and
-constant limits. Expressions include typed literals, references, casts,
-arithmetic, boolean logic, null checks, comparisons and LIKE. The visitor
-limits plan depth to 20, expression depth to 12 and each bridge payload and
-Plan to 1 MiB. Unsupported branches cannot receive `verified`.
+## What maps to a complete Plan
+
+The visitor covers base scans, projections, filters, grouped aggregates,
+full-row `DISTINCT`, nonrecursive materialized CTEs, ordering and constant
+limits. Expressions include typed NULLs, casts, boolean logic, arithmetic,
+comparisons, `BETWEEN`, `CASE`, `IN`, `LIKE` and selected string functions.
+
+- **Dates.** Finite date literals use signed days from 1970-01-01. The
+  verifier accepts literal years 1000 through 9999. Date comparisons,
+  year extraction and date minima and maxima retain the bound types.
+- **Decimals.** The adapter preserves precision, scale and all digits up to
+  38. It checks intermediate widths for addition, subtraction and
+  multiplication and restores the DuckDB result width with a checked cast.
+  It also maps `SUM`, `MIN` and `MAX`. For precision 5–18 and scale up to
+  17, [decimal AVG](rust/src/audit/expr/average.rs) divides the unscaled
+  sum by the non-null count times the scale factor. This mapping requires
+  the same mantissa precision for C++ `long double` and `double`.
+- **Joins.** The adapter maps inner, cross, outer, semi, anti, mark and
+  single joins. Mark joins retain three-valued membership tests. Correlated
+  `EXISTS` and scalar subqueries use explicit outer references.
+  [The scalar guard](audit/scalar_subquery.hpp) recognizes DuckDB's
+  first-row and count check. Permissive multi-row scalar subqueries,
+  correlated `ANY` and arbitrary lateral joins remain unsupported.
+
+The visitor limits relation depth to 20, expression depth to 12 and each
+bridge payload and Plan to 1 MiB. Unsupported branches cannot receive
+`verified`.
 
 ## Limits and reproducibility
 
@@ -117,9 +138,20 @@ at SF 0.01. It checks every result row with audit off and on, then times
 eight warm pairs in alternating order on one thread. Set `DUCKDB_CLI` and
 `DUCKDB_EXTENSION_DIRECTORY` to override the executable and extension cache.
 
-One local macOS arm64 run recorded base tables for all 22 queries. All
-results matched. Only Q13 passed complete verification. The first missing
-mapping in the other 21 queries was DATE (7), DECIMAL (5), dependent joins
-(5), other join types (3) or a materialized CTE (1). The median suite time
-was 32 ms off and 33 ms on. The CLI rounds individual timings, and most
-queries stopped mapping early. Use these numbers only for this audit profile.
+### Local results on macOS arm64
+
+Both builds matched all 22 native results and all 22 expected base-table
+inventories. Complete verification rose from **1/22 to 18/22**. Q11, Q14
+and Q20 require a decimal multiplication intermediate wider than the
+current verifier permits. Q12 returns a DuckDB `HUGEINT` from integer
+`SUM`. All four record `unsupported`. On hosts with wider `long double`,
+Q1, Q17 and Q22 also encounter the decimal AVG restriction.
+
+| Extension build | Audit off | Audit on | Median paired increase |
+| --- | ---: | ---: | ---: |
+| Default | 31.0 ms | 45.5 ms | 14.5 ms |
+| LLVM enabled | 31.5 ms | 45.0 ms | 13.5 ms |
+
+Times are CLI estimates for the full 22-query suite. DuckDB executes the
+original SQL in both modes. The timings include planning and audit work.
+The CLI rounds each query time and four mappings stop early.
