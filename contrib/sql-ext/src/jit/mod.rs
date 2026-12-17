@@ -91,17 +91,25 @@ fn scan<'a>(q: &'a Query, rel: &Rel, e: &mut Emitter, limits: &Limits) -> Result
             let p = q.program(rel)?;
             let data = q.input.context("missing input")?;
             let rows = p.rows as usize;
-            if cfg!(target_endian = "big") || p.first != [Op::ReadI32Le] {
+            if cfg!(target_endian = "big") {
                 return Err(Unsupported.into());
             }
-            if p.next == [Op::ReadI32Le] {
+            if p.first == p.next {
+                let (width, ty, extend) = match p.first.as_slice() {
+                    [Op::ReadI8] => (1, "i8", "sext"),
+                    [Op::ReadU8] => (1, "i8", "zext"),
+                    [Op::ReadI16Le] => (2, "i16", "sext"),
+                    [Op::ReadI32Le] => (4, "i32", "sext"),
+                    _ => return Err(Unsupported.into()),
+                };
                 ensure!(
-                    rows.checked_mul(4) == Some(data.len()),
+                    rows.checked_mul(width) == Some(data.len()),
                     "invalid word input size"
                 );
-                let addr = e.temp("getelementptr i32, ptr %data, i64 %i".into());
-                let word = e.temp(format!("load i32, ptr {addr}, align 1"));
-                let value = e.temp(format!("sext i32 {word} to i64"));
+                // Constant element width, exactly one verified load per row.
+                let addr = e.temp(format!("getelementptr {ty}, ptr %data, i64 %i"));
+                let word = e.temp(format!("load {ty}, ptr {addr}, align 1"));
+                let value = e.temp(format!("{extend} {ty} {word} to i64"));
                 return Ok(Scan {
                     source: Source::Words(data),
                     rows,
@@ -110,7 +118,7 @@ fn scan<'a>(q: &'a Query, rel: &Rel, e: &mut Emitter, limits: &Limits) -> Result
             }
             // Row zero uses the seed. Its load at offset 3 is the last
             // header byte and is ignored. All later offsets are in [4,len).
-            if rows == 0 || data.len() != rows + 3 {
+            if p.first != [Op::ReadI32Le] || rows == 0 || data.len() != rows + 3 {
                 return Err(Unsupported.into());
             }
             let first = e.test("eq", "%i", "0");

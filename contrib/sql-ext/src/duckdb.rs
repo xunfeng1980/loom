@@ -44,7 +44,12 @@ fn source<'a>(q: &'a Query<'_>) -> Result<&'a Rel> {
                 && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')),
         UNSUPPORTED
     );
-    let Some(R::Aggregate(a)) = root.input.as_ref().and_then(|r| r.rel_type.as_ref()) else {
+    let input = root.input.as_ref().context(UNSUPPORTED)?;
+    if q.decoder.is_some() && matches!(input.rel_type, Some(R::Read(_))) {
+        // The portable profile rejects Read filters, projections and mappings.
+        return Ok(input);
+    }
+    let Some(R::Aggregate(a)) = &input.rel_type else {
         bail!(UNSUPPORTED)
     };
     ensure!(
@@ -98,7 +103,7 @@ fn source<'a>(q: &'a Query<'_>) -> Result<&'a Rel> {
     }
 }
 
-fn lower(q: &Query, limits: &Limits) -> Result<String> {
+fn lower(q: &Query, limits: &Limits) -> Result<(String, usize)> {
     let rel = source(q)?;
     let Some(R::Read(read)) = &rel.rel_type else {
         bail!(UNSUPPORTED)
@@ -114,7 +119,16 @@ fn lower(q: &Query, limits: &Limits) -> Result<String> {
                 rows <= duckdb::MAX_BUFFER_ROWS,
                 "DuckDB decoded input row limit exceeded"
             );
-            limits.check_output(1, width, rows * std::mem::size_of::<i32>())?;
+            let direct = matches!(
+                q.checked
+                    .root()
+                    .input
+                    .as_ref()
+                    .and_then(|r| r.rel_type.as_ref()),
+                Some(R::Read(_))
+            );
+            let count = if direct { rows } else { 1 };
+            limits.check_output(count, width, rows * std::mem::size_of::<i32>())?;
             let mut words = Vec::with_capacity(rows);
             decode(&p, q.input.context("missing input")?, &mut |row| {
                 let [Cell::Int(v)] = row else {
@@ -123,7 +137,23 @@ fn lower(q: &Query, limits: &Limits) -> Result<String> {
                 words.push(i32::try_from(*v)?);
                 Ok(())
             })?;
-            duckdb::bind_decoded(&q.checked, &words).map_err(anyhow::Error::msg)
+            let sql = if direct {
+                // Preserve input order explicitly, even for duplicate values.
+                // source() accepts only simple ASCII column names.
+                let [name] = q.columns()? else {
+                    bail!(UNSUPPORTED)
+                };
+                let values = words
+                    .iter()
+                    .enumerate()
+                    .map(|(i, word)| format!("({i},CAST({word} AS INTEGER))"))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                format!(r#"SELECT v AS "{name}" FROM (VALUES {values}) src(pos,v) ORDER BY pos"#)
+            } else {
+                duckdb::bind_decoded(&q.checked, &words).map_err(anyhow::Error::msg)?
+            };
+            Ok((sql, count))
         }
         Some(ReadType::VirtualTable(v)) => {
             ensure!(
@@ -135,14 +165,14 @@ fn lower(q: &Query, limits: &Limits) -> Result<String> {
                     && v.expressions.iter().all(|r| r.fields.iter().all(literal)),
                 UNSUPPORTED
             );
-            q.checked.bind(&[], None).map_err(anyhow::Error::msg)
+            Ok((q.checked.bind(&[], None).map_err(anyhow::Error::msg)?, 1))
         }
         _ => bail!(UNSUPPORTED),
     }
 }
 
 pub(super) fn run(q: &Query, limits: &Limits) -> Result<Execution> {
-    let sql = lower(q, limits)?;
+    let (sql, expected) = lower(q, limits)?;
     // Only the host selects the executable. A plan cannot opt into this backend.
     let bin = std::env::var_os("DUCKDB_CLI").unwrap_or_else(|| "duckdb".into());
     let mut child = Command::new(bin)
@@ -164,30 +194,32 @@ pub(super) fn run(q: &Query, limits: &Limits) -> Result<Execution> {
     written?;
     let records: Vec<serde_json::Map<String, serde_json::Value>> =
         serde_json::from_slice(&output.stdout)?;
-    let [record] = records.as_slice() else {
-        bail!("unexpected DuckDB row count")
-    };
+    ensure!(records.len() == expected, "unexpected DuckDB row count");
     let types = q.checked.output_types();
-    ensure!(
-        record.len() == types.len() && types.len() == q.columns()?.len(),
-        "DuckDB schema mismatch"
-    );
-    let mut row = Vec::new();
-    for (name, ty) in q.columns()?.iter().zip(types) {
-        let value = record.get(name).context("missing DuckDB column")?;
-        let cell = match &ty.kind {
-            _ if value.is_null() => Cell::Null, // the common result gate checks nullability
-            Some(Kind::I32(_)) => {
-                Cell::Int(i32::try_from(value.as_i64().context("expected INTEGER")?)?.into())
-            }
-            Some(Kind::I64(_)) => Cell::Int(value.as_i64().context("expected BIGINT")?),
-            Some(Kind::Fp64(_)) => Cell::double(value.as_f64().context("expected DOUBLE")?)?,
-            _ => bail!(UNSUPPORTED),
-        };
-        row.push(cell);
+    let mut rows = Vec::with_capacity(expected);
+    for record in records {
+        ensure!(
+            record.len() == types.len() && types.len() == q.columns()?.len(),
+            "DuckDB schema mismatch"
+        );
+        let mut row = Vec::new();
+        for (name, ty) in q.columns()?.iter().zip(types) {
+            let value = record.get(name).context("missing DuckDB column")?;
+            let cell = match &ty.kind {
+                _ if value.is_null() => Cell::Null, // the common result gate checks nullability
+                Some(Kind::I32(_)) => {
+                    Cell::Int(i32::try_from(value.as_i64().context("expected INTEGER")?)?.into())
+                }
+                Some(Kind::I64(_)) => Cell::Int(value.as_i64().context("expected BIGINT")?),
+                Some(Kind::Fp64(_)) => Cell::double(value.as_f64().context("expected DOUBLE")?)?,
+                _ => bail!(UNSUPPORTED),
+            };
+            row.push(cell);
+        }
+        rows.push(row);
     }
     Ok(Execution {
-        rows: vec![row],
+        rows,
         backend: Backend::DuckDb,
         cache_hit: None,
     })

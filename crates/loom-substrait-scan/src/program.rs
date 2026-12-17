@@ -69,6 +69,16 @@ pub struct Input {
 }
 
 impl Input {
+    /// The initial record and subsequent records can have different layouts.
+    pub fn instructions(&self) -> (&[Op], &[Op]) {
+        (&self.first, &self.next)
+    }
+
+    /// All instructions used by either record layout.
+    pub fn operations(&self) -> impl Iterator<Item = Op> + '_ {
+        self.first.iter().chain(&self.next).copied()
+    }
+
     pub fn max_bytes(&self) -> usize {
         (self.head + (MAX_ROWS - 1) * self.stride).min(MAX_INPUT) as usize
     }

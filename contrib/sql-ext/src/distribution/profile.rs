@@ -1,6 +1,7 @@
 //! The common verifier checks Substrait types and schema. The interpreter
 //! only implements a subset of those semantics. Reject any additional
 //! fields (e.g. offset, post-join filters, distinct aggregates) here.
+use super::{Capability, Requirements};
 use crate::{
     value::{argument, index},
     Query,
@@ -31,7 +32,7 @@ macro_rules! only {
     }}
 }
 
-pub(super) fn check(q: &Query) -> Result<Option<program::Input>> {
+pub(super) fn check(q: &Query, needs: &mut Requirements) -> Result<Option<program::Input>> {
     let p = q.checked.plan();
     only!(
         p,
@@ -76,14 +77,7 @@ pub(super) fn check(q: &Query) -> Result<Option<program::Input>> {
             .extension_urns
             .get(f.extension_urn_reference as usize)
             .context("unknown library")?;
-        let name = match q.op(i as u32)? {
-            "count" => "aggregate_generic",
-            "and" | "or" | "not" => "boolean",
-            "lt" | "lte" | "gt" | "gte" | "equal" | "not_equal" | "least" | "greatest"
-            | "is_null" | "is_not_null" => "comparison",
-            "sum" | "min" | "max" | "avg" | "add" | "subtract" | "multiply" => "arithmetic",
-            _ => bail!("unsupported function"),
-        };
+        let (name, _) = Capability::function(q.op(i as u32)?)?;
         ensure!(
             lib.urn == format!("extension:io.substrait:functions_{name}"),
             "wrong function library"
@@ -91,7 +85,7 @@ pub(super) fn check(q: &Query) -> Result<Option<program::Input>> {
     }
     let mut input = None;
     let root = q.checked.root();
-    let types = relation(q, root.input.as_ref(), &mut input, 0)?;
+    let types = relation(q, root.input.as_ref(), &mut input, needs, 0)?;
     ensure!(
         !types.is_empty() && types.len() == root.names.len(),
         "result width mismatch"
@@ -104,6 +98,15 @@ pub(super) fn check(q: &Query) -> Result<Option<program::Input>> {
         },
         "unexpected input declarations"
     );
+    if let Some(decoder) = &input {
+        needs.capabilities.insert(Capability::Decode);
+        if decoder
+            .operations()
+            .any(|op| matches!(op, program::Op::Add | program::Op::Sub | program::Op::Xor))
+        {
+            needs.capabilities.insert(Capability::Arithmetic);
+        }
+    }
     Ok(input)
 }
 
@@ -119,7 +122,7 @@ fn ty(t: Option<&pb::Type>) -> Result<Ty> {
     })
 }
 
-fn expr(q: &Query, x: &Expression, cols: &[Ty]) -> Result<Ty> {
+fn expr(q: &Query, needs: &mut Requirements, x: &Expression, cols: &[Ty]) -> Result<Ty> {
     Ok(match x.rex_type.as_ref().context("missing expression")? {
         X::Literal(l) => {
             only!(l, literal_type);
@@ -152,7 +155,7 @@ fn expr(q: &Query, x: &Expression, cols: &[Ty]) -> Result<Ty> {
             *cols.get(index(x)?).context("field out of range")?
         }
         X::Cast(c) => {
-            let from = expr(q, c.input.as_deref().context("missing cast")?, cols)?;
+            let from = expr(q, needs, c.input.as_deref().context("missing cast")?, cols)?;
             let to = ty(c.r#type.as_ref())?;
             ensure!(
                 c.failure_behavior == e::cast::FailureBehavior::ThrowException as i32
@@ -163,11 +166,11 @@ fn expr(q: &Query, x: &Expression, cols: &[Ty]) -> Result<Ty> {
             to
         }
         X::IfThen(i) => {
-            let out = expr(q, i.r#else.as_deref().context("missing ELSE")?, cols)?;
+            let out = expr(q, needs, i.r#else.as_deref().context("missing ELSE")?, cols)?;
             for b in &i.ifs {
                 ensure!(
-                    expr(q, b.r#if.as_ref().context("missing IF")?, cols)? == "bool"
-                        && expr(q, b.then.as_ref().context("missing THEN")?, cols)? == out,
+                    expr(q, needs, b.r#if.as_ref().context("missing IF")?, cols)? == "bool"
+                        && expr(q, needs, b.then.as_ref().context("missing THEN")?, cols)? == out,
                     "invalid CASE"
                 );
             }
@@ -177,9 +180,10 @@ fn expr(q: &Query, x: &Expression, cols: &[Ty]) -> Result<Ty> {
             let args = f
                 .arguments
                 .iter()
-                .map(|a| expr(q, argument(a)?, cols))
+                .map(|a| expr(q, needs, argument(a)?, cols))
                 .collect::<Result<Vec<_>>>()?;
             let sig = q.signature(f.function_reference)?;
+            needs.function(sig)?;
             let op = q.op(f.function_reference)?;
             let mut checked = false;
             let out = match (sig, args.as_slice()) {
@@ -238,11 +242,12 @@ fn relation(
     q: &Query,
     r: Option<&Rel>,
     input: &mut Option<program::Input>,
+    needs: &mut Requirements,
     depth: usize,
 ) -> Result<Vec<Ty>> {
     ensure!(depth < 32, "program depth exceeded");
     let rel = r.context("missing relation")?;
-    let mut child = |v| relation(q, v, input, depth + 1);
+    let mut child = |v| relation(q, v, input, needs, depth + 1);
     let cols = match rel.rel_type.as_ref().context("missing node")? {
         R::Read(read) => {
             only!(read, base_schema, read_type);
@@ -268,7 +273,7 @@ fn relation(
                     for row in &v.expressions {
                         ensure!(row.fields.len() == types.len(), "invalid VALUES width");
                         for (field, t) in row.fields.iter().zip(&types) {
-                            ensure!(expr(q, field, &[])? == *t, "VALUES type mismatch");
+                            ensure!(expr(q, needs, field, &[])? == *t, "VALUES type mismatch");
                         }
                     }
                     types
@@ -282,6 +287,7 @@ fn relation(
             ensure!(
                 expr(
                     q,
+                    needs,
                     f.condition.as_deref().context("missing predicate")?,
                     &cols
                 )? == "bool",
@@ -302,16 +308,17 @@ fn relation(
             );
             p.expressions
                 .iter()
-                .map(|e| expr(q, e, &cols))
+                .map(|e| expr(q, needs, e, &cols))
                 .collect::<Result<_>>()?
         }
         R::Aggregate(a) => {
             only!(a, input, common, groupings, grouping_expressions, measures);
             let cols = child(a.input.as_deref())?;
+            needs.capabilities.insert(Capability::Aggregate);
             let mut types = a
                 .grouping_expressions
                 .iter()
-                .map(|e| expr(q, e, &cols))
+                .map(|e| expr(q, needs, e, &cols))
                 .collect::<Result<Vec<_>>>()?;
             ensure!(
                 types.len() <= 16
@@ -334,9 +341,10 @@ fn relation(
                 let args = f
                     .arguments
                     .iter()
-                    .map(|a| expr(q, argument(a)?, &cols))
+                    .map(|a| expr(q, needs, argument(a)?, &cols))
                     .collect::<Result<Vec<_>>>()?;
                 let sig = q.signature(f.function_reference)?;
+                needs.function(sig)?;
                 let op = q.op(f.function_reference)?;
                 let out = match (sig, args.as_slice()) {
                     ("count:", [])
@@ -372,11 +380,12 @@ fn relation(
         R::Sort(s) => {
             only!(s, input, sorts);
             let cols = child(s.input.as_deref())?;
+            needs.capabilities.insert(Capability::Sort);
             ensure!((1..=16).contains(&s.sorts.len()), "invalid sort count");
             for key in &s.sorts {
                 let e = key.expr.as_ref().context("missing sort key")?;
                 index(e)?;
-                expr(q, e, &cols)?;
+                expr(q, needs, e, &cols)?;
                 let Some(SortKind::Direction(d)) = key.sort_kind else {
                     bail!("missing direction")
                 };
@@ -392,13 +401,14 @@ fn relation(
         }
         R::Fetch(f) => {
             only!(f, input, count_expr);
+            let cols = child(f.input.as_deref())?;
             let e = f.count_expr.as_deref().context("missing limit")?;
             ensure!(
-                expr(q, e, &[])? == "i64"
+                expr(q, needs, e, &[])? == "i64"
                     && matches!(&e.rex_type,Some(X::Literal(l)) if matches!(l.literal_type,Some(L::I64(v)) if v>=0)),
                 "invalid limit"
             );
-            child(f.input.as_deref())?
+            cols
         }
         R::Join(j) => {
             only!(j, left, right, expression, r#type);
@@ -412,8 +422,9 @@ fn relation(
             let mut cols = child(j.left.as_deref())?;
             let split = cols.len();
             cols.extend(child(j.right.as_deref())?);
+            needs.capabilities.insert(Capability::Join);
             let cond = j.expression.as_deref().context("missing join key")?;
-            expr(q, cond, &cols)?;
+            expr(q, needs, cond, &cols)?;
             q.join_keys(cond, split, &mut vec![])?;
             cols
         }

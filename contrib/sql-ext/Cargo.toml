@@ -14,6 +14,7 @@ serde.workspace = true
 serde_json.workspace = true
 sqlparser = { version = "=0.61.0", default-features = false, features = ["std"], optional = true }
 substrait-prost = { version = "=0.110.0", features = ["protox"] }
+yaml-rust2 = { version = "=0.13.0", default-features = false, optional = true }
 
 [[bin]]
 name = "loom-sql"
@@ -26,7 +27,7 @@ path = "src/device.rs"
 
 [features]
 default = ["frontend"]
-frontend = ["dep:sqlparser"]
+frontend = ["dep:sqlparser", "dep:yaml-rust2"]
 duckdb = ["serde_json/float_roundtrip"]
 portable = ["blake3/pure"]
 jit = ["dep:cc"]

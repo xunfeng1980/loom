@@ -1,0 +1,191 @@
+use super::{HostPolicy, Program, MAX_PROGRAM};
+use crate::{Backend, Cell, Limits};
+use anyhow::{bail, ensure, Context, Result};
+use std::{
+    fs::File,
+    io::{Read, Write},
+};
+
+pub const USAGE: &str = "loom run PROGRAM.substrait [--input FILE] [--backend interp|jit|duckdb] [--allow CAP,...|none] [--allow-functions SIG,...|none] [--on-error abort|reject] [--reject-nullable] [--max-steps N] [--max-cells N] [--max-bytes N]";
+#[cfg(feature = "frontend")]
+pub const COMPILE_USAGE: &str = "loom compile QUERY.sql|FORMAT.ksy -o PROGRAM.substrait [--on-error abort|reject] [--reject-nullable]";
+#[cfg(feature = "frontend")]
+pub const INSPECT_USAGE: &str = "loom inspect PROGRAM.substrait";
+
+fn list(value: &str) -> Vec<&str> {
+    if value == "none" {
+        vec![]
+    } else {
+        value.split(',').collect()
+    }
+}
+
+fn error_policy(policy: HostPolicy, value: &str) -> Result<HostPolicy> {
+    match value {
+        "abort" => Ok(policy),
+        "reject" => Ok(policy.reject_fallible()),
+        _ => bail!("expected --on-error abort|reject"),
+    }
+}
+
+fn read(path: &str, max: usize) -> Result<Vec<u8>> {
+    let file = File::open(path).with_context(|| format!("open {path}"))?;
+    let metadata = file.metadata()?;
+    ensure!(metadata.is_file(), "expected regular file");
+    ensure!(metadata.len() <= max as u64, "file exceeds byte budget");
+    let mut bytes = Vec::new();
+    file.take(max as u64 + 1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() <= max, "file exceeds byte budget");
+    Ok(bytes)
+}
+
+#[cfg(feature = "frontend")]
+pub fn compile_cli(mut args: impl Iterator<Item = String>) -> Result<()> {
+    let path = args.next().context(COMPILE_USAGE)?;
+    if matches!(path.as_str(), "-h" | "--help") {
+        println!("{COMPILE_USAGE}");
+        return Ok(());
+    }
+    let mut output = None;
+    let mut policy = HostPolicy::portable();
+    let mut seen = std::collections::HashSet::new();
+    while let Some(flag) = args.next() {
+        ensure!(seen.insert(flag.clone()), "duplicate option {flag}");
+        match flag.as_str() {
+            "-o" | "--output" if output.is_none() => {
+                output = Some(args.next().context(COMPILE_USAGE)?)
+            }
+            "--on-error" => policy = error_policy(policy, &args.next().context(COMPILE_USAGE)?)?,
+            "--reject-nullable" => policy = policy.reject_nullable(),
+            _ => bail!(COMPILE_USAGE),
+        }
+    }
+    let output = output.context(COMPILE_USAGE)?;
+    let source = read(&path, crate::MAX_SQL)?;
+    let text = std::str::from_utf8(&source)?;
+    let bytes = if path.ends_with(".ksy") {
+        super::kaitai::compile(text)?
+    } else {
+        super::compile(text)?
+    };
+    if seen.contains("--on-error") || seen.contains("--reject-nullable") {
+        policy.authorize(&Program::load(&bytes)?)?;
+    }
+    File::create_new(&output)
+        .with_context(|| format!("create {output}"))?
+        .write_all(&bytes)?;
+    Ok(())
+}
+
+/// Explain only the checked portable tree. No data access or backend dispatch.
+#[cfg(feature = "frontend")]
+pub fn inspect_cli(mut args: impl Iterator<Item = String>) -> Result<()> {
+    let path = args.next().context(INSPECT_USAGE)?;
+    ensure!(args.next().is_none(), INSPECT_USAGE);
+    if matches!(path.as_str(), "-h" | "--help") {
+        println!("{INSPECT_USAGE}");
+        return Ok(());
+    }
+    let program = Program::load(&read(&path, MAX_PROGRAM)?)?;
+    let input = program.decoder.as_ref().map(|decoder| {
+        let (first, next) = decoder.instructions();
+        serde_json::json!({
+            "kind": "buffer", "max_bytes": decoder.max_bytes(),
+            "first": first.iter().map(|op| op.as_str_name()).collect::<Vec<_>>(),
+            "next": next.iter().map(|op| op.as_str_name()).collect::<Vec<_>>(),
+        })
+    });
+    let report = serde_json::json!({
+        "profile": super::PRODUCER,
+        "input": input,
+        "requirements": program.requirements(),
+        "fallibility": program.fallibility(),
+    });
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    Ok(())
+}
+
+pub fn run_cli(mut args: impl Iterator<Item = String>) -> Result<()> {
+    let path = args.next().context(USAGE)?;
+    if matches!(path.as_str(), "-h" | "--help") {
+        println!("{USAGE}");
+        return Ok(());
+    }
+    let (mut backend, mut input) = (Backend::Interpreter, None);
+    let mut limits = Limits::default();
+    let (mut allow, mut functions, mut errors, mut reject_null) = (None, None, None, false);
+    let mut seen = std::collections::HashSet::new();
+    while let Some(flag) = args.next() {
+        ensure!(seen.insert(flag.clone()), "duplicate option {flag}");
+        if flag == "--reject-nullable" {
+            reject_null = true;
+            continue;
+        }
+        let value = args.next().context(USAGE)?;
+        match flag.as_str() {
+            "--input" => input = Some(value),
+            "--allow" => allow = Some(value),
+            "--allow-functions" => functions = Some(value),
+            "--on-error" => errors = Some(value),
+            "--backend" => {
+                backend = match value.as_str() {
+                    "interp" | "interpreter" => Backend::Interpreter,
+                    "jit" => Backend::Jit,
+                    "duckdb" => Backend::DuckDb,
+                    _ => anyhow::bail!(USAGE),
+                }
+            }
+            "--max-steps" => limits.max_steps = value.parse()?,
+            "--max-cells" => limits.max_cells = value.parse()?,
+            "--max-bytes" => limits.max_bytes = value.parse()?,
+            _ => anyhow::bail!(USAGE),
+        }
+    }
+    ensure!(
+        backend != Backend::Jit || cfg!(feature = "jit"),
+        "LLVM JIT not enabled"
+    );
+    ensure!(
+        backend != Backend::DuckDb || cfg!(feature = "duckdb"),
+        "DuckDB adapter not enabled"
+    );
+    let program = Program::load(&read(&path, MAX_PROGRAM)?)?;
+    let mut policy = match allow {
+        Some(v) => HostPolicy::only(&list(&v))?,
+        None => HostPolicy::portable(),
+    };
+    if let Some(v) = functions {
+        policy = policy.with_functions(&list(&v))?;
+    }
+    if let Some(v) = errors {
+        policy = error_policy(policy, &v)?;
+    }
+    if reject_null {
+        policy = policy.reject_nullable();
+    }
+    // A denied computation must not even open the caller's input file.
+    policy.authorize(&program)?;
+    program.check_input(input.is_some())?;
+    let bytes = input
+        .zip(program.decoder.as_ref())
+        .map(|(name, decoder)| read(&name, decoder.max_bytes()))
+        .transpose()?;
+    let rows = program
+        .run_authorized(bytes.as_deref(), backend, &limits, &policy)?
+        .rows;
+    #[derive(serde::Serialize)]
+    struct Output<'a> {
+        columns: &'a [String],
+        rows: Vec<Vec<Cell>>,
+    }
+    let mut stdout = std::io::stdout().lock();
+    serde_json::to_writer(
+        &mut stdout,
+        &Output {
+            columns: program.columns()?,
+            rows,
+        },
+    )?;
+    writeln!(stdout)?;
+    Ok(())
+}
