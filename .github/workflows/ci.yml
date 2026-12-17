@@ -45,7 +45,7 @@ jobs:
       - name: Clippy
         run: cargo clippy --release --locked --workspace --no-default-features --features loom-mcp/duckdb -- -D warnings
 
-      - name: Run the packaged ARM64 Linux interpreter on three inputs
+      - name: Run the packaged ARM64 Linux interpreter on four inputs
         run: |
           rustup target add aarch64-unknown-linux-musl
           sudo apt-get install -y qemu-user
@@ -63,6 +63,7 @@ jobs:
           qemu-aarch64 ./loom run combined.substrait --input sensor.bin | grep -F '[[3,25.0,31]]'
           qemu-aarch64 ./loom run combined.substrait --input sensor2.bin | grep -F '[[4,33.0,50]]'
           qemu-aarch64 ./loom run packets.substrait --input packets.bin | grep -F '[[3,25.0,31]]'
+          qemu-aarch64 ./loom run fixed.substrait --input fixed.bin --max-steps 60 | grep -F '[[3,25.0,31]]'
           qemu-aarch64 ./loom inspect packets.substrait > capabilities.json
           python3 - <<'PY'
           import json
@@ -70,6 +71,7 @@ jobs:
               backends = json.load(report)["backends"]
           assert backends["interp"]["status"] == "supported"
           assert backends["jit"]["status"] == backends["duckdb"]["status"] == "disabled"
+          assert backends["duckdb-native"]["status"] == "disabled"
           PY
           if qemu-aarch64 ./loom run temperature.substrait --input missing.bin --allow none > rows 2> errors; then exit 1; fi
           test ! -s rows
@@ -140,7 +142,14 @@ jobs:
       - name: Compare the same plans on the interpreter, LLVM and DuckDB
         run: |
           sudo apt-get install -y llvm-dev
-          cargo test --release --locked -p loom-sql --features jit,duckdb
+          curl -fSL --retry 3 --retry-delay 2 \
+            -o "$RUNNER_TEMP/libduckdb.zip" \
+            https://github.com/duckdb/duckdb/releases/download/v1.5.3/libduckdb-linux-amd64.zip
+          echo "0a926eba5bce0abc0010f4b9109133e4440cb74e97bd10fd2d0fc2a721621b05  $RUNNER_TEMP/libduckdb.zip" | sha256sum --check
+          unzip "$RUNNER_TEMP/libduckdb.zip" libduckdb.so -d "$RUNNER_TEMP"
+          export DUCKDB_LIBRARY="$RUNNER_TEMP/libduckdb.so"
+          cargo test --release --locked -p loom-sql --features jit,duckdb,duckdb-native
+          cargo test --release --locked -p loom-sql --features duckdb-native --test duckdb_native
 
       - name: Compare LLVM scalar UDFs with C++ and SQL
         run: |

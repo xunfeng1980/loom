@@ -21,11 +21,14 @@ examples=assets/program-distribution
 "$CARGO_TARGET_DIR/release/loom" compile "$examples/kaitai/analyze.sql" \
     --schema "$examples/kaitai/sensor.ksy" -o "$stage/packets.substrait"
 cmp "$stage/packets.substrait" conformance/v1/plans/packets.substrait
-cp "$examples"/{sensor,sensor2}.bin "$examples/kaitai/packets.bin" "$stage/"
+"$CARGO_TARGET_DIR/release/loom" compile "$examples/kaitai/analyze.sql" \
+    --schema "$examples/kaitai/fixed.ksy" -o "$stage/fixed.substrait"
+cmp "$stage/fixed.substrait" conformance/v1/plans/fixed.substrait
+cp "$examples"/{sensor,sensor2}.bin "$examples/kaitai"/{packets,fixed}.bin "$stage/"
 
 runtime=(--locked --target "$target" -p loom-sql --no-default-features --features portable)
 cargo tree "${runtime[@]}" --edges normal --prefix none > "$stage/dependencies"
-if grep -Ei '^(yaml-rust2|sqlparser|.*duckdb|pyo3|arrow|parquet|llvm-sys|loom-ffi|loom-cli)(-| )' "$stage/dependencies"; then
+if grep -Ei '^(yaml-rust2|sqlparser|libloading|.*duckdb|pyo3|arrow|parquet|llvm-sys|loom-ffi|loom-cli)(-| )' "$stage/dependencies"; then
     echo "Unexpected device dependency" >&2
     exit 1
 fi
@@ -34,7 +37,7 @@ cargo rustc "${runtime[@]}" --release --bin loom-runtime -- -C strip=symbols
 cp "$CARGO_TARGET_DIR/$target/release/loom-runtime" "$stage/loom"
 (
     cd "$stage"
-    files=(loom analyze.substrait temperature.substrait combined.substrait packets.substrait sensor.bin sensor2.bin packets.bin)
+    files=(loom analyze.substrait temperature.substrait combined.substrait packets.substrait fixed.substrait sensor.bin sensor2.bin packets.bin fixed.bin)
     if command -v sha256sum >/dev/null; then
         sha256sum "${files[@]}" > SHA256SUMS
     else
