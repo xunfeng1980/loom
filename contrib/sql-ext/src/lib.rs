@@ -3,6 +3,8 @@ mod decode;
 mod expr;
 mod frontend;
 mod runtime;
+mod value;
+pub use value::Cell;
 
 use anyhow::{bail, ensure, Context, Result};
 use prost::Message;
@@ -58,37 +60,91 @@ impl Query<'_> {
     }
 
     pub fn explain(&self) -> Result<String> {
-        let mut stages = Vec::new();
-        let mut node = self.root()?.input.as_ref();
-        loop {
-            node = match node
+        fn stages(q: &Query, rel: Option<&substrait_prost::Rel>) -> Result<String> {
+            let (input, label) = match rel
                 .and_then(|r| r.rel_type.as_ref())
                 .context("missing relation")?
             {
-                RelType::Aggregate(x) => {
-                    stages.push("SUM");
-                    x.input.as_deref()
+                RelType::Aggregate(a) => {
+                    let label = if a.grouping_expressions.is_empty() && a.measures.len() == 1 {
+                        let f = a.measures[0].measure.as_ref().context("missing measure")?;
+                        q.op(f.function_reference)?.to_ascii_uppercase()
+                    } else if a.grouping_expressions.is_empty() {
+                        "Aggregate".into()
+                    } else {
+                        "GroupBy".into()
+                    };
+                    (a.input.as_deref(), label)
                 }
-                RelType::Filter(x) => {
-                    stages.push("Filter");
-                    x.input.as_deref()
+                RelType::Filter(x) => (x.input.as_deref(), "Filter".into()),
+                RelType::Project(x) => (x.input.as_deref(), "Project".into()),
+                RelType::Sort(x) => (x.input.as_deref(), "Sort".into()),
+                RelType::Fetch(x) => (x.input.as_deref(), "Limit".into()),
+                RelType::Join(x) => {
+                    return Ok(format!(
+                        "HashJoin[{:?}]({}, {})",
+                        x.r#type(),
+                        stages(q, x.left.as_deref())?,
+                        stages(q, x.right.as_deref())?
+                    ))
                 }
-                RelType::Project(x) => {
-                    stages.push("Project");
-                    x.input.as_deref()
-                }
-                RelType::Read(_) => {
-                    stages.push(if self.input.is_some() {
+                RelType::Read(x) => {
+                    return Ok(if matches!(
+                        x.read_type,
+                        Some(substrait_prost::read_rel::ReadType::ExtensionTable(_))
+                    ) {
                         "DecodeScan"
                     } else {
                         "Values"
-                    });
-                    break;
+                    }
+                    .into())
                 }
                 _ => bail!("unsupported relation"),
             };
+            Ok(format!("{} -> {label}", stages(q, input)?))
         }
-        stages.reverse();
-        Ok(stages.join(" -> "))
+        stages(self, self.root()?.input.as_ref())
+    }
+
+    /// Compatibility adapter for callers using only integer projections.
+    pub fn execute(&self) -> Result<Vec<Vec<Option<i64>>>> {
+        self.interpret(&Limits::default())?
+            .into_iter()
+            .map(|row| {
+                row.into_iter()
+                    .map(|x| match x {
+                        Cell::Null => Ok(None),
+                        Cell::Int(i) => Ok(Some(i)),
+                        _ => bail!("use execute_with for non-integer results"),
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+    pub fn execute_with(&self, limits: &Limits) -> Result<Vec<Vec<Cell>>> {
+        self.interpret(limits)
+    }
+}
+
+/// Per execution, shared across both sides of joins and nested CTEs.
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    pub max_steps: usize,
+    pub max_groups: usize,
+    pub max_build_rows: usize,
+    pub max_sort_rows: usize,
+    pub max_cells: usize,
+    pub max_bytes: usize,
+}
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_steps: 8_388_608,
+            max_groups: 65_536,
+            max_build_rows: 65_536,
+            max_sort_rows: 262_144,
+            max_cells: 1 << 20,
+            max_bytes: 128 << 20,
+        }
     }
 }

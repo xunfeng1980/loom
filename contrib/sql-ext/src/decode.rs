@@ -1,6 +1,6 @@
 //! Prove an exact, forward-only cursor before replacing the recursion with DecodeScan.
 use crate::{
-    expr::{call, ident, integer},
+    expr::{call, ident, integer, Column, K},
     frontend::{table_name, Table},
 };
 use anyhow::{bail, ensure, Context, Result};
@@ -178,6 +178,6 @@ pub(crate) fn lower(
     // The runtime owns the cursor. A downstream reference to it must fail binding.
     Ok(Table {
         rel: root.input.context("missing decoder")?,
-        columns: vec![(val.clone(), false)],
+        columns: vec![Column::new(val.clone(), K::I32.ty(false))],
     })
 }

@@ -139,15 +139,15 @@ fn never_run_unsupported_sql() {
         "SELECT * FROM users",
         "SELECT * FROM read_blob('file')",
         "SELECT random()",
-        "SELECT 1 ORDER BY 1",
-        "SELECT 5 LIMIT 1",
+        "SELECT 1 ORDER BY 2",
+        "SELECT 5 LIMIT -1",
         "SELECT 1 INTO tmp",
         "WITH a(x) AS (VALUES (1)) SELECT distinct x FROM a",
         "WITH a(x) AS (VALUES (1)) SELECT y FROM a",
         "WITH a(x) AS (VALUES (1)) SELECT sum(x) OVER () FROM a",
-        "WITH a(x) AS (VALUES (1)) SELECT x FROM a GROUP BY x",
+        "WITH a(x) AS (VALUES (1)) SELECT x FROM a GROUP BY x + 1",
         "SELECT 1 AS x, 2 AS X",
-        "SELECT 2147483648",
+        "SELECT 9223372036854775808",
     ] {
         assert!(compile(sql, None).is_err(), "{sql}");
     }

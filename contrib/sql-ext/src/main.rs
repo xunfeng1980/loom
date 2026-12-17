@@ -1,5 +1,5 @@
 use anyhow::{bail, ensure, Context, Result};
-use loom_sql::{compile, MAX_INPUT, MAX_SQL};
+use loom_sql::{compile, Limits, MAX_INPUT, MAX_SQL};
 use serde_json::json;
 use std::{
     env,
@@ -8,7 +8,7 @@ use std::{
 };
 
 const USAGE: &str =
-    "loom-sql QUERY.sql|- [--input FILE] [--emit PLAN.substrait] [--explain] [--verify-only]";
+    "loom-sql QUERY.sql|- [--input FILE] [--emit PLAN.substrait] [--explain] [--verify-only]\n    [--max-steps N] [--max-groups N] [--max-build-rows N] [--max-sort-rows N] [--max-cells N] [--max-bytes N]";
 
 fn read(path: &str, limit: usize) -> Result<Vec<u8>> {
     let source: Box<dyn Read> = if path == "-" {
@@ -32,12 +32,23 @@ fn main() -> Result<()> {
         return Ok(());
     }
     let (mut input, mut emit, mut explain, mut verify_only) = (None, None, false, false);
+    let mut limits = Limits::default();
     while let Some(flag) = args.next() {
         match flag.as_str() {
             "--input" if input.is_none() => {
                 input = Some(args.next().context("missing input path")?)
             }
             "--emit" if emit.is_none() => emit = Some(args.next().context("missing plan path")?),
+            "--max-steps" => limits.max_steps = args.next().context("missing steps")?.parse()?,
+            "--max-groups" => limits.max_groups = args.next().context("missing groups")?.parse()?,
+            "--max-build-rows" => {
+                limits.max_build_rows = args.next().context("missing build rows")?.parse()?
+            }
+            "--max-sort-rows" => {
+                limits.max_sort_rows = args.next().context("missing sort rows")?.parse()?
+            }
+            "--max-cells" => limits.max_cells = args.next().context("missing cells")?.parse()?,
+            "--max-bytes" => limits.max_bytes = args.next().context("missing bytes")?.parse()?,
             "--explain" => explain = true,
             "--verify-only" => verify_only = true,
             _ => bail!("{USAGE}"),
@@ -60,7 +71,7 @@ fn main() -> Result<()> {
     let result = if verify_only {
         None
     } else {
-        Some(q.execute()?)
+        Some(q.execute_with(&limits)?)
     };
     if let Some(file) = emit {
         File::create_new(&file)

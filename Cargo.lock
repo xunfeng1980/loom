@@ -3744,6 +3744,7 @@ dependencies = [
  "blake3",
  "loom-substrait-scan",
  "prost",
+ "serde",
  "serde_json",
  "sqlparser",
  "substrait-prost",

@@ -1,211 +1,427 @@
-//! Interpreter for the closed subset emitted by frontend.rs. No raw SQL or
-//! arbitrary external Plan can be passed to these operators.
-use crate::Query;
+//! Stream the closed subset emitted by frontend.rs. Materializing operators
+//! share a cumulative budget, including both inputs and all output rows.
+use crate::{
+    value::{argument, index},
+    Cell, Limits, Query,
+};
 use anyhow::{bail, ensure, Context, Result};
 use loom_substrait_scan::program::{self, Op};
 use prost::Message;
+use std::{cell::Cell as Counter, cmp::Ordering, collections::HashMap};
 use substrait_prost::{
-    expression::{
-        field_reference::ReferenceType::DirectReference, literal::LiteralType,
-        reference_segment::ReferenceType::StructField, RexType,
-    },
-    extensions::simple_extension_declaration::MappingType,
-    function_argument::ArgType,
+    self as pb,
+    expression::RexType,
     plan_rel,
     read_rel::ReadType,
     rel::RelType as R,
-    Expression, FunctionArgument, Plan, PlanRel, Rel, RelRoot,
+    rel_common::EmitKind,
+    sort_field::{SortDirection as D, SortKind},
+    Expression, Plan, PlanRel, Rel, RelRoot,
 };
+use Cell::*;
 
-type Cell = Option<i64>;
 type Sink<'a> = dyn FnMut(&[Cell]) -> Result<()> + 'a;
-const MAX_CELLS: usize = 1 << 20;
-
-fn argument(a: &FunctionArgument) -> Result<&Expression> {
-    let Some(ArgType::Value(x)) = &a.arg_type else {
-        bail!("not a value argument")
+struct Budget<'a> {
+    limits: &'a Limits,
+    steps: Counter<usize>,
+    bytes: Counter<usize>,
+    build: Counter<usize>,
+    groups: Counter<usize>,
+    sort: Counter<usize>,
+}
+fn charge(counter: &Counter<usize>, amount: usize, max: usize, label: &str) -> Result<()> {
+    let next = counter
+        .get()
+        .checked_add(amount)
+        .context("budget overflow")?;
+    ensure!(next <= max, "{label} budget exceeded");
+    counter.set(next);
+    Ok(())
+}
+impl Budget<'_> {
+    fn steps(&self, n: usize) -> Result<()> {
+        charge(&self.steps, n, self.limits.max_steps, "step")
+    }
+    fn store(&self, row: &[Cell], extra: usize) -> Result<()> {
+        let text: usize = row
+            .iter()
+            .map(|c| if let Text(t) = c { t.len() } else { 0 })
+            .sum();
+        charge(
+            &self.bytes,
+            64 + std::mem::size_of_val(row) + text + extra,
+            self.limits.max_bytes,
+            "materialization byte",
+        )
+    }
+}
+fn mapping(a: &pb::AggregateRel) -> Result<&[i32]> {
+    let Some(EmitKind::Emit(e)) = a.common.as_ref().and_then(|c| c.emit_kind.as_ref()) else {
+        bail!("missing aggregate mapping")
     };
-    Ok(x)
+    Ok(&e.output_mapping)
+}
+fn child(r: Option<&Rel>) -> Result<&Rel> {
+    r.context("missing input")
+}
+fn width(r: &Rel) -> Result<usize> {
+    Ok(match r.rel_type.as_ref().context("missing relation")? {
+        R::Read(x) => x
+            .base_schema
+            .as_ref()
+            .context("missing schema")?
+            .names
+            .len(),
+        R::Filter(x) => width(child(x.input.as_deref())?)?,
+        R::Fetch(x) => width(child(x.input.as_deref())?)?,
+        R::Sort(x) => width(child(x.input.as_deref())?)?,
+        R::Project(x) => x.expressions.len(),
+        R::Aggregate(x) => mapping(x)?.len(),
+        R::Join(x) => width(child(x.left.as_deref())?)? + width(child(x.right.as_deref())?)?,
+        _ => bail!("unsupported relation"),
+    })
+}
+#[derive(Clone)]
+struct State {
+    value: Cell,
+    count: i64,
+}
+struct Measure<'a> {
+    op: &'a str,
+    expr: Option<&'a Expression>,
+}
+impl State {
+    fn add(&mut self, m: &Measure, v: Cell) -> Result<()> {
+        if v == Null {
+            return Ok(());
+        }
+        self.count += 1;
+        self.value = match (m.op, &self.value, v) {
+            ("count", _, _) => return Ok(()),
+            (_, Null, v) => v,
+            ("min", old, v) => old.clone().min(v),
+            ("max", old, v) => old.clone().max(v),
+            ("sum", Int(a), Int(b)) => Int(a.checked_add(b).context("BIGINT overflow")?),
+            ("sum" | "avg", Double(a), Double(b)) => Cell::double(a.get() + b.get())?,
+            _ => bail!("unsupported aggregate type"),
+        };
+        Ok(())
+    }
+    fn finish(self, m: &Measure) -> Result<Cell> {
+        match (m.op, self.value) {
+            ("count", _) => Ok(Int(self.count)),
+            ("avg", Double(v)) => Cell::double(v.get() / self.count as f64),
+            (_, v) => Ok(v),
+        }
+    }
 }
 
 impl Query<'_> {
-    /// Finish the complete query before returning any rows. Intermediate
-    /// filters, projections and aggregates process one row at a time.
-    pub fn execute(&self) -> Result<Vec<Vec<Cell>>> {
-        let mut output = Vec::new();
+    pub(crate) fn interpret(&self, limits: &Limits) -> Result<Vec<Vec<Cell>>> {
+        let b = Budget {
+            limits,
+            steps: Counter::new(0),
+            bytes: Counter::new(0),
+            build: Counter::new(0),
+            groups: Counter::new(0),
+            sort: Counter::new(0),
+        };
+        let mut output = vec![];
         let width = self.columns()?.len();
-        let input = self.root()?.input.as_ref().context("missing query input")?;
-        self.visit(input, &mut |row| {
+        self.visit(child(self.root()?.input.as_ref())?, &b, &mut |row| {
             ensure!(row.len() == width, "result schema mismatch");
             ensure!(
-                (output.len() + 1) * width <= MAX_CELLS,
-                "result exceeds cell budget"
+                output.len() < limits.max_cells / width,
+                "result cell budget exceeded"
             );
+            b.store(row, 0)?;
             output.push(row.to_vec());
             Ok(())
         })?;
         Ok(output)
     }
 
-    fn signature(&self, anchor: u32) -> Result<&str> {
-        let Some(MappingType::ExtensionFunction(f)) = self
-            .plan
-            .extensions
-            .get(anchor as usize)
-            .and_then(|d| d.mapping_type.as_ref())
-        else {
-            bail!("unknown function")
+    // The native and interpreted paths both recheck the exact input leaf.
+    pub(crate) fn program(&self, rel: &Rel) -> Result<program::Program> {
+        let root = RelRoot {
+            input: Some(rel.clone()),
+            names: vec!["value".into()],
         };
-        ensure!(f.function_anchor == anchor, "unknown anchor");
-        Ok(&f.name)
+        let leaf = Plan {
+            version: self.plan.version.clone(),
+            expected_type_urls: self.plan.expected_type_urls.clone(),
+            relations: vec![PlanRel {
+                rel_type: Some(plan_rel::RelType::Root(root)),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let p = program::verify(&leaf.encode_to_vec()).map_err(anyhow::Error::msg)?;
+        let input = self.input.context("missing input")?;
+        ensure!(
+            input.len() as u64 == p.size && blake3::hash(input) == p.hash,
+            "DecodeScan input digest mismatch"
+        );
+        Ok(p)
     }
 
-    fn eval(&self, x: &Expression, row: &[Cell]) -> Result<Cell> {
-        match x.rex_type.as_ref().context("missing expression")? {
-            RexType::Literal(l) => match l.literal_type.as_ref() {
-                Some(LiteralType::Null(_)) => Ok(None),
-                Some(LiteralType::I32(v)) => Ok(Some(i64::from(*v))),
-                _ => bail!("unsupported literal"),
-            },
-            RexType::Selection(s) => {
-                let Some(DirectReference(r)) = &s.reference_type else {
-                    bail!("expected field reference")
+    fn aggregate(&self, a: &pb::AggregateRel, b: &Budget, emit: &mut Sink<'_>) -> Result<()> {
+        let measures = a
+            .measures
+            .iter()
+            .map(|m| {
+                let f = m.measure.as_ref().context("missing measure")?;
+                Ok(Measure {
+                    op: self.op(f.function_reference)?,
+                    expr: f.arguments.first().map(argument).transpose()?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let init = || {
+            vec![
+                State {
+                    value: Null,
+                    count: 0
                 };
-                let Some(StructField(f)) = &r.reference_type else {
-                    bail!("expected struct field")
-                };
-                row.get(f.field as usize).copied().context("missing field")
-            }
-            // The compiler only inserts nullability widening for CASE.
-            RexType::Cast(c) => self.eval(c.input.as_deref().context("missing cast input")?, row),
-            RexType::IfThen(i) => {
-                for branch in &i.ifs {
-                    if self.eval(branch.r#if.as_ref().context("missing condition")?, row)?
-                        == Some(1)
-                    {
-                        return self.eval(branch.then.as_ref().context("missing branch")?, row);
-                    }
-                }
-                self.eval(i.r#else.as_deref().context("missing ELSE")?, row)
-            }
-            RexType::ScalarFunction(f) => {
-                let [a, b] = f.arguments.as_slice() else {
-                    bail!("expected binary function")
-                };
-                let (Some(l), Some(r)) =
-                    (self.eval(argument(a)?, row)?, self.eval(argument(b)?, row)?)
-                else {
-                    return Ok(None);
-                };
-                let (l, r) = (i32::try_from(l)?, i32::try_from(r)?);
-                let result = match self.signature(f.function_reference)? {
-                    "add:i32_i32" => l.checked_add(r),
-                    "subtract:i32_i32" => l.checked_sub(r),
-                    "multiply:i32_i32" => l.checked_mul(r),
-                    "least:any" => Some(l.min(r)),
-                    "greatest:any" => Some(l.max(r)),
-                    "gt:any_any" => Some(i32::from(l > r)),
-                    "gte:any_any" => Some(i32::from(l >= r)),
-                    "lt:any_any" => Some(i32::from(l < r)),
-                    "lte:any_any" => Some(i32::from(l <= r)),
-                    "equal:any_any" => Some(i32::from(l == r)),
-                    "not_equal:any_any" => Some(i32::from(l != r)),
-                    _ => bail!("unsupported function"),
-                };
-                Ok(Some(i64::from(result.context("INTEGER overflow")?)))
-            }
-            _ => bail!("unsupported expression"),
+                measures.len()
+            ]
+        };
+        let grouped = !a.grouping_expressions.is_empty();
+        let mut groups = Vec::new();
+        let mut lookup = HashMap::<Vec<Cell>, usize>::new();
+        if !grouped {
+            groups.push((vec![], init()))
         }
+        let mut keys = Vec::with_capacity(a.grouping_expressions.len());
+        self.visit(child(a.input.as_deref())?, b, &mut |row| {
+            let i = if grouped {
+                keys.clear();
+                for e in &a.grouping_expressions {
+                    keys.push(self.eval(e, row)?)
+                }
+                if let Some(&i) = lookup.get(&keys) {
+                    i
+                } else {
+                    charge(&b.groups, 1, b.limits.max_groups, "group")?;
+                    b.store(
+                        &keys,
+                        128 + std::mem::size_of_val(keys.as_slice())
+                            + measures.len() * std::mem::size_of::<State>(),
+                    )?;
+                    let i = groups.len();
+                    lookup.insert(keys.clone(), i);
+                    groups.push((keys.clone(), init()));
+                    i
+                }
+            } else {
+                0
+            };
+            for (state, m) in groups[i].1.iter_mut().zip(&measures) {
+                let v = match m.expr {
+                    Some(x) => self.eval(x, row)?,
+                    None => Bool(true),
+                };
+                state.add(m, v)?;
+            }
+            Ok(())
+        })?;
+        let map = mapping(a)?;
+        for (mut keys, states) in groups {
+            for (s, m) in states.into_iter().zip(&measures) {
+                keys.push(s.finish(m)?)
+            }
+            let row = map
+                .iter()
+                .map(|&i| {
+                    keys.get(i as usize)
+                        .cloned()
+                        .context("bad aggregate mapping")
+                })
+                .collect::<Result<Vec<_>>>()?;
+            emit(&row)?
+        }
+        Ok(())
     }
 
-    fn visit(&self, rel: &Rel, emit: &mut Sink<'_>) -> Result<()> {
+    fn join_keys(
+        &self,
+        x: &Expression,
+        split: usize,
+        pairs: &mut Vec<(usize, usize)>,
+    ) -> Result<()> {
+        let Some(RexType::ScalarFunction(f)) = &x.rex_type else {
+            bail!("missing key comparison")
+        };
+        let [a, b] = f.arguments.as_slice() else {
+            bail!("expected binary join condition")
+        };
+        let (a, b) = (argument(a)?, argument(b)?);
+        match self.op(f.function_reference)? {
+            "and" => {
+                self.join_keys(a, split, pairs)?;
+                self.join_keys(b, split, pairs)?
+            }
+            "equal" => {
+                let (i, j) = (index(a)?, index(b)?);
+                let (l, r) = (i.min(j), i.max(j));
+                ensure!(l < split && r >= split, "invalid join key");
+                pairs.push((l, r - split))
+            }
+            _ => bail!("unsupported join condition"),
+        }
+        Ok(())
+    }
+    fn join(&self, j: &pb::JoinRel, b: &Budget, emit: &mut Sink<'_>) -> Result<()> {
+        let (left, right) = (child(j.left.as_deref())?, child(j.right.as_deref())?);
+        let (lw, rw) = (width(left)?, width(right)?);
+        let mut keys = vec![];
+        self.join_keys(
+            j.expression.as_deref().context("missing join condition")?,
+            lw,
+            &mut keys,
+        )?;
+        let mut table = HashMap::<Vec<Cell>, Vec<Vec<Cell>>>::new();
+        let mut key = Vec::with_capacity(keys.len());
+        self.visit(right, b, &mut |row| {
+            charge(&b.build, 1, b.limits.max_build_rows, "join build row")?;
+            key.clear();
+            for &(_, r) in &keys {
+                if row[r] == Null {
+                    return Ok(());
+                }
+                key.push(row[r].clone())
+            }
+            b.store(row, 128 + std::mem::size_of_val(key.as_slice()))?;
+            table.entry(key.clone()).or_default().push(row.to_vec());
+            Ok(())
+        })?;
+        let mut out = Vec::with_capacity(lw + rw);
+        self.visit(left, b, &mut |row| {
+            key.clear();
+            for &(l, _) in &keys {
+                key.push(row[l].clone())
+            }
+            out.clear();
+            out.extend_from_slice(row);
+            if let Some(matches) = table.get(&key) {
+                b.steps(matches.len())?;
+                for r in matches {
+                    out.truncate(lw);
+                    out.extend_from_slice(r);
+                    emit(&out)?
+                }
+            } else if j.r#type() == pb::join_rel::JoinType::Left {
+                b.steps(1)?;
+                out.resize(lw + rw, Null);
+                emit(&out)?
+            }
+            Ok(())
+        })
+    }
+
+    fn sort(&self, s: &pb::SortRel, b: &Budget, emit: &mut Sink<'_>) -> Result<()> {
+        let mut keys = vec![];
+        for field in &s.sorts {
+            let Some(SortKind::Direction(d)) = field.sort_kind else {
+                bail!("missing direction")
+            };
+            let d = D::try_from(d)?;
+            keys.push((
+                index(field.expr.as_ref().context("missing sort key")?)?,
+                matches!(d, D::DescNullsFirst | D::DescNullsLast),
+                matches!(d, D::DescNullsFirst | D::AscNullsFirst),
+            ));
+        }
+        let mut rows = vec![];
+        self.visit(child(s.input.as_deref())?, b, &mut |row| {
+            charge(&b.sort, 1, b.limits.max_sort_rows, "sort row")?;
+            b.store(row, 0)?;
+            rows.push(row.to_vec());
+            Ok(())
+        })?;
+        rows.sort_by(|a, c| {
+            for &(i, desc, first) in &keys {
+                let (l, r) = (&a[i], &c[i]);
+                let order = if *l == Null || *r == Null {
+                    if first {
+                        l.cmp(r)
+                    } else {
+                        r.cmp(l)
+                    }
+                } else if desc {
+                    r.cmp(l)
+                } else {
+                    l.cmp(r)
+                };
+                if order != Ordering::Equal {
+                    return order;
+                }
+            }
+            Ordering::Equal
+        });
+        for row in rows {
+            emit(&row)?
+        }
+        Ok(())
+    }
+
+    fn visit(&self, rel: &Rel, b: &Budget, emit: &mut Sink<'_>) -> Result<()> {
         match rel.rel_type.as_ref().context("missing relation")? {
             R::Read(read) => match read.read_type.as_ref().context("missing source")? {
                 ReadType::VirtualTable(data) => {
-                    for values in &data.expressions {
-                        let row = values
+                    b.steps(data.expressions.len())?;
+                    for v in &data.expressions {
+                        let row = v
                             .fields
                             .iter()
                             .map(|e| self.eval(e, &[]))
                             .collect::<Result<Vec<_>>>()?;
-                        emit(&row)?;
+                        emit(&row)?
                     }
                     Ok(())
                 }
                 ReadType::ExtensionTable(_) => {
-                    // Extract the actual leaf of the checked plan and invoke the
-                    // shared verifier, including its exact consumption check.
-                    let root = RelRoot {
-                        input: Some(rel.clone()),
-                        names: vec!["value".into()],
-                    };
-                    let leaf = Plan {
-                        version: self.plan.version.clone(),
-                        expected_type_urls: self.plan.expected_type_urls.clone(),
-                        relations: vec![PlanRel {
-                            rel_type: Some(plan_rel::RelType::Root(root)),
-                            ..Default::default()
-                        }],
-                        ..Default::default()
-                    };
-                    let p = program::verify(&leaf.encode_to_vec()).map_err(anyhow::Error::msg)?;
+                    let p = self.program(rel)?;
+                    b.steps(p.rows as usize)?;
                     decode(&p, self.input.context("missing input")?, emit)
                 }
                 _ => bail!("unsupported source"),
             },
-            R::Filter(filter) => {
-                let test = filter.condition.as_deref().context("missing condition")?;
-                self.visit(
-                    filter.input.as_deref().context("missing filter input")?,
-                    &mut |row| {
-                        if self.eval(test, row)? == Some(1) {
-                            emit(row)?
-                        }
-                        Ok(())
-                    },
-                )
+            R::Filter(f) => {
+                let test = f.condition.as_deref().context("missing condition")?;
+                self.visit(child(f.input.as_deref())?, b, &mut |row| {
+                    if self.eval(test, row)? == Bool(true) {
+                        emit(row)?
+                    }
+                    Ok(())
+                })
             }
             R::Project(p) => {
-                // The producer emits exactly the new expressions, in order.
-                let mut output = Vec::with_capacity(p.expressions.len());
-                self.visit(
-                    p.input.as_deref().context("missing project input")?,
-                    &mut |row| {
-                        output.clear();
-                        for x in &p.expressions {
-                            output.push(self.eval(x, row)?)
-                        }
-                        emit(&output)
-                    },
-                )
+                let mut out = Vec::with_capacity(p.expressions.len());
+                self.visit(child(p.input.as_deref())?, b, &mut |row| {
+                    out.clear();
+                    for x in &p.expressions {
+                        out.push(self.eval(x, row)?)
+                    }
+                    emit(&out)
+                })
             }
-            R::Aggregate(agg) => {
-                let sum = agg
-                    .measures
-                    .first()
-                    .and_then(|m| m.measure.as_ref())
-                    .context("missing SUM")?;
-                ensure!(
-                    self.signature(sum.function_reference)? == "sum:i32",
-                    "unsupported aggregate"
-                );
-                let expr = argument(sum.arguments.first().context("missing SUM input")?)?;
-                let mut total: Cell = None;
-                self.visit(
-                    agg.input.as_deref().context("missing aggregate input")?,
-                    &mut |row| {
-                        if let Some(v) = self.eval(expr, row)? {
-                            total = Some(
-                                total
-                                    .unwrap_or(0)
-                                    .checked_add(v)
-                                    .context("BIGINT overflow")?,
-                            );
-                        }
-                        Ok(())
-                    },
-                )?;
-                emit(&[total])
+            R::Aggregate(a) => self.aggregate(a, b, emit),
+            R::Sort(s) => self.sort(s, b, emit),
+            R::Join(j) => self.join(j, b, emit),
+            R::Fetch(f) => {
+                let Int(mut n) =
+                    self.eval(f.count_expr.as_deref().context("missing limit")?, &[])?
+                else {
+                    bail!("invalid limit")
+                };
+                self.visit(child(f.input.as_deref())?, b, &mut |row| {
+                    if n > 0 {
+                        n -= 1;
+                        emit(row)?
+                    }
+                    Ok(())
+                })
             }
             _ => bail!("unsupported relation"),
         }
@@ -213,10 +429,6 @@ impl Query<'_> {
 }
 
 fn decode(p: &program::Program, mut input: &[u8], emit: &mut Sink<'_>) -> Result<()> {
-    ensure!(
-        input.len() as u64 == p.size && blake3::hash(input) == p.hash,
-        "DecodeScan input digest mismatch"
-    );
     let mut prev = 0;
     let mut stack = Vec::with_capacity(program::MAX_OPS);
     for i in 0..p.rows {
@@ -243,7 +455,7 @@ fn decode(p: &program::Program, mut input: &[u8], emit: &mut Sink<'_>) -> Result
             stack.push(value);
         }
         prev = stack.pop().context("missing decoded value")?;
-        emit(&[Some(i64::from(prev))])?;
+        emit(&[Int(i64::from(prev))])?;
     }
     ensure!(input.is_empty(), "trailing input bytes");
     Ok(())

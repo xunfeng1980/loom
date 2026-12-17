@@ -1,8 +1,8 @@
 //! Bind expressions by column ordinal. Never pass SQL names to an executor.
 use anyhow::{bail, ensure, Context, Result};
 use sqlparser::ast::{
-    BinaryOperator as Op, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, Ident,
-    ObjectName, ObjectNamePart, UnaryOperator, Value,
+    BinaryOperator as Op, CastKind, DataType, ExactNumberInfo, Expr, Function, FunctionArg,
+    FunctionArgExpr, FunctionArguments, Ident, ObjectName, ObjectNamePart, UnaryOperator, Value,
 };
 use substrait_prost::{
     expression::{self as e, literal::LiteralType, RexType},
@@ -27,7 +27,7 @@ pub(crate) fn name(n: &ObjectName) -> Result<String> {
     ident(id)
 }
 
-pub(crate) fn call(f: &Function) -> Result<(String, Vec<&Expr>)> {
+fn arguments(f: &Function) -> Result<&[FunctionArg]> {
     let FunctionArguments::List(a) = &f.args else {
         bail!("expected function arguments")
     };
@@ -42,8 +42,19 @@ pub(crate) fn call(f: &Function) -> Result<(String, Vec<&Expr>)> {
             && a.clauses.is_empty(),
         "unsupported function modifiers"
     );
-    let args = a
-        .args
+    Ok(&a.args)
+}
+
+pub(crate) fn count_star(f: &Function) -> Result<bool> {
+    Ok(name(&f.name)? == "count"
+        && matches!(
+            arguments(f)?,
+            [FunctionArg::Unnamed(FunctionArgExpr::Wildcard)]
+        ))
+}
+
+pub(crate) fn call(f: &Function) -> Result<(String, Vec<&Expr>)> {
+    let args = arguments(f)?
         .iter()
         .map(|arg| match arg {
             FunctionArg::Unnamed(FunctionArgExpr::Expr(x)) => Ok(x),
@@ -74,30 +85,6 @@ pub(crate) fn integer(x: &Expr) -> Result<Option<i32>> {
         }
         _ => bail!("expected an INTEGER literal or NULL"),
     }
-}
-
-pub(crate) fn int_type(nullable: bool) -> Type {
-    let n = if nullable {
-        Nullability::Nullable
-    } else {
-        Nullability::Required
-    };
-    Type {
-        kind: Some(Kind::I32(t::I32 {
-            nullability: n as i32,
-            ..Default::default()
-        })),
-    }
-}
-
-pub(crate) fn literal(v: Option<i32>) -> Expression {
-    expression(RexType::Literal(e::Literal {
-        literal_type: Some(
-            v.map(LiteralType::I32)
-                .unwrap_or_else(|| LiteralType::Null(int_type(true))),
-        ),
-        ..Default::default()
-    }))
 }
 
 fn expression(value: RexType) -> Expression {
@@ -141,47 +128,197 @@ pub(crate) fn declare(plan: &mut Plan, library: &str, signature: &str) -> u32 {
     id
 }
 
-pub(crate) type Columns = Vec<(String, bool)>;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum K {
+    Unknown,
+    I32,
+    I64,
+    Double,
+    Bool,
+    Text,
+}
+
+impl K {
+    pub fn ty(self, nullable: bool) -> Ty {
+        Ty {
+            kind: self,
+            nullable,
+        }
+    }
+    pub fn numeric(self) -> Result<&'static str> {
+        match self {
+            Self::I32 => Ok("i32"),
+            Self::I64 => Ok("i64"),
+            Self::Double => Ok("fp64"),
+            _ => bail!("expected numeric value"),
+        }
+    }
+    pub fn merge(self, other: Self) -> Result<Self> {
+        use K::*;
+        Ok(match (self, other) {
+            (Unknown, x) | (x, Unknown) => x,
+            (x, y) if x == y => x,
+            (I32, I64) | (I64, I32) => I64,
+            (I32 | I64, Double) | (Double, I32 | I64) => Double,
+            _ => bail!("incompatible types {self:?} and {other:?}"),
+        })
+    }
+    pub fn concrete(self) -> Self {
+        if self == Self::Unknown {
+            Self::I32
+        } else {
+            self
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Ty {
+    pub kind: K,
+    pub nullable: bool,
+}
+impl Ty {
+    pub fn proto(self) -> Type {
+        let nullability = if self.nullable {
+            Nullability::Nullable
+        } else {
+            Nullability::Required
+        } as i32;
+        macro_rules! kind {
+            ($v:ident,$t:ident) => {
+                Kind::$v(t::$t {
+                    nullability,
+                    ..Default::default()
+                })
+            };
+        }
+        Type {
+            kind: Some(match self.kind {
+                K::I32 | K::Unknown => kind!(I32, I32),
+                K::I64 => kind!(I64, I64),
+                K::Double => kind!(Fp64, Fp64),
+                K::Bool => kind!(Bool, Boolean),
+                K::Text => kind!(String, String),
+            }),
+        }
+    }
+}
+
+pub(crate) struct Column {
+    pub name: String,
+    pub source: String,
+    pub ty: Ty,
+}
+impl Column {
+    pub fn new(name: String, ty: Ty) -> Self {
+        Self {
+            name,
+            source: String::new(),
+            ty,
+        }
+    }
+}
+pub(crate) type Columns = Vec<Column>;
+pub(crate) type Bound = (Expression, Ty);
+
+pub(crate) fn lit(value: LiteralType) -> Expression {
+    expression(RexType::Literal(e::Literal {
+        literal_type: Some(value),
+        ..Default::default()
+    }))
+}
+pub(crate) fn constant(x: &Expr) -> Result<Bound> {
+    use LiteralType as L;
+    let (v, negative) = match x {
+        Expr::UnaryOp {
+            op: UnaryOperator::Minus,
+            expr,
+        } => (&**expr, true),
+        _ => (x, false),
+    };
+    let Expr::Value(v) = v else {
+        bail!("expected a literal")
+    };
+    let (v, k) = match &v.value {
+        Value::Null if !negative => {
+            return Ok((lit(L::Null(K::I32.ty(true).proto())), K::Unknown.ty(true)))
+        }
+        Value::Boolean(v) if !negative => (L::Boolean(*v), K::Bool),
+        Value::SingleQuotedString(s) if !negative => (L::String(s.clone()), K::Text),
+        Value::Number(n, false) => {
+            let s = if negative { format!("-{n}") } else { n.clone() };
+            if n.bytes().all(|c| c.is_ascii_digit()) {
+                let n = s.parse::<i64>().context("BIGINT out of range")?;
+                if let Ok(i) = i32::try_from(n) {
+                    (L::I32(i), K::I32)
+                } else {
+                    (L::I64(n), K::I64)
+                }
+            } else {
+                let d = s.parse::<f64>()?;
+                ensure!(d.is_finite(), "non-finite DOUBLE");
+                (L::Fp64(d), K::Double)
+            }
+        }
+        _ => bail!("unsupported literal"),
+    };
+    Ok((lit(v), k.ty(false)))
+}
+
+pub(crate) fn cast((x, ty): Bound, target: Ty) -> Expression {
+    if ty.kind == K::Unknown {
+        return lit(LiteralType::Null(target.kind.ty(true).proto()));
+    }
+    if ty.kind == target.kind && ty.nullable == target.nullable {
+        return x;
+    }
+    expression(RexType::Cast(Box::new(e::Cast {
+        r#type: Some(target.proto()),
+        input: Some(Box::new(x)),
+        failure_behavior: e::cast::FailureBehavior::ThrowException as i32,
+    })))
+}
+
+pub(crate) fn field(i: usize) -> Expression {
+    let field = e::reference_segment::StructField {
+        field: i as i32,
+        child: None,
+    };
+    let segment = e::ReferenceSegment {
+        reference_type: Some(e::reference_segment::ReferenceType::StructField(Box::new(
+            field,
+        ))),
+    };
+    expression(RexType::Selection(Box::new(e::FieldReference {
+        root_type: Some(e::field_reference::RootType::RootReference(
+            Default::default(),
+        )),
+        reference_type: Some(e::field_reference::ReferenceType::DirectReference(segment)),
+    })))
+}
+
+pub(crate) fn resolve(cols: &[Column], x: &Expr) -> Result<usize> {
+    let (source, key) = match x {
+        Expr::Identifier(id) => (None, ident(id)?),
+        Expr::CompoundIdentifier(ids) if ids.len() == 2 => (Some(ident(&ids[0])?), ident(&ids[1])?),
+        _ => bail!("expected column name"),
+    };
+    let mut hits = cols
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.name == key && source.as_ref().is_none_or(|s| *s == c.source));
+    let (i, _) = hits.next().with_context(|| format!("unknown column {x}"))?;
+    ensure!(hits.next().is_none(), "ambiguous column {x}");
+    Ok(i)
+}
 
 pub(crate) struct Binder<'a> {
     pub plan: &'a mut Plan,
-    pub columns: &'a [(String, bool)],
+    pub columns: &'a [Column],
 }
-
 impl Binder<'_> {
-    fn binary(
-        &mut self,
-        signature: &str,
-        a: &Expr,
-        b: &Expr,
-        predicate: bool,
-        depth: usize,
-    ) -> Result<(Expression, bool)> {
-        let (left, l) = self.scalar(a, depth + 1)?;
-        let (right, r) = self.scalar(b, depth + 1)?;
-        let nullable = l || r;
-        let arithmetic = signature.ends_with(":i32_i32");
-        let library = if arithmetic {
-            "arithmetic"
-        } else {
-            "comparison"
-        };
-        let output = if predicate {
-            let n = if nullable {
-                Nullability::Nullable
-            } else {
-                Nullability::Required
-            };
-            Type {
-                kind: Some(Kind::Bool(t::Boolean {
-                    nullability: n as i32,
-                    ..Default::default()
-                })),
-            }
-        } else {
-            int_type(nullable)
-        };
-        let options = if arithmetic {
+    fn function(&mut self, library: &str, sig: &str, args: Vec<Expression>, ty: Ty) -> Bound {
+        let options = if library == "arithmetic" && ty.kind != K::Double {
             vec![FunctionOption {
                 name: "overflow".into(),
                 preference: vec!["ERROR".into()],
@@ -189,92 +326,148 @@ impl Binder<'_> {
         } else {
             vec![]
         };
-        let call = e::ScalarFunction {
-            function_reference: declare(self.plan, library, signature),
-            arguments: vec![argument(left), argument(right)],
-            options,
-            output_type: Some(output),
-        };
-        Ok((expression(RexType::ScalarFunction(call)), nullable))
+        (
+            expression(RexType::ScalarFunction(e::ScalarFunction {
+                function_reference: declare(self.plan, library, sig),
+                arguments: args.into_iter().map(argument).collect(),
+                options,
+                output_type: Some(ty.proto()),
+            })),
+            ty,
+        )
     }
-
+    fn binary(&mut self, op: &str, a: &Expr, b: &Expr, depth: usize) -> Result<Bound> {
+        let left = self.scalar(a, depth + 1)?;
+        let right = self.scalar(b, depth + 1)?;
+        let nullable = left.1.nullable || right.1.nullable;
+        let k = left.1.kind.merge(right.1.kind)?;
+        let (lib, sig, input, output) = match op {
+            "and" | "or" => {
+                ensure!(
+                    matches!(k, K::Bool | K::Unknown),
+                    "expected BOOLEAN operands"
+                );
+                ("boolean", format!("{op}:bool"), K::Bool, K::Bool)
+            }
+            "add" | "subtract" | "multiply" => {
+                let token = k.concrete().numeric()?;
+                (
+                    "arithmetic",
+                    format!("{op}:{token}_{token}"),
+                    k.concrete(),
+                    k.concrete(),
+                )
+            }
+            "least" | "greatest" => (
+                "comparison",
+                format!("{op}:any"),
+                k.concrete(),
+                k.concrete(),
+            ),
+            _ => ("comparison", format!("{op}:any_any"), k.concrete(), K::Bool),
+        };
+        let coerce = |v: Bound| {
+            let ty = input.ty(v.1.nullable);
+            cast(v, ty)
+        };
+        Ok(self.function(
+            lib,
+            &sig,
+            vec![coerce(left), coerce(right)],
+            output.ty(nullable),
+        ))
+    }
     pub fn predicate(&mut self, x: &Expr, depth: usize) -> Result<Expression> {
-        ensure!(depth < 24, "expression too deep");
-        if let Expr::Nested(inner) = x {
-            return self.predicate(inner, depth + 1);
-        }
-        let Expr::BinaryOp { left, op, right } = x else {
-            bail!("expected an INTEGER comparison")
-        };
-        let sig = match op {
-            Op::Gt => "gt:any_any",
-            Op::GtEq => "gte:any_any",
-            Op::Lt => "lt:any_any",
-            Op::LtEq => "lte:any_any",
-            Op::Eq => "equal:any_any",
-            Op::NotEq => "not_equal:any_any",
-            _ => bail!("unsupported predicate"),
-        };
-        Ok(self.binary(sig, left, right, true, depth)?.0)
+        let v = self.scalar(x, depth)?;
+        ensure!(
+            matches!(v.1.kind, K::Bool | K::Unknown),
+            "expected BOOLEAN predicate"
+        );
+        let ty = K::Bool.ty(v.1.nullable);
+        Ok(cast(v, ty))
     }
-
-    pub fn scalar(&mut self, x: &Expr, depth: usize) -> Result<(Expression, bool)> {
+    pub fn scalar(&mut self, x: &Expr, depth: usize) -> Result<Bound> {
         ensure!(depth < 24, "expression too deep");
         match x {
-            Expr::Nested(inner) => self.scalar(inner, depth + 1),
-            Expr::Value(_) | Expr::UnaryOp { .. } => {
-                let v = integer(x)?;
-                Ok((literal(v), v.is_none()))
+            Expr::Nested(x) => self.scalar(x, depth + 1),
+            Expr::Identifier(_) | Expr::CompoundIdentifier(_) => {
+                let i = resolve(self.columns, x)?;
+                Ok((field(i), self.columns[i].ty))
             }
-            Expr::Identifier(id) => {
-                let key = ident(id)?;
-                let i = self
-                    .columns
-                    .iter()
-                    .position(|(n, _)| *n == key)
-                    .with_context(|| format!("unknown column {key}"))?;
-                let field = e::reference_segment::StructField {
-                    field: i as i32,
-                    child: None,
+            Expr::IsNull(a) | Expr::IsNotNull(a) => {
+                let sig = if matches!(x, Expr::IsNull(_)) {
+                    "is_null:any"
+                } else {
+                    "is_not_null:any"
                 };
-                let segment = e::ReferenceSegment {
-                    reference_type: Some(e::reference_segment::ReferenceType::StructField(
-                        Box::new(field),
-                    )),
+                let (v, _) = self.scalar(a, depth + 1)?;
+                Ok(self.function("comparison", sig, vec![v], K::Bool.ty(false)))
+            }
+            Expr::UnaryOp {
+                op: UnaryOperator::Not,
+                expr,
+            } => {
+                let (v, t) = self.scalar(expr, depth + 1)?;
+                ensure!(
+                    matches!(t.kind, K::Unknown | K::Bool),
+                    "NOT expects BOOLEAN"
+                );
+                let ty = K::Bool.ty(t.nullable);
+                Ok(self.function("boolean", "not:bool", vec![cast((v, t), ty)], ty))
+            }
+            Expr::Value(_) | Expr::UnaryOp { .. } => constant(x),
+            Expr::Cast {
+                kind: CastKind::Cast,
+                expr,
+                data_type,
+                array: false,
+                format: None,
+            } => {
+                let bound = self.scalar(expr, depth + 1)?;
+                let k = match data_type {
+                    DataType::BigInt(None) => K::I64,
+                    DataType::Integer(None) | DataType::Int(None) => K::I32,
+                    DataType::Double(ExactNumberInfo::None) | DataType::DoublePrecision => {
+                        K::Double
+                    }
+                    DataType::Boolean => K::Bool,
+                    DataType::Varchar(None) => K::Text,
+                    _ => bail!("unsupported CAST target"),
                 };
-                let reference = e::FieldReference {
-                    root_type: Some(e::field_reference::RootType::RootReference(
-                        Default::default(),
-                    )),
-                    reference_type: Some(e::field_reference::ReferenceType::DirectReference(
-                        segment,
-                    )),
-                };
-                Ok((
-                    expression(RexType::Selection(Box::new(reference))),
-                    self.columns[i].1,
-                ))
+                ensure!(
+                    bound.1.kind.merge(k)? == k,
+                    "only widening casts are supported"
+                );
+                let ty = k.ty(bound.1.nullable);
+                Ok((cast(bound, ty), ty))
             }
             Expr::BinaryOp { left, op, right } => {
-                let sig = match op {
-                    Op::Plus => "add:i32_i32",
-                    Op::Minus => "subtract:i32_i32",
-                    Op::Multiply => "multiply:i32_i32",
-                    _ => bail!("unsupported INTEGER operator {op}"),
+                let op = match op {
+                    Op::Plus => "add",
+                    Op::Minus => "subtract",
+                    Op::Multiply => "multiply",
+                    Op::Gt => "gt",
+                    Op::GtEq => "gte",
+                    Op::Lt => "lt",
+                    Op::LtEq => "lte",
+                    Op::Eq => "equal",
+                    Op::NotEq => "not_equal",
+                    Op::And => "and",
+                    Op::Or => "or",
+                    _ => bail!("unsupported operator {op}"),
                 };
-                self.binary(sig, left, right, false, depth)
+                self.binary(op, left, right, depth)
             }
             Expr::Function(f) => {
                 let (n, args) = call(f)?;
-                let sig = match n.as_str() {
-                    "least" => "least:any",
-                    "greatest" => "greatest:any",
-                    _ => bail!("unsupported scalar function {n}"),
-                };
-                let [a, b] = args.as_slice() else {
+                ensure!(
+                    matches!(n.as_str(), "least" | "greatest"),
+                    "unsupported scalar function {n}"
+                );
+                let [a, b] = args[..] else {
                     bail!("expected two arguments")
                 };
-                self.binary(sig, a, b, false, depth)
+                self.binary(&n, a, b, depth)
             }
             Expr::Case {
                 operand: None,
@@ -282,38 +475,36 @@ impl Binder<'_> {
                 else_result,
                 ..
             } => {
-                let mut ifs = Vec::new();
-                let (fallback, maybe_null) = match else_result {
+                let fallback = match else_result {
                     Some(v) => self.scalar(v, depth + 1)?,
-                    None => (literal(None), true),
+                    None => (
+                        lit(LiteralType::Null(K::I32.ty(true).proto())),
+                        K::Unknown.ty(true),
+                    ),
                 };
-                // Substrait requires identical branch types, including nullability.
-                let widen = |x, nullable| {
-                    if nullable {
-                        x
-                    } else {
-                        expression(RexType::Cast(Box::new(e::Cast {
-                            r#type: Some(int_type(true)),
-                            input: Some(Box::new(x)),
-                            failure_behavior: e::cast::FailureBehavior::ThrowException as i32,
-                        })))
-                    }
-                };
+                let mut ty = fallback.1;
+                let mut branches = vec![];
                 for clause in conditions {
-                    let condition = self.predicate(&clause.condition, depth + 1)?;
-                    let (then, n) = self.scalar(&clause.result, depth + 1)?;
-                    let then = widen(then, n);
-                    ifs.push(e::if_then::IfClause {
-                        r#if: Some(condition),
-                        then: Some(then),
-                    });
+                    let cond = self.predicate(&clause.condition, depth + 1)?;
+                    let value = self.scalar(&clause.result, depth + 1)?;
+                    ty.kind = ty.kind.merge(value.1.kind)?;
+                    ty.nullable |= value.1.nullable;
+                    branches.push((cond, value));
                 }
+                ty.kind = ty.kind.concrete();
+                let ifs = branches
+                    .into_iter()
+                    .map(|(cond, v)| e::if_then::IfClause {
+                        r#if: Some(cond),
+                        then: Some(cast(v, ty)),
+                    })
+                    .collect();
                 Ok((
                     expression(RexType::IfThen(Box::new(e::IfThen {
                         ifs,
-                        r#else: Some(Box::new(widen(fallback, maybe_null))),
+                        r#else: Some(Box::new(cast(fallback, ty))),
                     }))),
-                    true,
+                    ty,
                 ))
             }
             _ => bail!("unsupported scalar expression"),

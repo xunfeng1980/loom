@@ -1,9 +1,11 @@
-//! A linear, read-only SELECT pipeline. No SQL is handed to a database.
+//! A read-only SELECT pipeline. No SQL is handed to a database.
 use crate::{decode, expr::*};
 use anyhow::{bail, ensure, Context, Result};
 use sqlparser::{ast::*, dialect::AnsiDialect, parser::Parser, tokenizer::Tokenizer};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use substrait_prost::{self as pb, expression::nested, r#type as ty, rel::RelType as R, Plan, Rel};
+
+type Scope = HashMap<String, Table>;
 
 pub(crate) struct Table {
     pub rel: Rel,
@@ -24,16 +26,15 @@ fn check_columns(cols: &Columns) -> Result<()> {
     ensure!((1..=16).contains(&cols.len()), "expected 1..16 columns");
     let mut names = HashSet::new();
     ensure!(
-        cols.iter().all(|(n, _)| names.insert(n)),
+        cols.iter().all(|c| names.insert(&c.name)),
         "duplicate column"
     );
     Ok(())
 }
 
-fn plain(q: &Query) -> Result<()> {
+fn modifiers(q: &Query, allow_order: bool) -> Result<()> {
     ensure!(
-        q.order_by.is_none()
-            && q.limit_clause.is_none()
+        (allow_order || (q.order_by.is_none() && q.limit_clause.is_none()))
             && q.fetch.is_none()
             && q.locks.is_empty()
             && q.for_clause.is_none()
@@ -45,7 +46,7 @@ fn plain(q: &Query) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn select(body: &SetExpr) -> Result<&Select> {
+fn select(body: &SetExpr, grouping: bool) -> Result<&Select> {
     let SetExpr::Select(s) = body else {
         bail!("expected SELECT")
     };
@@ -60,7 +61,7 @@ pub(crate) fn select(body: &SetExpr) -> Result<&Select> {
             && s.lateral_views.is_empty()
             && s.prewhere.is_none()
             && s.connect_by.is_empty()
-            && matches!(&s.group_by, GroupByExpr::Expressions(e, m) if e.is_empty() && m.is_empty())
+            && matches!(&s.group_by, GroupByExpr::Expressions(e, m) if (grouping || e.is_empty()) && m.is_empty())
             && s.cluster_by.is_empty()
             && s.distribute_by.is_empty()
             && s.sort_by.is_empty()
@@ -74,10 +75,15 @@ pub(crate) fn select(body: &SetExpr) -> Result<&Select> {
 }
 
 pub(crate) fn table_name(f: &TableFactor) -> Result<String> {
+    let (n, alias) = table_ref(f)?;
+    ensure!(alias.is_none(), "unexpected alias");
+    Ok(n)
+}
+fn table_ref(f: &TableFactor) -> Result<(String, Option<&TableAlias>)> {
     match f {
         TableFactor::Table {
             name: n,
-            alias: None,
+            alias,
             args: None,
             with_hints,
             version: None,
@@ -86,41 +92,62 @@ pub(crate) fn table_name(f: &TableFactor) -> Result<String> {
             json_path: None,
             sample: None,
             index_hints,
-        } if with_hints.is_empty() && partitions.is_empty() && index_hints.is_empty() => name(n),
+        } if with_hints.is_empty() && partitions.is_empty() && index_hints.is_empty() => {
+            Ok((name(n)?, alias.as_ref()))
+        }
         _ => bail!("expected an unqualified relation without modifiers"),
     }
 }
 
-fn values(names: Vec<String>, rows: &[Vec<Expr>]) -> Result<Table> {
-    ensure!(!names.is_empty(), "VALUES needs named columns");
-    let fields = rows
+fn values(names: Vec<String>, v: &Values) -> Result<Table> {
+    ensure!(
+        !names.is_empty() && !v.explicit_row,
+        "expected named VALUES columns"
+    );
+    let rows = v
+        .rows
         .iter()
-        .map(|row| row.iter().map(integer).collect())
-        .collect::<Result<Vec<_>>>()?;
-    virtual_table(names, fields)
+        .map(|row| row.iter().map(constant).collect())
+        .collect::<Result<_>>()?;
+    virtual_table(names, rows)
 }
-
-fn virtual_table(names: Vec<String>, rows: Vec<Vec<Option<i32>>>) -> Result<Table> {
-    let mut columns: Columns = names.into_iter().map(|n| (n, false)).collect();
+fn virtual_table(names: Vec<String>, rows: Vec<Vec<Bound>>) -> Result<Table> {
+    let mut columns: Columns = names
+        .into_iter()
+        .map(|n| Column::new(n, K::Unknown.ty(false)))
+        .collect();
     if !columns.is_empty() {
-        check_columns(&columns)?;
+        check_columns(&columns)?
     }
     ensure!(!rows.is_empty(), "empty VALUES");
-    let mut expressions = Vec::new();
-    for row in rows {
+    for row in &rows {
         ensure!(row.len() == columns.len(), "VALUES width mismatch");
-        let mut fields = Vec::new();
-        for (v, (_, nullable)) in row.into_iter().zip(&mut columns) {
-            *nullable |= v.is_none();
-            fields.push(literal(v));
+        for ((_, t), c) in row.iter().zip(&mut columns) {
+            c.ty.kind = c.ty.kind.merge(t.kind)?;
+            c.ty.nullable |= t.nullable;
         }
-        expressions.push(nested::Struct { fields });
     }
+    for c in &mut columns {
+        c.ty.kind = c.ty.kind.concrete()
+    }
+    let expressions = rows
+        .into_iter()
+        .map(|row| nested::Struct {
+            fields: row
+                .into_iter()
+                .zip(&columns)
+                .map(|(v, c)| {
+                    let ty = c.ty.kind.ty(v.1.nullable);
+                    cast(v, ty)
+                })
+                .collect(),
+        })
+        .collect();
     let read = pb::ReadRel {
         base_schema: Some(pb::NamedStruct {
-            names: columns.iter().map(|(n, _)| n.clone()).collect(),
+            names: columns.iter().map(|c| c.name.clone()).collect(),
             r#struct: Some(ty::Struct {
-                types: columns.iter().map(|(_, n)| int_type(*n)).collect(),
+                types: columns.iter().map(|c| c.ty.proto()).collect(),
                 nullability: ty::Nullability::Required as i32,
                 ..Default::default()
             }),
@@ -138,15 +165,56 @@ fn virtual_table(names: Vec<String>, rows: Vec<Vec<Option<i32>>>) -> Result<Tabl
     })
 }
 
-// A literal positive stride and upper bound let us replace the complete
-// recursive relation with a small portable Substrait VirtualTable.
-fn sequence(alias: &str, col: &str, base: &Values, next: &Select) -> Result<Table> {
-    let [row] = base.rows.as_slice() else {
+// Only the first column controls progress. All other state is updated
+// simultaneously from the previous row, with checked integer arithmetic.
+fn update(x: &Expr, names: &[String], row: Option<&[i32]>, depth: usize) -> Result<i32> {
+    ensure!(depth < 16, "recursive expression too deep");
+    match x {
+        Expr::Identifier(id) => {
+            let n = ident(id)?;
+            let i = names
+                .iter()
+                .position(|v| *v == n)
+                .context("unknown state column")?;
+            Ok(row.map_or(0, |r| r[i]))
+        }
+        Expr::Nested(inner) => update(inner, names, row, depth + 1),
+        Expr::BinaryOp { left, op, right } => {
+            let a = update(left, names, row, depth + 1)?;
+            let b = update(right, names, row, depth + 1)?;
+            if row.is_none() {
+                ensure!(
+                    matches!(
+                        op,
+                        BinaryOperator::Plus | BinaryOperator::Minus | BinaryOperator::Multiply
+                    ),
+                    "unsupported recursive operation"
+                );
+                return Ok(0);
+            }
+            match op {
+                BinaryOperator::Plus => a.checked_add(b),
+                BinaryOperator::Minus => a.checked_sub(b),
+                BinaryOperator::Multiply => a.checked_mul(b),
+                _ => bail!("unsupported recursive operation"),
+            }
+            .context("recursive INTEGER overflow")
+        }
+        _ => integer(x)?.context("NULL state"),
+    }
+}
+fn sequence(alias: &str, names: Vec<String>, base: &Values, next: &Select) -> Result<Table> {
+    use BinaryOperator as Op;
+    let [seed] = base.rows.as_slice() else {
         bail!("expected one seed row")
     };
-    let [seed] = row.as_slice() else {
-        bail!("expected one seed column")
-    };
+    ensure!(
+        !base.explicit_row
+            && (1..=16).contains(&names.len())
+            && names.len() == seed.len()
+            && names.len() == next.projection.len(),
+        "invalid state width"
+    );
     let [src] = next.from.as_slice() else {
         bail!("expected one recursive source")
     };
@@ -154,87 +222,264 @@ fn sequence(alias: &str, col: &str, base: &Values, next: &Select) -> Result<Tabl
         src.joins.is_empty() && table_name(&src.relation)? == alias,
         "invalid recursive reference"
     );
-    let [SelectItem::UnnamedExpr(Expr::BinaryOp {
-        left,
-        op: BinaryOperator::Plus,
-        right,
-    })] = next.projection.as_slice()
-    else {
-        bail!("expected a positive integer step")
+    let updates = next
+        .projection
+        .iter()
+        .map(|p| match p {
+            SelectItem::UnnamedExpr(e) => Ok(e),
+            _ => bail!("expected state expression"),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let Expr::BinaryOp { left, op, right } = updates[0] else {
+        bail!("expected literal stride")
     };
     ensure!(
-        matches!(&**left, Expr::Identifier(id) if ident(id)? == col),
-        "invalid step column"
+        matches!(&**left,Expr::Identifier(id) if ident(id)?==names[0]),
+        "invalid cursor"
     );
-    let delta = integer(right)?.context("NULL step")?;
-    ensure!(delta > 0, "nonpositive step");
-    let Some(Expr::BinaryOp {
-        left,
-        op: BinaryOperator::Lt,
-        right,
-    }) = &next.selection
-    else {
-        bail!("expected a strict upper bound")
+    let step = integer(right)?.context("NULL stride")?;
+    let delta = match op {
+        Op::Plus => step,
+        Op::Minus => step.checked_neg().context("stride overflow")?,
+        _ => bail!("invalid stride"),
+    };
+    let Some(Expr::BinaryOp { left, op, right }) = &next.selection else {
+        bail!("missing recursive bound")
     };
     ensure!(
-        matches!(&**left, Expr::Identifier(id) if ident(id)? == col),
+        matches!(&**left,Expr::Identifier(id) if ident(id)?==names[0]),
         "invalid bound column"
     );
+    ensure!(
+        (delta > 0 && matches!(op, Op::Lt | Op::LtEq))
+            || (delta < 0 && matches!(op, Op::Gt | Op::GtEq)),
+        "stride must make progress toward the bound"
+    );
     let limit = integer(right)?.context("NULL bound")?;
-    let mut n = integer(seed)?.context("NULL seed")?;
-    let mut rows = Vec::new();
+    let mut row = seed
+        .iter()
+        .map(|x| integer(x)?.context("NULL seed"))
+        .collect::<Result<Vec<_>>>()?;
+    // Validate even unreachable expressions without evaluating their arithmetic.
+    for x in &updates {
+        update(x, &names, None, 0)?;
+    }
+    let mut rows = vec![];
     loop {
         ensure!(rows.len() < 1024, "recursive VALUES exceeds 1024 rows");
-        rows.push(vec![Some(n)]);
-        if n >= limit {
+        rows.push(
+            row.iter()
+                .map(|v| {
+                    (
+                        lit(pb::expression::literal::LiteralType::I32(*v)),
+                        K::I32.ty(false),
+                    )
+                })
+                .collect(),
+        );
+        let n = row[0];
+        if !match op {
+            Op::Lt => n < limit,
+            Op::LtEq => n <= limit,
+            Op::Gt => n > limit,
+            Op::GtEq => n >= limit,
+            _ => unreachable!(),
+        } {
             break;
         }
-        n = n.checked_add(delta).context("recursive INTEGER overflow")?;
+        row = updates
+            .iter()
+            .map(|x| update(x, &names, Some(&row), 0))
+            .collect::<Result<_>>()?;
     }
-    virtual_table(vec![col.to_owned()], rows)
+    virtual_table(names, rows)
 }
 
-fn input_table(s: &Select, prior: Option<(String, Table)>) -> Result<Table> {
-    if s.from.is_empty() && prior.is_none() {
-        return virtual_table(vec![], vec![vec![]]);
+fn rename(t: &mut Table, labels: Vec<String>) -> Result<()> {
+    if !labels.is_empty() {
+        ensure!(labels.len() == t.columns.len(), "alias count mismatch");
+        for (c, n) in t.columns.iter_mut().zip(labels) {
+            c.name = n
+        }
+        check_columns(&t.columns)?;
     }
-    let [source] = s.from.as_slice() else {
-        bail!("expected one FROM relation")
-    };
-    ensure!(
-        source.joins.is_empty(),
-        "joins are only supported inside a byte decoder"
-    );
-    if let Some((previous, t)) = prior {
-        ensure!(
-            table_name(&source.relation)? == previous,
-            "expected preceding CTE {previous}"
-        );
-        return Ok(t);
-    }
-    if let TableFactor::Derived {
+    Ok(())
+}
+fn source(f: &TableFactor, scope: &mut Scope) -> Result<Table> {
+    let (mut table, q) = if let TableFactor::Derived {
         lateral: false,
         subquery,
-        alias: Some(alias),
+        alias: Some(a),
         sample: None,
-    } = &source.relation
+    } = f
     {
-        plain(subquery)?;
+        modifiers(subquery, false)?;
         ensure!(subquery.with.is_none(), "nested CTE");
-        if let SetExpr::Values(v) = &*subquery.body {
-            return values(aliases(alias)?, &v.rows);
-        }
+        let SetExpr::Values(v) = &*subquery.body else {
+            bail!("only VALUES subqueries are supported")
+        };
+        (values(aliases(a)?, v)?, ident(&a.name)?)
+    } else {
+        let (n, a) = table_ref(f)?;
+        let mut t = scope
+            .remove(&n)
+            .with_context(|| format!("unknown or reused CTE {n}"))?;
+        let q = if let Some(a) = a {
+            rename(&mut t, aliases(a)?)?;
+            ident(&a.name)?
+        } else {
+            n
+        };
+        (t, q)
+    };
+    for c in &mut table.columns {
+        c.source = q.clone()
     }
-    bail!("use a VALUES source or a bounded recursive decoder")
+    Ok(table)
 }
-
-fn project(
-    plan: &mut Plan,
-    s: &Select,
-    prior: Option<(String, Table)>,
-    final_select: bool,
-) -> Result<Table> {
-    let Table { mut rel, columns } = input_table(s, prior)?;
+fn equi(x: &Expr, cols: &[Column], split: usize, depth: usize) -> Result<()> {
+    ensure!(depth < 16, "too many join conditions");
+    match x {
+        Expr::Nested(e) => equi(e, cols, split, depth + 1),
+        Expr::BinaryOp {
+            left,
+            op: BinaryOperator::And,
+            right,
+        } => {
+            equi(left, cols, split, depth + 1)?;
+            equi(right, cols, split, depth + 1)
+        }
+        Expr::BinaryOp {
+            left,
+            op: BinaryOperator::Eq,
+            right,
+        } => {
+            let (a, b) = (resolve(cols, left)?, resolve(cols, right)?);
+            ensure!(
+                (a < split) != (b < split) && cols[a].ty.kind == cols[b].ty.kind,
+                "JOIN requires equal key types from opposite sides"
+            );
+            Ok(())
+        }
+        _ => bail!("only equal column keys joined with AND are supported"),
+    }
+}
+fn input_table(plan: &mut Plan, s: &Select, scope: &mut Scope) -> Result<Table> {
+    use pb::join_rel::JoinType;
+    if s.from.is_empty() {
+        return virtual_table(vec![], vec![vec![]]);
+    }
+    let [from] = s.from.as_slice() else {
+        bail!("expected a single FROM with optional JOIN")
+    };
+    let mut t = source(&from.relation, scope)?;
+    for j in &from.joins {
+        ensure!(!j.global, "GLOBAL JOIN unsupported");
+        let (kind, on) = match &j.join_operator {
+            JoinOperator::Join(JoinConstraint::On(x))
+            | JoinOperator::Inner(JoinConstraint::On(x)) => (JoinType::Inner, x),
+            JoinOperator::Left(JoinConstraint::On(x))
+            | JoinOperator::LeftOuter(JoinConstraint::On(x)) => (JoinType::Left, x),
+            _ => bail!("expected INNER or LEFT JOIN ON"),
+        };
+        let right = source(&j.relation, scope)?;
+        let split = t.columns.len();
+        ensure!(
+            split + right.columns.len() <= 32
+                && t.columns
+                    .iter()
+                    .all(|c| c.source != right.columns[0].source),
+            "too many join columns or duplicate source alias"
+        );
+        t.columns.extend(right.columns);
+        equi(on, &t.columns, split, 0)?;
+        let cond = Binder {
+            plan,
+            columns: &t.columns,
+        }
+        .predicate(on, 0)?;
+        if kind == JoinType::Left {
+            for c in &mut t.columns[split..] {
+                c.ty.nullable = true
+            }
+        }
+        t.rel = Rel {
+            rel_type: Some(R::Join(Box::new(pb::JoinRel {
+                left: Some(Box::new(t.rel)),
+                right: Some(Box::new(right.rel)),
+                expression: Some(Box::new(cond)),
+                r#type: kind as i32,
+                ..Default::default()
+            }))),
+        };
+    }
+    Ok(t)
+}
+fn emit(output_mapping: Vec<i32>) -> Option<pb::RelCommon> {
+    Some(pb::RelCommon {
+        emit_kind: Some(pb::rel_common::EmitKind::Emit(pb::rel_common::Emit {
+            output_mapping,
+        })),
+        ..Default::default()
+    })
+}
+fn measure(b: &mut Binder, f: &Function) -> Result<(pb::aggregate_rel::Measure, Ty)> {
+    let (lib, sig, args, ty) = if count_star(f)? {
+        (
+            "aggregate_generic",
+            "count:".to_string(),
+            vec![],
+            K::I64.ty(false),
+        )
+    } else {
+        let (n, args) = call(f)?;
+        let [arg] = args[..] else {
+            bail!("expected one aggregate argument")
+        };
+        let (mut x, t) = b.scalar(arg, 0)?;
+        let k = t.kind.concrete();
+        let (lib, sig, out) = match n.as_str() {
+            "count" => (
+                "aggregate_generic",
+                "count:any".to_string(),
+                K::I64.ty(false),
+            ),
+            "min" | "max" | "sum" => (
+                "arithmetic",
+                format!("{n}:{}", k.numeric()?),
+                if n == "sum" && k != K::Double {
+                    K::I64
+                } else {
+                    k
+                }
+                .ty(true),
+            ),
+            "avg" => {
+                k.numeric()?;
+                x = cast((x, t), K::Double.ty(t.nullable));
+                ("arithmetic", "avg:fp64".into(), K::Double.ty(true))
+            }
+            _ => bail!("unsupported aggregate"),
+        };
+        (lib, sig, vec![argument(x)], out)
+    };
+    let m = pb::AggregateFunction {
+        function_reference: declare(b.plan, lib, &sig),
+        arguments: args,
+        phase: pb::AggregationPhase::InitialToResult as i32,
+        output_type: Some(ty.proto()),
+        ..Default::default()
+    };
+    Ok((
+        pb::aggregate_rel::Measure {
+            measure: Some(m),
+            filter: None,
+        },
+        ty,
+    ))
+}
+fn project(plan: &mut Plan, s: &Select, scope: &mut Scope) -> Result<Table> {
+    let Table { mut rel, columns } = input_table(plan, s, scope)?;
     let mut b = Binder {
         plan,
         columns: &columns,
@@ -248,87 +493,176 @@ fn project(
             }))),
         };
     }
+    let GroupByExpr::Expressions(group, _) = &s.group_by else {
+        bail!("unsupported GROUP BY")
+    };
     if let [SelectItem::Wildcard(opts)] = s.projection.as_slice() {
-        ensure!(!columns.is_empty(), "empty wildcard");
         ensure!(
-            b.plan.expected_type_urls.is_empty(),
-            "name the decoded value column explicitly"
+            group.is_empty()
+                && !columns.is_empty()
+                && b.plan.expected_type_urls.is_empty()
+                && opts == &WildcardAdditionalOptions::default(),
+            "unsupported wildcard"
         );
-        ensure!(
-            opts == &WildcardAdditionalOptions::default(),
-            "unsupported wildcard modifiers"
-        );
+        check_columns(&columns)?;
         return Ok(Table { rel, columns });
     }
-    let mut output = Vec::new();
-    let mut expressions = Vec::new();
+    ensure!(
+        group.len() <= 16 && s.projection.len() <= 16,
+        "too many keys or projections"
+    );
+    let mut keys = vec![];
+    for e in group {
+        ensure!(
+            !matches!(e, Expr::Value(_)),
+            "GROUP BY requires named inputs or expressions"
+        );
+        let (key, _) = b.scalar(e, 0)?;
+        ensure!(!keys.contains(&key), "duplicate grouping key");
+        keys.push(key)
+    }
+    let mut out = vec![];
+    let mut expressions = vec![];
+    let mut measures = vec![];
+    let mut mapping = vec![];
     for (i, item) in s.projection.iter().enumerate() {
-        let (expr, label) = match item {
+        let (x, label) = match item {
             SelectItem::ExprWithAlias { expr, alias } => (expr, ident(alias)?),
             SelectItem::UnnamedExpr(x @ Expr::Identifier(id)) => (x, ident(id)?),
+            SelectItem::UnnamedExpr(x @ Expr::CompoundIdentifier(ids)) if ids.len() == 2 => {
+                (x, ident(&ids[1])?)
+            }
             SelectItem::UnnamedExpr(x) => (x, format!("column_{}", i + 1)),
             _ => bail!("unsupported projection"),
         };
-        if let Expr::Function(f) = expr {
-            let (fun, args) = call(f)?;
-            if fun == "sum" {
-                ensure!(
-                    final_select && s.projection.len() == 1 && args.len() == 1,
-                    "SUM must be the sole final projection"
-                );
-                let (value, _) = b.scalar(args[0], 0)?;
-                let sum = pb::AggregateFunction {
-                    function_reference: declare(b.plan, "arithmetic", "sum:i32"),
-                    arguments: vec![argument(value)],
-                    phase: pb::AggregationPhase::InitialToResult as i32,
-                    output_type: Some(pb::Type {
-                        kind: Some(ty::Kind::I64(ty::I64 {
-                            nullability: ty::Nullability::Nullable as i32,
-                            ..Default::default()
-                        })),
-                    }),
-                    ..Default::default()
-                };
-                let agg = pb::AggregateRel {
-                    input: Some(Box::new(rel)),
-                    measures: vec![pb::aggregate_rel::Measure {
-                        measure: Some(sum),
-                        filter: None,
-                    }],
-                    ..Default::default()
-                };
-                return Ok(Table {
-                    rel: Rel {
-                        rel_type: Some(R::Aggregate(Box::new(agg))),
-                    },
-                    columns: vec![(label, true)],
-                });
+        if let Expr::Function(f) = x {
+            if matches!(
+                name(&f.name)?.as_str(),
+                "count" | "min" | "max" | "sum" | "avg"
+            ) {
+                let (m, ty) = measure(&mut b, f)?;
+                mapping.push((keys.len() + measures.len()) as i32);
+                measures.push(m);
+                out.push(Column::new(label, ty));
+                continue;
             }
         }
-        let (value, nullable) = b.scalar(expr, 0)?;
-        expressions.push(value);
-        output.push((label, nullable));
+        let (v, ty) = b.scalar(x, 0)?;
+        if keys.is_empty() {
+            expressions.push(v)
+        } else {
+            mapping.push(
+                keys.iter()
+                    .position(|k| *k == v)
+                    .context("column must occur in GROUP BY")? as i32,
+            );
+        }
+        out.push(Column::new(label, ty.kind.concrete().ty(ty.nullable)));
     }
-    check_columns(&output)?;
-    let offset = columns.len() as i32;
-    let emit = pb::rel_common::Emit {
-        output_mapping: (offset..offset + output.len() as i32).collect(),
-    };
-    let proj = pb::ProjectRel {
-        common: Some(pb::RelCommon {
-            emit_kind: Some(pb::rel_common::EmitKind::Emit(emit)),
+    check_columns(&out)?;
+    let node = if !keys.is_empty() || !measures.is_empty() {
+        ensure!(
+            expressions.is_empty(),
+            "ungrouped column alongside aggregate"
+        );
+        let groupings = if keys.is_empty() {
+            vec![]
+        } else {
+            vec![pb::aggregate_rel::Grouping {
+                expression_references: (0..keys.len() as u32).collect(),
+            }]
+        };
+        R::Aggregate(Box::new(pb::AggregateRel {
+            common: emit(mapping),
+            input: Some(Box::new(rel)),
+            grouping_expressions: keys,
+            groupings,
+            measures,
             ..Default::default()
-        }),
-        input: Some(Box::new(rel)),
-        expressions,
-        ..Default::default()
+        }))
+    } else {
+        let offset = columns.len() as i32;
+        R::Project(Box::new(pb::ProjectRel {
+            common: emit((offset..offset + out.len() as i32).collect()),
+            input: Some(Box::new(rel)),
+            expressions,
+            ..Default::default()
+        }))
     };
     Ok(Table {
         rel: Rel {
-            rel_type: Some(R::Project(Box::new(proj))),
+            rel_type: Some(node),
         },
-        columns: output,
+        columns: out,
     })
+}
+fn finish(mut t: Table, q: &Query) -> Result<Table> {
+    use pb::sort_field::{SortDirection as D, SortKind};
+    if let Some(order) = &q.order_by {
+        let OrderByKind::Expressions(items) = &order.kind else {
+            bail!("expected ORDER BY columns")
+        };
+        ensure!(
+            order.interpolate.is_none() && items.len() <= 16,
+            "invalid ORDER BY"
+        );
+        let mut sorts = vec![];
+        for item in items {
+            ensure!(item.with_fill.is_none(), "unsupported WITH FILL");
+            let i = if matches!(item.expr, Expr::Value(_)) {
+                let n = integer(&item.expr)?.context("NULL ordinal")?;
+                ensure!(
+                    n > 0 && n as usize <= t.columns.len(),
+                    "invalid ORDER BY ordinal"
+                );
+                n as usize - 1
+            } else {
+                resolve(&t.columns, &item.expr)?
+            };
+            let d = match (
+                item.options.asc.unwrap_or(true),
+                item.options.nulls_first.unwrap_or(false),
+            ) {
+                (true, true) => D::AscNullsFirst,
+                (true, false) => D::AscNullsLast,
+                (false, true) => D::DescNullsFirst,
+                (false, false) => D::DescNullsLast,
+            };
+            sorts.push(pb::SortField {
+                expr: Some(field(i)),
+                sort_kind: Some(SortKind::Direction(d as i32)),
+            });
+        }
+        t.rel = Rel {
+            rel_type: Some(R::Sort(Box::new(pb::SortRel {
+                input: Some(Box::new(t.rel)),
+                sorts,
+                ..Default::default()
+            }))),
+        };
+    }
+    if let Some(clause) = &q.limit_clause {
+        let LimitClause::LimitOffset {
+            limit: Some(x),
+            offset: None,
+            limit_by,
+        } = clause
+        else {
+            bail!("expected LIMIT n")
+        };
+        let n = integer(x)?.context("NULL LIMIT")?;
+        ensure!(n >= 0 && limit_by.is_empty(), "invalid LIMIT");
+        t.rel = Rel {
+            rel_type: Some(R::Fetch(Box::new(pb::FetchRel {
+                input: Some(Box::new(t.rel)),
+                count_expr: Some(Box::new(lit(pb::expression::literal::LiteralType::I64(
+                    n.into(),
+                )))),
+                ..Default::default()
+            }))),
+        };
+    }
+    Ok(t)
 }
 
 pub(crate) fn build(sql: &str, input: Option<&[u8]>) -> Result<Plan> {
@@ -347,7 +681,7 @@ pub(crate) fn build(sql: &str, input: Option<&[u8]>) -> Result<Plan> {
     let Some(Statement::Query(q)) = statements.pop() else {
         bail!("expected a read-only query")
     };
-    plain(&q)?;
+    modifiers(&q, true)?;
     let mut plan = Plan {
         version: Some(pb::Version {
             minor_number: 110,
@@ -359,7 +693,7 @@ pub(crate) fn build(sql: &str, input: Option<&[u8]>) -> Result<Plan> {
         }),
         ..Default::default()
     };
-    let mut prior = None;
+    let mut scope = Scope::new();
     let mut seen = HashSet::new();
     if let Some(w) = &q.with {
         ensure!(w.cte_tables.len() <= 12, "CTE depth budget exceeded");
@@ -373,41 +707,57 @@ pub(crate) fn build(sql: &str, input: Option<&[u8]>) -> Result<Plan> {
                 cte.from.is_none() && cte.materialized.is_none() && cte.query.with.is_none(),
                 "unsupported CTE modifier"
             );
-            plain(&cte.query)?;
             let labels = aliases(&cte.alias)?;
-            let t = match &*cte.query.body {
-                SetExpr::Values(v) if prior.is_none() => values(labels, &v.rows)?,
+            let mut t = match &*cte.query.body {
+                SetExpr::Values(v) => {
+                    modifiers(&cte.query, false)?;
+                    values(labels, v)?
+                }
                 SetExpr::SetOperation {
                     op: SetOperator::Union,
                     set_quantifier: SetQuantifier::All,
                     left,
                     right,
-                } if w.recursive && prior.is_none() => {
-                    if let (SetExpr::Values(seed), [col]) = (&**left, labels.as_slice()) {
-                        sequence(&n, col, seed, select(right)?)?
+                } if w.recursive => {
+                    modifiers(&cte.query, false)?;
+                    if let SetExpr::Values(seed) = &**left {
+                        sequence(&n, labels, seed, select(right, false)?)?
                     } else {
-                        decode::lower(&mut plan, select(left)?, select(right)?, &n, &labels, input)?
+                        ensure!(
+                            plan.expected_type_urls.is_empty(),
+                            "only one decoder is allowed"
+                        );
+                        decode::lower(
+                            &mut plan,
+                            select(left, false)?,
+                            select(right, false)?,
+                            &n,
+                            &labels,
+                            input,
+                        )?
                     }
                 }
                 body => {
-                    let mut t = project(&mut plan, select(body)?, prior, false)?;
-                    if !labels.is_empty() {
-                        ensure!(labels.len() == t.columns.len(), "CTE alias count mismatch");
-                        for (col, label) in t.columns.iter_mut().zip(labels) {
-                            col.0 = label;
-                        }
-                        check_columns(&t.columns)?;
-                    }
+                    modifiers(&cte.query, true)?;
+                    let mut t = finish(
+                        project(&mut plan, select(body, true)?, &mut scope)?,
+                        &cte.query,
+                    )?;
+                    rename(&mut t, labels)?;
                     t
                 }
             };
-            prior = Some((n, t));
+            for c in &mut t.columns {
+                c.source = n.clone()
+            }
+            scope.insert(n, t);
         }
     }
-    let t = project(&mut plan, select(&q.body)?, prior, true)?;
+    let t = finish(project(&mut plan, select(&q.body, true)?, &mut scope)?, &q)?;
+    ensure!(scope.is_empty(), "unused CTE");
     let root = pb::RelRoot {
         input: Some(t.rel),
-        names: t.columns.into_iter().map(|(n, _)| n).collect(),
+        names: t.columns.into_iter().map(|c| c.name).collect(),
     };
     plan.relations.push(pb::PlanRel {
         rel_type: Some(pb::plan_rel::RelType::Root(root)),
