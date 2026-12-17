@@ -1,12 +1,18 @@
 // Translate resolved bindings and typed expressions, never EXPLAIN text or the
 // user's SQL. The private JSON buffer only lives for the synchronous Rust call.
 #include "bound.hpp"
+#include "scalar_subquery.hpp"
+#include "duckdb/main/client_context.hpp"
+#include "duckdb/main/settings.hpp"
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
+#include "duckdb/common/types/date.hpp"
 #include "duckdb/parser/constraints/not_null_constraint.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
-#include "duckdb/planner/expression/bound_columnref_expression.hpp"
+#include "duckdb/planner/expression/bound_between_expression.hpp"
+#include "duckdb/planner/expression/bound_case_expression.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
+#include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
 #include "duckdb/planner/expression/bound_conjunction_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
@@ -15,12 +21,17 @@
 #include "duckdb/planner/operator/logical_aggregate.hpp"
 #include "duckdb/planner/operator/logical_any_join.hpp"
 #include "duckdb/planner/operator/logical_comparison_join.hpp"
+#include "duckdb/planner/operator/logical_cteref.hpp"
+#include "duckdb/planner/operator/logical_dependent_join.hpp"
+#include "duckdb/planner/operator/logical_distinct.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/operator/logical_limit.hpp"
+#include "duckdb/planner/operator/logical_materialized_cte.hpp"
 #include "duckdb/planner/operator/logical_order.hpp"
 #include "duckdb/planner/operator/logical_projection.hpp"
 #include <algorithm>
 #include <cmath>
+#include <cfloat>
 #include <string_view>
 
 extern "C" {
@@ -86,6 +97,8 @@ struct Inventory {
 static const char *Comparison(Expr type) {
     switch (type) {
     case Expr::COMPARE_EQUAL: return "equal";
+    case Expr::COMPARE_DISTINCT_FROM: return "is_distinct_from";
+    case Expr::COMPARE_NOT_DISTINCT_FROM: return "is_not_distinct_from";
     case Expr::COMPARE_NOTEQUAL: return "not_equal";
     case Expr::COMPARE_LESSTHAN: return "lt";
     case Expr::COMPARE_LESSTHANOREQUALTO: return "lte";
@@ -101,17 +114,19 @@ static void CheckType(const LogicalType &type) {
     case LogicalTypeId::BOOLEAN:
     case LogicalTypeId::INTEGER:
     case LogicalTypeId::BIGINT:
+    case LogicalTypeId::DATE:
+    case LogicalTypeId::DECIMAL:
     case LogicalTypeId::DOUBLE: return;
     case LogicalTypeId::VARCHAR: Require(StringType::GetCollation(type).empty(), "column collation"); return;
-    case LogicalTypeId::DECIMAL: throw Unsupported{"DECIMAL type"};
-    case LogicalTypeId::DATE: throw Unsupported{"DATE type"};
     case LogicalTypeId::HUGEINT: throw Unsupported{"HUGEINT type"};
     default: throw Unsupported{"column or expression type"};
     }
 }
 
 class Writer {
+    ClientContext &context;
     string json;
+    vector<Bindings> outers;
     idx_t nodes = 0;
 
     void Put(std::string_view text) {
@@ -165,6 +180,53 @@ class Writer {
     void Args(const Expressions &args, const Bindings &scope, idx_t depth) {
         List(args, [&](auto &arg) { Scalar(*arg, scope, depth); });
     }
+    void Null(const LogicalType &type) {
+        Put(R"({"op":"null","ty":)");
+        Quote(type.ToString());
+    }
+    void DateLiteral(date_t date) {
+        Put(R"({"op":"lit","ty":"DATE","value":)");
+        Quote(std::to_string(date.days));
+    }
+    void Function(const BoundFunctionExpression &fn, const Bindings &scope, idx_t depth) {
+        const auto &name = fn.function.name;
+        const auto n = fn.children.size();
+        Require(!fn.IsVolatile(), "volatile function");
+        if (name == "date_part" && n == 2 && !fn.bind_info &&
+            fn.children[0]->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+            const auto &part = fn.children[0]->Cast<BoundConstantExpression>().value;
+            Require(!part.IsNull() && part.type().id() == LogicalTypeId::VARCHAR &&
+                        StringUtil::Lower(part.GetValue<string>()) == "year",
+                    "date part");
+            Call("year", fn.return_type);
+            Put("[");
+            Scalar(*fn.children[1], scope, depth + 1);
+            Put("]");
+            return;
+        }
+        if (n == 2 && (name == "~~" || name == "!~~")) {
+            Call(name == "~~" ? "like" : "not_like", fn.return_type);
+        } else if (n == 2 && (name == "+" || name == "-" || name == "*")) {
+            // DuckDB attaches precision and overflow information to DECIMAL overloads.
+            Require(!fn.bind_info || fn.return_type.id() == LogicalTypeId::DECIMAL, "arithmetic binding");
+            Call(name == "+" ? "add" : name == "-" ? "subtract" : "multiply", fn.return_type);
+        } else {
+            Require(!fn.bind_info, "scalar function binding");
+            if (name == "/" && n == 2 && fn.return_type.id() == LogicalTypeId::DOUBLE)
+                Call("divide", fn.return_type);
+            else if (name == "year" && n == 1)
+                Call("year", fn.return_type);
+            else if ((name == "prefix" || name == "starts_with") && n == 2)
+                Call("starts_with", fn.return_type);
+            else if ((name == "suffix" || name == "ends_with") && n == 2)
+                Call("ends_with", fn.return_type);
+            else if ((name == "contains" && n == 2) || (name == "substring" && n == 3))
+                Call(name, fn.return_type);
+            else
+                throw Unsupported{"scalar function"};
+        }
+        Args(fn.children, scope, depth + 1);
+    }
     void Scalar(const Expression &expr, const Bindings &scope, idx_t depth) {
         Require(depth < 12 && ++nodes <= 4096, "expression depth or size limit");
         CheckType(expr.return_type);
@@ -172,15 +234,30 @@ class Writer {
         switch (expr.GetExpressionClass()) {
         case ExpressionClass::BOUND_COLUMN_REF: {
             const auto &ref = expr.Cast<BoundColumnRefExpression>();
-            auto pos = std::find(scope.begin(), scope.end(), ref.binding);
-            Require(!ref.depth && pos != scope.end(), "correlated or unknown column");
-            Put(R"({"op":"col","index":)");
-            Put(std::to_string(pos - scope.begin()));
+            Require(ref.depth <= outers.size(), "unknown outer scope");
+            const auto &bindings = ref.depth ? outers[outers.size() - ref.depth] : scope;
+            auto pos = std::find(bindings.begin(), bindings.end(), ref.binding);
+            Require(pos != bindings.end(), "unknown bound column");
+            if (ref.depth) {
+                Put(R"({"op":"outer_col","depth":)");
+                Put(std::to_string(ref.depth));
+                Put(R"(,"index":)");
+            } else {
+                Put(R"({"op":"col","index":)");
+            }
+            Put(std::to_string(pos - bindings.begin()));
             break;
         }
         case ExpressionClass::BOUND_CONSTANT: {
             const auto &v = expr.Cast<BoundConstantExpression>().value;
-            Require(!v.IsNull(), "NULL literal");
+            if (v.IsNull()) {
+                Null(expr.return_type);
+                break;
+            }
+            if (expr.return_type.id() == LogicalTypeId::DATE) {
+                DateLiteral(v.GetValue<date_t>());
+                break;
+            }
             if (expr.return_type.id() == LogicalTypeId::DOUBLE) {
                 Require(std::isfinite(v.GetValue<double>()), "non-finite number");
             }
@@ -188,6 +265,19 @@ class Writer {
             Quote(expr.return_type.ToString());
             Put(R"(,"value":)");
             Quote(v.ToString());
+            break;
+        }
+        case ExpressionClass::BOUND_BETWEEN: {
+            const auto &test = expr.Cast<BoundBetweenExpression>();
+            Require(test.lower_inclusive && test.upper_inclusive, "exclusive BETWEEN");
+            Call("between", expr.return_type);
+            Put("[");
+            Scalar(*test.input, scope, depth + 1);
+            Put(",");
+            Scalar(*test.lower, scope, depth + 1);
+            Put(",");
+            Scalar(*test.upper, scope, depth + 1);
+            Put("]");
             break;
         }
         case ExpressionClass::BOUND_COMPARISON: {
@@ -201,6 +291,17 @@ class Writer {
             break;
         }
         case ExpressionClass::BOUND_OPERATOR: {
+            if (type == Expr::COMPARE_IN || type == Expr::COMPARE_NOT_IN) {
+                bool negated = type == Expr::COMPARE_NOT_IN;
+                if (negated) {
+                    Call("not", expr.return_type);
+                    Put("[");
+                }
+                Call("in", expr.return_type);
+                Args(expr.Cast<BoundOperatorExpression>().children, scope, depth + (negated ? 2 : 1));
+                if (negated) Put("}]");
+                break;
+            }
             const char *name;
             if (type == Expr::OPERATOR_NOT)
                 name = "not";
@@ -214,24 +315,19 @@ class Writer {
             Args(expr.Cast<BoundOperatorExpression>().children, scope, depth + 1);
             break;
         }
-        case ExpressionClass::BOUND_FUNCTION: {
-            const auto &fn = expr.Cast<BoundFunctionExpression>();
-            const auto &name = fn.function.name;
-            Require(fn.children.size() == 2 && !fn.IsVolatile(), "scalar function");
-            if (name == "~~" || name == "!~~") {
-                Call(name == "~~" ? "like" : "not_like", expr.return_type);
-            } else {
-                Require(!fn.bind_info && (name == "+" || name == "-" || name == "*"), "scalar function");
-                Call(name == "+" ? "add" : name == "-" ? "subtract" : "multiply", expr.return_type);
-            }
-            Args(fn.children, scope, depth + 1);
-            break;
-        }
+        case ExpressionClass::BOUND_FUNCTION: Function(expr.Cast<BoundFunctionExpression>(), scope, depth); break;
         case ExpressionClass::BOUND_AGGREGATE: {
             const auto &agg = expr.Cast<BoundAggregateExpression>();
-            Require(!agg.filter && !agg.order_bys && !agg.bind_info, "aggregate modifier");
+            const bool decimal_avg = agg.function.name == "avg" && agg.children.size() == 1 &&
+                                     agg.children[0]->return_type.id() == LogicalTypeId::DECIMAL;
+            Require(!agg.filter && !agg.order_bys && (!agg.bind_info || decimal_avg), "aggregate modifier");
+            if (decimal_avg) {
+                // IntegerAverageOperationHugeint finalizes in long double. The
+                // Substrait fp64 expression must have the same rounding boundary.
+                Require(agg.bind_info && LDBL_MANT_DIG == DBL_MANT_DIG, "decimal AVG finalizer precision");
+            }
             Put(R"({"op":"measure","name":)");
-            Quote(agg.function.name);
+            Quote(decimal_avg ? "avg_decimal_fp64" : agg.function.name);
             Put(R"(,"distinct":)");
             Put(agg.IsDistinct() ? "true" : "false");
             Put(R"(,"ty":)");
@@ -243,6 +339,29 @@ class Writer {
         case ExpressionClass::BOUND_CAST: {
             const auto &cast = expr.Cast<BoundCastExpression>();
             Require(!cast.bound_cast.cast_data && !cast.bound_cast.init_local_state, "custom cast");
+            if (cast.child->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+                const auto &v = cast.child->Cast<BoundConstantExpression>().value;
+                if (v.IsNull()) {
+                    if (v.type().id() != LogicalTypeId::SQLNULL) CheckType(v.type());
+                    Null(expr.return_type);
+                    break;
+                }
+                // DATE '...' binds as a string cast. Only collapse a fully parsed
+                // literal; keep fallible casts and TRY_CAST explicit.
+                if (expr.return_type.id() == LogicalTypeId::DATE && v.type().id() == LogicalTypeId::VARCHAR) {
+                    const auto &text = StringValue::Get(v);
+                    date_t date;
+                    idx_t pos = 0;
+                    bool special = false;
+                    if (Date::TryConvertDate(text.data(), text.size(), pos, date, special, true) ==
+                            DateCastResult::SUCCESS &&
+                        pos == text.size()) {
+                        Require(!special, "special DATE literal");
+                        DateLiteral(date);
+                        break;
+                    }
+                }
+            }
             Put(R"({"op":"cast","ty":)");
             Quote(expr.return_type.ToString());
             Put(R"(,"safe":)");
@@ -251,7 +370,21 @@ class Writer {
             Scalar(*cast.child, scope, depth + 1);
             break;
         }
-        case ExpressionClass::BOUND_CASE: throw Unsupported{"CASE expression"};
+        case ExpressionClass::BOUND_CASE: {
+            const auto &choice = expr.Cast<BoundCaseExpression>();
+            Require(!choice.case_checks.empty() && choice.else_expr, "invalid CASE");
+            Call("if_then", expr.return_type);
+            Put("[");
+            for (const auto &branch : choice.case_checks) {
+                Scalar(*branch.when_expr, scope, depth + 1);
+                Put(",");
+                Scalar(*branch.then_expr, scope, depth + 1);
+                Put(",");
+            }
+            Scalar(*choice.else_expr, scope, depth + 1);
+            Put("]");
+            break;
+        }
         default: throw Unsupported{"expression class"};
         }
         Put("}");
@@ -296,27 +429,73 @@ class Writer {
         return output;
     }
 
+    static const char *JoinName(JoinType type) {
+        switch (type) {
+        case JoinType::INNER: return "join";
+        case JoinType::LEFT: return "left_join";
+        case JoinType::RIGHT: return "right_join";
+        case JoinType::OUTER: return "full_join";
+        case JoinType::SEMI: return "semi_join";
+        case JoinType::ANTI: return "anti_join";
+        case JoinType::RIGHT_SEMI: return "right_semi_join";
+        case JoinType::RIGHT_ANTI: return "right_anti_join";
+        case JoinType::MARK: return "mark_join";
+        case JoinType::SINGLE: return "single_join";
+        default: throw Unsupported{"join type"};
+        }
+    }
+
+    static const char *DependentName(const LogicalDependentJoin &join) {
+        // Only the right subtree contains the predicate for these two forms.
+        // ANY also needs the comparison between the probe and right output.
+        Require(!join.is_lateral_join && !join.join_condition && !join.predicate && join.conditions.empty() &&
+                    join.arbitrary_expressions.empty() && join.expression_children.empty() &&
+                    !join.filter_pushdown && join.perform_delim && !join.correlated_columns.empty(),
+                "special dependent join");
+        if (join.join_type == JoinType::MARK && join.subquery_type == SubqueryType::EXISTS) return "exists_join";
+        if (join.join_type == JoinType::SINGLE && join.subquery_type == SubqueryType::SCALAR) return "scalar_join";
+        throw Unsupported{"dependent join type"};
+    }
+
     Bindings Join(const LogicalOperator &op, idx_t depth) {
         Require(op.children.size() == 2 && op.expressions.empty(), "unexpected join inputs");
         const bool cross = op.type == Op::LOGICAL_CROSS_PRODUCT;
-        if (cross) {
-            Put(R"({"op":"cross","left":)");
-        } else {
-            auto type = op.Cast<LogicalJoin>().join_type;
-            Require(type == JoinType::INNER || type == JoinType::LEFT, "join type");
-            Put(type == JoinType::INNER ? R"({"op":"join","left":)" : R"({"op":"left_join","left":)");
+        const bool dependent = op.type == Op::LOGICAL_DEPENDENT_JOIN;
+        const auto *scalar = cross ? ScalarInput(*op.children[1]) : nullptr;
+        const auto type = cross ? JoinType::INNER : op.Cast<LogicalJoin>().join_type;
+        if (type == JoinType::SINGLE || scalar) {
+            Require(Settings::Get<ScalarSubqueryErrorOnMultipleRowsSetting>(context),
+                    "non-strict scalar subquery");
         }
+        Put(R"({"op":)");
+        Quote(scalar      ? "single_join"
+              : cross     ? "cross"
+              : dependent ? DependentName(op.Cast<LogicalDependentJoin>())
+                          : JoinName(type));
+        Put(R"(,"left":)");
         auto both = Relation(*op.children[0], depth + 1);
+        const auto split = both.size();
         Put(R"(,"right":)");
+        if (scalar) {
+            nodes += 2; // The checked projection and aggregate above the scalar input.
+            auto right = Relation(*scalar, depth + 3);
+            Require(right.size() == 1 && split < 1024, "scalar subquery width");
+            Put(R"(,"condition":{"op":"lit","ty":"BOOLEAN","value":"true"}})");
+            both.emplace_back(op.children[1]->Cast<LogicalProjection>().table_index, 0);
+            return both;
+        }
+        if (dependent) outers.push_back(both);
         auto right = Relation(*op.children[1], depth + 1);
+        if (dependent) outers.pop_back();
         Require(both.size() + right.size() <= 1024, "join width limit");
         both.insert(both.end(), right.begin(), right.end());
         if (op.type == Op::LOGICAL_ANY_JOIN) {
             Put(R"(,"condition":)");
             Scalar(*op.Cast<LogicalAnyJoin>().condition, both, 0);
-        } else if (!cross) {
+        } else if (!cross && !dependent) {
             const auto &join = op.Cast<LogicalComparisonJoin>();
-            Require(!join.conditions.empty() && join.duplicate_eliminated_columns.empty() && !join.filter_pushdown,
+            Require(!join.conditions.empty() && join.duplicate_eliminated_columns.empty() &&
+                        join.mark_types.empty() && !join.filter_pushdown,
                     "special join condition");
             Put(R"(,"condition":)");
             auto comparison = [&](const JoinCondition &cond) {
@@ -337,7 +516,43 @@ class Writer {
             }
         }
         Put("}");
+        // ON sees both children. Parent expressions see only DuckDB's emitted columns.
+        if (type == JoinType::RIGHT_SEMI || type == JoinType::RIGHT_ANTI) return right;
+        if (type == JoinType::SEMI || type == JoinType::ANTI || type == JoinType::MARK) both.resize(split);
+        if (type == JoinType::MARK) both.emplace_back(op.Cast<LogicalJoin>().mark_index, 0);
         return both;
+    }
+
+    Bindings Cte(const LogicalMaterializedCTE &cte, idx_t depth) {
+        Require(cte.children.size() == 2 && cte.expressions.empty() && cte.correlated_columns.empty(),
+                "special CTE");
+        Put(R"({"op":"cte","index":)");
+        Put(std::to_string(cte.table_index));
+        Put(R"(,"input":)");
+        Relation(*cte.children[0], depth + 1);
+        Put(R"(,"body":)");
+        auto output = Relation(*cte.children[1], depth + 1);
+        // Binder::FinishCTE stores the body width. Each reference checks the definition separately.
+        Require(output.size() == cte.column_count, "CTE width mismatch");
+        Put("}");
+        return output;
+    }
+
+    Bindings CteRef(const LogicalCTERef &ref) {
+        Require(ref.children.empty() && ref.expressions.empty() && !ref.correlated_columns && !ref.is_recurring &&
+                    ref.chunk_types.size() <= 1024,
+                "special CTE reference");
+        Put(R"({"op":"cte_ref","index":)");
+        Put(std::to_string(ref.cte_index));
+        Put(R"(,"types":)");
+        Bindings output;
+        List(ref.chunk_types, [&](const LogicalType &type) {
+            CheckType(type);
+            Quote(type.ToString());
+            output.emplace_back(ref.table_index, output.size());
+        });
+        Put("}");
+        return output;
     }
 
     Bindings Relation(const LogicalOperator &op, idx_t depth) {
@@ -346,6 +561,7 @@ class Writer {
         const char *kind;
         switch (op.type) {
         case Op::LOGICAL_GET: return Read(op.Cast<LogicalGet>());
+        case Op::LOGICAL_DEPENDENT_JOIN:
         case Op::LOGICAL_COMPARISON_JOIN:
         case Op::LOGICAL_ANY_JOIN:
         case Op::LOGICAL_CROSS_PRODUCT: return Join(op, depth);
@@ -354,10 +570,10 @@ class Writer {
         case Op::LOGICAL_AGGREGATE_AND_GROUP_BY: kind = "aggregate"; break;
         case Op::LOGICAL_ORDER_BY: kind = "sort"; break;
         case Op::LOGICAL_LIMIT: kind = "fetch"; break;
-        case Op::LOGICAL_DEPENDENT_JOIN: throw Unsupported{"dependent join"};
-        case Op::LOGICAL_DISTINCT: throw Unsupported{"DISTINCT"};
+        case Op::LOGICAL_DISTINCT: kind = "distinct"; break;
+        case Op::LOGICAL_CTE_REF: return CteRef(op.Cast<LogicalCTERef>());
         case Op::LOGICAL_WINDOW: throw Unsupported{"window"};
-        case Op::LOGICAL_MATERIALIZED_CTE: throw Unsupported{"materialized CTE"};
+        case Op::LOGICAL_MATERIALIZED_CTE: return Cte(op.Cast<LogicalMaterializedCTE>(), depth);
         case Op::LOGICAL_DUMMY_SCAN: throw Unsupported{"constant query"};
         case Op::LOGICAL_EXECUTE: throw Unsupported{"prepared execution without a fresh bound tree"};
         default: throw Unsupported{"logical operator"};
@@ -368,6 +584,19 @@ class Writer {
         Put(R"(,"input":)");
         auto scope = Relation(*op.children[0], depth + 1);
         switch (op.type) {
+        case Op::LOGICAL_DISTINCT: {
+            const auto &d = op.Cast<LogicalDistinct>();
+            Require(d.distinct_type == DistinctType::DISTINCT && !d.order_by && op.expressions.empty() &&
+                        (d.distinct_targets.empty() || d.distinct_targets.size() == scope.size()),
+                    "DISTINCT ON");
+            for (idx_t i = 0; i < d.distinct_targets.size(); ++i) {
+                const auto &target = *d.distinct_targets[i];
+                Require(target.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF, "DISTINCT expression");
+                const auto &col = target.Cast<BoundColumnRefExpression>();
+                Require(!col.depth && col.binding == scope[i], "DISTINCT target");
+            }
+            break;
+        }
         case Op::LOGICAL_PROJECTION: {
             const auto &project = op.Cast<LogicalProjection>();
             Put(R"(,"exprs":)");
@@ -445,6 +674,8 @@ class Writer {
     }
 
   public:
+    explicit Writer(ClientContext &context) : context(context) {}
+
     const char *Write(const BoundStatement &stmt, const Tables &grants) {
         Put(R"({"names":)");
         Strings(stmt.names);
@@ -469,7 +700,7 @@ struct Result {
 };
 } // namespace
 
-bool Inspect(const BoundStatement &statement, const Tables &grants, Report &report) {
+bool Inspect(ClientContext &context, const BoundStatement &statement, const Tables &grants, Report &report) {
     bool missing = false;
     try {
         Inventory reads;
@@ -480,7 +711,7 @@ bool Inspect(const BoundStatement &statement, const Tables &grants, Report &repo
             report.tables += name;
             if (!grants.count(name)) missing = true;
         }
-        Writer writer;
+        Writer writer(context);
         Result result;
         auto status = loom_duckdb_audit(writer.Write(statement, grants), &result.value);
         report.bytes = result.value.len;

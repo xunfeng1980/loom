@@ -4,6 +4,7 @@
 #include <set>
 
 namespace duckdb {
+class ClientContext;
 class ExtensionLoader;
 void RegisterLoomAudit(ExtensionLoader &loader);
 
@@ -18,6 +19,6 @@ struct Report {
 };
 
 // Return false for the audit controls themselves. No SQL text is requested.
-bool Inspect(const BoundStatement &statement, const Tables &grants, Report &report);
+bool Inspect(ClientContext &context, const BoundStatement &statement, const Tables &grants, Report &report);
 } // namespace loom_audit
 } // namespace duckdb

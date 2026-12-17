@@ -43,7 +43,7 @@ static void Observe(PlannerExtensionInput &input, BoundStatement &statement) noe
         auto start = Clock::now();
         Event event;
         try {
-            if (!Inspect(statement, session->grants, event)) return;
+            if (!Inspect(input.context, statement, session->grants, event)) return;
         } catch (...) {
             event.status = "error";
             event.reason = "bound tree inspection failed";
