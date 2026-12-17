@@ -1,0 +1,22 @@
+meta: {id: elf64_header, endian: le}
+seq:
+  - {contents: [0x7f, 69, 76, 70]}
+  - {id: bits, type: u1, valid: 2}
+  - {id: endian, type: u1, valid: 1}
+  - {id: ei_version, type: u1, valid: 1}
+  - {id: abi, type: u1}
+  - {id: abi_version, type: u1}
+  - {contents: [0, 0, 0, 0, 0, 0, 0]}
+  - {id: e_type, type: u2}
+  - {id: machine, type: u2}
+  - {id: e_version, type: u4}
+  - {id: entry_point, type: u8}
+  - {id: ofs_program_headers, type: u8}
+  - {id: ofs_section_headers, type: u8}
+  - {id: flags, size: 4}
+  - {id: e_ehsize, type: u2}
+  - {id: program_header_size, type: u2}
+  - {id: num_program_headers, type: u2}
+  - {id: section_header_size, type: u2}
+  - {id: num_section_headers, type: u2}
+  - {id: section_names_idx, type: u2}

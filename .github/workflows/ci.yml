@@ -45,7 +45,7 @@ jobs:
       - name: Clippy
         run: cargo clippy --release --locked --workspace --no-default-features --features loom-mcp/duckdb -- -D warnings
 
-      - name: Run the packaged ARM64 Linux interpreter on four inputs
+      - name: Run the packaged ARM64 Linux interpreter on five inputs
         run: |
           rustup target add aarch64-unknown-linux-musl
           sudo apt-get install -y qemu-user
@@ -64,6 +64,7 @@ jobs:
           qemu-aarch64 ./loom run combined.substrait --input sensor2.bin | grep -F '[[4,33.0,50]]'
           qemu-aarch64 ./loom run packets.substrait --input packets.bin | grep -F '[[3,25.0,31]]'
           qemu-aarch64 ./loom run fixed.substrait --input fixed.bin --max-steps 60 | grep -F '[[3,25.0,31]]'
+          qemu-aarch64 ./loom run variable.substrait --input - --chunk-bytes 1 < variable.bin | grep -F '[[3,67.0,150]]'
           qemu-aarch64 ./loom inspect packets.substrait > capabilities.json
           python3 - <<'PY'
           import json
@@ -150,6 +151,17 @@ jobs:
           export DUCKDB_LIBRARY="$RUNNER_TEMP/libduckdb.so"
           cargo test --release --locked -p loom-sql --features jit,duckdb,duckdb-native
           cargo test --release --locked -p loom-sql --features duckdb-native --test duckdb_native
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Compare 20 upstream Kaitai schemas and exercise large streams
+        run: |
+          cargo build --release --locked -p loom-cli --features jit
+          npm ci --ignore-scripts --prefix conformance/kaitai
+          node conformance/kaitai/check.cjs --jit
+          python3 scripts/stream-input.py
 
       - name: Compare LLVM scalar UDFs with C++ and SQL
         run: |

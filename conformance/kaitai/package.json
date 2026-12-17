@@ -1,0 +1,10 @@
+{
+  "name": "loom-kaitai-conformance",
+  "private": true,
+  "scripts": { "test": "node check.cjs" },
+  "devDependencies": {
+    "kaitai-struct": "0.11.0",
+    "kaitai-struct-compiler": "0.11.0",
+    "yaml": "2.9.1"
+  }
+}
