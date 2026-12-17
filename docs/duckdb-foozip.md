@@ -69,6 +69,110 @@ The last two outputs demonstrate different interpretations of the same bytes.
 Use a trusted plan for the intended format. The BLAKE3 digest binds the input
 bytes to the plan, but cannot determine which algorithm the producer intended.
 
+## Write the decoder as a recursive DuckDB query
+
+The [decoder SQL](../assets/foozip/decode.sql) uses DuckDB recursion to
+express the first value, the byte cursor and the next value. Load the
+extension as above. The same SELECT runs directly in DuckDB and through
+the opt-in `loom_decode_sql` table function.
+
+```sql
+WITH RECURSIVE
+  src AS (SELECT content FROM read_blob('assets/foozip/sample.bin')),
+  decoded(pos, val) AS (
+      SELECT 4, loom_i32le(content, 0) FROM src
+      UNION ALL
+      SELECT pos + 1, val + loom_i8(content, pos)
+      FROM decoded CROSS JOIN src
+      WHERE pos < octet_length(content)
+  )
+SELECT val AS value FROM decoded ORDER BY pos;
+```
+
+The extension provides three bounds-checked DuckDB scalar functions.
+`loom_i32le` reads a signed little-endian 32-bit integer. `loom_i8` and
+`loom_u8` read signed and unsigned bytes. All take a BLOB and a zero-based
+INTEGER byte position and return INTEGER. Both builds support native recursion.
+
+Run from the repository root in the same DuckDB connection. No input plan
+file is required for these calls.
+
+```sql
+SET VARIABLE decoder = (SELECT content FROM read_text('assets/foozip/decode.sql'));
+SELECT route, reason, octet_length(plan) AS bytes
+FROM loom_decode_info(getvariable('decoder'));
+
+EXPLAIN SELECT * FROM loom_decode_sql(getvariable('decoder'));
+SELECT * FROM loom_decode_sql(getvariable('decoder'));
+
+SET VARIABLE stride_two = replace(getvariable('decoder'), 'pos + 1', 'pos + 2');
+SELECT route, reason FROM loom_decode_info(getvariable('stride_two'));
+SELECT * FROM loom_decode_sql(getvariable('stride_two'));
+```
+
+| Cursor | LLVM build | Values |
+| --- | --- | --- |
+| `pos + 1` | `loom_jit` with a 187-byte DecodeScan | 100, 103, 105, 109 |
+| `pos + 2` | `duckdb` with the original recursive CTE | 100, 103, 107 |
+
+The [matcher](../contrib/duckdb-ext/loom_decode_sql.cpp) walks DuckDB's
+parsed SQL tree. It checks two CTEs, a literal local file path, the four-byte
+seed, UNION ALL, a one-byte advance and an upper bound of
+`octet_length(content)`. The step expression may combine the previous value
+with exactly one byte read at the cursor using integer `+`, `-` or `xor`.
+The [producer](../crates/loom-substrait-scan/src/program.rs) derives the row
+count from byte consumption, binds the input digest and verifies the plan.
+Only the recursive CTE is replaced. DuckDB evaluates the outer SELECT.
+
+`loom_decode_info` inspects eligibility at bind time. Its `plan` column holds
+the decoder alone. It omits the path, position column and outer SQL. A
+nonmatching query has a NULL plan. The default build can generate decoder
+bytes, but executes the original SELECT because LLVM is unavailable.
+To save the decoder and replay it on the LLVM build, use
+
+```sql
+COPY (SELECT plan FROM loom_decode_info(getvariable('decoder')))
+TO 'target/sql-derived.substrait' (FORMAT BLOB);
+SELECT * FROM loom_scan('assets/foozip/sample.bin',
+                        substrait := 'target/sql-derived.substrait');
+```
+
+### Execution boundary
+
+Use this API only with **trusted SQL**. A single SELECT of at most 16 KiB
+can fall back to DuckDB with the permissions of the active connection.
+DuckDB is responsible for the resources and termination of that SELECT.
+This also applies to streams above the 4,194,304-row DecodeScan budget.
+File permission errors, malformed reads, verification errors and JIT
+arithmetic overflow propagate to the caller without a native retry.
+The JIT reads and hashes the file at bind time, then the existing scan
+rechecks and pins the bytes. Rebind after changing the file.
+The strict [SQL interfaces](duckdb-sql.md) and [plan host](../contrib/duckdb-ext/host/README.md)
+never use this fallback.
+
+### Local comparison
+
+```sh
+uv run contrib/duckdb-ext/tests/decode_sql.py
+uv run contrib/duckdb-ext/tests/decode_sql.py --jit --bench \
+    --extension target/udf-jit/loom.duckdb_extension
+```
+
+DuckDB 1.5.3 on macOS arm64, one thread, one warmup and five timed runs
+per query. Times are medians in milliseconds, including binding, execution
+and fetching ordered rows in Python. The manual plan was generated before
+timing. Both JIT paths include compilation. The native CTE uses the same
+byte readers.
+
+| Output rows | Native recursion | SQL to JIT | Handwritten plan to JIT |
+| ---: | ---: | ---: | ---: |
+| 4 | 0.685 | 2.199 | 2.034 |
+| 10,001 | 301.621 | 3.856 | 3.285 |
+
+The four-row sample favors native recursion. At 10,001 rows the automatic
+path was about 78 times faster than the native recursive CTE. The current
+matcher uses eligibility alone and has no cost model.
+
 ## Repeat the frozen-binary experiment
 
 With `uv` and `protoc` installed, run the following with a fresh output directory.

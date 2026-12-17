@@ -38,6 +38,12 @@ SELECT * FROM loom_query(
 This counts paid orders with matching customers. The result is east 3,
 north 3 and west 2. Omitting either grant rejects the query.
 
+For trusted recursive SQL that describes an integer decoder, use the
+[FooZip SQL example](duckdb-foozip.md#write-the-decoder-as-a-recursive-duckdb-query).
+The separate `loom_decode_sql` entry point can run native DuckDB SQL when
+the decoder cannot be lowered. The interfaces below keep their existing
+verification requirements.
+
 ## How the same query reaches DuckDB
 
 ```text

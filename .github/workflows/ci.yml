@@ -95,6 +95,7 @@ jobs:
         run: |
           python scripts/duckdb-plan.py
           python contrib/duckdb-ext/tests/sql.py --tpch
+          python contrib/duckdb-ext/tests/decode_sql.py
           python contrib/duckdb-ext/tests/audit.py --tpch
           python contrib/duckdb-ext/tests/connections.py
           python contrib/duckdb-ext/host/test_host.py
@@ -116,6 +117,7 @@ jobs:
         run: |
           python scripts/duckdb-plan.py --extension target/udf-jit/loom.duckdb_extension
           python contrib/duckdb-ext/tests/sql.py --tpch --extension target/udf-jit/loom.duckdb_extension
+          python contrib/duckdb-ext/tests/decode_sql.py --jit --extension target/udf-jit/loom.duckdb_extension
           python contrib/duckdb-ext/tests/audit.py --tpch --extension target/udf-jit/loom.duckdb_extension
 
       - name: Load the JIT extension before generating Substrait decode programs
