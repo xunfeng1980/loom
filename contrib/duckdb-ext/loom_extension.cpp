@@ -12,14 +12,14 @@
 // Scans own their bind and global state. Scalar UDF plans are immutable.
 
 #define DUCKDB_EXTENSION_MAIN
-#include "vendor/duckdb-src/duckdb.hpp"  // DuckDB v1.5.3 amalgamated header
+#include "duckdb.hpp"
 #include "loom_sql.hpp"
 #ifdef LOOM_UDF_JIT
 #include "loom_decode_jit.hpp"
 #endif
 
 extern "C" {
-#include "../../crates/loom-ffi/include/loom.h"
+#include "loom.h"
 }
 
 #include <atomic>

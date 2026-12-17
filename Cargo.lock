@@ -3592,6 +3592,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "loom-duckdb"
+version = "0.1.0"
+dependencies = [
+ "cbindgen",
+ "loom-ffi",
+ "prost",
+ "serde",
+ "serde_json",
+ "sqlparser",
+ "substrait-prost",
+]
+
+[[package]]
 name = "loom-ffi"
 version = "0.1.0"
 dependencies = [
@@ -3619,7 +3632,6 @@ dependencies = [
  "ron",
  "serde",
  "serde_json",
- "sqlparser",
  "substrait-prost",
  "tempfile",
  "tokio",

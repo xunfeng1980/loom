@@ -18,7 +18,7 @@ use substrait_prost::{
 mod expr;
 mod parse;
 mod project;
-mod wire;
+pub(crate) mod wire;
 
 use wire::rel;
 
@@ -29,10 +29,10 @@ pub(super) struct Schema {
 type Lookup<'a> = dyn FnMut(&str) -> Result<Schema> + 'a;
 type Result<T> = std::result::Result<T, String>;
 
-const MAX_COLUMNS: usize = 1024;
+pub(crate) const MAX_COLUMNS: usize = 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Kind {
+pub(crate) enum Kind {
     Bool,
     I32,
     I64,
@@ -260,7 +260,7 @@ pub(super) fn compile(sql: &str, lookup: &mut Lookup<'_>) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use loom_substrait_scan::validate_plan;
+    use loom_ffi::plan::validate_plan;
 
     fn catalog(name: &str) -> Result<Schema> {
         let fields = match name {

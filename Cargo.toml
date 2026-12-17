@@ -13,6 +13,7 @@ members = [
     "crates/loom-parquet-ingress",
     "crates/loom-safetensors-layout",
     "crates/loom-substrait-scan",
+    "contrib/duckdb-ext/rust",
 ]
 
 # Shared dependency versions — all downstream crates reference these via `.workspace = true`.

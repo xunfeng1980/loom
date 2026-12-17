@@ -14,7 +14,7 @@ use substrait_prost::{
 };
 
 impl Kind {
-    pub(super) fn from_catalog(name: &str) -> Result<Self> {
+    pub(crate) fn from_catalog(name: &str) -> Result<Self> {
         match name {
             "INTEGER" => Ok(Self::I32),
             "BIGINT" => Ok(Self::I64),
@@ -25,7 +25,7 @@ impl Kind {
         }
     }
 
-    pub(super) fn ty(self, nullable: bool) -> Type {
+    pub(crate) fn ty(self, nullable: bool) -> Type {
         let nullability = if nullable {
             ty::Nullability::Nullable
         } else {
@@ -57,13 +57,13 @@ impl Kind {
     }
 }
 
-pub(super) fn rel(node: RelType) -> Rel {
+pub(crate) fn rel(node: RelType) -> Rel {
     Rel {
         rel_type: Some(node),
     }
 }
 
-pub(super) fn col(index: usize) -> Expression {
+pub(crate) fn col(index: usize) -> Expression {
     use field_reference::{ReferenceType::DirectReference, RootType::RootReference};
     let field = reference_segment::StructField {
         field: index as i32,
@@ -82,7 +82,7 @@ pub(super) fn col(index: usize) -> Expression {
     }
 }
 
-pub(super) fn lit(value: expression::literal::LiteralType) -> Expression {
+pub(crate) fn lit(value: expression::literal::LiteralType) -> Expression {
     Expression {
         rex_type: Some(RexType::Literal(expression::Literal {
             literal_type: Some(value),
@@ -91,7 +91,7 @@ pub(super) fn lit(value: expression::literal::LiteralType) -> Expression {
     }
 }
 
-pub(super) fn arg(value: Expression) -> FunctionArgument {
+pub(crate) fn arg(value: Expression) -> FunctionArgument {
     FunctionArgument {
         arg_type: Some(ArgType::Value(value)),
     }
@@ -99,7 +99,7 @@ pub(super) fn arg(value: Expression) -> FunctionArgument {
 
 // Anchors are local to a Plan and assigned in order of first use. Both
 // library and signature come from the compiler's closed overload list.
-pub(super) fn declare(plan: &mut Plan, library: &str, name: &str) -> u32 {
+pub(crate) fn declare(plan: &mut Plan, library: &str, name: &str) -> u32 {
     let urn = format!("extension:io.substrait:functions_{library}");
     let library_id = plan
         .extension_urns

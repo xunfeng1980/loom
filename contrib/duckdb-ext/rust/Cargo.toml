@@ -1,0 +1,21 @@
+[package]
+name = "loom-duckdb"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "DuckDB SQL frontend and extension C ABI"
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+# Link the shared C ABI into the extension archive without the optional LLVM backend.
+loom-ffi = { path = "../../../crates/loom-ffi", default-features = false }
+prost = "0.14"
+serde = { workspace = true }
+serde_json = { workspace = true }
+sqlparser = { version = "=0.61.0", default-features = false, features = ["std"] }
+substrait-prost = { version = "=0.110.0", features = ["protox"] }
+
+[build-dependencies]
+cbindgen = { workspace = true }

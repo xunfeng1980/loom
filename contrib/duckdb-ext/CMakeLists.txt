@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.22)
 project(loom_duckdb_extension CXX)
 
 # ---------------------------------------------------------------------------
-# C++17 required (duckdb.hpp amalgamation uses C++17 features)
+# C++17 required (the pinned DuckDB headers use C++17 features)
 # ---------------------------------------------------------------------------
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -15,26 +15,41 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 # ---------------------------------------------------------------------------
 set(WORKSPACE_ROOT "${CMAKE_SOURCE_DIR}/../..")
 set(WORKSPACE_CARGO_TOML "${WORKSPACE_ROOT}/Cargo.toml")
-set(LIBLOOM_FFI "${WORKSPACE_ROOT}/target/release/libloom_ffi.a")
+set(LIBLOOM_DUCKDB "${WORKSPACE_ROOT}/target/release/libloom_duckdb.a")
 set(DUCKDB_VERSION v1.5.3)
 
+# The public amalgamation omits logical operators and planner callbacks.
+# The pinned source distribution includes DuckDB's own headers. We use only
+# those headers and do not build or link the Python binding.
+include(FetchContent)
+if(POLICY CMP0135)
+    cmake_policy(SET CMP0135 NEW)
+endif()
+FetchContent_Declare(duckdb_headers
+    URL "https://files.pythonhosted.org/packages/69/00/d579dcb2a536b6ea3a2563cdad6844f77d81a9b2d4b22a858097f2468acf/duckdb-1.5.3.tar.gz"
+    URL_HASH SHA256=df39428eb130faa35ae96fd35245bdeae6ecf43936250b116b5fead568eb9f16
+    TLS_VERIFY ON
+    SOURCE_SUBDIR external/duckdb/src/include
+)
+FetchContent_MakeAvailable(duckdb_headers)
+
 # ---------------------------------------------------------------------------
-# Step 1: cargo build trigger — ensures the sidecar staticlib is fresh before link.
+# Step 1: cargo build trigger — ensures the extension staticlib is fresh before link.
 # D-03: the staticlib must be rebuilt before the C++ extension links against it.
 # ---------------------------------------------------------------------------
-add_custom_target(loom_ffi_build ALL
-    BYPRODUCTS "${LIBLOOM_FFI}"
-    COMMAND cargo build -p loom-ffi --release --locked --no-default-features
+add_custom_target(loom_duckdb_build ALL
+    BYPRODUCTS "${LIBLOOM_DUCKDB}"
+    COMMAND cargo build -p loom-duckdb --release --locked --no-default-features
             --target-dir "${WORKSPACE_ROOT}/target"
             --manifest-path "${WORKSPACE_CARGO_TOML}"
     WORKING_DIRECTORY "${WORKSPACE_ROOT}"
-    COMMENT "Building libloom_ffi.a (sidecar-only staticlib, JIT/LLVM excluded)"
+    COMMENT "Building libloom_duckdb.a (SQL adapter and shared runtime, Rust JIT excluded)"
 )
 
 # ---------------------------------------------------------------------------
 # Step 2: The DuckDB extension shared library.
 # The UDF lowering and the existing scan share one Rust static library.
-# Includes: duckdb.hpp (amalgam) and loom.h (sidecar FFI header).
+# Includes: the DuckDB planner headers and both generated C headers.
 # ---------------------------------------------------------------------------
 add_library(loom_loadable_extension SHARED
     "${CMAKE_SOURCE_DIR}/loom_extension.cpp"
@@ -66,16 +81,17 @@ if(LOOM_UDF_JIT)
     target_link_libraries(loom_loadable_extension PRIVATE "${llvm_library}")
 endif()
 
-add_dependencies(loom_loadable_extension loom_ffi_build)
+add_dependencies(loom_loadable_extension loom_duckdb_build)
 
 target_include_directories(loom_loadable_extension PRIVATE
-    "${CMAKE_SOURCE_DIR}/vendor/duckdb-src"
+    "${duckdb_headers_SOURCE_DIR}/external/duckdb/src/include"
+    "${CMAKE_SOURCE_DIR}/rust/include"
     "${WORKSPACE_ROOT}/crates/loom-ffi/include"
 )
 
 # Link the Rust decoder on both platforms.
 target_link_libraries(loom_loadable_extension PRIVATE
-    "${LIBLOOM_FFI}"
+    "${LIBLOOM_DUCKDB}"
 )
 
 # ---------------------------------------------------------------------------
@@ -103,10 +119,6 @@ elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         message(FATAL_ERROR "Unsupported DuckDB Linux architecture: ${CMAKE_SYSTEM_PROCESSOR}")
     endif()
 
-    include(FetchContent)
-    if(POLICY CMP0135)
-        cmake_policy(SET CMP0135 NEW)
-    endif()
     FetchContent_Declare(duckdb_static_libs
         URL "https://github.com/duckdb/duckdb/releases/download/${DUCKDB_VERSION}/static-libs-linux-${DUCKDB_ARCH}.zip"
         URL_HASH "SHA256=${DUCKDB_SHA256}"

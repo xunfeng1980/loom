@@ -1,11 +1,13 @@
 // A SELECT is parsed by the bounded Loom frontend. Only the resulting
 // verified query is passed to DuckDB's SQL binder.
 #include "loom_sql.hpp"
-#include "vendor/duckdb-src/create_table_info.hpp"
-#include "vendor/duckdb-src/table_function_catalog_entry.hpp"
+#include "duckdb/parser/parsed_data/create_table_info.hpp"
+#include "duckdb/parser/constraints/not_null_constraint.hpp"
+#include "duckdb/catalog/catalog_entry/table_function_catalog_entry.hpp"
 
 extern "C" {
-#include "../../crates/loom-ffi/include/loom.h"
+#include "loom.h"
+#include "loom_duckdb.h"
 }
 
 namespace duckdb {

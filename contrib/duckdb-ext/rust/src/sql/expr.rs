@@ -16,7 +16,7 @@ use substrait_prost::{
 };
 
 impl Kind {
-    fn numeric(self) -> Result<&'static str> {
+    pub(crate) fn numeric(self) -> Result<&'static str> {
         match self {
             Self::I32 => Ok("i32"),
             Self::I64 => Ok("i64"),
