@@ -66,12 +66,27 @@ jobs:
           curl -fSL --retry 3 --retry-delay 2 \
             -o duckdb_cli.zip \
             https://github.com/duckdb/duckdb/releases/download/v1.5.3/duckdb_cli-linux-amd64.zip
+          echo "35caef1fecbc8d7e2c07de4fd2cdefc5189ec9ba9e1cca228fb1a1c48cc52a8a  duckdb_cli.zip" | sha256sum --check
           unzip duckdb_cli.zip
           chmod +x duckdb
           echo "DUCKDB_CLI=$(pwd)/duckdb" >> "$GITHUB_ENV"
 
+      - name: Install signed DuckDB 1.5.3 TPC-H extension
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fSL --retry 3 --retry-delay 2 \
+            -o tpch.duckdb_extension.gz \
+            https://extensions.duckdb.org/v1.5.3/linux_amd64/tpch.duckdb_extension.gz
+          echo "5c839ec2b55b11d4289cf4500bdb111fd5c13214cd195e0610ce5659ff39436f  tpch.duckdb_extension.gz" | sha256sum --check
+          # Check the signature before the tests enable unsigned local extensions.
+          "$DUCKDB_CLI" -no-init -bail -c "
+            SET extension_directory = '$RUNNER_TEMP/duckdb-extensions';
+            INSTALL '$RUNNER_TEMP/tpch.duckdb_extension.gz';
+            LOAD tpch;"
+          echo "DUCKDB_EXTENSION_DIRECTORY=$RUNNER_TEMP/duckdb-extensions" >> "$GITHUB_ENV"
+
       - name: Install Substrait test dependencies
-        run: python -m pip install substrait-protobuf==0.110.0 blake3==1.0.12 duckdb==1.5.3
+        run: python -m pip install substrait-protobuf==0.110.0 blake3==1.0.12 duckdb==1.5.3 ./contrib/pandas-ext
 
       - name: Run interpreter tests and DuckDB SQL regression checks
         run: bash scripts/duckdb-smoke-test.sh
@@ -79,9 +94,13 @@ jobs:
       - name: Compare whole Substrait plans with native DuckDB SQL
         run: |
           python scripts/duckdb-plan.py
-          python contrib/duckdb-ext/tests/sql.py
-          python contrib/duckdb-ext/tests/audit.py
+          python contrib/duckdb-ext/tests/sql.py --tpch
+          python contrib/duckdb-ext/tests/audit.py --tpch
           python contrib/duckdb-ext/tests/connections.py
+          python contrib/duckdb-ext/host/test_host.py
+
+      - name: Compare pandas and Loom plans on DuckDB
+        run: python -m unittest discover -s contrib/pandas-ext/tests -v
 
       - name: Compare LLVM scalar UDFs with C++ and SQL
         run: |
@@ -96,8 +115,8 @@ jobs:
       - name: Check whole plans on the LLVM build
         run: |
           python scripts/duckdb-plan.py --extension target/udf-jit/loom.duckdb_extension
-          python contrib/duckdb-ext/tests/sql.py --extension target/udf-jit/loom.duckdb_extension
-          python contrib/duckdb-ext/tests/audit.py --extension target/udf-jit/loom.duckdb_extension
+          python contrib/duckdb-ext/tests/sql.py --tpch --extension target/udf-jit/loom.duckdb_extension
+          python contrib/duckdb-ext/tests/audit.py --tpch --extension target/udf-jit/loom.duckdb_extension
 
       - name: Load the JIT extension before generating Substrait decode programs
         run: python scripts/duckdb-foozip.py --no-jit contrib/duckdb-ext/build/loom.duckdb_extension
