@@ -24,6 +24,8 @@ pub(super) fn supports(group: &str, name: &str, sig: &str) -> bool {
         ("arithmetic", "std_dev" | "variance") => matches!(sig, "req_fp32" | "req_fp64"),
         ("arithmetic", "corr") => matches!(sig, "fp32_fp32" | "fp64_fp64"),
         ("arithmetic_decimal", "sum" | "sum0" | "min" | "max") => sig == "dec",
+        (NUMERIC_URN, "sum") => matches!(sig, "i32" | "i64"),
+        (NUMERIC_URN, "avg") => sig == "dec",
         ("datetime", "min" | "max") => {
             matches!(sig, "date" | "pts" | "ptstz" | "pt" | "iyear" | "iday")
         }
@@ -198,6 +200,11 @@ impl Functions {
             return Err("expected aggregate or window function".into());
         }
         let (merge, distinct) = call.modifiers(name, sig, frame.is_some())?;
+        if group == NUMERIC_URN
+            && (call.phase != AggregationPhase::InitialToResult as i32 || frame.is_some())
+        {
+            return Err("numeric extension requires a complete aggregate".into());
+        }
         let mut fun = name;
         let integer_average = name == "avg" && sig.starts_with('i');
         let expected = if merge {
@@ -244,7 +251,26 @@ impl Functions {
             args.push(e);
         }
 
-        let ty = return_type(group, name, sig, &args)?;
+        let ty = match (group, name) {
+            (NUMERIC_URN, "sum") => typed(K::UserDefined(ty::UserDefined {
+                type_reference: self.i128_anchor.ok_or("missing i128 type declaration")?,
+                nullability: nullability(true),
+                ..Default::default()
+            })),
+            (NUMERIC_URN, "avg") => {
+                let K::Decimal(d) = kind(&args[0].ty)? else {
+                    return Err("expected decimal AVG argument".into());
+                };
+                if !(5..=18).contains(&d.precision) || d.scale > 17 {
+                    return Err("unsupported decimal AVG precision".into());
+                }
+                typed(K::Fp64(ty::Fp64 {
+                    nullability: nullability(true),
+                    ..Default::default()
+                }))
+            }
+            _ => return_type(group, name, sig, &args)?,
+        };
         if merge && args[0].ty != ty {
             return Err(format!("wrong intermediate type for {name}"));
         }

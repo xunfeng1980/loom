@@ -30,6 +30,9 @@ mod wire;
 
 pub use policy::ValidatedPlan;
 
+/// Explicit overloads for numeric results outside the standard function profile.
+pub const NUMERIC_URN: &str = "extension:io.loom:numeric";
+
 /// Validate a complete Plan using the pinned Substrait schema and Loom's
 /// typed expression profile. No database, file or execution grant is needed.
 pub fn validate(

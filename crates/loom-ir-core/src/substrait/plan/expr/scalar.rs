@@ -29,6 +29,7 @@ pub(super) fn supports(group: &str, name: &str, sig: &str) -> bool {
         ) => float(sig),
         ("arithmetic", "power" | "atan2") => pair(float),
         ("arithmetic_decimal", "add" | "subtract" | "multiply") => sig == "dec_dec",
+        (NUMERIC_URN, "multiply") => sig == "dec_dec",
         ("arithmetic_decimal", "abs" | "negate" | "sqrt") => sig == "dec",
         ("logarithmic", "ln" | "log10" | "log2") => float(sig) || matches!(sig, "i64" | "dec"),
         ("rounding", "floor" | "ceil") => float(sig),
@@ -306,7 +307,7 @@ fn result_type(group: &str, name: &str, args: &[Expr], optional: bool) -> Result
             nullability: nullability(optional),
             ..Default::default()
         })))),
-        "add" | "subtract" | "multiply" if group == "arithmetic_decimal" => {
+        "add" | "subtract" | "multiply" if matches!(group, "arithmetic_decimal" | NUMERIC_URN) => {
             let (K::Decimal(x), K::Decimal(y)) = (kind(first)?, kind(&args[1].ty)?) else {
                 return Err("expected decimals".into());
             };
@@ -319,7 +320,10 @@ fn result_type(group: &str, name: &str, args: &[Expr], optional: bool) -> Result
                     scale,
                 )
             };
-            if p > 38 && (name == "multiply" || s > 6) {
+            // Standard scale borrowing leaves up to six fractional digits
+            // intact. A wider exact product needs the explicit Loom overload.
+            let borrow = p > 38 && s > 6;
+            if s > 38 || borrow != (group == NUMERIC_URN) {
                 return Err("unsupported widened decimal intermediate".into());
             }
             let scale = s;

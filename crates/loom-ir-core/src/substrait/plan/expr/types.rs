@@ -32,7 +32,7 @@ macro_rules! metadata {
             K::Map($v) => $body,
             K::Func(_) => return Err("unsupported function-valued type".into()),
             K::Unbound(_) => return Err("unsupported unbound type".into()),
-            K::UserDefined(_) => return Err("unsupported user-defined type".into()),
+            K::UserDefined($v) => $body,
             K::Alias(_) => return Err("unresolved type alias".into()),
         }
     };
@@ -119,6 +119,7 @@ pub(super) fn short(t: &Type) -> Result<&'static str> {
         K::Varchar(_) => "vchar",
         K::FixedBinary(_) => "fbin",
         K::Decimal(_) => "dec",
+        K::UserDefined(_) => "i128",
         K::PrecisionTime(_) => "pt",
         K::PrecisionTimestamp(_) => "pts",
         K::PrecisionTimestampTz(_) => "ptstz",
@@ -146,6 +147,8 @@ fn render(t: &Type, depth: usize, remaining: &mut usize) -> Result<String> {
         K::I16(_) => "SMALLINT",
         K::I32(_) => "INTEGER",
         K::I64(_) => "BIGINT",
+        // expand() resolves the plan-local reference before rendering.
+        K::UserDefined(t) if t.type_parameters.is_empty() => "HUGEINT",
         K::Fp32(_) => "FLOAT",
         K::Fp64(_) => "DOUBLE",
         K::String(_) => "VARCHAR",
@@ -212,6 +215,13 @@ impl Functions {
             return Err("type alias nesting limit".into());
         }
         match kind(t)? {
+            K::UserDefined(u) => {
+                if self.i128_anchor != Some(u.type_reference) || !u.type_parameters.is_empty() {
+                    return Err("unsupported user-defined type or parameters".into());
+                }
+                nullable(t)?;
+                Ok(t.clone())
+            }
             K::Alias(a) => {
                 let id = a.type_alias_reference;
                 if path.contains(&id) {

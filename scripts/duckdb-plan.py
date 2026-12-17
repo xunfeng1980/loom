@@ -222,7 +222,11 @@ def order(index, direction=ASC):
 def function(plan, signature, output, *args):
     # Declare the actual extension overload. Zero is valid in both namespaces.
     library, name = signature.split(".", 1)
-    urn = f"extension:io.substrait:functions_{library}"
+    urn = (
+        "extension:io.loom:numeric"
+        if library == "loom"
+        else f"extension:io.substrait:functions_{library}"
+    )
     for entry in plan.extension_urns:
         if entry.urn == urn:
             break
@@ -239,7 +243,7 @@ def function(plan, signature, output, *args):
         fn.function_anchor, fn.name = anchor, name
     return dict(
         function_reference=fn.function_anchor,
-        output_type=typ(output),
+        output_type=typ(output) if isinstance(output, str) else output,
         arguments=[dict(value=e) for e in args],
     )
 
@@ -251,6 +255,66 @@ def scalar(plan, signature, output, *args):
 def aggregate(plan, signature, output, *args, **options):
     return algebra.AggregateFunction(
         phase=PHASE, **function(plan, signature, output, *args), **options
+    )
+
+
+def numeric_extensions(check):
+    def decimal(unscaled, precision, scale):
+        return lit(
+            decimal=dict(
+                value=unscaled.to_bytes(16, "little", signed=True), precision=precision, scale=scale
+            )
+        )
+
+    # Two maximum BIGINTs exceed i64. Check the schema as well as the digits.
+    p = new_plan()
+    wide = Type(user_defined=dict(type_reference=7, nullability=Type.NULLABILITY_NULLABLE))
+    total = aggregate(p, "loom.sum:i64", wide, lit(i64=2**63 - 1))
+    mean = aggregate(p, "loom.avg:dec", "fp64?", decimal(123, 15, 2))
+    rel = Rel(
+        aggregate=dict(
+            input=values(1, 2), groupings=[{}], measures=[dict(measure=total), dict(measure=mean)]
+        )
+    )
+    root(p, rel, "total", "mean")
+    check("missing_i128", p, error="missing i128")
+    p.extensions.add(extension_type=dict(extension_urn_reference=0, type_anchor=7, name="i128"))
+    check(
+        "native_aggregates",
+        p,
+        "SELECT SUM(9223372036854775807::BIGINT) AS total, "
+        "AVG(1.23::DECIMAL(15,2)) AS mean FROM (VALUES (1),(2)) t(x)",
+    )
+    p.extensions[-1].extension_type.type_anchor = 8
+    check("wrong_i128", p, error="user-defined type")
+
+    def product(library, left, right, scale):
+        p = new_plan()
+        result = Type(
+            decimal=dict(precision=38, scale=scale, nullability=Type.NULLABILITY_REQUIRED)
+        )
+        expr = scalar(p, library + ".multiply:dec_dec", result, left, right)
+        return root(p, Rel(project=dict(input=values(1), expressions=[expr], common=emit(1))), "v")
+
+    left = decimal(2986, 38, 2)
+    right = decimal(1000000, 38, 10)
+    check(
+        "preserve_scale",
+        product("loom", left, right, 12),
+        "SELECT 29.86::DECIMAL(38,2) * 0.0001000000::DECIMAL(38,10) AS v",
+    )
+    check(
+        "standard_scale",
+        product("arithmetic_decimal", left, decimal(5, 38, 1), 3),
+        "SELECT 29.86::DECIMAL(38,2) * 0.5::DECIMAL(38,1) AS v",
+    )
+    check("scale_loss", product("arithmetic_decimal", left, right, 12), error="widened decimal")
+    check("wrong_scale", product("loom", left, right, 6), error="output_type mismatch")
+    check(
+        "overscaled_product", product("loom", left, decimal(1, 38, 37), 38), error="widened decimal"
+    )
+    check(
+        "checked_product", product("loom", decimal(10**38 - 1, 38, 2), right, 12), error="overflow"
     )
 
 
@@ -1155,6 +1219,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="loom-plan-") as directory:
         suite = Suite(Path(directory), args.extension.resolve())
         pipeline(suite.check)
+        numeric_extensions(suite.check)
         expressions(suite.check)
         analytics(suite.check)
         relations(suite.check)

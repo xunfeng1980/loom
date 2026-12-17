@@ -165,12 +165,29 @@ a table or file grant.
 | Reads | Named tables, virtual rows, one local Parquet or delimited text file, four Loom extension tables, filters and top-level masks | No Iceberg metadata, globs, remote paths, file slices or nested read masks |
 | Relations | Project, filter, aggregate, grouping sets, sort, fetch, TopN with ties, sets, expand, window, references | No distributed exchange. Write, update and DDL are denied. No custom single, multi or leaf relation handlers |
 | Joins | Cross, logical, lateral, hash, merge and nested-loop forms with supported keys and conditions | Physical forms preserve result semantics. DuckDB chooses the algorithm. No custom key comparison functions |
-| Values | Typed literals, fields, parameters, aliases, casts, CASE, IN, subqueries, execution variables, inline and named lambdas | Supported precisions and casts only. Map keys must be unique. No function-valued outputs, custom types or subqueries inside lambdas |
+| Values | Typed literals, fields, parameters, aliases, casts, CASE, IN, subqueries, execution variables, inline and named lambdas | Supported precisions and casts only. Map keys must be unique. The only supported extension type is Loom's `i128`. No function-valued outputs or subqueries inside lambdas |
 | Functions | [Scalar overloads](../crates/loom-ir-core/src/substrait/plan/expr/scalar.rs), [aggregates and windows](../crates/loom-ir-core/src/substrait/plan/expr/analytic.rs), list callbacks and integer `generate_series` | Only registered URN and signature pairs. Partial aggregation, frame bounds, options and return types are checked per function |
 
 For a reproducible check, run `uv run scripts/duckdb-plan.py` after the
 default build. Use `--extension PATH` to test a separate LLVM build.
 `loom_scan` and the scalar UDF keep their narrower input contracts.
+
+### Numeric extension
+
+The [DuckDB audit adapter](../contrib/duckdb-ext/README.md) uses the
+[numeric extension](../contrib/duckdb-ext/numeric.yaml) for operations
+whose result types differ from the standard Substrait overloads. Declare
+`extension:io.loom:numeric` in the Plan and reference it by its local URN
+anchor. Consumers must implement the following signatures to replay them.
+
+| Signature | Contract |
+| --- | --- |
+| `multiply:dec_dec` | When P1 + P2 + 1 exceeds 38 and the combined scale is 7–38, keep that scale in a checked DECIMAL(38, S1 + S2). Reject overflow. Products that need no scale adjustment use standard `arithmetic_decimal`. |
+| `sum:i32`, `sum:i64` | Return nullable signed 128-bit `HUGEINT`. Declare the extension type `i128` once under this URN and use its type anchor in `Type.UserDefined`, without parameters or variations. Standard integer sums still return i64. |
+| `avg:dec` | Return nullable fp64 using the target DuckDB decimal finalizer. Supported input precision is 5–18 with scale up to 17. Last-bit rounding can depend on the target platform. |
+
+The two aggregate operations require the initial-to-result phase. The
+profile excludes window invocations and user-defined literals.
 
 ## Build a physical read
 

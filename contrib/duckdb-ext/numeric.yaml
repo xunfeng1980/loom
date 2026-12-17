@@ -1,0 +1,54 @@
+%YAML 1.2
+---
+urn: extension:io.loom:numeric
+description: Exact decimal products and native numeric aggregates for the DuckDB backend.
+types:
+  - name: i128
+    description: Signed 128-bit integer. The current producer emits only aggregate results.
+    structure:
+      value: string
+scalar_functions:
+  - name: multiply
+    description: >
+      Checked product when P1 + P2 + 1 exceeds 38 and the combined scale is
+      7 through 38. Preserve all fractional digits and fail on overflow.
+    impls:
+      - args:
+          - value: decimal<P1,S1>
+          - value: decimal<P2,S2>
+        options:
+          overflow:
+            values: [ERROR]
+        return: |-
+          scale = S1 + S2
+          DECIMAL<38, scale>
+aggregate_functions:
+  - name: sum
+    description: Sum signed integers in a signed 128-bit accumulator.
+    impls:
+      - args:
+          - value: i32
+        options:
+          overflow:
+            values: [ERROR]
+        nullability: DECLARED_OUTPUT
+        decomposable: NONE
+        return: u!i128?
+      - args:
+          - value: i64
+        options:
+          overflow:
+            values: [ERROR]
+        nullability: DECLARED_OUTPUT
+        decomposable: NONE
+        return: u!i128?
+  - name: avg
+    description: >
+      DuckDB native decimal average with the target platform's finalizer.
+      Accept precision 5 through 18 and scale at most 17.
+    impls:
+      - args:
+          - value: decimal<P,S>
+        nullability: DECLARED_OUTPUT
+        decomposable: NONE
+        return: fp64?

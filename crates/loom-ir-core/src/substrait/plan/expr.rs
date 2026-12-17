@@ -1,6 +1,6 @@
 //! Resolve Substrait function declarations and compile checked expressions.
 //! All SQL operators and function names come from the fixed lowering tables.
-use super::{quote, Expr, Result};
+use super::{quote, Expr, Result, NUMERIC_URN};
 use expression::{field_reference, reference_segment, RexType};
 use r#type::{self as ty, Kind as K};
 use std::{
@@ -26,6 +26,7 @@ const WORK_LIMIT: usize = 32 * 1024 * 1024;
 pub(super) struct Functions {
     lambdas: lambda::Lambdas,
     declarations: HashMap<u32, (String, String, String)>,
+    i128_anchor: Option<u32>,
     aliases: HashMap<u32, Type>,
     parameters: HashMap<u32, Expr>,
     bindings: HashMap<usize, Expr>,
@@ -40,6 +41,7 @@ impl Functions {
         let mut this = Self {
             lambdas: lambda::Lambdas::default(),
             declarations: HashMap::new(),
+            i128_anchor: None,
             aliases: HashMap::new(),
             parameters: HashMap::new(),
             bindings: HashMap::new(),
@@ -70,6 +72,15 @@ impl Functions {
             }
         }
         for declaration in &plan.extensions {
+            if let Some(MappingType::ExtensionType(t)) = &declaration.mapping_type {
+                if urns.get(&t.extension_urn_reference) != Some(&NUMERIC_URN)
+                    || t.name != "i128"
+                    || this.i128_anchor.replace(t.type_anchor).is_some()
+                {
+                    return Err("unknown or duplicate extension type".into());
+                }
+                continue;
+            }
             let Some(MappingType::ExtensionFunction(f)) = &declaration.mapping_type else {
                 return Err(
                     "missing declaration or unsupported extension type or variation".into(),
@@ -81,9 +92,12 @@ impl Functions {
                     f.extension_urn_reference
                 )
             })?;
-            let group = urn
-                .strip_prefix("extension:io.substrait:functions_")
-                .ok_or("unsupported function extension URN")?;
+            let group = match *urn {
+                NUMERIC_URN => NUMERIC_URN,
+                _ => urn
+                    .strip_prefix("extension:io.substrait:functions_")
+                    .ok_or("unsupported function extension URN")?,
+            };
             let (name, sig) = f
                 .name
                 .split_once(':')
@@ -108,6 +122,14 @@ impl Functions {
             {
                 return Err(format!("duplicate function anchor {}", f.function_anchor));
             }
+        }
+        if this.i128_anchor.is_none()
+            && this
+                .declarations
+                .values()
+                .any(|(g, name, _)| g == NUMERIC_URN && name == "sum")
+        {
+            return Err("missing i128 type declaration".into());
         }
         for a in &plan.type_aliases {
             let t = a.r#type.as_ref().ok_or("missing type alias definition")?;
@@ -487,6 +509,7 @@ impl Functions {
 fn cast_allowed(src: &str, dst: &str) -> bool {
     let numeric = |t: &str| matches!(t, "i8" | "i16" | "i32" | "i64" | "fp32" | "fp64" | "dec");
     match (src, dst) {
+        ("i128", target) if numeric(target) => true,
         (_, "str") => true,
         ("str" | "fchar" | "vchar", "date" | "pts" | "ptstz" | "pt" | "uuid" | "vbin" | "bool") => {
             true

@@ -118,6 +118,62 @@ fn aggregate_and_window_output_types_follow_the_declaration() {
 }
 
 #[test]
+fn numeric_sum_requires_a_matching_extension_type_and_complete_phase() {
+    use extensions::simple_extension_declaration::ExtensionType;
+    let mut p = plan("arithmetic", "sum:i32");
+    p.extension_urns[0].urn = NUMERIC_URN.into();
+    assert!(Functions::new(&p).is_err());
+    let mut decl = ExtensionType {
+        type_anchor: 72,
+        name: "i128".into(),
+        ..Default::default()
+    };
+    p.extensions.push(SimpleExtensionDeclaration {
+        mapping_type: Some(MappingType::ExtensionType(decl.clone())),
+    });
+    let f = Functions::new(&p).unwrap();
+    let wide = ty::UserDefined {
+        type_reference: 72,
+        nullability: nullability(true),
+        ..Default::default()
+    };
+    let mut call = AggregateFunction {
+        arguments: vec![arg(lit(LiteralType::I32(3)))],
+        output_type: Some(typed(K::UserDefined(wide.clone()))),
+        phase: AggregationPhase::InitialToResult as i32,
+        ..Default::default()
+    };
+    assert!(f.agg(&call, &[], None).unwrap().sql.contains("HUGEINT"));
+    call.phase = AggregationPhase::InitialToIntermediate as i32;
+    assert!(f.agg(&call, &[], None).is_err());
+    call.phase = AggregationPhase::InitialToResult as i32;
+    for invalid in [
+        ty::UserDefined {
+            type_reference: 73,
+            ..wide.clone()
+        },
+        ty::UserDefined {
+            type_variation_reference: 1,
+            ..wide.clone()
+        },
+        ty::UserDefined {
+            type_parameters: vec![Default::default()],
+            ..wide
+        },
+    ] {
+        assert!(f.resolve_type(&typed(K::UserDefined(invalid))).is_err());
+    }
+    call.output_type = Some(i64_type(true));
+    assert!(f.agg(&call, &[], None).is_err());
+    p.extensions.push(p.extensions[1].clone());
+    assert!(Functions::new(&p).is_err());
+    p.extensions.pop();
+    decl.name = "other".into();
+    p.extensions[1].mapping_type = Some(MappingType::ExtensionType(decl));
+    assert!(Functions::new(&p).is_err());
+}
+
+#[test]
 fn aliases_preserve_reference_nullability_and_reject_cycles() {
     let reference = typed(K::Alias(ty::TypeAliasReference {
         type_alias_reference: 0,
