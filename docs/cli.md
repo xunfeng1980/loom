@@ -20,8 +20,9 @@ Use [`loom compile` and `loom run`](program-distribution.md) to ship a reusable 
 
 Use [`loom compile analyze.sql --schema sensor.ksy -o analyze.substrait`](kaitai.md) to package a Kaitai reader and SQL together.
 Use [`loom inspect`](program-distribution.md#check-host-permissions-and-data-errors)
-to list functions, grants, possible errors and nullable fields before running
-a portable program. The host can restrict `loom run` with `--allow`,
+on the host or device to list supported backends and input limits along
+with functions, grants, possible errors and nullable fields. The host can
+restrict `loom run` with `--allow`,
 `--allow-functions`, `--on-error reject` and `--reject-nullable`.
 
 ## Choose an input

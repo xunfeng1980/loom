@@ -7,7 +7,9 @@ outcomes. No compiler, source queries, sample files or reference executor
 are needed. The expected values are maintained by hand.
 
 The [Rust adapter](../contrib/sql-ext/tests/conformance.rs) runs the same
-cases against each requested backend. From the repository root, run the
+cases against each requested backend. It also checks that preflight support
+agrees with the manifest's expected backend refusals before execution.
+From the repository root, run the
 device interpreter without the SQL or Kaitai frontends.
 
 ```sh

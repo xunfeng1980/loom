@@ -66,8 +66,17 @@ supported [Kaitai Struct](https://doc.kaitai.io/user_guide.html) subset and limi
 
 `loom inspect` reports the portable program's verified input contract,
 required capabilities, exact function signatures, possible failures and
-nullable output fields. It runs on the development machine without an input
-buffer or database. It describes requirements and never grants them.
+nullable output fields. It runs on both the development machine and the
+device without an input buffer or database. It never grants permissions.
+
+The `backends` object lists `interp`, `jit` and `duckdb` for this build.
+Each `status` is `supported`, `disabled` (excluded from this build),
+`unsupported` (this plan cannot run there) or `error` (preflight failed).
+Refusals give a reason. For programs with a decoder, supported backends
+report `max_input_rows`. The input contract includes `min_rows`,
+`header_steps` and `row_steps`. These checks use the plan alone. They do
+not probe the DuckDB installation, compile native code or establish that a
+particular file fits the host's limits.
 
 ```sh
 plan=contrib/sql-ext/tests/fixtures/analyze.substrait
@@ -137,7 +146,10 @@ done
 
 All three produce `[[3,20,31,75,25.0]]`. Try `--max-steps 4` or omit
 `--input` to check refusal. The caller selects the executor. A request
-for a particular executor never retries on a different one.
+for a particular executor never retries on a different one. The CLI checks
+host policy and backend support before opening the input file. It checks
+fixed-width row limits against the file size before reading the data and
+again against the actual buffer before decoding.
 
 | Executor | Portable execution boundary |
 | --- | --- |
@@ -194,6 +206,7 @@ extract it into an empty directory.
 ```sh
 tar -xzf loom-aarch64-linux.tar.gz
 sha256sum --check SHA256SUMS
+./loom inspect packets.substrait
 ./loom run temperature.substrait --input sensor.bin --allow decode
 ./loom run analyze.substrait --input sensor.bin
 ./loom run analyze.substrait --input sensor2.bin
@@ -229,8 +242,9 @@ CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
    The plan cannot choose a path or initiate network requests. DecodeInput
    uses a checked first record width and stride and requires a complete
    first record. RecordInput supports variable layouts and checks sizes,
-   repetition, progress and expressions against each buffer. Partial
-   records and trailing bytes fail.
+   repetition, progress and expressions against each buffer. EOF repetition
+   requires a complete first row, even after a header. An explicit count of
+   zero allows zero rows. Partial records and trailing bytes fail.
 3. **Execute.** The interpreter enforces arithmetic and resource checks.
    Programs are capped at 64 KiB and decoders at 4,194,304 rows and 64 MiB
    of input. This i32 example therefore accepts at most 16 MiB. The
@@ -240,9 +254,31 @@ CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
 
 The profile supports the [standalone SQL subset](../contrib/sql-ext/README.md),
 including the [stateful FooZip decoder](../contrib/sql-ext/examples/foozip.sql).
-Embedded callers can load `loom_sql::distribution::Program` once and call
-`run_with_backend` with fresh input and limits. The `run` convenience
-method selects the interpreter. Each CLI invocation loads the plan afresh.
+
+## Reuse a program in a Rust host
+
+`Program::load` verifies the plan and prepares decoder expressions once.
+Use `program.backend_capabilities()` to inspect the build and
+`program.prepare(backend)` to select an executor for repeated calls.
+
+```rust
+use loom_sql::{distribution::Program, Backend};
+
+let program = Program::load(&plan_bytes)?;
+let prepared = program.prepare(Backend::Auto)?;
+for bytes in inputs {
+    let result = prepared.run_authorized(Some(bytes), &limits, &policy)?;
+    consume(result);
+}
+```
+
+The Rust API's `Auto` selects JIT when supported and the interpreter when
+JIT is disabled or unsupported. Preflight errors stop preparation. The
+prepared view borrows the program and reuses backend checks and any lowered
+JIT kernel. Native compilation happens on execution. Every authorized call
+rechecks its policy and limits with fresh input and decoder state.
+`Program::run` still selects the interpreter. Each CLI invocation loads the
+plan afresh.
 
 Existing `DecodeScan` files stay bound to a specific length and digest.
 DuckDB's file binder rejects the portable input extension. Use `loom verify-plan FILE

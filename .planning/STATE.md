@@ -5,6 +5,12 @@ physical reads and scalar expressions.
 Physical plans use typed read extensions. The verified internal Kernel model,
 interpreter, LLVM paths and scoped Lean and K checks remain in place.
 
+Quick task 261217-hx3 on 2026-12-17 added [prepared programs and backend
+checks](../docs/program-distribution.md#reuse-a-program-in-a-rust-host).
+EOF streams now require at least one full row in both decoder formats.
+The host and ARM64 device report backend support before opening data.
+Each execution checks fresh grants, input and resource limits.
+
 Quick task 261217-gy9 on 2026-12-17 added [SQL over Kaitai records](../docs/kaitai.md).
 The same SQL can use either an anonymous integer stream or structured
 records. Both compiled programs ran in an ARM64 Linux VM without source
@@ -157,3 +163,4 @@ scalar wire format. Regenerate old artifacts using the [producer guide](../docs/
 | 261217-fhu | Separate plan validation and enforce per-run grants across three executors | 2026-12-17 | d93cf1b, f64fc35, a5e3f32 | [Summary](quick/261217-fhu-separate-verified-plans-from-duckdb-lowe/261217-fhu-SUMMARY.md) |
 | 261217-gh4 | Add a portable conformance suite, host grants, fallibility checks and Kaitai schemas | 2026-12-17 | 29a5eb6, 9ae5675, 0a9a858 | [Summary](quick/261217-gh4-portable-conformance-capabilities-fallib/261217-gh4-SUMMARY.md) |
 | 261217-gy9 | Compile SQL with Kaitai schemas and verify nested records on ARM64 Linux | 2026-12-17 | 1984a2b, 9976a79, ef56299 | [Summary](quick/261217-gy9-compose-portable-sql-with-verified-kaita/261217-gy9-SUMMARY.md) |
+| 261217-hx3 | Prepare typed decoders, unify EOF reads and check backend support before input I/O | 2026-12-17 | 98101ea, 99b01d7 | [Summary](quick/261217-hx3-unify-portable-decoder-semantics-prepare/261217-hx3-SUMMARY.md) |

@@ -84,8 +84,10 @@ Sized user types read from a local substream. Unused bytes in that region
 are padding. Outside those regions Loom requires exact file consumption.
 Every emitted record must advance the cursor. A partial record, an invalid
 field or an evaluation error aborts the whole run, even after valid rows.
-A record count of zero yields no rows. The original single-column
-`DecodeInput` format requires at least one complete element.
+For `repeat: eos`, both `DecodeInput` and `RecordInput` require at least
+one complete element. An empty stream or a header with no following row
+fails, including for previously compiled record plans. A `repeat: expr`
+count of zero still yields no rows if the input is fully consumed.
 
 This profile excludes imports, recursive or parameterized types, computed
 endianness, arbitrary seeks and positioned instances, custom processing,
@@ -96,9 +98,12 @@ forms and rejected combinations.
 
 ## Runtime and limits
 
-The compiler preserves the original `DecodeInput` encoding for unguarded,
-unvalidated single-column `repeat: eos` reads of `s1`, `u1`, `s2le` and
-`s4le`. The example aggregate on this layout runs on the interpreter, LLVM
+Single-column `repeat: eos` reads of `s1`, `u1`, `s2le` and `s4le` use
+`DecodeInput` when no data-dependent checks are needed. Adding a literal
+`if: true` or `valid: {expr: true}` to a plain read produces identical plan
+bytes. Compound expressions and range checks retain their grants and step
+costs. Loading an existing record plan preserves its encoding.
+The example aggregate on the simple layout runs on the interpreter, LLVM
 JIT and the host DuckDB adapter. Other layouts use the
 [`RecordInput` extension](../crates/loom-substrait-scan/scan.proto).
 The standalone interpreter implements it. Explicit JIT and DuckDB requests
@@ -107,7 +112,9 @@ extension to decode the data.
 
 The [runtime](../crates/loom-substrait-scan/src/record.rs) rechecks field
 types, child spans, dependencies, nullability, expressions and the declared
-schema on load. Only the host supplies the input. A record plan cannot
+schema on load. It prepares typed field and expression nodes once. Each
+run starts with a fresh cursor and checks the supplied data. Only the
+host supplies the input. A record plan cannot
 request a path. `loom inspect` reports the header and row step costs.
 Every field and expression term counts, including skipped branches.
 Grants cover decoder expressions as well as SQL. For this example, even
