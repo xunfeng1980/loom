@@ -1,0 +1,81 @@
+//! Cache the exact internally emitted module. It contains neither input
+//! pointers nor file digests. LLJIT owns the entry point until eviction.
+use super::*;
+use std::{
+    cell::RefCell,
+    collections::VecDeque,
+    ffi::{c_char, c_void, CStr, CString},
+    ptr::NonNull,
+};
+
+type Entry = unsafe extern "C" fn(*const c_void, u64, *mut i64) -> i32;
+unsafe extern "C" {
+    fn loom_sql_compile(
+        ir: *const c_char,
+        entry: *mut Option<Entry>,
+        err: *mut c_char,
+        size: usize,
+    ) -> *mut c_void;
+    fn loom_sql_dispose(engine: *mut c_void);
+}
+struct Engine {
+    handle: NonNull<c_void>,
+    entry: Entry,
+}
+impl Drop for Engine {
+    fn drop(&mut self) {
+        // SAFETY: the cache owns this engine exclusively and is thread-local.
+        unsafe { loom_sql_dispose(self.handle.as_ptr()) }
+    }
+}
+impl Engine {
+    fn compile(ir: &str) -> Result<Self> {
+        let ir = CString::new(ir)?;
+        let mut error = [0 as c_char; 1024];
+        let mut entry = None;
+        // SAFETY: all buffers live until compile returns. The bridge copies
+        // the module and always NUL terminates the diagnostic on failure.
+        let p =
+            unsafe { loom_sql_compile(ir.as_ptr(), &mut entry, error.as_mut_ptr(), error.len()) };
+        let handle = NonNull::new(p).with_context(|| {
+            format!(
+                "LLVM ORC: {}",
+                unsafe { CStr::from_ptr(error.as_ptr()) }.to_string_lossy()
+            )
+        })?;
+        Ok(Self {
+            handle,
+            entry: entry.context("missing kernel")?,
+        })
+    }
+}
+thread_local! {
+    static CACHE: RefCell<VecDeque<(String,Engine)>>=const{RefCell::new(VecDeque::new())};
+}
+pub(super) fn invoke(ir: String, data: &Source, rows: usize, out: &mut [i64]) -> Result<bool> {
+    CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        let pos = cache.iter().position(|(key, _)| key == &ir);
+        let pair = if let Some(i) = pos {
+            cache.remove(i).unwrap()
+        } else {
+            let engine = Engine::compile(&ir)?;
+            if cache.len() == 16 {
+                cache.pop_back();
+            }
+            (ir, engine)
+        };
+        let entry = pair.1.entry;
+        cache.push_front(pair);
+        let p = match data {
+            Source::Bytes(b) => b.as_ptr().cast(),
+            Source::Values(v) => v.as_ptr().cast(),
+        };
+        // SAFETY: run() builds the loop and buffers together. It checks a
+        // nonzero row count and the exact source/output layouts before this
+        // call. No borrowed pointer is retained by the generated code.
+        let code = unsafe { entry(p, rows as u64, out.as_mut_ptr()) };
+        ensure!(code == 0, "JIT INTEGER overflow");
+        Ok(pos.is_some())
+    })
+}

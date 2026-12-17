@@ -2,6 +2,8 @@
 mod decode;
 mod expr;
 mod frontend;
+#[cfg(feature = "jit")]
+mod jit;
 mod runtime;
 mod value;
 pub use value::Cell;
@@ -12,6 +14,20 @@ use substrait_prost::{plan_rel, rel::RelType, Plan, RelRoot};
 
 pub const MAX_INPUT: usize = loom_substrait_scan::program::MAX_ROWS as usize + 3;
 pub const MAX_SQL: usize = 16 * 1024;
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum Backend {
+    Interpreter,
+    Auto,
+    Jit,
+}
+
+#[derive(Debug)]
+pub struct Execution {
+    pub rows: Vec<Vec<Cell>>,
+    pub backend: Backend,
+    pub cache_hit: Option<bool>,
+}
 
 pub struct Query<'a> {
     plan: Plan,
@@ -121,6 +137,28 @@ impl Query<'_> {
             })
             .collect()
     }
+    /// Automatic selection falls back only for unsupported plan shapes.
+    /// Verification, compilation and execution errors are never retried.
+    pub fn run(&self, backend: Backend, limits: &Limits) -> Result<Execution> {
+        #[cfg(feature = "jit")]
+        if backend != Backend::Interpreter {
+            match jit::run(self, limits) {
+                Err(e) if backend == Backend::Auto && e.is::<jit::Unsupported>() => {}
+                result => return result,
+            }
+        }
+        #[cfg(not(feature = "jit"))]
+        ensure!(
+            backend != Backend::Jit,
+            "rebuild loom-sql with --features jit"
+        );
+        Ok(Execution {
+            rows: self.interpret(limits)?,
+            backend: Backend::Interpreter,
+            cache_hit: None,
+        })
+    }
+
     pub fn execute_with(&self, limits: &Limits) -> Result<Vec<Vec<Cell>>> {
         self.interpret(limits)
     }

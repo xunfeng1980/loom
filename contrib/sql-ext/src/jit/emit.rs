@@ -1,0 +1,202 @@
+//! Lower a verified INTEGER/BOOLEAN expression to SSA. All inputs are i32
+//! widened to i64. This leaves room for an exact product and a NULL sentinel.
+//! Only constant opcodes, generated temporaries and typed integers enter IR.
+use super::*;
+use substrait_prost::expression::{literal::LiteralType as L, RexType};
+
+#[derive(Default)]
+pub(super) struct Emitter {
+    pub body: String,
+    counter: usize,
+}
+#[derive(Clone)]
+pub(super) struct Slot {
+    pub value: String,
+    pub boolean: bool,
+}
+impl Slot {
+    pub fn int(value: String) -> Self {
+        Self {
+            value,
+            boolean: false,
+        }
+    }
+    fn boolean(value: String) -> Self {
+        Self {
+            value,
+            boolean: true,
+        }
+    }
+}
+impl Emitter {
+    pub fn temp(&mut self, expr: String) -> String {
+        self.counter += 1;
+        let name = format!("%t{}", self.counter);
+        self.body.push_str(&format!("  {name} = {expr}\n"));
+        name
+    }
+    pub fn test(&mut self, cond: &str, a: &str, b: &str) -> String {
+        self.temp(format!("icmp {cond} i64 {a}, {b}"))
+    }
+    pub fn both(&mut self, a: &str, b: &str) -> String {
+        self.temp(format!("and i1 {a}, {b}"))
+    }
+    pub fn choose(&mut self, test: &str, a: &str, b: &str) -> String {
+        self.temp(format!("select i1 {test}, i64 {a}, i64 {b}"))
+    }
+    // Expressions in skipped CASE arms, filtered rows and the right side
+    // of short-circuited predicates cannot raise an arithmetic exception.
+    pub fn math(&mut self, op: &str, a: &str, b: &str, active: &str) -> String {
+        let v = self.temp(format!("{op} i64 {a}, {b}"));
+        let narrow = self.temp(format!("trunc i64 {v} to i32"));
+        let wide = self.temp(format!("sext i32 {narrow} to i64"));
+        let bad = self.test("ne", &v, &wide);
+        let fail = self.both(active, &bad);
+        let n = self.counter;
+        self.body.push_str(&format!(
+            "  br i1 {fail}, label %overflow, label %ok{n}\nok{n}:\n"
+        ));
+        v
+    }
+    pub fn expr(&mut self, q: &Query, x: &Expression, row: &[Slot], live: &str) -> Result<Slot> {
+        match x.rex_type.as_ref().context("missing expression")? {
+            RexType::Literal(l) => match &l.literal_type {
+                Some(L::I32(v)) => Ok(Slot::int(v.to_string())),
+                Some(L::Boolean(v)) => Ok(Slot::boolean(i32::from(*v).to_string())),
+                Some(L::Null(t)) => Ok(Slot {
+                    value: NULL.into(),
+                    boolean: boolean(t)?,
+                }),
+                _ => Err(Unsupported.into()),
+            },
+            RexType::Selection(_) => row.get(index(x)?).cloned().context("invalid field"),
+            RexType::Cast(c) => {
+                boolean(c.r#type.as_ref().context("missing type")?)?;
+                self.expr(
+                    q,
+                    c.input.as_deref().context("missing cast input")?,
+                    row,
+                    live,
+                )
+            }
+            RexType::IfThen(c) => {
+                let mut pending = live.to_owned();
+                let mut arms = vec![];
+                for branch in &c.ifs {
+                    let cond = self.expr(
+                        q,
+                        branch.r#if.as_ref().context("missing condition")?,
+                        row,
+                        &pending,
+                    )?;
+                    let yes = self.test("eq", &cond.value, "1");
+                    let active = self.both(&yes, &pending);
+                    let v = self.expr(
+                        q,
+                        branch.then.as_ref().context("missing branch")?,
+                        row,
+                        &active,
+                    )?;
+                    let no = self.test("ne", &cond.value, "1");
+                    pending = self.both(&pending, &no);
+                    arms.push((yes, v.value));
+                }
+                let mut v = self.expr(
+                    q,
+                    c.r#else.as_deref().context("missing ELSE")?,
+                    row,
+                    &pending,
+                )?;
+                for (yes, then) in arms.into_iter().rev() {
+                    v.value = self.choose(&yes, &then, &v.value)
+                }
+                Ok(v)
+            }
+            RexType::ScalarFunction(f) => {
+                let op = q.op(f.function_reference)?;
+                let is_bool = boolean(f.output_type.as_ref().context("missing function type")?)?;
+                let mut args = f.arguments.iter();
+                let a = self
+                    .expr(
+                        q,
+                        argument(args.next().context("missing argument")?)?,
+                        row,
+                        live,
+                    )?
+                    .value;
+                if matches!(op, "is_null" | "is_not_null" | "not") {
+                    let cond = if op == "is_not_null" { "ne" } else { "eq" };
+                    let test = self.test(cond, &a, if op == "not" { "0" } else { NULL });
+                    let mut v = self.choose(&test, "1", "0");
+                    if op == "not" {
+                        let ok = self.test("ne", &a, NULL);
+                        v = self.choose(&ok, &v, NULL)
+                    }
+                    return Ok(Slot::boolean(v));
+                }
+                let skip = match op {
+                    "and" => Some("0"),
+                    "or" => Some("1"),
+                    _ => None,
+                };
+                let rhs = if let Some(force) = skip {
+                    let need = self.test("ne", &a, force);
+                    self.both(live, &need)
+                } else {
+                    live.to_owned()
+                };
+                let b = self
+                    .expr(
+                        q,
+                        argument(args.next().context("missing argument")?)?,
+                        row,
+                        &rhs,
+                    )?
+                    .value;
+                let av = self.test("ne", &a, NULL);
+                let bv = self.test("ne", &b, NULL);
+                let valid = self.both(&av, &bv);
+                if let Some(force) = skip {
+                    let l = self.test("eq", &a, force);
+                    let r = self.test("eq", &b, force);
+                    let either = self.temp(format!("or i1 {l}, {r}"));
+                    let other = self.choose(&valid, if op == "and" { "1" } else { "0" }, NULL);
+                    return Ok(Slot::boolean(self.choose(&either, force, &other)));
+                }
+                let v = match op {
+                    "add" | "subtract" | "multiply" => {
+                        let active = self.both(live, &valid);
+                        let inst = match op {
+                            "add" => "add",
+                            "subtract" => "sub",
+                            _ => "mul",
+                        };
+                        self.math(inst, &a, &b, &active)
+                    }
+                    "least" | "greatest" => {
+                        let cmp = self.test(if op == "least" { "slt" } else { "sgt" }, &a, &b);
+                        self.choose(&cmp, &a, &b)
+                    }
+                    _ => {
+                        let cond = match op {
+                            "gt" => "sgt",
+                            "gte" => "sge",
+                            "lt" => "slt",
+                            "lte" => "sle",
+                            "equal" => "eq",
+                            "not_equal" => "ne",
+                            _ => return Err(Unsupported.into()),
+                        };
+                        let cmp = self.test(cond, &a, &b);
+                        self.choose(&cmp, "1", "0")
+                    }
+                };
+                Ok(Slot {
+                    value: self.choose(&valid, &v, NULL),
+                    boolean: is_bool,
+                })
+            }
+            _ => Err(Unsupported.into()),
+        }
+    }
+}

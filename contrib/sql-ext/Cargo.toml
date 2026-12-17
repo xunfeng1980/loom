@@ -13,3 +13,9 @@ serde.workspace = true
 serde_json.workspace = true
 sqlparser = { version = "=0.61.0", default-features = false, features = ["std"] }
 substrait-prost = { version = "=0.110.0", features = ["protox"] }
+
+[features]
+jit = ["dep:cc"]
+
+[build-dependencies]
+cc = { version = "1", optional = true }
