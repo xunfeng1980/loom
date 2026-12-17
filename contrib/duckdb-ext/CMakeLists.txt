@@ -127,13 +127,21 @@ elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         TLS_VERIFY ON
     )
     FetchContent_MakeAvailable(duckdb_static_libs)
+    find_package(Threads REQUIRED)
     # The release archives reference each other, including the generated
     # extension loader. Rescan until the linker has resolved all references.
     file(GLOB duckdb_archives "${duckdb_static_libs_SOURCE_DIR}/lib*.a")
     target_link_libraries(loom_loadable_extension PRIVATE
-        "-Wl,--start-group" ${duckdb_archives} "-Wl,--end-group" ${CMAKE_DL_LIBS}
+        "-Wl,--start-group" ${duckdb_archives} "-Wl,--end-group"
+        Threads::Threads ${CMAKE_DL_LIBS}
     )
-    target_compile_options(loom_loadable_extension PRIVATE "-fvisibility=hidden")
+    # DuckDB's release archive defines static constexpr members such as
+    # FileFlags::FILE_FLAGS_READ out of line. GCC's C++17 GNU_UNIQUE copies
+    # conflict with those definitions in ld.bfd. Emit weak copies like Clang.
+    target_compile_options(loom_loadable_extension PRIVATE
+        "-fvisibility=hidden"
+        "$<$<CXX_COMPILER_ID:GNU>:-fno-gnu-unique>"
+    )
     target_link_options(loom_loadable_extension PRIVATE
         "-Wl,--exclude-libs,ALL" "-Wl,-z,defs" "-Wl,--gc-sections"
     )
