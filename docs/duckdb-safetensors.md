@@ -12,6 +12,59 @@ with `loom sidecar generate model.safetensors --tensor NAME`.
 | Default or `--format indexed` | `loom.physical.v1.IndexedScan` | `model.safetensors.substrait` | Auto-discovered or explicit |
 | `--format fixed-width` | `loom.scan.v1.FixedWidthScan` | `model.safetensors.fixed-width.substrait` | Explicit `substrait := 'path'` |
 
+## Decode MiniLM using DuckDB SQL alone
+
+The [decoder query](../scripts/duckdb-safetensors.sql) reads the original
+checkpoint with the existing extension and no adjacent plan. From the
+repository root, load the extension and set `checkpoint` to one local file.
+The [download instructions](#run-the-readme-example) below include its hash.
+
+```sql
+LOAD 'contrib/duckdb-ext/build/loom.duckdb_extension';
+SET VARIABLE checkpoint = 'model.safetensors';
+SET VARIABLE decoder = (SELECT content FROM read_text('scripts/duckdb-safetensors.sql'));
+SELECT route, reason FROM loom_decode_info(getvariable('decoder'));
+
+CREATE TEMP TABLE weights AS SELECT * FROM loom_decode_sql(getvariable('decoder'));
+SELECT dtype, count(DISTINCT tensor) AS tensors,
+       sum(coalesce(len(f32), len(i64))) AS elements
+FROM weights GROUP BY dtype ORDER BY dtype;
+
+SELECT shape, row_id, f32[1:4] AS first_values
+FROM weights WHERE tensor = 'embeddings.word_embeddings.weight' AND row_id = 0;
+```
+
+The query reads the 8-byte length, decodes the JSON header and adds each
+relative offset to the payload start. It checks shapes, spans and coverage
+before expanding rows. Each F32 word is read with `loom_i32le` and converted
+through `BIT` to preserve its bit pattern. The I64 path combines two words.
+One-dimensional tensors produce one list. Matrices produce one list per
+zero-based row. The SDK comparison covered 103 F32 tensors (22,713,216
+values) and one I64 tensor (512 values), all byte-identical.
+
+This example uses [trusted SQL fallback](duckdb-foozip.md#execution-boundary).
+The route is `duckdb` even on the LLVM build. The JSON and variable tensor
+layouts fall outside the recursive integer matcher. The SQL checks run in
+DuckDB with the current connection's privileges. No Loom plan is verified.
+Use this example with a single trusted MiniLM file. It loads the entire file
+into memory and only handles nonempty rank-one or rank-two F32 and I64
+tensors with offsets that fit a signed 32-bit reader.
+
+For the [Paris query](#find-the-nearest-tokens-to-paris), use the following
+body for the `weights` CTE to include decoding in the query time.
+
+```sql
+SELECT row_id + 1 AS ordinality, f32::FLOAT[384] AS vec
+FROM loom_decode_sql(getvariable('decoder'))
+WHERE tensor = 'embeddings.word_embeddings.weight'
+```
+
+On macOS arm64 with DuckDB 1.5.3 and one thread, the same top five tokens
+and scores took 672 ms via SQL and 98 ms via an existing FixedWidthScan
+plan. These are medians of five alternating runs after one warmup, including
+binding and result fetching, excluding offline plan generation. Separately,
+materializing all 104 tensors into a temporary table took 1.31 s.
+
 ## What travels in the Substrait plan
 
 The producer writes a binary Substrait 0.110.0 `Plan` with one root and one
@@ -117,6 +170,8 @@ python3.12 -m venv "$dest/venv"
 "$dest/venv/bin/python" scripts/duckdb-safetensors.py --minilm "$dest" --json "$dest/results.json"
 ```
 
+The test first compares all SQL-decoded tensors with the SDK and checks
+that the nearest tokens and scores match the two plan readers.
 For each plan the test checks all 11,720,448 float32 values byte for byte
 against the reference SDK and compares NumPy's top five IDs, tokens and
 scores within an absolute score tolerance of 0.000002. The test exports only the SQL

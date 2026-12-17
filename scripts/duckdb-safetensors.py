@@ -29,6 +29,7 @@ DUCKDB = os.environ.get("DUCKDB_CLI") or (
 )
 DUCKDB = Path(shutil.which(str(DUCKDB)) or DUCKDB).resolve()
 WEIGHT = "embeddings.word_embeddings.weight"
+DECODER = "loom_decode_sql(getvariable('decoder'))"
 MODES = ("fixed_width", "indexed")
 THREADS = 4
 DUCK_ARGS = [DUCKDB, "-no-init", "-batch", "-bail", "-csv", "-noheader"]
@@ -130,7 +131,66 @@ def compare(path, work, mode, selected=None):
     )
 
 
+def decoder_setup(path):
+    sql = ROOT / "scripts/duckdb-safetensors.sql"
+    return (
+        f"SET VARIABLE checkpoint = {q(path)}; "
+        f"SET VARIABLE decoder = (SELECT content FROM read_text({q(sql)})); "
+    )
+
+
+def compare_decoder(path, work):
+    setup = decoder_setup(path)
+    route = query(
+        setup
+        + "SELECT route, plan IS NULL FROM loom_decode_info(getvariable('decoder'))"
+    )
+    assert route == "duckdb,true", route
+    out = work / "decoder.parquet"
+    query(
+        setup + f"COPY (SELECT * FROM {DECODER} ORDER BY tensor, row_id) "
+        f"TO {q(out)} (FORMAT PARQUET, COMPRESSION UNCOMPRESSED)"
+    )
+    got = pq.read_table(out)
+    offset = total = 0
+    with safe_open(path, framework="np") as sdk:
+        names = sorted(sdk.keys())
+        for name in names:
+            expected = sdk.get_tensor(name)
+            rows = 1 if expected.ndim == 1 else len(expected)
+            part = got.slice(offset, rows)
+            assert part["tensor"].to_pylist() == [name] * rows
+            assert part["shape"].to_pylist() == [list(expected.shape)] * rows
+            assert part["row_id"].to_pylist() == list(range(rows))
+            dtype = "F32" if expected.dtype == np.float32 else "I64"
+            assert part["dtype"].to_pylist() == [dtype] * rows
+            col = part[dtype.lower()].combine_chunks()
+            assert np.all(np.diff(col.offsets.to_numpy()) == expected.shape[-1])
+            values = col.flatten().to_numpy()
+            assert values.dtype == expected.dtype
+            assert values.tobytes() == expected.tobytes(), name
+            total += expected.size
+            offset += rows
+    assert offset == len(got)
+    print(f"PASS SQL fallback {path.name} tensors={len(names)} exact_values={total}")
+
+
 def fixtures(work):
+    sample = work / "decoder.safetensors"
+    save_file(
+        {
+            "ids": np.array([-(2**63), -1, 2**32, 2**63 - 1], dtype=np.int64),
+            "weights": np.array([[1.0, -0.0], [-0.5, 0.125]], dtype=np.float32),
+        },
+        sample,
+        metadata={"source": "sql"},
+    )
+    compare_decoder(sample, work)
+    sample.write_bytes(sample.read_bytes()[:-1])
+    query(decoder_setup(sample) + f"SELECT * FROM {DECODER}", error="layout")
+    sample.write_bytes(b"\xff" * 8)
+    query(decoder_setup(sample) + f"SELECT * FROM {DECODER}", error="header length")
+
     path = work / "vectors.safetensors"
     rng = np.random.default_rng(7)
     n = 33777
@@ -337,6 +397,16 @@ def minilm(directory, work):
     vocab = (directory / "vocab.txt").read_text().splitlines()
     native_control(path)
     sql = (ROOT / "scripts/duckdb-minilm.sql").read_text()
+    compare_decoder(path, work)
+    # Reuse the exact same vocabulary, distance and ordering as the plan test.
+    tail = sql.split("), tokens AS MATERIALIZED (", 1)[1]
+    sql_result = query(
+        decoder_setup(path)
+        + "WITH weights AS MATERIALIZED ("
+        + f"SELECT row_id + 1 AS ordinality, f32::FLOAT[384] AS vec FROM {DECODER} "
+        + f"WHERE tensor = {q(WEIGHT)}), tokens AS MATERIALIZED ({tail}",
+        cwd=directory,
+    )
     queries = {}
     baseline = None
     for mode in MODES:
@@ -353,6 +423,7 @@ def minilm(directory, work):
             baseline = actual
         assert actual == baseline
     assert queries["indexed"] != queries["fixed_width"]
+    assert sql_result == baseline
     result = list(csv.reader(baseline.splitlines()))
     with safe_open(path, framework="np") as f:
         w = f.get_tensor(WEIGHT).astype(np.float64)
