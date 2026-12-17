@@ -15,6 +15,8 @@
 
 #define LOOM_PLAN_MAX_BYTES 1048576
 
+#define LOOM_SQL_MAX_BYTES (16 * 1024)
+
 #define LOOM_DECODE_MAX_OPS 16
 
 #define LOOM_UDF_MAX_BYTES 4096
@@ -48,6 +50,23 @@ typedef struct LoomIndex LoomIndex;
 typedef struct LoomScanPlan LoomScanPlan;
 
 typedef struct RuntimeAbiVersion RuntimeAbiVersion;
+
+typedef struct LoomSqlColumn {
+  const char *name;
+  const char *type_name;
+  bool nullable;
+} LoomSqlColumn;
+
+typedef const char *(*LoomSqlLookup)(void *context,
+                                     const char *table,
+                                     const struct LoomSqlColumn **columns,
+                                     uintptr_t *count);
+
+typedef struct LoomSqlResult {
+  uint8_t *bytes;
+  uintptr_t len;
+  char *text;
+} LoomSqlResult;
 
 typedef struct LoomDecodeProgram {
   uint64_t rows;
@@ -340,6 +359,26 @@ int32_t loom_plan_compile(const uint8_t *bytes,
                           const char *input,
                           uintptr_t root,
                           char **out);
+
+/**
+ * Translate one restricted SELECT. Export returns verified Protobuf bytes.
+ * Inline mode returns only the bound SQL produced by the verified plan.
+ * On failure text may contain a diagnostic. Free bytes via loom_free_bytes
+ * and text via loom_free_cstr when non-null.
+ *
+ * # Safety
+ * All strings must be NUL terminated. Tables must contain table_count valid
+ * pointers, or may be null for zero. The lookup callback must not unwind
+ * and its strings and column array must live until the next lookup. Context
+ * must be valid for that callback. Out must be writable and disjoint.
+ */
+int32_t loom_sql_prepare(const char *sql,
+                         LoomSqlLookup lookup,
+                         void *context,
+                         bool export_plan,
+                         const char *const *tables,
+                         uintptr_t table_count,
+                         struct LoomSqlResult *out);
 
 /**
  * Return an immutable physical plan, row count and Arrow C schema. Success

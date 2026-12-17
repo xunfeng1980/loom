@@ -24,7 +24,7 @@ header=crates/loom-ffi/include/loom.h
 git diff --exit-code -- "$header"
 nm -g target/release/libloom_ffi.a > "$work/symbols" 2>"$work/nm.log" || { cat "$work/nm.log" >&2; exit 1; }
 for name in loom_extract loom_verify loom_route loom_decode_carray loom_free_bytes loom_free_cstr \
-            loom_scan_open loom_scan_read loom_scan_close loom_udf_compile loom_plan_compile \
+            loom_scan_open loom_scan_read loom_scan_close loom_udf_compile loom_plan_compile loom_sql_prepare \
             loom_http_start loom_http_stop \
             loom_decode_verify loom_decode_matches \
             loom_index_open loom_substrait_is_bound loom_substrait_open loom_index_read loom_index_close; do

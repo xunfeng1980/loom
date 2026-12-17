@@ -3619,6 +3619,7 @@ dependencies = [
  "ron",
  "serde",
  "serde_json",
+ "sqlparser",
  "substrait-prost",
  "tempfile",
  "tokio",

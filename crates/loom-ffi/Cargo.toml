@@ -35,6 +35,7 @@ arrow-data    = { workspace = true }
 arrow-ipc     = { workspace = true }
 parquet       = { workspace = true }
 prost         = "0.14"
+sqlparser = { version = "=0.61.0", default-features = false, features = ["std"] }
 substrait-prost = { version = "=0.110.0", features = ["protox"] }
 fsst          = { workspace = true }
 ron           = { workspace = true }
