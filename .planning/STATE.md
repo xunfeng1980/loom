@@ -5,6 +5,11 @@ physical reads and scalar expressions.
 Physical plans use typed read extensions. The verified internal Kernel model,
 interpreter, LLVM paths and scoped Lean and K checks remain in place.
 
+Quick task 261217-e52 on 2026-12-17 added the standalone
+[SQL frontend and interpreter](../contrib/sql-ext/README.md). Four SQL
+examples produced verified Substrait plans and ran without a database.
+The FooZip example combines DecodeScan, a filter and SUM in one plan.
+
 Quick task 261217-e0v on 2026-12-17 extracted all 387 packets from the MDN
 flower MP4 via [trusted SQL fallback](../docs/duckdb-sql.md#inspect-an-mp4-through-trusted-sql-fallback).
 All packet hashes matched FFprobe and all 150 video frames matched FFmpeg.
@@ -117,3 +122,4 @@ scalar wire format. Regenerate old artifacts using the [producer guide](../docs/
 | 261217-dnj | Compile trusted recursive decoder SQL with native DuckDB fallback | 2026-12-17 | 87676ef, 073c6b9, 2e4599a | [Summary](quick/261217-dnj-try-duckdb-sql-recursive-foozip-decoding/261217-dnj-SUMMARY.md) |
 | 261217-dwn | Decode MiniLM using trusted DuckDB SQL fallback and verify all tensors against the SDK | 2026-12-17 | 22803e2 | [Summary](quick/261217-dwn-parse-safetensors-in-duckdb-with-loom-de/261217-dwn-SUMMARY.md) |
 | 261217-e0v | Read MP4 packets in DuckDB SQL and check packet and frame hashes | 2026-12-17 | 42654fc | [Summary](quick/261217-e0v-parse-h264-mp4-packets-via-duckdb-loom-d/261217-e0v-SUMMARY.md) |
+| 261217-e52 | Run a bounded SQL subset through verified Substrait without DuckDB | 2026-12-17 | 4208862, e987673 | [Summary](quick/261217-e52-run-trino-style-sql-as-verified-substrai/261217-e52-SUMMARY.md) |
