@@ -46,9 +46,11 @@ static bool IsLocalPath(const string &path) {
 // callback parses exactly one SELECT, preserving the caller's transaction,
 // temporary catalog and permissions without executing a nested query.
 static unique_ptr<TableRef> PlanBindReplace(ClientContext &context, TableFunctionBindInput &input) {
-    if (input.inputs.empty() || input.inputs[0].IsNull() || !IsLocalPath(StringValue::Get(input.inputs[0]))) {
-        throw BinderException("loom_plan requires a local plan path");
+    if (input.inputs.empty() || input.inputs[0].IsNull()) {
+        throw BinderException("Loom requires a non-null plan");
     }
+    const bool in_memory = input.inputs[0].type().id() == LogicalTypeId::BLOB;
+    const auto &source = StringValue::Get(input.inputs[0]);
     vector<const char *> tables;
     const char *host = nullptr;
     uint64_t root = 0;
@@ -74,19 +76,28 @@ static unique_ptr<TableRef> PlanBindReplace(ClientContext &context, TableFunctio
             root = arg.second.GetValue<uint64_t>();
         }
     }
-    auto &fs = FileSystem::GetFileSystem(context);
-    auto file = fs.OpenFile(StringValue::Get(input.inputs[0]), FileFlags::FILE_FLAGS_READ);
-    if (file->GetType() != FileType::FILE_TYPE_REGULAR) {
-        throw BinderException("loom_plan requires a regular plan file");
+    vector<uint8_t> bytes;
+    auto data = reinterpret_cast<const uint8_t *>(source.data());
+    auto size = source.size();
+    if (!in_memory) {
+        if (!IsLocalPath(source)) throw BinderException("loom_plan requires a local plan path");
+        auto &fs = FileSystem::GetFileSystem(context);
+        auto file = fs.OpenFile(source, FileFlags::FILE_FLAGS_READ);
+        if (file->GetType() != FileType::FILE_TYPE_REGULAR) {
+            throw BinderException("loom_plan requires a regular plan file");
+        }
+        size = file->GetFileSize();
+        if (size && size <= LOOM_PLAN_MAX_BYTES) {
+            bytes.resize(size);
+            file->Read(bytes.data(), size, 0);
+            data = bytes.data();
+        }
     }
-    const auto size = file->GetFileSize();
     if (!size || size > LOOM_PLAN_MAX_BYTES) {
         throw BinderException("loom_plan requires a non-empty plan of at most 1 MiB");
     }
-    vector<uint8_t> bytes(size);
-    file->Read(bytes.data(), size, 0);
     char *text = nullptr;
-    auto rc = loom_plan_compile(bytes.data(), size, tables.data(), tables.size(), host, root, &text);
+    auto rc = loom_plan_compile(data, size, tables.data(), tables.size(), host, root, &text);
     std::unique_ptr<char, decltype(&loom_free_cstr)> result(text, &loom_free_cstr);
     if (rc || !result) {
         throw BinderException("loom_plan rejected the plan (code %d): %s", rc, CStringOrEmpty(text));
@@ -616,6 +627,11 @@ static void LoadInternal(ExtensionLoader &loader) {
     plan.named_parameters["root"] = LogicalType::UBIGINT;
     plan.bind_replace = PlanBindReplace;
     loader.RegisterFunction(plan);
+    // A plan-only host need not enable filesystem access or grant an input path.
+    TableFunction plan_bytes("loom_plan_bytes", {LogicalType::BLOB}, nullptr);
+    plan_bytes.named_parameters["tables"] = LogicalType::LIST(LogicalType::VARCHAR);
+    plan_bytes.bind_replace = PlanBindReplace;
+    loader.RegisterFunction(plan_bytes);
     TableFunction fn("loom_scan", {LogicalType::VARCHAR}, SidecarScan, SidecarBind,
                      SidecarInit, SidecarLocalInit);
     fn.projection_pushdown = true;
