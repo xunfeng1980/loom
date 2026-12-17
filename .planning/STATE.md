@@ -5,8 +5,12 @@ physical reads and scalar expressions.
 Physical plans use typed read extensions. The verified internal Kernel model,
 interpreter, LLVM paths and scoped Lean and K checks remain in place.
 
-Last activity on 2026-12-17 included quick task 261217-bsa. DuckDB
-[audit](../contrib/duckdb-ext/README.md) gained DATE, DECIMAL, join,
+Last activity on 2026-12-17 included quick task 261217-c7a. A
+[pandas-style frontend](../contrib/pandas-ext/README.md) now emits binary
+Substrait plans for the existing CLI verifier and DuckDB execution path.
+
+Quick task 261217-bsa expanded DuckDB
+[audit](../contrib/duckdb-ext/README.md) with DATE, DECIMAL, join,
 subquery and CTE mappings. On macOS arm64 the complete verification count
 rose to 18/22 TPC-H queries, with all 22 native results unchanged.
 
@@ -81,3 +85,4 @@ scalar wire format. Regenerate old artifacts using the [producer guide](../docs/
 | 261217-b0w | Compile restricted DuckDB SELECTs to Substrait and run inline | 2026-12-17 | 9f3585d, 98118c0, 7c9aaf0, 4b665f0, e5d8a4d | [Summary](quick/261217-b0w-compile-duckdb-select-statements-into-su/261217-b0w-SUMMARY.md) |
 | 261217-bcp | Isolate DuckDB SQL and audit ordinary bound queries | 2026-12-17 | 4560688, dae4691, 4bb4621, 3522a01 | [Summary](quick/261217-bcp-isolate-duckdb-sql-under-the-extension-a/261217-bcp-SUMMARY.md) |
 | 261217-bsa | Expand DuckDB audit coverage for dates, decimals and joins | 2026-12-17 | b29ac36, b453c6a, c105180 | [Summary](quick/261217-bsa-expand-duckdb-audit-date-decimal-and-joi/261217-bsa-SUMMARY.md) |
+| 261217-c7a | Add a lazy pandas frontend and replay SQL and pandas plans | 2026-12-17 | 534f1c6, d8d211c, 908944e | [Summary](quick/261217-c7a-add-a-lazy-pandas-ext-frontend-with-veri/261217-c7a-SUMMARY.md) |
