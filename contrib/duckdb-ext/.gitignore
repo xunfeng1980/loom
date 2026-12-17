@@ -10,3 +10,6 @@ duckdb.exe
 
 # OS artifacts
 .DS_Store
+
+# Imported test fixtures
+/tests/__pycache__/

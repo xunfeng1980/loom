@@ -500,7 +500,7 @@ INSERT INTO rates VALUES (11, 1), (12, 1), (13, 3), (14, NULL);
     )
 
 
-def tpch(load):
+def tpch_fixture():
     local = ROOT / "target/loom-audit-tools"
     directory = os.getenv("DUCKDB_EXTENSION_DIRECTORY") or (
         local if local.is_dir() else None
@@ -511,7 +511,6 @@ def tpch(load):
         run(tpch_load + "SELECT * FROM tpch_queries() ORDER BY query_nr;")
     )
     assert [q["query_nr"] for q in queries] == list(range(1, 23))
-    batch = "\n".join(q["query"].strip() for q in queries)
     tables = (
         "customer",
         "lineitem",
@@ -522,7 +521,6 @@ def tpch(load):
         "region",
         "supplier",
     )
-    on = audit(*tables)
     # Include every distinct read, even inside subqueries and CTEs or when
     # translation stops at an unsupported node before visiting its children.
     expected_reads = {
@@ -549,6 +547,13 @@ def tpch(load):
         21: "lineitem nation orders supplier",
         22: "customer orders",
     }
+    return tpch_load, queries, tables, expected_reads
+
+
+def tpch(load):
+    tpch_load, queries, tables, expected_reads = tpch_fixture()
+    on = audit(*tables)
+    batch = "\n".join(q["query"].strip() for q in queries)
     # Compare every row in a single in-memory database before measuring warmed pairs.
     script = [
         load,

@@ -60,12 +60,15 @@ def verify(path, tables):
     plan = Plan.FromString(data)
     v = plan.version
     assert (v.major_number, v.minor_number, v.patch_number) == (0, 110, 0)
-    assert len(plan.relations) == 1 and plan.relations[0].HasField("root")
-    assert list(reads(plan)) == list(tables)
+    assert sum(rel.HasField("root") for rel in plan.relations) == 1
+    assert set(reads(plan)) == set(tables)
     for allowed in (tables, tables[:-1]):
         flags = [arg for table in allowed for arg in ("--table", table)]
         p = subprocess.run(
-            [CLI, "verify-plan", path, *flags], capture_output=True, text=True, timeout=30
+            [CLI, "verify-plan", path, *flags],
+            capture_output=True,
+            text=True,
+            timeout=30,
         )
         if allowed == tables:
             assert p.returncode == 0, p.stderr
@@ -86,7 +89,16 @@ class Suite:
         if error:
             sql = ".bail off\n" + sql + "\nSELECT * FROM orders ORDER BY ALL;\n"
         p = subprocess.run(
-            [DUCK, "-no-init", "-unsigned", "-batch", "-bail", "-csv", "-nullvalue", r"\N"],
+            [
+                DUCK,
+                "-no-init",
+                "-unsigned",
+                "-batch",
+                "-bail",
+                "-csv",
+                "-nullvalue",
+                r"\N",
+            ],
             input=self.load + SETUP + "\n" + sql,
             capture_output=True,
             text=True,
@@ -94,7 +106,10 @@ class Suite:
             cwd=ROOT,
         )
         if error:
-            assert p.returncode == 1 and re.search(error, p.stderr, re.I), (sql[:200], p.stderr)
+            assert p.returncode == 1 and re.search(error, p.stderr, re.I), (
+                sql[:200],
+                p.stderr,
+            )
             assert p.stdout == self.snapshot, (sql[:200], p.stdout, p.stderr)
             self.rejected += 1
         elif p.returncode:
@@ -105,7 +120,10 @@ class Suite:
         path = self.work / f"order's {self.passed}.substrait"
         result = self.run(export(sql, path))
         size = verify(path, tables)
-        assert list(csv.reader(result.splitlines())) == [["path", "bytes"], [str(path), str(size)]]
+        assert list(csv.reader(result.splitlines())) == [
+            ["path", "bytes"],
+            [str(path), str(size)],
+        ]
         replay = f"SELECT * FROM loom_plan({quote(path)}, tables := {list(tables)})"
 
         def results(statement):
@@ -125,6 +143,10 @@ class Suite:
     def exercise(self):
         for sql in [
             FILTER,
+            "SELECT * FROM orders WHERE amount",
+            "SELECT DISTINCT amount FROM orders",
+            "SELECT * FROM (SELECT * FROM orders) t",
+            "SELECT SUM(amount) FROM orders",
             "SELECT * FROM orders",
             "SELECT customer, amount * 2 AS price FROM orders WHERE paid ORDER BY price, customer",
             "SELECT customer FROM orders WHERE paid AND amount IS NULL",
@@ -136,7 +158,19 @@ class Suite:
         ]:
             self.compare(sql)
         self.compare(GROUP, ("orders", "customers"))
-        self.compare("SELECT id FROM customers WHERE region = 'east' ORDER BY id", ("customers",))
+        self.compare("SELECT * FROM temp.main.orders", ("temp.main.orders",))
+        self.compare(
+            "WITH totals AS (SELECT customer, SUM(amount) AS total FROM orders GROUP BY customer) "
+            "SELECT customer, total FROM totals ORDER BY customer"
+        )
+        self.compare(
+            "SELECT customer, amount FROM orders WHERE EXISTS "
+            "(SELECT 1 FROM customers WHERE id = orders.customer)",
+            ("orders", "customers"),
+        )
+        self.compare(
+            "SELECT id FROM customers WHERE region = 'east' ORDER BY id", ("customers",)
+        )
         self.compare("SELECT * FROM main.orders WHERE amount > 100", ("main.orders",))
 
         self.compare(
@@ -172,15 +206,22 @@ class Suite:
             )
             == "amount\n250\n"
         )
-        prepared = self.run("PREPARE test AS " + query(FILTER) + outer + "; EXECUTE test;")
+        prepared = self.run(
+            "PREPARE test AS " + query(FILTER) + outer + "; EXECUTE test;"
+        )
         assert prepared == expected
-        print("  Outer filter, CTE shadowing, prepared queries and uncommitted data passed")
+        print(
+            "  Outer filter, CTE shadowing, prepared queries and uncommitted data passed"
+        )
 
         path = self.work / "absent.substrait"
         pending = f"SELECT * FROM loom_compile({quote(FILTER)}, {quote(path)});"
         self.run("EXPLAIN " + pending + " PREPARE test AS " + pending)
         self.run(export("DELETE FROM orders", path), "rejected")
-        self.run("SET enable_external_access=false; " + export(FILTER, path), "access|disabled")
+        self.run(
+            "SET enable_external_access=false; " + export(FILTER, path),
+            "access|disabled",
+        )
         assert not path.exists()
         path.write_bytes(b"keep")
         self.run(export(FILTER, path), "exist|open|create")
@@ -188,10 +229,32 @@ class Suite:
         self.run(export(FILTER, "https://invalid.example/test"), "local output")
         self.run(f"SELECT * FROM loom_query({quote(FILTER)});", "denied")
         self.run(query(GROUP) + ";", "denied")
-        self.run("SELECT * FROM loom_query(NULL);", "requires")
-        self.run(f"SELECT * FROM loom_query({quote(FILTER)}, tables := [NULL]);", "requires")
+        self.run(query("SELECT * FROM missing") + ";", "denied")
+        self.run(query("SELECT * FROM main.orders") + ";", "denied")
         self.run(
-            "CREATE TEMP VIEW v AS FROM orders; " + query("SELECT * FROM v", ["v"]) + ";",
+            query("SELECT * FROM orders WHERE EXISTS (FROM customers)") + ";", "denied"
+        )
+        self.run(query("WITH x AS (FROM customers) SELECT * FROM x") + ";", "denied")
+        self.run(
+            "CREATE TEMP MACRO sum(i) AS 42; "
+            + query("SELECT SUM(amount) FROM orders")
+            + ";",
+            "built-in function",
+        )
+        self.run(
+            "CREATE TABLE __loom_private(i INT); "
+            + query("SELECT * FROM __loom_private", ["__loom_private"])
+            + ";",
+            "base table identifier",
+        )
+        self.run("SELECT * FROM loom_query(NULL);", "requires")
+        self.run(
+            f"SELECT * FROM loom_query({quote(FILTER)}, tables := [NULL]);", "requires"
+        )
+        self.run(
+            "CREATE TEMP VIEW v AS FROM orders; "
+            + query("SELECT * FROM v", ["v"])
+            + ";",
             "base table",
         )
         self.run(
@@ -210,17 +273,28 @@ class Suite:
         self.run(query("SELECT * FROM orders" + " " * 16384) + ";", "16 KiB")
         for sql in [
             "SELECT FROM",
+            "SELECT amount FROM read_csv('missing')",
+            "SELECT * FROM orders WHERE EXISTS (SELECT * FROM read_parquet('missing'))",
+            "WITH x AS (FROM query('FROM orders')) SELECT * FROM orders",
+            "SELECT * FROM orders ORDER BY (SELECT count(*) FROM read_csv('missing'))",
+            "SELECT count(*) OVER () AS n FROM orders",
+            "SELECT count(*) AS n, amount FROM orders",
+            "SELECT * FROM orders LIMIT -1",
+            "SELECT * FROM orders LIMIT 5 PERCENT",
+            "SELECT * FROM orders WHERE amount > ?",
+            'SELECT * FROM "main.orders"',
+            "SELECT * FROM 'missing.csv'",
+            "SELECT * FROM orders UNION ALL SELECT * FROM orders",
+            "SELECT getvariable('x') FROM orders",
+            "SELECT * FROM query('SELECT * FROM orders')",
+            "SELECT * FROM orders TABLESAMPLE 1",
             "DELETE FROM orders",
             "SELECT * FROM orders; DROP TABLE orders",
             "SELECT read_blob('invalid') AS b FROM orders",
             "SELECT * FROM read_csv('invalid')",
             "SELECT missing FROM orders",
-            "SELECT SUM(amount) FROM orders",
-            "SELECT * FROM (SELECT * FROM orders) t",
-            "SELECT * FROM orders WHERE amount",
             "SELECT * FROM orders WHERE paid OR " + "NOT " * 100 + "paid",
             "SELECT * FROM orders o JOIN orders p ON o.customer=p.customer WHERE paid",
-            "SELECT DISTINCT amount FROM orders",
         ]:
             self.run(query(sql) + ";", "Loom rejected")
         print(
@@ -228,9 +302,69 @@ class Suite:
         )
 
 
+def tpch(suite, scale):
+    # Share the audit fixture and its independent expected table inventory.
+    from audit import results, run, tpch_fixture
+
+    setup, queries, _, expected = tpch_fixture()
+    init = [
+        suite.load,
+        setup,
+        "SET threads=1;",
+        ".mode trash",
+        f"CALL dbgen(sf={scale});",
+        ".mode json",
+    ]
+    script = init.copy()
+    replay = init.copy()
+    plans = []
+
+    def compare(statement):
+        return [
+            f"SELECT column_name, column_type FROM (DESCRIBE {statement});",
+            f"{statement};",
+        ]
+
+    for item in queries:
+        nr = item["query_nr"]
+        sql = item["query"].strip().rstrip(";")
+        path = suite.work / f"q{nr}.substrait"
+        tables = expected[nr].split()
+        plans.append((nr, path, tables))
+        script.append(export(sql, path))
+        script.extend(compare(sql))
+        script.extend(compare(query(sql, tables)))
+        replay.extend(
+            compare(f"SELECT * FROM loom_plan({quote(path)}, tables := {tables})")
+        )
+
+    inline = results(run("\n".join(script)))
+    # A fresh database also checks that exported names are portable.
+    saved = results(run("\n".join(replay)))
+    for nr, path, tables in plans:
+        [info] = next(inline)
+        assert int(info["bytes"]) == verify(path, tables) > 0, nr
+        schema, rows = next(inline), next(inline)
+        for name, stream in (("loom_query", inline), ("loom_plan", saved)):
+            assert next(stream) == schema, (nr, name, "output schema")
+            actual = next(stream)
+            assert actual == rows, (nr, name, "results", len(rows), len(actual))
+    assert not list(inline) and not list(saved)
+    print(
+        f"PASS TPC-H SF {scale}, 22/22 native, loom_query and loom_compile → loom_plan schemas and rows"
+    )
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--extension", type=Path, default=EXTENSION)
+    parser.add_argument(
+        "--tpch", action="store_true", help="verify all 22 TPC-H queries"
+    )
+    parser.add_argument("--scale", choices=("0.01", "0.1"), default="0.01")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="loom-sql-") as directory:
-        Suite(Path(directory), args.extension.resolve()).exercise()
+        suite = Suite(Path(directory), args.extension.resolve())
+        suite.exercise()
+        if args.tpch:
+            tpch(suite, args.scale)
