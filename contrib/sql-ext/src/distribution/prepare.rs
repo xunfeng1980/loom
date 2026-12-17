@@ -51,12 +51,28 @@ pub struct BackendCapabilities {
     pub interp: BackendCapability,
     pub jit: BackendCapability,
     pub duckdb: BackendCapability,
+    #[serde(rename = "duckdb-native")]
+    pub duckdb_native: BackendCapability,
 }
 
 #[derive(Default)]
 pub(super) struct Checks {
     jit: OnceLock<JitCheck>,
     duckdb: OnceLock<BackendCapability>,
+    native: OnceLock<NativeCheck>,
+}
+
+struct NativeCheck {
+    capability: BackendCapability,
+    #[cfg(feature = "duckdb-native")]
+    plan: Option<crate::duckdb_native::Plan>,
+}
+
+#[cfg(feature = "duckdb-native")]
+impl Checks {
+    pub(super) fn native_plan(&self) -> Option<&crate::duckdb_native::Plan> {
+        self.native.get()?.plan.as_ref()
+    }
 }
 
 struct JitCheck {
@@ -79,12 +95,12 @@ impl Program {
         }
     }
 
-    #[cfg(any(feature = "jit", feature = "duckdb"))]
+    #[cfg(any(feature = "jit", feature = "duckdb", feature = "duckdb-native"))]
     fn unsupported(&self, err: anyhow::Error) -> BackendCapability {
         BackendCapability::Unsupported {
             reason: err.to_string(),
             detail: matches!(self.decoder, Some(Decoder::Record(_)))
-                .then_some("RecordInput requires the portable interpreter"),
+                .then_some("This RecordInput plan is unsupported on the selected backend"),
         }
     }
 
@@ -134,6 +150,38 @@ impl Program {
         })
     }
 
+    fn duckdb_native(&self) -> &BackendCapability {
+        &self
+            .checks
+            .native
+            .get_or_init(|| {
+                #[cfg(feature = "duckdb-native")]
+                {
+                    let (capability, plan) = match crate::duckdb_native::preflight(&self.bind(None))
+                    {
+                        Ok(plan) => (self.supported(Backend::DuckDbNative), Some(plan)),
+                        Err(e) if e.is::<crate::duckdb_native::Unsupported>() => {
+                            (self.unsupported(e), None)
+                        }
+                        Err(e) => (
+                            BackendCapability::Error {
+                                reason: e.to_string(),
+                            },
+                            None,
+                        ),
+                    };
+                    NativeCheck { capability, plan }
+                }
+                #[cfg(not(feature = "duckdb-native"))]
+                NativeCheck {
+                    capability: BackendCapability::Disabled {
+                        reason: "DuckDB native adapter not enabled",
+                    },
+                }
+            })
+            .capability
+    }
+
     /// This build's structural support. Checking does not probe the filesystem,
     /// look up the DuckDB executable, compile LLVM or grant access to data.
     pub fn backend_capabilities(&self) -> BackendCapabilities {
@@ -141,6 +189,7 @@ impl Program {
             interp: self.supported(Backend::Interpreter),
             jit: self.jit().clone(),
             duckdb: self.duckdb().clone(),
+            duckdb_native: self.duckdb_native().clone(),
         }
     }
 
@@ -156,6 +205,10 @@ impl Program {
             Backend::DuckDb => {
                 self.duckdb().require()?;
                 Backend::DuckDb
+            }
+            Backend::DuckDbNative => {
+                self.duckdb_native().require()?;
+                Backend::DuckDbNative
             }
             Backend::Auto => match self.jit() {
                 BackendCapability::Supported { .. } => Backend::Jit,
@@ -214,6 +267,11 @@ impl PreparedProgram<'_> {
 }
 
 fn row_limit(d: &Decoder, backend: Backend) -> usize {
+    if let Decoder::Record(record) = d {
+        if let Some(layout) = record.fixed_layout() {
+            return layout.max_rows();
+        }
+    }
     if backend == Backend::DuckDb {
         d.max_rows()
             .min(loom_substrait_scan::duckdb::MAX_BUFFER_ROWS)

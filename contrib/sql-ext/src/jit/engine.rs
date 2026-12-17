@@ -52,7 +52,27 @@ impl Engine {
 thread_local! {
     static CACHE: RefCell<VecDeque<(String,Engine)>>=const{RefCell::new(VecDeque::new())};
 }
-pub(super) fn invoke(ir: &str, data: &Source, rows: usize, out: &mut [i64]) -> Result<bool> {
+pub(super) fn invoke(kernel: &Kernel, data: &Source, rows: usize, out: &mut [i64]) -> Result<bool> {
+    // SAFETY: run() checks a nonzero row count and binds input and output
+    // buffers of exactly the layouts used to emit this SQL kernel.
+    let (code, hit) = unsafe { call(&kernel.ir, data, rows, out.as_mut_ptr())? };
+    match (code, &kernel.layout) {
+        (0, _) => {}
+        (1, _) => bail!("JIT INTEGER overflow"),
+        (_, Layout::Records(layout)) => record::failure(layout, code, usize::try_from(out[0])?)?,
+        _ => bail!("invalid JIT status"),
+    }
+    Ok(hit)
+}
+
+/// The caller must bind a nonempty source and writable output storage
+/// matching this exact internally generated module, including nested buffers.
+pub(super) unsafe fn call(
+    ir: &str,
+    data: &Source,
+    rows: usize,
+    out: *mut i64,
+) -> Result<(i32, bool)> {
     CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
         let pos = cache.iter().position(|(key, _)| key == ir);
@@ -71,11 +91,9 @@ pub(super) fn invoke(ir: &str, data: &Source, rows: usize, out: &mut [i64]) -> R
             Source::Bytes(b) | Source::Words(b) => b.as_ptr().cast(),
             Source::Values(v) => v.as_ptr().cast(),
         };
-        // SAFETY: run() checks a nonzero row count and binds buffers of
-        // exactly the layouts used to emit this IR. No borrowed pointer
-        // is retained by the generated code.
-        let code = unsafe { entry(p, rows as u64, out.as_mut_ptr()) };
-        ensure!(code == 0, "JIT INTEGER overflow");
-        Ok(pos.is_some())
+        // SAFETY: both buffers satisfy the caller contract. The cached
+        // function retains no pointers and its engine stays live throughout.
+        let code = unsafe { entry(p, rows as u64, out) };
+        Ok((code, pos.is_some()))
     })
 }

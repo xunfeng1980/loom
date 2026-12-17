@@ -9,6 +9,8 @@ mkdir "$out"
 "$loom" compile assets/program-distribution/sensor.ksy -o "$out/temperature.substrait"
 "$loom" compile assets/program-distribution/kaitai/analyze.sql \
     --schema assets/program-distribution/kaitai/sensor.ksy -o "$out/packets.substrait"
+"$loom" compile assets/program-distribution/kaitai/analyze.sql \
+    --schema assets/program-distribution/kaitai/fixed.ksy -o "$out/fixed.substrait"
 "$loom" compile contrib/sql-ext/examples/foozip.sql -o "$out/delta.substrait"
 "$loom" compile contrib/sql-ext/examples/report.sql -o "$out/report.substrait"
 

@@ -4,6 +4,8 @@ mod decode;
 pub mod distribution;
 #[cfg(feature = "duckdb")]
 mod duckdb;
+#[cfg(feature = "duckdb-native")]
+mod duckdb_native;
 #[cfg(feature = "frontend")]
 mod expr;
 #[cfg(feature = "frontend")]
@@ -27,6 +29,7 @@ pub enum Backend {
     Auto,
     Jit,
     DuckDb,
+    DuckDbNative,
 }
 
 #[derive(Debug)]
@@ -42,6 +45,8 @@ pub struct Query<'a> {
     decoder: Option<&'a distribution::Decoder>,
     #[cfg(feature = "jit")]
     kernel: Option<&'a jit::Kernel>,
+    #[cfg(feature = "duckdb-native")]
+    native: Option<&'a duckdb_native::Plan>,
     input: Option<&'a [u8]>,
 }
 
@@ -63,6 +68,8 @@ pub fn compile<'a>(sql: &str, input: Option<&'a [u8]>) -> Result<Query<'a>> {
         decoder: None,
         #[cfg(feature = "jit")]
         kernel: None,
+        #[cfg(feature = "duckdb-native")]
+        native: None,
         input,
     })
 }
@@ -164,6 +171,12 @@ impl Query<'_> {
     }
 
     fn dispatch(&self, backend: Backend, limits: &Limits) -> Result<Execution> {
+        if backend == Backend::DuckDbNative {
+            #[cfg(feature = "duckdb-native")]
+            return duckdb_native::run(self, limits);
+            #[cfg(not(feature = "duckdb-native"))]
+            bail!("DuckDB native adapter not enabled");
+        }
         if backend == Backend::DuckDb {
             #[cfg(feature = "duckdb")]
             return duckdb::run(self, limits);

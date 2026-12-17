@@ -2,17 +2,25 @@
 //! The SQL parser never accepts native code, LLVM text or symbol names.
 mod emit;
 mod engine;
+mod record;
+#[cfg(feature = "duckdb-native")]
+mod vectors;
 use crate::{
     distribution::Decoder,
     value::{argument, index},
     Backend, Cell, Execution, Limits, Query,
 };
 use anyhow::{bail, ensure, Context, Result};
-use emit::{Emitter, Slot};
-use loom_substrait_scan::program::{self, Op};
+use emit::{Emitter, Slot, SlotType};
+use loom_substrait_scan::{
+    program::{self, Op},
+    record::FixedLayout,
+};
 use substrait_prost::{
     r#type::Kind, read_rel::ReadType, rel::RelType as R, AggregateRel, Expression, Rel, Type,
 };
+#[cfg(feature = "duckdb-native")]
+pub(crate) use vectors::VectorKernel;
 
 const NULL: &str = "-9223372036854775808";
 #[derive(Debug)]
@@ -26,10 +34,10 @@ impl std::fmt::Display for Unsupported {
 }
 impl std::error::Error for Unsupported {}
 
-fn boolean(t: &Type) -> Result<bool> {
+fn narrow_type(t: &Type) -> Result<SlotType> {
     match t.kind {
-        Some(Kind::Bool(_)) => Ok(true),
-        Some(Kind::I32(_)) => Ok(false),
+        Some(Kind::Bool(_)) => Ok(SlotType::Boolean),
+        Some(Kind::I32(_)) => Ok(SlotType::Integer),
         _ => Err(Unsupported.into()),
     }
 }
@@ -43,6 +51,7 @@ enum Source<'a> {
 // carries its pinned size and digest, checked anew on every invocation.
 enum Layout {
     Values(usize),
+    Records(FixedLayout),
     Words(usize, Option<program::Program>),
     Delta(Option<program::Program>),
 }
@@ -71,12 +80,17 @@ fn scan(q: &Query, rel: &Rel, e: &mut Emitter) -> Result<(Layout, Vec<Slot>)> {
                 let p = e.temp(format!("getelementptr i64, ptr %data, i64 {idx}"));
                 fields.push(Slot {
                     value: e.temp(format!("load i64, ptr {p}, align 8")),
-                    boolean: boolean(ty)?,
+                    ty: narrow_type(ty)?,
                 });
             }
             Ok((Layout::Values(n), fields))
         }
         Some(ReadType::ExtensionTable(_)) => {
+            if let Some(Decoder::Record(input)) = q.decoder {
+                let layout = input.fixed_layout().ok_or(Unsupported)?;
+                let fields = record::scan(&layout, e)?;
+                return Ok((Layout::Records(layout), fields));
+            }
             let pinned = match q.decoder {
                 Some(_) => None,
                 None => Some(program::verify(&q.leaf(rel)).map_err(anyhow::Error::msg)?),
@@ -186,6 +200,13 @@ fn bind<'a>(q: &'a Query, layout: &Layout, limits: &Limits) -> Result<(Source<'a
             }
             Ok((Source::Values(data), rows))
         }
+        Layout::Records(layout) => {
+            let data = q.input.context("missing record input")?;
+            let rows = layout
+                .rows(data.len(), limits.max_steps)
+                .map_err(anyhow::Error::msg)?;
+            Ok((Source::Bytes(data), rows))
+        }
         Layout::Words(width, pinned) => {
             let (data, rows) = input(q, pinned.as_ref())?;
             ensure!(
@@ -205,13 +226,12 @@ fn bind<'a>(q: &'a Query, layout: &Layout, limits: &Limits) -> Result<(Source<'a
     }
 }
 
-fn cell(v: i64, boolean: bool) -> Cell {
-    if v == i64::MIN {
-        Cell::Null
-    } else if boolean {
-        Cell::Bool(v != 0)
-    } else {
-        Cell::Int(v)
+fn cell(v: i64, ty: SlotType) -> Cell {
+    match ty {
+        SlotType::RequiredBigInt => Cell::Int(v),
+        _ if v == i64::MIN => Cell::Null,
+        SlotType::Boolean => Cell::Bool(v != 0),
+        SlotType::Integer => Cell::Int(v),
     }
 }
 
@@ -219,7 +239,7 @@ pub(crate) struct Kernel {
     layout: Layout,
     ir: String,
     width: usize,
-    booleans: Vec<bool>,
+    types: Vec<SlotType>,
     aggregate: bool,
     averages: Vec<usize>,
 }
@@ -321,7 +341,7 @@ pub(crate) fn preflight(q: &Query) -> Result<Kernel> {
                 fields = p
                     .expressions
                     .iter()
-                    .map(|x| e.expr(q, x, &fields, &live))
+                    .map(|x| e.project(q, x, &fields, &live))
                     .collect::<Result<_>>()?;
             }
             _ => unreachable!(),
@@ -336,11 +356,14 @@ pub(crate) fn preflight(q: &Query) -> Result<Kernel> {
         for (i, (op, arg)) in measures.into_iter().enumerate() {
             let init = if op == "count" { "0" } else { NULL };
             let v = if let Some(x) = arg {
-                let field = e.expr(q, x, &fields, &live)?;
-                if op == "avg" && field.boolean {
-                    return Err(Unsupported.into());
+                let field = e.project(q, x, &fields, &live)?;
+                match (op, field.ty) {
+                    ("count", SlotType::RequiredBigInt) => "1".into(),
+                    (_, SlotType::RequiredBigInt) | ("avg", SlotType::Boolean) => {
+                        return Err(Unsupported.into());
+                    }
+                    _ => field.value,
                 }
-                field.value
             } else {
                 "1".into()
             };
@@ -395,8 +418,25 @@ pub(crate) fn preflight(q: &Query) -> Result<Kernel> {
         }
     }
     let body = e.body;
-    let ir = format!(
-        r#"define i32 @loom_sql_loop(ptr %data, i64 %n, ptr %out) {{
+    let intrinsics = if matches!(layout, Layout::Records(_)) {
+        record::INTRINSICS
+    } else {
+        ""
+    };
+    let ir = loop_ir(intrinsics, &start, &phis, &body, &end);
+    Ok(Kernel {
+        layout,
+        ir,
+        width,
+        types: fields.into_iter().map(|f| f.ty).collect(),
+        aggregate,
+        averages,
+    })
+}
+
+fn loop_ir(intrinsics: &str, start: &str, phis: &str, body: &str, end: &str) -> String {
+    format!(
+        r#"{intrinsics}define i32 @loom_sql_loop(ptr %data, i64 %n, ptr %out) {{
 entry:
 {start}  br label %loop
 loop:
@@ -412,15 +452,7 @@ overflow:
   ret i32 1
 }}
 "#
-    );
-    Ok(Kernel {
-        layout,
-        ir,
-        width,
-        booleans: fields.into_iter().map(|f| f.boolean).collect(),
-        aggregate,
-        averages,
-    })
+    )
 }
 
 pub(super) fn run(q: &Query, limits: &Limits) -> Result<Execution> {
@@ -452,7 +484,7 @@ pub(super) fn run(q: &Query, limits: &Limits) -> Result<Execution> {
         "materialization byte budget exceeded"
     );
     let mut out = vec![0_i64; size];
-    let hit = engine::invoke(&kernel.ir, &source, rows, &mut out)?;
+    let hit = engine::invoke(kernel, &source, rows, &mut out)?;
     let accepted = if aggregate {
         1
     } else {
@@ -462,7 +494,7 @@ pub(super) fn run(q: &Query, limits: &Limits) -> Result<Execution> {
     let rows = if aggregate {
         let mut row = out[..width]
             .iter()
-            .map(|&v| cell(v, false))
+            .map(|&v| cell(v, SlotType::Integer))
             .collect::<Vec<_>>();
         for (j, &i) in kernel.averages.iter().enumerate() {
             let count = out[width + j];
@@ -479,8 +511,8 @@ pub(super) fn run(q: &Query, limits: &Limits) -> Result<Execution> {
             .map(|r| {
                 r[1..]
                     .iter()
-                    .zip(&kernel.booleans)
-                    .map(|(&v, &boolean)| cell(v, boolean))
+                    .zip(&kernel.types)
+                    .map(|(&v, &ty)| cell(v, ty))
                     .collect()
             })
             .collect()

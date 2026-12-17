@@ -88,6 +88,7 @@ enum Failure {
     CellLimit,
     ByteLimit,
     DecoderOverflow,
+    RecordValidation,
     IntegerOverflow,
 }
 
@@ -96,6 +97,8 @@ enum Failure {
 enum OptionalBackend {
     Jit,
     DuckDb,
+    #[serde(rename = "duckdb-native")]
+    DuckDbNative,
 }
 
 fn suite() -> Result<Suite> {
@@ -156,6 +159,10 @@ impl Expected {
             }
             Self::Error(reason) => {
                 let message = error.to_string();
+                // The interpreter includes the enclosing structural group.
+                let message = message
+                    .strip_prefix("record 0 field _group_0: ")
+                    .unwrap_or(&message);
                 message
                     == match reason {
                         MissingInput => "program requires --input",
@@ -169,6 +176,7 @@ impl Expected {
                         }
                         DecoderOverflow => "decoder INTEGER overflow",
                         IntegerOverflow => "INTEGER overflow",
+                        RecordValidation => "record 0 field temperature: record validation failed",
                     }
             }
         }
@@ -204,6 +212,7 @@ impl Case {
             let reason = match (refused, backend) {
                 (OptionalBackend::Jit, Backend::Jit) => "JIT supports INTEGER/BOOLEAN scans, filters, projections and global SUM/COUNT/MIN/MAX/AVG",
                 (OptionalBackend::DuckDb, Backend::DuckDb) => "unsupported DuckDB portable profile",
+                (OptionalBackend::DuckDbNative, Backend::DuckDbNative) => "DuckDB native requires a fixed integer stream and a supported global aggregate",
                 _ => continue,
             };
             let error = result.err().context("expected explicit profile refusal")?;
@@ -258,6 +267,7 @@ fn run_suite(backend: Backend) -> Result<()> {
                     (b, backend),
                     (OptionalBackend::Jit, Backend::Jit)
                         | (OptionalBackend::DuckDb, Backend::DuckDb)
+                        | (OptionalBackend::DuckDbNative, Backend::DuckDbNative)
                 )
             })
         });
@@ -266,7 +276,10 @@ fn run_suite(backend: Backend) -> Result<()> {
             Backend::Interpreter => support.interp,
             Backend::Jit => support.jit,
             Backend::DuckDb => support.duckdb,
-            Backend::Auto => anyhow::bail!("conformance requires an explicit backend"),
+            Backend::DuckDbNative => support.duckdb_native,
+            Backend::Auto => {
+                anyhow::bail!("conformance requires an explicit backend")
+            }
         };
         ensure!(
             matches!(
@@ -288,6 +301,12 @@ fn run_suite(backend: Backend) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[test]
+#[cfg(feature = "duckdb-native")]
+fn duckdb_native() -> Result<()> {
+    run_suite(Backend::DuckDbNative)
 }
 
 #[test]

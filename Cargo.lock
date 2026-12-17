@@ -3759,6 +3759,7 @@ dependencies = [
  "anyhow",
  "blake3",
  "cc",
+ "libloading",
  "loom-substrait-scan",
  "prost",
  "serde",

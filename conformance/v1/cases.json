@@ -6,6 +6,41 @@
   ],
   "programs": [
     {
+      "plan": "fixed",
+      "columns": ["column_1", "column_2", "column_3"],
+      "cases": [
+        {
+          "id": "fixed-mixed-endian",
+          "grants": ["decode", "compare", "boolean", "aggregate"],
+          "input": [
+            0, 241, 83, 101, 0, 0, 0, 0, 240, 0, 0, 0, 251, 255, 97, 168,
+            1, 241, 83, 101, 0, 0, 0, 0, 240, 0, 0, 1, 18, 0, 97, 169,
+            2, 241, 83, 101, 0, 0, 0, 0, 240, 0, 0, 2, 20, 0, 97, 170,
+            3, 241, 83, 101, 0, 0, 0, 0, 240, 0, 0, 3, 24, 0, 97, 171,
+            4, 241, 83, 101, 0, 0, 0, 0, 240, 0, 0, 4, 31, 0, 97, 172
+          ],
+          "limits": { "max_steps": 60 },
+          "expect": { "rows": [[3, 25.0, 31]] },
+          "unsupported": ["duckdb"]
+        },
+        {
+          "id": "fixed-validate-before-filter",
+          "grants": ["decode", "compare", "boolean", "aggregate"],
+          "input": [4, 241, 83, 101, 0, 0, 0, 0, 240, 0, 0, 4, 155, 255, 97, 172],
+          "expect": { "error": "record_validation" },
+          "unsupported": ["duckdb"]
+        },
+        {
+          "id": "fixed-one-step-short",
+          "grants": ["decode", "compare", "boolean", "aggregate"],
+          "input": [2, 241, 83, 101, 0, 0, 0, 0, 240, 0, 0, 2, 20, 0, 97, 170],
+          "limits": { "max_steps": 11 },
+          "expect": { "error": "step_limit" },
+          "unsupported": ["duckdb"]
+        }
+      ]
+    },
+    {
       "plan": "packets",
       "columns": ["column_1", "column_2", "column_3"],
       "cases": [
@@ -14,7 +49,7 @@
           "grants": ["decode", "arithmetic", "compare", "boolean", "aggregate"],
           "input": [76, 77, 0, 5, 1, 251, 255, 3, 229, 140, 151, 130, 18, 0, 91, 3, 108, 97, 98, 129, 20, 0, 99, 3, 229, 140, 151, 2, 24, 0, 3, 108, 97, 98, 131, 31, 0, 93, 7, 111, 117, 116, 100, 111, 111, 114],
           "expect": { "rows": [[3, 25.0, 31]] },
-          "unsupported": ["jit", "duckdb"]
+          "unsupported": ["jit", "duckdb", "duckdb-native"]
         },
         {
           "id": "reject-omitted-computed-field-grant",
@@ -133,7 +168,8 @@
           "grants": ["decode"],
           "functions": [],
           "input": [31,0,0,0, 251,255,255,255, 31,0,0,0, 20,0,0,0],
-          "expect": { "rows": [[31], [-5], [31], [20]] }
+          "expect": { "rows": [[31], [-5], [31], [20]] },
+          "unsupported": ["duckdb-native"]
         },
         {
           "id": "data-risk-before-binding",
@@ -146,7 +182,8 @@
           "grants": ["decode"],
           "reject_nullable": true,
           "input": [42,0,0,0],
-          "expect": { "rows": [[42]] }
+          "expect": { "rows": [[42]] },
+          "unsupported": ["duckdb-native"]
         },
         {
           "id": "deny-scan",
@@ -163,13 +200,15 @@
           "id": "reject-trailing-byte",
           "grants": ["decode"],
           "input": [31,0,0,0, 0],
-          "expect": { "error": "incomplete_row" }
+          "expect": { "error": "incomplete_row" },
+          "unsupported": ["duckdb-native"]
         },
         {
           "id": "scan-int32-extremes",
           "grants": ["decode"],
           "input": [0,0,0,128, 255,255,255,127],
-          "expect": { "rows": [[-2147483648], [2147483647]] }
+          "expect": { "rows": [[-2147483648], [2147483647]] },
+          "unsupported": ["duckdb-native"]
         }
       ]
     },
@@ -181,19 +220,22 @@
           "id": "signed-deltas",
           "grants": ["decode", "compare", "arithmetic", "aggregate"],
           "input": [104,0,0,0, 254, 3],
-          "expect": { "rows": [[209]] }
+          "expect": { "rows": [[209]] },
+          "unsupported": ["duckdb-native"]
         },
         {
           "id": "decoder-overflow",
           "grants": ["decode", "compare", "arithmetic", "aggregate"],
           "input": [255,255,255,127, 1],
-          "expect": { "error": "decoder_overflow" }
+          "expect": { "error": "decoder_overflow" },
+          "unsupported": ["duckdb-native"]
         },
         {
           "id": "decoder-underflow-before-filter",
           "grants": ["decode", "compare", "arithmetic", "aggregate"],
           "input": [0,0,0,128, 255],
-          "expect": { "error": "decoder_overflow" }
+          "expect": { "error": "decoder_overflow" },
+          "unsupported": ["duckdb-native"]
         },
         {
           "id": "deny-delta-add",
@@ -210,7 +252,8 @@
         {
           "id": "count-star-versus-present",
           "grants": ["aggregate"],
-          "expect": { "rows": [[3, 2, 5, 2.5]] }
+          "expect": { "rows": [[3, 2, 5, 2.5]] },
+          "unsupported": ["duckdb-native"]
         },
         {
           "id": "no-unrequested-buffer",
@@ -229,14 +272,14 @@
           "grants": ["decode", "arithmetic"],
           "input": [5,0,0,0, 255,255,255,127],
           "expect": { "error": "integer_overflow" },
-          "unsupported": ["duckdb"]
+          "unsupported": ["duckdb", "duckdb-native"]
         },
         {
           "id": "recover-at-i32-boundary",
           "grants": ["decode", "arithmetic"],
           "input": [254,255,255,127, 0,0,0,128],
           "expect": { "rows": [[2147483647], [-2147483647]] },
-          "unsupported": ["duckdb"]
+          "unsupported": ["duckdb", "duckdb-native"]
         }
       ]
     },
@@ -248,7 +291,7 @@
           "id": "short-circuit-overflow-and-propagate-null",
           "grants": ["compare", "arithmetic", "boolean"],
           "expect": { "rows": [[true, false, 1], [false, true, 2147483647], [null, null, null]] },
-          "unsupported": ["duckdb"]
+          "unsupported": ["duckdb", "duckdb-native"]
         },
         {
           "id": "reject-possible-overflow-even-when-guarded",
@@ -275,7 +318,7 @@
             ["west", 1, 1, 15, 15, 15, 15.0],
             ["north", 1, 0, null, null, null, null]
           ] },
-          "unsupported": ["jit", "duckdb"]
+          "unsupported": ["jit", "duckdb", "duckdb-native"]
         },
         {
           "id": "deny-join-before-backend-selection",

@@ -6,7 +6,7 @@ use std::{
     io::{Read, Write},
 };
 
-pub const USAGE: &str = "loom run PROGRAM.substrait [--input FILE] [--backend interp|jit|duckdb] [--allow CAP,...|none] [--allow-functions SIG,...|none] [--on-error abort|reject] [--reject-nullable] [--max-steps N] [--max-cells N] [--max-bytes N]";
+pub const USAGE: &str = "loom run PROGRAM.substrait [--input FILE] [--backend interp|jit|duckdb|duckdb-native] [--allow CAP,...|none] [--allow-functions SIG,...|none] [--on-error abort|reject] [--reject-nullable] [--max-steps N] [--max-cells N] [--max-bytes N]";
 #[cfg(feature = "frontend")]
 pub const COMPILE_USAGE: &str = "loom compile (QUERY.sql [--schema FORMAT.ksy] | FORMAT.ksy) -o PROGRAM.substrait [--on-error abort|reject] [--reject-nullable]";
 pub const INSPECT_USAGE: &str = "loom inspect PROGRAM.substrait";
@@ -114,6 +114,7 @@ pub fn inspect_cli(mut args: impl Iterator<Item = String>) -> Result<()> {
             serde_json::json!({
                 "kind": "record", "max_bytes": input.max_bytes(),
                 "repeat": layout.repeat().as_str_name(),
+                "fixed_stride": input.fixed_layout().map(|layout| layout.stride),
                 "min_rows": usize::from(layout.repeat() != loom_substrait_scan::record::record_input::Repeat::Count),
                 "header_steps": header_steps, "row_steps": row_steps,
                 "prefix": fields(&layout.prefix), "row": fields(&layout.row),
@@ -167,6 +168,7 @@ pub fn run_cli(mut args: impl Iterator<Item = String>) -> Result<()> {
                     "interp" | "interpreter" => Backend::Interpreter,
                     "jit" => Backend::Jit,
                     "duckdb" => Backend::DuckDb,
+                    "duckdb-native" => Backend::DuckDbNative,
                     _ => anyhow::bail!(USAGE),
                 }
             }
@@ -198,6 +200,13 @@ pub fn run_cli(mut args: impl Iterator<Item = String>) -> Result<()> {
         .zip(program.decoder.as_ref())
         .map(|(name, decoder)| {
             read_checked(&name, decoder.max_bytes(), |len| {
+                if let super::Decoder::Record(record) = decoder {
+                    if let Some(layout) = record.fixed_layout() {
+                        layout
+                            .rows(len, limits.max_steps)
+                            .map_err(anyhow::Error::msg)?;
+                    }
+                }
                 super::check_len(decoder, len, prepared.backend(), &limits)
             })
         })

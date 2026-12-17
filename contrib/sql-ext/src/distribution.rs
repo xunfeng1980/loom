@@ -73,6 +73,8 @@ impl Program {
             decoder: None,
             #[cfg(feature = "jit")]
             kernel: None,
+            #[cfg(feature = "duckdb-native")]
+            native: None,
             input: None,
         };
         let mut needs = Requirements::default();
@@ -124,6 +126,8 @@ impl Program {
             decoder: self.decoder.as_ref(),
             #[cfg(feature = "jit")]
             kernel: self.checks.kernel(),
+            #[cfg(feature = "duckdb-native")]
+            native: self.checks.native_plan(),
             input,
         }
     }

@@ -9,6 +9,7 @@ name = "loom"
 path = "src/main.rs"
 
 [features]
+duckdb-native = ["loom-sql/duckdb-native"]
 jit = ["loom-sql/jit"]
 
 [dependencies]

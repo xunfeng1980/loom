@@ -117,6 +117,7 @@ fn preflight_never_opens_an_input_or_starts_an_unsupported_backend() {
     for (name, enabled) in [
         ("jit", cfg!(feature = "jit")),
         ("duckdb", cfg!(feature = "duckdb")),
+        ("duckdb-native", cfg!(feature = "duckdb-native")),
     ] {
         let report = &info["backends"][name];
         assert_eq!(

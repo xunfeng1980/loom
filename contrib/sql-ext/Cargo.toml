@@ -6,6 +6,7 @@ default-run = "loom-sql"
 description = "Standalone SQL frontend and bounded Substrait executor for Loom"
 
 [dependencies]
+libloading = { version = "0.8", optional = true }
 anyhow = "1"
 blake3.workspace = true
 loom-substrait-scan = { path = "../../crates/loom-substrait-scan" }
@@ -26,6 +27,7 @@ name = "loom-runtime"
 path = "src/device.rs"
 
 [features]
+duckdb-native = ["dep:libloading"]
 default = ["frontend"]
 frontend = ["dep:sqlparser", "dep:yaml-rust2"]
 duckdb = ["serde_json/float_roundtrip"]
@@ -34,3 +36,7 @@ jit = ["dep:cc"]
 
 [build-dependencies]
 cc = { version = "1", optional = true }
+
+[[example]]
+name = "fixed_records"
+required-features = ["frontend", "duckdb-native"]

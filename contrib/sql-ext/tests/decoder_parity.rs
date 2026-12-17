@@ -122,7 +122,8 @@ fn previously_distributed_record_and_fold_agree_on_complete_input() {
     let record = Program::load(&plan.encode_to_vec()).unwrap();
     let support = record.backend_capabilities();
     assert!(support.interp.supported());
-    assert!(!support.jit.supported() && !support.duckdb.supported());
+    assert_eq!(support.jit.supported(), cfg!(feature = "jit"));
+    assert!(!support.duckdb.supported());
     assert_eq!(fold.fallibility(), record.fallibility());
     assert_eq!(
         fold.requirements().capabilities,

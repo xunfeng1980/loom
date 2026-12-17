@@ -1,5 +1,5 @@
-//! Lower a verified INTEGER/BOOLEAN expression to SSA. All inputs are i32
-//! widened to i64. This leaves room for an exact product and a NULL sentinel.
+//! Lower a verified INTEGER/BOOLEAN expression to SSA. These operands are
+//! widened to i64, leaving room for an exact product and a NULL sentinel.
 //! Only constant opcodes, generated temporaries and typed integers enter IR.
 use super::*;
 use substrait_prost::expression::{literal::LiteralType as L, RexType};
@@ -9,22 +9,30 @@ pub(super) struct Emitter {
     pub body: String,
     counter: usize,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SlotType {
+    Integer,
+    Boolean,
+    // Required BIGINTs from a fixed record use every bit pattern, including
+    // the sentinel. Only direct projection and COUNT can consume them.
+    RequiredBigInt,
+}
 #[derive(Clone)]
 pub(super) struct Slot {
     pub value: String,
-    pub boolean: bool,
+    pub ty: SlotType,
 }
 impl Slot {
     pub fn int(value: String) -> Self {
         Self {
             value,
-            boolean: false,
+            ty: SlotType::Integer,
         }
     }
     fn boolean(value: String) -> Self {
         Self {
             value,
-            boolean: true,
+            ty: SlotType::Boolean,
         }
     }
 }
@@ -58,20 +66,28 @@ impl Emitter {
         ));
         v
     }
+    // Nested expressions assume the sentinel is reserved for NULL.
     pub fn expr(&mut self, q: &Query, x: &Expression, row: &[Slot], live: &str) -> Result<Slot> {
+        let slot = self.project(q, x, row, live)?;
+        if slot.ty == SlotType::RequiredBigInt {
+            return Err(Unsupported.into());
+        }
+        Ok(slot)
+    }
+    pub fn project(&mut self, q: &Query, x: &Expression, row: &[Slot], live: &str) -> Result<Slot> {
         match x.rex_type.as_ref().context("missing expression")? {
             RexType::Literal(l) => match &l.literal_type {
                 Some(L::I32(v)) => Ok(Slot::int(v.to_string())),
                 Some(L::Boolean(v)) => Ok(Slot::boolean(i32::from(*v).to_string())),
                 Some(L::Null(t)) => Ok(Slot {
                     value: NULL.into(),
-                    boolean: boolean(t)?,
+                    ty: narrow_type(t)?,
                 }),
                 _ => Err(Unsupported.into()),
             },
             RexType::Selection(_) => row.get(index(x)?).cloned().context("invalid field"),
             RexType::Cast(c) => {
-                boolean(c.r#type.as_ref().context("missing type")?)?;
+                narrow_type(c.r#type.as_ref().context("missing type")?)?;
                 self.expr(
                     q,
                     c.input.as_deref().context("missing cast input")?,
@@ -114,7 +130,7 @@ impl Emitter {
             }
             RexType::ScalarFunction(f) => {
                 let op = q.op(f.function_reference)?;
-                let is_bool = boolean(f.output_type.as_ref().context("missing function type")?)?;
+                let ty = narrow_type(f.output_type.as_ref().context("missing function type")?)?;
                 let mut args = f.arguments.iter();
                 let a = self
                     .expr(
@@ -193,7 +209,7 @@ impl Emitter {
                 };
                 Ok(Slot {
                     value: self.choose(&valid, &v, NULL),
-                    boolean: is_bool,
+                    ty,
                 })
             }
             _ => Err(Unsupported.into()),
