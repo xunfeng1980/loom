@@ -5,6 +5,12 @@ physical reads and scalar expressions.
 Physical plans use typed read extensions. The verified internal Kernel model,
 interpreter, LLVM paths and scoped Lean and K checks remain in place.
 
+Quick task 261217-ilf on 2026-12-17 added [bounded streaming and variable
+record JIT](../docs/program-distribution.md#stream-files-and-pipes).
+The [20-format corpus](../conformance/kaitai/results.md) matched four
+original schemas and 14 separate projections on synthetic inputs.
+The portable corpus covers 43 cases per backend and two malformed plans.
+
 Quick task 261217-i8r on 2026-12-17 added [fixed record execution on LLVM
 and native DuckDB vectors](../docs/program-distribution.md#run-fixed-records-on-native-backends).
 The same program runs on the standalone ARM64 interpreter. Conditional
@@ -171,3 +177,4 @@ scalar wire format. Regenerate old artifacts using the [producer guide](../docs/
 | 261217-gy9 | Compile SQL with Kaitai schemas and verify nested records on ARM64 Linux | 2026-12-17 | 1984a2b, 9976a79, ef56299 | [Summary](quick/261217-gy9-compose-portable-sql-with-verified-kaita/261217-gy9-SUMMARY.md) |
 | 261217-hx3 | Prepare typed decoders, unify EOF reads and check backend support before input I/O | 2026-12-17 | 98101ea, 99b01d7 | [Summary](quick/261217-hx3-unify-portable-decoder-semantics-prepare/261217-hx3-SUMMARY.md) |
 | 261217-i8r | Execute fixed records on LLVM and native DuckDB vectors | 2026-12-17 | 7012eb0, a4d29ef, 3d700f6 | [Summary](quick/261217-i8r-implement-fixed-record-llvm-jit-and-nati/261217-i8r-SUMMARY.md) |
+| 261217-ilf | Test 20 upstream Kaitai schemas and stream variable records on LLVM and the interpreter | 2026-12-17 | 3e2fb09, e2c49cb, 78bfeed | [Summary](quick/261217-ilf-test-twenty-kaitai-formats-jit-variable-/261217-ilf-SUMMARY.md) |

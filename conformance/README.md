@@ -40,6 +40,10 @@ DUCKDB_CLI="$PWD/.tools/duckdb" cargo test --locked --release -p loom-sql --feat
    temperature plans use the same signed little-endian 32-bit samples.
    The fixed plan reads 16-byte mixed-endian records with a temperature
    range check. Each row costs 12 steps, including the hidden group.
+   The variable plan reads a temperature, a length-prefixed payload
+   and a humidity value for 16 steps per row. The interpreter and LLVM
+   also run it with [incremental input](../docs/program-distribution.md#stream-files-and-pipes).
+   The [Kaitai corpus](kaitai/README.md) tests upstream KSY compatibility separately.
    The packets plan composes a nested Kaitai layout and SQL. The interpreter
    decodes mixed-endian, bit-packed, conditional and variable-width fields.
    Its computed field requires an arithmetic grant even though the SQL only

@@ -41,7 +41,7 @@ and timings go to stderr. Pass `-` for SQL or `--input -` for binary stdin.
 | [foozip](examples/foozip.sql) | DecodeScan, filter and SUM | 214 |
 | [fused](examples/fused.sql) | DecodeScan, filter, project and SUM | 656 |
 
-To query binary records, use [`loom compile QUERY.sql --schema FORMAT.ksy`](../../docs/kaitai.md). The schema defines the input table and columns. The runtime needs only the verified plan and input buffer.
+To query binary records, use [`loom compile QUERY.sql --schema FORMAT.ksy`](../../docs/kaitai.md). The schema defines the input table and columns. The runtime takes the verified plan and either a buffer or a [stream](../../docs/program-distribution.md#stream-files-and-pipes).
 
 ## Decode bytes and export a plan
 
@@ -76,8 +76,9 @@ target/release/loom-sql contrib/sql-ext/examples/fused.sql \
 
 - `--backend interp` always uses the interpreter.
 - `--backend jit` (or `--jit`) requires native execution. The [emitter](src/jit)
-  fuses an INTEGER/BOOLEAN VALUES scan, a fixed-width integer decoder or
-  a signed delta decoder with filters, projections, CASE and optional
+  fuses an INTEGER/BOOLEAN VALUES scan, a fixed-width integer decoder,
+  a supported [record layout](../../docs/kaitai.md#runtime-and-limits)
+  or a signed delta decoder with filters, projections, CASE and optional
   global SUM, COUNT, MIN, MAX and AVG. AVG accepts i32 converted to DOUBLE.
   A fused aggregate keeps state in the loop and writes only the final
   measures. An unsupported plan fails in this mode.

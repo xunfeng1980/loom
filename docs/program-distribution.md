@@ -155,7 +155,7 @@ again against the actual buffer before decoding.
 | Executor | Portable execution boundary |
 | --- | --- |
 | `interp` (default) | Full supported standalone profile, including bounded joins, groups and sorts |
-| `jit` | LLVM integer and boolean pipelines, simple integer streams, supported signed deltas, fixed integer records, and global integer aggregates. AVG accepts an exact i32 to DOUBLE conversion. Non-identity aggregate output mappings are rejected. |
+| `jit` | LLVM integer and boolean pipelines, simple integer streams, supported signed deltas, fixed integer records, length-prefixed payloads with integer fields, and global integer aggregates. AVG accepts an exact i32 to DOUBLE conversion. Non-identity aggregate output mappings are rejected. |
 | `duckdb` | Host adapter for a direct decoded scan in input order or a single global aggregate with simple comparisons and field projections. Up to 1,024 decoded i32 values or literal integer rows. No joins, grouped results, arbitrary expressions or free-form result names. |
 | `duckdb-native` | In-process DuckDB table function for fixed integer records and simple integer streams. Column projections, integer comparisons and a single global aggregate. No CLI row cap. |
 
@@ -243,6 +243,64 @@ cargo run --release --locked -p loom-sql --example fixed_records --features jit,
 cargo run --release --locked -p loom-sql --example fixed_records --features duckdb-native
 ```
 
+## Stream files and pipes
+
+The [variable layout](../assets/program-distribution/kaitai/variable.ksy)
+contains a temperature, a byte count, that many payload bytes and a
+big-endian humidity reading. Each record costs 16 steps. The checked-in
+plan runs the same temperature query as the fixed example.
+
+```sh
+cargo build --locked --release -p loom-cli --features jit
+loom=target/release/loom
+s=assets/program-distribution/kaitai
+plan=conformance/v1/plans/variable.substrait
+"$loom" inspect "$plan"
+"$loom" run "$plan" --input "$s/variable.bin" --backend jit --stream --chunk-bytes 3 --max-steps 80
+"$loom" run "$plan" --input - --window-rows 2 < "$s/variable.bin"
+```
+
+The first run returns `[[3,67.0,150]]` after EOF. The second prints one
+JSON object per window. Its three results are `[[0,null,null]]`,
+`[[2,25.5,31]]` and `[[1,150.0,150]]`. A window counts decoded rows
+before filtering. Each full window is flushed immediately. A clean EOF
+publishes a final partial window. An error aborts the pending result and
+leaves previously published windows intact.
+
+- `--stream`, `--input -` or any stream option enables incremental I/O.
+  `--chunk-bytes` defaults to 64 KiB and accepts up to 16 MiB. Chunks
+  may end inside a field. A decoder retains incomplete data and carries
+  its state across reads and windows.
+- `--max-record-bytes` defaults to 1 MiB and accepts up to 64 MiB.
+  `--max-input-bytes` defaults to 64 MiB per session. For larger inputs
+  raise the input and step budgets explicitly. Step, output cell, output
+  byte and decoded text budgets accumulate across windows. A pipe can
+  stay open while the session has budget. Authorize a fresh session
+  before consuming a new independent stream.
+- `loom inspect` reports `streaming` separately from buffered support.
+  The interpreter supports a single sequential input, filters, projections
+  and an optional global aggregate. It rejects layouts requiring the
+  overall input length, joins, grouping, sorting and LIMIT. Global
+  aggregates keep running state. A projection retains its output until
+  publication, bounded by the result limits.
+- Streaming LLVM requires a supported fixed or variable record layout
+  and a global aggregate. The kernel preserves source order for AVG and
+  limits a stream to 4,294,967,295 rows to keep integer sums in range.
+  `--window-rows` requires the interpreter. Both DuckDB adapters require
+  a complete input buffer. An explicit unsupported backend fails before
+  the first read.
+
+Rust callers open a session with
+`Program::stream(backend, &limits, &policy, options)`. The host supplies
+[`StreamOptions`](../contrib/sql-ext/src/distribution/stream.rs) and
+uses `read_from(reader, emit)` or successive `push(bytes, emit)` calls
+followed by `finish(emit)`. A failed session cannot resume.
+
+Run [the large-input check](../scripts/stream-input.py) with
+`python3 scripts/stream-input.py` after the release build. It compares
+50,000 and 12 million synthetic records across both backends, prints
+wall time and peak resident memory, and checks a truncated tail.
+
 ## Build a device package
 
 Run these commands from the repository root on the development machine.
@@ -255,7 +313,7 @@ bash scripts/program-distribution.sh
 The [script](../scripts/program-distribution.sh) builds the CLI and the
 device binary separately. It checks the device dependency tree, recompiles
 the examples, compares the versioned fixtures and packages the runtime,
-five programs, four sample files and SHA-256 checksums.
+six programs, five sample files and SHA-256 checksums.
 Copy `target/program-demo/loom-aarch64-linux.tar.gz` to the device and
 extract it into an empty directory.
 
@@ -269,6 +327,7 @@ sha256sum --check SHA256SUMS
 ./loom run combined.substrait --input sensor2.bin
 ./loom run packets.substrait --input packets.bin
 ./loom run fixed.substrait --input fixed.bin --max-steps 60
+./loom run variable.substrait --input - --chunk-bytes 1 < variable.bin
 ```
 
 The runtime uses a bounded interpreter. The device needs no SQL or YAML parser,
@@ -303,11 +362,12 @@ CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
    requires a complete first row, even after a header. An explicit count of
    zero allows zero rows. Partial records and trailing bytes fail.
 3. **Execute.** The interpreter enforces arithmetic and resource checks.
-   Programs are capped at 64 KiB and decoders at 4,194,304 rows and 64 MiB
+   Programs are capped at 64 KiB and buffered decoders at 4,194,304 rows and 64 MiB
    of input. This i32 example therefore accepts at most 16 MiB. The
    [execution limits](../contrib/sql-ext/src/lib.rs) also bound materialized
    results, joins, groups and sorts. A successful load cannot guarantee
-   that every input fits those limits. Errors produce no result rows.
+   that every input fits those limits. A failed run produces no result rows
+   unless the caller opted into [early windows](#stream-files-and-pipes).
 
 The profile supports the [standalone SQL subset](../contrib/sql-ext/README.md),
 including the [stateful FooZip decoder](../contrib/sql-ext/examples/foozip.sql).

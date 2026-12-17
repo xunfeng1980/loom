@@ -19,6 +19,10 @@ and a loopback HTTP receiver.
 Use [`loom compile` and `loom run`](program-distribution.md) to ship a reusable query to an ARM64 Linux device without a SQL parser. On a development host, [compare the same plan](program-distribution.md#choose-an-executor-on-the-development-machine) with `--backend interp|jit|duckdb`. The [native vector example](program-distribution.md#run-fixed-records-on-native-backends) uses `--backend duckdb-native`.
 
 Use [`loom compile analyze.sql --schema sensor.ksy -o analyze.substrait`](kaitai.md) to package a Kaitai reader and SQL together.
+Use [`loom run --input -`](program-distribution.md#stream-files-and-pipes)
+for stdin or `--stream` for incremental file reads. The interpreter can
+publish JSON results before EOF with `--window-rows N`.
+
 Use [`loom inspect`](program-distribution.md#check-host-permissions-and-data-errors)
 on the host or device to list supported backends and input limits along
 with functions, grants, possible errors and nullable fields. The host can

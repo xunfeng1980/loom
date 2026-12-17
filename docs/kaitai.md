@@ -116,11 +116,18 @@ recognizes prefix-free EOF streams of signed and unsigned integers
 (1, 2, 4 or 8 bytes, either byte order). Unsized groups can nest.
 Unsigned 64-bit values above the signed 64-bit range fail. The checker
 accepts literal true and conjunctions of equality or inclusive lower and
-upper bounds on the current value against integer constants. Any remaining
-predicate, variable-width field, substream, condition or computed field
-keeps the record layout on the interpreter.
+upper bounds on the current value against integer constants.
 
-The fixed path checks the entire byte count and step budget before a
+LLVM also handles [variable records](../assets/program-distribution/kaitai/variable.ksy)
+with raw byte fields sized by a literal or an earlier integer field. It
+checks the length, remaining bytes and text budget even if the SQL skips
+the payload. The SQL can use the integer fields. Queries reading the
+payload, more complex sizes, conditional fields and computed fields
+require the interpreter. See [streaming examples](program-distribution.md#stream-files-and-pipes)
+and the [20-format compatibility report](../conformance/kaitai/results.md)
+for the layouts tested.
+
+The buffered fixed path checks the entire byte count and step budget before a
 native loop. Even hidden fields and records dropped by a SQL filter must
 pass validation. The [host commands](program-distribution.md#run-fixed-records-on-native-backends)
 show how to inspect support and compare the same plan on all three paths.
@@ -138,7 +145,8 @@ the unselected `tenths` instance requires `arithmetic`.
 | Resource | Limit |
 | --- | --- |
 | SQL and KSY source | 16 KiB each, one YAML document, no aliases, tags or duplicate keys |
-| Plan and input | 64 KiB plan, 64 MiB input ceiling, 4,194,304 rows before tighter host limits |
+| Plan and buffered input | 64 KiB plan, 64 MiB input ceiling, 4,194,304 rows before tighter host limits |
+| Streamed input | Host byte and step limits across reads, 1 MiB per record by default, 64 MiB maximum per record |
 | Layout | 128 fields including hidden markers, 32 visible columns, 16 levels of group nesting on the wire |
 | Expressions | 128 terms each, stack depth 32, 1,024 terms across the layout |
 | Execution | Host step, result cell and materialization limits, plus a cumulative decoded text limit of at most 64 MiB |
