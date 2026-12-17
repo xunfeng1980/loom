@@ -5,8 +5,12 @@ physical reads and scalar expressions.
 Physical plans use typed read extensions. The verified internal Kernel model,
 interpreter, LLVM paths and scoped Lean and K checks remain in place.
 
-Last activity on 2026-12-17 included quick task 261217-c7a. A
-[pandas-style frontend](../contrib/pandas-ext/README.md) now emits binary
+Quick task 261217-cmv on 2026-12-17 brought DuckDB audit coverage to
+22/22 TPC-H queries using exact decimal multiplication and signed 128-bit
+sums. Local replay matched the native results at SF 0.01 and 0.1.
+
+Quick task 261217-c7a added a
+[pandas-style frontend](../contrib/pandas-ext/README.md) that emits binary
 Substrait plans for the existing CLI verifier and DuckDB execution path.
 
 Quick task 261217-bsa expanded DuckDB
@@ -86,3 +90,4 @@ scalar wire format. Regenerate old artifacts using the [producer guide](../docs/
 | 261217-bcp | Isolate DuckDB SQL and audit ordinary bound queries | 2026-12-17 | 4560688, dae4691, 4bb4621, 3522a01 | [Summary](quick/261217-bcp-isolate-duckdb-sql-under-the-extension-a/261217-bcp-SUMMARY.md) |
 | 261217-bsa | Expand DuckDB audit coverage for dates, decimals and joins | 2026-12-17 | b29ac36, b453c6a, c105180 | [Summary](quick/261217-bsa-expand-duckdb-audit-date-decimal-and-joi/261217-bsa-SUMMARY.md) |
 | 261217-c7a | Add a lazy pandas frontend and replay SQL and pandas plans | 2026-12-17 | 534f1c6, d8d211c, 908944e | [Summary](quick/261217-c7a-add-a-lazy-pandas-ext-frontend-with-veri/261217-c7a-SUMMARY.md) |
+| 261217-cmv | Verify all 22 DuckDB TPC-H queries with exact numeric results | 2026-12-17 | 1547b93, 115486d | [Summary](quick/261217-cmv-verify-remaining-duckdb-tpc-h-decimal-mu/261217-cmv-SUMMARY.md) |
