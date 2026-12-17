@@ -5,7 +5,12 @@ physical reads and scalar expressions.
 Physical plans use typed read extensions. The verified internal Kernel model,
 interpreter, LLVM paths and scoped Lean and K checks remain in place.
 
-Last activity on 2026-12-17 included quick task 261217-bcp. It isolated
+Last activity on 2026-12-17 included quick task 261217-bsa. DuckDB
+[audit](../contrib/duckdb-ext/README.md) gained DATE, DECIMAL, join,
+subquery and CTE mappings. On macOS arm64 the complete verification count
+rose to 18/22 TPC-H queries, with all 22 native results unchanged.
+
+Quick task 261217-bcp isolated
 the SQL producer in the DuckDB extension and added opt-in
 [whole-query audit](../contrib/duckdb-ext/README.md). The observer inspects
 bound read-only queries and records decisions without enforcing them.
@@ -75,3 +80,4 @@ scalar wire format. Regenerate old artifacts using the [producer guide](../docs/
 | 261217-1lc | Validate all 26 relation forms and separate capabilities from grants | 2026-12-17 | bd385d6, e598df1, e76021b | [Summary](quick/261217-1lc-validate-all-substrait-relation-forms-an/261217-1lc-SUMMARY.md) |
 | 261217-b0w | Compile restricted DuckDB SELECTs to Substrait and run inline | 2026-12-17 | 9f3585d, 98118c0, 7c9aaf0, 4b665f0, e5d8a4d | [Summary](quick/261217-b0w-compile-duckdb-select-statements-into-su/261217-b0w-SUMMARY.md) |
 | 261217-bcp | Isolate DuckDB SQL and audit ordinary bound queries | 2026-12-17 | 4560688, dae4691, 4bb4621, 3522a01 | [Summary](quick/261217-bcp-isolate-duckdb-sql-under-the-extension-a/261217-bcp-SUMMARY.md) |
+| 261217-bsa | Expand DuckDB audit coverage for dates, decimals and joins | 2026-12-17 | b29ac36, b453c6a, c105180 | [Summary](quick/261217-bsa-expand-duckdb-audit-date-decimal-and-joi/261217-bsa-SUMMARY.md) |
