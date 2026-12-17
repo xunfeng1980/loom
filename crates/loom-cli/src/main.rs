@@ -28,7 +28,26 @@ fn run() -> Result<(), String> {
 
     match command.as_str() {
         "verify" | "execute" => report::run(&command, args),
-        "run" => execute::run(args),
+        "compile" => loom_sql::distribution::compile_cli(args).map_err(|e| format!("{e:#}")),
+        "run" => {
+            let args: Vec<_> = args.collect();
+            if matches!(args.first().map(String::as_str), Some("-h" | "--help")) {
+                println!("{}\n{}", loom_sql::distribution::USAGE, execute::USAGE);
+                return Ok(());
+            }
+            // Existing Kernel operations always require an explicit byte grant.
+            if args
+                .first()
+                .is_some_and(|p| !p.starts_with('-') && !p.ends_with(".ron"))
+                && !args
+                    .iter()
+                    .any(|a| matches!(a.as_str(), "--allow-bytes" | "--ir" | "--op" | "--dry-run"))
+            {
+                loom_sql::distribution::run_cli(args.into_iter()).map_err(|e| format!("{e:#}"))
+            } else {
+                execute::run(args.into_iter())
+            }
+        }
         "sidecar" => {
             let mode = args.next().ok_or_else(sidecar_usage)?;
             sidecar(&mode, args.collect())
@@ -65,6 +84,9 @@ fn usage() -> String {
     s.push_str("loom — verify and execute Substrait decode plans\n\n");
     s.push_str("USAGE:\n");
     s.push_str("  ");
+    s.push_str("loom compile QUERY.sql -o PROGRAM.substrait\n  ");
+    s.push_str(loom_sql::distribution::USAGE);
+    s.push_str("\n      Execute a portable program with a host-supplied byte buffer.\n  ");
     s.push_str(report::USAGE);
     s.push_str("\n      Verify or execute the two-reading sensor report with a local monitor.\n");
     s.push_str("  ");

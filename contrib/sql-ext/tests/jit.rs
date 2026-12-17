@@ -1,3 +1,4 @@
+#![cfg(feature = "frontend")]
 #![cfg(feature = "jit")]
 use loom_sql::{compile, Backend, Limits};
 use serde_json::json;

@@ -2,6 +2,7 @@
 name = "loom-sql"
 version = "0.1.0"
 edition = "2021"
+default-run = "loom-sql"
 description = "Standalone SQL frontend and bounded Substrait executor for Loom"
 
 [dependencies]
@@ -11,10 +12,22 @@ loom-substrait-scan = { path = "../../crates/loom-substrait-scan" }
 prost = "0.14"
 serde.workspace = true
 serde_json.workspace = true
-sqlparser = { version = "=0.61.0", default-features = false, features = ["std"] }
+sqlparser = { version = "=0.61.0", default-features = false, features = ["std"], optional = true }
 substrait-prost = { version = "=0.110.0", features = ["protox"] }
 
+[[bin]]
+name = "loom-sql"
+path = "src/main.rs"
+required-features = ["frontend"]
+
+[[bin]]
+name = "loom-runtime"
+path = "src/device.rs"
+
 [features]
+default = ["frontend"]
+frontend = ["dep:sqlparser"]
+portable = ["blake3/pure"]
 jit = ["dep:cc"]
 
 [build-dependencies]

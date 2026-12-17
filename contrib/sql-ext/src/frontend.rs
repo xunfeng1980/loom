@@ -5,7 +5,10 @@ use sqlparser::{ast::*, dialect::AnsiDialect, parser::Parser, tokenizer::Tokeniz
 use std::collections::{HashMap, HashSet};
 use substrait_prost::{self as pb, expression::nested, r#type as ty, rel::RelType as R, Plan, Rel};
 
-type Scope = HashMap<String, Table>;
+struct Scope<'a> {
+    tables: HashMap<String, Table>,
+    input: decode::Input<'a>,
+}
 
 pub(crate) struct Table {
     pub rel: Rel,
@@ -305,7 +308,7 @@ fn rename(t: &mut Table, labels: Vec<String>) -> Result<()> {
     }
     Ok(())
 }
-fn source(f: &TableFactor, scope: &mut Scope) -> Result<Table> {
+fn source(plan: &mut Plan, f: &TableFactor, scope: &mut Scope<'_>) -> Result<Table> {
     let (mut table, q) = if let TableFactor::Derived {
         lateral: false,
         subquery,
@@ -321,9 +324,19 @@ fn source(f: &TableFactor, scope: &mut Scope) -> Result<Table> {
         (values(aliases(a)?, v)?, ident(&a.name)?)
     } else {
         let (n, a) = table_ref(f)?;
-        let mut t = scope
-            .remove(&n)
-            .with_context(|| format!("unknown or reused CTE {n}"))?;
+        let mut t = if n == "input_i32le" {
+            decode::table(
+                plan,
+                scope.input,
+                "value",
+                &[loom_substrait_scan::program::Op::ReadI32Le],
+            )?
+        } else {
+            scope
+                .tables
+                .remove(&n)
+                .with_context(|| format!("unknown or reused CTE {n}"))?
+        };
         let q = if let Some(a) = a {
             rename(&mut t, aliases(a)?)?;
             ident(&a.name)?
@@ -364,7 +377,7 @@ fn equi(x: &Expr, cols: &[Column], split: usize, depth: usize) -> Result<()> {
         _ => bail!("only equal column keys joined with AND are supported"),
     }
 }
-fn input_table(plan: &mut Plan, s: &Select, scope: &mut Scope) -> Result<Table> {
+fn input_table(plan: &mut Plan, s: &Select, scope: &mut Scope<'_>) -> Result<Table> {
     use pb::join_rel::JoinType;
     if s.from.is_empty() {
         return virtual_table(vec![], vec![vec![]]);
@@ -372,7 +385,7 @@ fn input_table(plan: &mut Plan, s: &Select, scope: &mut Scope) -> Result<Table> 
     let [from] = s.from.as_slice() else {
         bail!("expected a single FROM with optional JOIN")
     };
-    let mut t = source(&from.relation, scope)?;
+    let mut t = source(plan, &from.relation, scope)?;
     for j in &from.joins {
         ensure!(!j.global, "GLOBAL JOIN unsupported");
         let (kind, on) = match &j.join_operator {
@@ -382,7 +395,7 @@ fn input_table(plan: &mut Plan, s: &Select, scope: &mut Scope) -> Result<Table> 
             | JoinOperator::LeftOuter(JoinConstraint::On(x)) => (JoinType::Left, x),
             _ => bail!("expected INNER or LEFT JOIN ON"),
         };
-        let right = source(&j.relation, scope)?;
+        let right = source(plan, &j.relation, scope)?;
         let split = t.columns.len();
         ensure!(
             split + right.columns.len() <= 32
@@ -478,7 +491,7 @@ fn measure(b: &mut Binder, f: &Function) -> Result<(pb::aggregate_rel::Measure, 
         ty,
     ))
 }
-fn project(plan: &mut Plan, s: &Select, scope: &mut Scope) -> Result<Table> {
+fn project(plan: &mut Plan, s: &Select, scope: &mut Scope<'_>) -> Result<Table> {
     let Table { mut rel, columns } = input_table(plan, s, scope)?;
     let mut b = Binder {
         plan,
@@ -672,7 +685,7 @@ fn finish(mut t: Table, q: &Query) -> Result<Table> {
     Ok(t)
 }
 
-pub(crate) fn build(sql: &str, input: Option<&[u8]>) -> Result<Plan> {
+pub(crate) fn build(sql: &str, input: decode::Input<'_>) -> Result<Plan> {
     ensure!(
         sql.len() <= crate::MAX_SQL && !sql.contains('\0'),
         "invalid SQL size or NUL byte"
@@ -700,14 +713,17 @@ pub(crate) fn build(sql: &str, input: Option<&[u8]>) -> Result<Plan> {
         }),
         ..Default::default()
     };
-    let mut scope = Scope::new();
+    let mut scope = Scope {
+        tables: HashMap::new(),
+        input,
+    };
     let mut seen = HashSet::new();
     if let Some(w) = &q.with {
         ensure!(w.cte_tables.len() <= 12, "CTE depth budget exceeded");
         for cte in &w.cte_tables {
             let n = ident(&cte.alias.name)?;
             ensure!(
-                n != "source_bytes" && seen.insert(n.clone()),
+                !matches!(n.as_str(), "source_bytes" | "input_i32le") && seen.insert(n.clone()),
                 "reserved or duplicate CTE name"
             );
             ensure!(
@@ -730,10 +746,6 @@ pub(crate) fn build(sql: &str, input: Option<&[u8]>) -> Result<Plan> {
                     if let SetExpr::Values(seed) = &**left {
                         sequence(&n, labels, seed, select(right, false)?)?
                     } else {
-                        ensure!(
-                            plan.expected_type_urls.is_empty(),
-                            "only one decoder is allowed"
-                        );
                         decode::lower(
                             &mut plan,
                             select(left, false)?,
@@ -757,11 +769,11 @@ pub(crate) fn build(sql: &str, input: Option<&[u8]>) -> Result<Plan> {
             for c in &mut t.columns {
                 c.source = n.clone()
             }
-            scope.insert(n, t);
+            scope.tables.insert(n, t);
         }
     }
     let t = finish(project(&mut plan, select(&q.body, true)?, &mut scope)?, &q)?;
-    ensure!(scope.is_empty(), "unused CTE");
+    ensure!(scope.tables.is_empty(), "unused CTE");
     let root = pb::RelRoot {
         input: Some(t.rel),
         names: t.columns.into_iter().map(|c| c.name).collect(),

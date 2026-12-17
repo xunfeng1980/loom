@@ -1,3 +1,4 @@
+#![cfg(feature = "frontend")]
 use loom_sql::{compile, Limits};
 use serde_json::{json, Value};
 

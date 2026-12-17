@@ -3583,6 +3583,7 @@ dependencies = [
  "loom-parquet-ingress",
  "loom-safetensors-layout",
  "loom-sensor",
+ "loom-sql",
  "reqwest",
  "ron",
  "serde",

@@ -9,6 +9,7 @@ name = "loom"
 path = "src/main.rs"
 
 [dependencies]
+loom-sql = { path = "../../contrib/sql-ext", features = ["frontend"] }
 arrow = { workspace = true }
 hex = "0.4.3"
 loom-sensor = { path = "../loom-sensor" }

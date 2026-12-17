@@ -89,6 +89,9 @@ fn scan<'a>(q: &'a Query, rel: &Rel, e: &mut Emitter, limits: &Limits) -> Result
         Some(ReadType::ExtensionTable(_)) => {
             let p = q.program(rel)?;
             let data = q.input.context("missing input")?;
+            if p.next == [Op::ReadI32Le] {
+                return Err(Unsupported.into());
+            }
             let rows = p.rows as usize;
             // Row zero uses the seed. Its load at offset 3 is the last
             // header byte and is ignored. All later offsets are in [4,len).

@@ -102,13 +102,19 @@ fn parts(s: &Select) -> Result<(&Expr, &Expr, &TableWithJoins)> {
     Ok((a, b, from))
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Input<'a> {
+    Bound(Option<&'a [u8]>),
+    Deferred,
+}
+
 pub(crate) fn lower(
     plan: &mut Plan,
     seed: &Select,
     next: &Select,
     alias: &str,
     columns: &[String],
-    input: Option<&[u8]>,
+    input: Input<'_>,
 ) -> Result<Table> {
     let [pos, val] = columns else {
         bail!("expected a cursor and value column")
@@ -168,16 +174,31 @@ pub(crate) fn lower(
         "expected exactly one input byte per step"
     );
 
-    let input = input.context("the host must grant --input for source_bytes")?;
-    let bytes = program::encode(input, &[Op::ReadI32Le], &ops).map_err(anyhow::Error::msg)?;
+    // Only the decoded value is visible. The cursor belongs to the runtime.
+    table(plan, input, val, &ops)
+}
+
+pub(crate) fn table(plan: &mut Plan, input: Input<'_>, val: &str, ops: &[Op]) -> Result<Table> {
+    ensure!(
+        plan.expected_type_urls.is_empty(),
+        "only one decoder is allowed"
+    );
+    let bytes = match input {
+        Input::Bound(data) => program::encode(
+            data.context("the host must grant --input")?,
+            &[Op::ReadI32Le],
+            ops,
+        ),
+        Input::Deferred => program::encode_input(&[Op::ReadI32Le], ops),
+    }
+    .map_err(anyhow::Error::msg)?;
     let mut leaf = Plan::decode(bytes.as_slice())?;
     plan.expected_type_urls = leaf.expected_type_urls;
     let Some(plan_rel::RelType::Root(root)) = leaf.relations.pop().and_then(|r| r.rel_type) else {
         bail!("invalid DecodeScan root")
     };
-    // The runtime owns the cursor. A downstream reference to it must fail binding.
     Ok(Table {
         rel: root.input.context("missing decoder")?,
-        columns: vec![Column::new(val.clone(), K::I32.ty(false))],
+        columns: vec![Column::new(val.to_owned(), K::I32.ty(false))],
     })
 }

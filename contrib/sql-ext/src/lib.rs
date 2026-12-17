@@ -1,6 +1,10 @@
-//! SQL is a producer. Only this frontend's validated Substrait tree can enter the local executor.
+//! SQL compilation is optional. Distributed programs pass a second, closed runtime profile.
+#[cfg(feature = "frontend")]
 mod decode;
+pub mod distribution;
+#[cfg(feature = "frontend")]
 mod expr;
+#[cfg(feature = "frontend")]
 mod frontend;
 #[cfg(feature = "jit")]
 mod jit;
@@ -30,16 +34,19 @@ pub struct Execution {
 }
 
 pub struct Query<'a> {
-    plan: Plan,
+    plan: std::sync::Arc<Plan>,
+    // Only portable programs have a pre-verified anonymous input.
+    decoder: Option<&'a loom_substrait_scan::program::Input>,
     input: Option<&'a [u8]>,
 }
 
+#[cfg(feature = "frontend")]
 pub fn compile<'a>(sql: &str, input: Option<&'a [u8]>) -> Result<Query<'a>> {
     ensure!(
         input.is_none_or(|data| data.len() <= MAX_INPUT),
         "input exceeds byte budget"
     );
-    let plan = frontend::build(sql, input)?;
+    let plan = frontend::build(sql, decode::Input::Bound(input))?;
     let bytes = plan.encode_to_vec();
     let checked = loom_substrait_scan::validate_plan(&bytes, 0).map_err(anyhow::Error::msg)?;
     ensure!(!checked.has_opaque_extensions(), "unverified extension");
@@ -51,7 +58,11 @@ pub fn compile<'a>(sql: &str, input: Option<&'a [u8]>) -> Result<Query<'a>> {
         input.is_some() != plan.expected_type_urls.is_empty(),
         "unused --input"
     );
-    Ok(Query { plan, input })
+    Ok(Query {
+        plan: plan.into(),
+        decoder: None,
+        input,
+    })
 }
 
 impl Query<'_> {

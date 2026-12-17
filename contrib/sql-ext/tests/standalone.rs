@@ -1,3 +1,4 @@
+#![cfg(feature = "frontend")]
 use loom_sql::{compile, MAX_INPUT, MAX_SQL};
 use loom_substrait_scan::validate_plan;
 use prost::Message;

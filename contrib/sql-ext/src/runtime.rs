@@ -1,4 +1,4 @@
-//! Stream the closed subset emitted by frontend.rs. Materializing operators
+//! Stream the closed subset checked by the frontend or the portable loader. Materializing operators
 //! share a cumulative budget, including both inputs and all output rows.
 use crate::{
     value::{argument, index},
@@ -196,7 +196,7 @@ impl Query<'_> {
     }
 
     // The native and interpreted paths both recheck the exact input leaf.
-    pub(crate) fn program(&self, rel: &Rel) -> Result<program::Program> {
+    pub(crate) fn leaf(&self, rel: &Rel) -> Vec<u8> {
         let root = RelRoot {
             input: Some(rel.clone()),
             names: vec!["value".into()],
@@ -210,8 +210,15 @@ impl Query<'_> {
             }],
             ..Default::default()
         };
-        let p = program::verify(&leaf.encode_to_vec()).map_err(anyhow::Error::msg)?;
+        leaf.encode_to_vec()
+    }
+
+    pub(crate) fn program(&self, rel: &Rel) -> Result<program::Program> {
         let input = self.input.context("missing input")?;
+        if let Some(decoder) = self.decoder {
+            return decoder.bind(input).map_err(anyhow::Error::msg);
+        }
+        let p = program::verify(&self.leaf(rel)).map_err(anyhow::Error::msg)?;
         ensure!(
             input.len() as u64 == p.size && blake3::hash(input) == p.hash,
             "DecodeScan input digest mismatch"
@@ -297,7 +304,7 @@ impl Query<'_> {
         Ok(())
     }
 
-    fn join_keys(
+    pub(crate) fn join_keys(
         &self,
         x: &Expression,
         split: usize,
@@ -521,14 +528,20 @@ fn decode(p: &program::Program, mut input: &[u8], emit: &mut Sink<'_>) -> Result
                 Op::ReadI32Le => {
                     i32::from_le_bytes(input.split_off(..4).context("truncated seed")?.try_into()?)
                 }
+                Op::ReadU8 => i32::from(*input.split_off_first().context("missing byte")?),
+                Op::ReadI16Le => i32::from(i16::from_le_bytes(
+                    input.split_off(..2).context("truncated word")?.try_into()?,
+                )),
                 Op::ReadI8 => i32::from(*input.split_off_first().context("missing byte")? as i8),
-                Op::Add | Op::Sub => {
+                Op::Add | Op::Sub | Op::Xor => {
                     let rhs = stack.pop().context("missing right operand")?;
                     let lhs: i32 = stack.pop().context("missing left operand")?;
                     if *op == Op::Add {
                         lhs.checked_add(rhs)
-                    } else {
+                    } else if *op == Op::Sub {
                         lhs.checked_sub(rhs)
+                    } else {
+                        Some(lhs ^ rhs)
                     }
                     .context("decoder INTEGER overflow")?
                 }
