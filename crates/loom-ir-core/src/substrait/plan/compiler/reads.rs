@@ -154,7 +154,12 @@ impl Planner<'_> {
                 if expr::nullable(&x.ty)? && !expr::nullable(&types[i])? {
                     return Err("nullable value in required field".into());
                 }
-                fields.push(format!("CAST({} AS {})", x.sql, raw[i]));
+                if matches!(self.pass, Pass::Render(_)) {
+                    fields.push(format!("CAST({} AS {})", x.sql, raw[i]));
+                }
+            }
+            if matches!(self.pass, Pass::Check(_)) {
+                continue;
             }
             if fields.is_empty() {
                 fields.push("1".into())
@@ -163,6 +168,9 @@ impl Planner<'_> {
             bytes += tuple.len();
             check_len(bytes)?;
             rows.push(tuple);
+        }
+        if matches!(self.pass, Pass::Check(_)) {
+            return Ok(Query::schema(types.to_vec()));
         }
         let sql = if rows.is_empty() {
             let cols = types
@@ -189,7 +197,7 @@ impl Planner<'_> {
             return Err("missing local file".into());
         }
         if files.items.len() != 1 {
-            self.require(Need::Unsupported("multiple file inputs"));
+            self.require(Need::MultipleFiles);
         }
         for f in &files.items {
             let uri = match f.path_type.as_ref().ok_or("missing file path")? {
@@ -206,7 +214,7 @@ impl Planner<'_> {
                 return Err("invalid file URI".into());
             }
             if f.start != 0 || f.length != 0 || f.partition_index != 0 {
-                self.require(Need::Unsupported("file slice or partition"));
+                self.require(Need::FileSlice);
             }
             match f
                 .file_format
@@ -231,7 +239,7 @@ impl Planner<'_> {
                     self.require(Need::Extension(any_url(Some(detail))?.to_owned()));
                 }
                 FileFormat::Orc(_) | FileFormat::Dwrf(_) | FileFormat::Arrow(_) => {
-                    self.require(Need::Unsupported("LocalFiles encoding"));
+                    self.require(Need::FileEncoding);
                 }
             }
         }
@@ -239,7 +247,10 @@ impl Planner<'_> {
         let [file] = files.items.as_slice() else {
             return Ok(String::new());
         };
-        let path = FILE_SLOT;
+        let Pass::Render(renderer) = &mut self.pass else {
+            return Ok(String::new());
+        };
+        let path = renderer.path()?;
         match &file.file_format {
             Some(FileFormat::Parquet(_)) => {
                 Ok(format!("read_parquet({path},hive_partitioning=false)"))
@@ -325,25 +336,34 @@ impl Planner<'_> {
             leaf.expected_type_urls.push(BINDINGS.into());
             self.bound_reads += 1;
         }
-        // Reuse loom_scan's verifier, file checks, and JIT. It receives exactly
-        // the original physical leaf, without the outer relational operators.
-        let bytes = leaf.encode_to_vec();
-        (self.verify_leaf)(&bytes)?;
         if url == super::super::DECODE_INPUT {
+            self.require(Need::Buffer);
+        } else if url == "type.googleapis.com/loom.scan.v1.DecodeScan" {
+            self.require(Need::PinnedDecode);
+        } else {
             self.require(Need::File(None));
-            self.require(Need::Unsupported(
-                "DecodeInput requires the standalone runtime",
-            ));
-            return Ok(String::new());
         }
+        let bytes = leaf.encode_to_vec();
+        let path = match &mut self.pass {
+            Pass::Check(verify) => {
+                verify(&bytes)?;
+                return Ok(String::new());
+            }
+            Pass::Render(renderer) if url == super::super::DECODE_INPUT => {
+                return renderer
+                    .buffer
+                    .take()
+                    .ok_or_else(|| "missing decoded input".into());
+            }
+            Pass::Render(renderer) => renderer.path()?,
+        };
         let hex = bytes.into_iter().fold(String::new(), |mut out, b| {
             use std::fmt::Write;
             write!(out, "{b:02x}").unwrap();
             out
         });
-        self.require(Need::File(None));
         Ok(format!(
-            "system.main.loom_scan({FILE_SLOT},substrait_bytes := system.main.from_hex('{hex}'))"
+            "system.main.loom_scan({path},substrait_bytes := system.main.from_hex('{hex}'))"
         ))
     }
 }

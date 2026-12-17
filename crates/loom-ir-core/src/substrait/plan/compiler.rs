@@ -1,10 +1,11 @@
 //! Relational lowering uses ordinal columns throughout. User names enter SQL
 //! only at the authorized catalog boundary and at the final projection.
 use super::{
+    duckdb::Renderer,
     expr::{self, Functions},
     ident,
-    policy::{Need, Requirement, FILE_SLOT},
-    quote, wire, Expr, Result, ValidatedPlan,
+    policy::{Facts, Need, Requirement},
+    quote, Expr, Result, ValidatedPlan,
 };
 use std::collections::HashSet;
 use substrait_prost::{expression::RexType, plan_rel, r#type as ty, rel::RelType as R, *};
@@ -164,27 +165,44 @@ struct Planner<'a> {
     incomplete: Option<String>,
     requirements: Vec<Requirement>,
     bound_reads: usize,
-    verify_leaf: fn(&[u8]) -> Result<()>,
+    pass: Pass<'a>,
     visiting: HashSet<usize>,
     outputs: Vec<Option<Query>>,
-    ctes: Vec<String>,
-    bytes: usize,
     next: usize,
     depth: usize,
     outer: Vec<(Option<u32>, Vec<Expr>)>,
 }
 
+// The type walk shares scalar validation with lowering, but only a
+// backend request may assemble a query or supply a quoted path.
+enum Pass<'a> {
+    Check(fn(&[u8]) -> Result<()>),
+    Render(&'a mut Renderer),
+}
+
 pub(super) enum Analysis {
-    Checked(ValidatedPlan),
+    Checked(Facts),
     Incomplete(String),
 }
 
-pub(super) fn validate(
-    bytes: &[u8],
+pub(super) fn analyze(
+    plan: &Plan,
     root: usize,
     verify_leaf: fn(&[u8]) -> Result<()>,
 ) -> Result<Analysis> {
-    let plan = wire::decode(bytes)?;
+    walk(plan, root, Pass::Check(verify_leaf))
+}
+
+pub(super) fn lower(checked: &ValidatedPlan, renderer: &mut Renderer) -> Result<()> {
+    // The physical verifier already checked this exact immutable tree.
+    // Reject any divergence between the two passes before exposing SQL.
+    match walk(checked.plan(), checked.root, Pass::Render(renderer))? {
+        Analysis::Checked(facts) if facts == checked.facts => Ok(()),
+        _ => Err("DuckDB lowering changed the validated plan requirements or result".into()),
+    }
+}
+
+fn walk<'a>(plan: &'a Plan, root: usize, pass: Pass<'a>) -> Result<Analysis> {
     let v = plan.version.as_ref().ok_or("missing Plan.version")?;
     if (v.major_number, v.minor_number, v.patch_number) != (0, 110, 0) || !v.git_hash.is_empty() {
         return Err("expected Substrait 0.110.0".into());
@@ -197,7 +215,7 @@ pub(super) fn validate(
             return Err("unspecified variable evaluation mode".into())
         }
         // Older Loom physical sidecars predate the explicit behavior field.
-        None if !crate::substrait::read_table(&plan).is_some_and(|r| {
+        None if !crate::substrait::read_table(plan).is_some_and(|r| {
             matches!(r.read_type, Some(read_rel::ReadType::ExtensionTable(_)))
                 && r.filter.is_none()
                 && r.projection.is_none()
@@ -218,18 +236,16 @@ pub(super) fn validate(
         }
     }
     let mut planner = Planner {
-        plan: &plan,
-        functions: Functions::new(&plan)?,
+        plan,
+        functions: Functions::new(plan)?,
         current: 0,
         missing_schema: false,
         incomplete: None,
         requirements: vec![],
         bound_reads: 0,
-        verify_leaf,
+        pass,
         visiting: HashSet::new(),
         outputs: vec![None; plan.relations.len()],
-        ctes: vec![],
-        bytes: 0,
         next: 0,
         depth: 0,
         outer: vec![],
@@ -251,7 +267,10 @@ pub(super) fn validate(
                     .map_err(|e| format!("relations[{i}].root.names: {e}"))?
             };
             if root_count == root {
-                selected = Some((i, fields));
+                if let Pass::Render(renderer) = &mut planner.pass {
+                    renderer.fields = fields;
+                }
+                selected = Some((i, query.types));
             }
             root_count += 1;
         }
@@ -265,25 +284,13 @@ pub(super) fn validate(
         return Err("Bindings requires exactly one physical read".into());
     }
     planner.functions.clear_bindings();
-    let (index, fields) = selected.ok_or("missing or out-of-range result root")?;
+    let (entry, output_types) = selected.ok_or("missing or out-of-range result root")?;
     if let Some(reason) = planner.incomplete {
         return Ok(Analysis::Incomplete(reason));
     }
-    // Defer all backend and permission decisions until every entry has
-    // been checked. A statement with no result is valid at this layer.
-    let sql = if fields.is_empty() {
-        None
-    } else {
-        let sql = format!(
-            "WITH {} SELECT {} FROM __loom_rel_{index}",
-            planner.ctes.join(", "),
-            fields.join(", ")
-        );
-        check_len(sql.len())?;
-        Some(sql)
-    };
-    Ok(Analysis::Checked(ValidatedPlan {
-        sql,
+    Ok(Analysis::Checked(Facts {
+        entry,
+        output_types,
         requirements: planner.requirements,
     }))
 }
@@ -342,10 +349,9 @@ impl Planner<'_> {
         };
         self.current = previous;
         self.outer = outer;
-        self.bytes += q.sql.len();
-        check_len(self.bytes)?;
-        self.ctes.push(format!("__loom_rel_{i} AS ({})", q.sql));
-        q.sql = format!("SELECT * FROM __loom_rel_{i}");
+        if let Pass::Render(renderer) = &mut self.pass {
+            q.sql = renderer.entry(i, &q.sql)?;
+        }
         self.outputs[i] = Some(q.clone());
         self.visiting.remove(&i);
         Ok(q)
@@ -377,7 +383,11 @@ impl Planner<'_> {
             .ok_or("missing input relation")?;
         let (q, c) = self.lower(r)?;
         self.depth -= 1;
-        let out = q.emit(c)?;
+        let mut out = q.emit(c)?;
+        if matches!(self.pass, Pass::Check(_)) {
+            // Do not accumulate subquery text during semantic analysis.
+            out.sql = String::new();
+        }
         check_len(out.sql.len())?;
         Ok(out)
     }

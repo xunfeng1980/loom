@@ -1,6 +1,7 @@
 //! Single-root Substrait 0.110.0 extension tables for fixed-width ranges
 //! and bounded integer stream programs.
 use loom_ir_core::indexed::{Field, Group, Kind, Plan as Ranges, Span, MAX_VECTOR_BYTES};
+pub use loom_ir_core::substrait::plan::{duckdb, ValidatedPlan};
 use loom_ir_core::substrait::{detail, envelope, read_table};
 use prost::Message;
 use prost_types::Any;
@@ -165,10 +166,7 @@ pub fn decode(bytes: &[u8]) -> Result<Projection, String> {
 }
 
 /// Validate logical and physical subtrees without resolving any grants.
-pub fn validate_plan(
-    bytes: &[u8],
-    root: usize,
-) -> Result<loom_ir_core::substrait::plan::ValidatedPlan, String> {
+pub fn validate_plan(bytes: &[u8], root: usize) -> Result<ValidatedPlan, String> {
     loom_ir_core::substrait::plan::validate(bytes, root, verify_leaf)
 }
 
@@ -180,7 +178,7 @@ pub fn compile_plan(
     input: Option<&str>,
     root: usize,
 ) -> Result<String, String> {
-    validate_plan(bytes, root)?.bind(tables, input)
+    duckdb::bind(&validate_plan(bytes, root)?, tables, input)
 }
 
 fn verify_leaf(bytes: &[u8]) -> Result<(), String> {

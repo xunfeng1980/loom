@@ -73,19 +73,24 @@ impl Input {
         (self.head + (MAX_ROWS - 1) * self.stride).min(MAX_INPUT) as usize
     }
 
-    pub fn bind(&self, bytes: &[u8]) -> Result<Program, String> {
-        let size = bytes.len() as u64;
-        if bytes.len() > self.max_bytes() {
+    /// Exact logical scan cost, available before hashing or executing any code.
+    pub fn rows_for_len(&self, len: usize) -> Result<usize, String> {
+        let size = len as u64;
+        if len > self.max_bytes() {
             return Err("input exceeds decoder budget".into());
         }
         if size < self.head || !(size - self.head).is_multiple_of(self.stride) {
             return Err("incomplete input row".into());
         }
+        Ok((1 + (size - self.head) / self.stride) as usize)
+    }
+
+    pub fn bind(&self, bytes: &[u8]) -> Result<Program, String> {
         Ok(Program {
             first: self.first.clone(),
             next: self.next.clone(),
-            size,
-            rows: 1 + (size - self.head) / self.stride,
+            size: bytes.len() as u64,
+            rows: self.rows_for_len(bytes.len())? as u64,
             hash: blake3::hash(bytes),
         })
     }

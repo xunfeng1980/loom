@@ -1,4 +1,4 @@
-//! Validate a complete relational Plan before DuckDB binds its result.
+//! Check relational plans independently of each execution and its host grants.
 use substrait_prost::Type;
 
 type Result<T> = std::result::Result<T, String>;
@@ -24,6 +24,7 @@ fn ident(s: &str) -> Result<String> {
 }
 
 mod compiler;
+pub mod duckdb;
 mod expr;
 mod policy;
 mod wire;
@@ -44,10 +45,15 @@ pub fn validate(
     root: usize,
     verify_leaf: fn(&[u8]) -> Result<()>,
 ) -> Result<ValidatedPlan> {
-    match compiler::validate(bytes, root, verify_leaf).map_err(|e| format!("invalid plan: {e}"))? {
-        compiler::Analysis::Checked(plan) => Ok(plan),
-        compiler::Analysis::Incomplete(reason) => Err(format!("incomplete validation: {reason}")),
-    }
+    let invalid = |e| format!("invalid plan: {e}");
+    let plan = wire::decode(bytes).map_err(invalid)?;
+    let facts = match compiler::analyze(&plan, root, verify_leaf).map_err(invalid)? {
+        compiler::Analysis::Checked(facts) => facts,
+        compiler::Analysis::Incomplete(reason) => {
+            return Err(format!("incomplete validation: {reason}"))
+        }
+    };
+    Ok(ValidatedPlan { plan, root, facts })
 }
 
 /// Compile an entire bounded, read-only Plan for the DuckDB binder. The
@@ -59,5 +65,5 @@ pub fn compile(
     root: usize,
     verify_leaf: fn(&[u8]) -> Result<()>,
 ) -> Result<String> {
-    validate(bytes, root, verify_leaf)?.bind(tables, input)
+    duckdb::bind(&validate(bytes, root, verify_leaf)?, tables, input)
 }
