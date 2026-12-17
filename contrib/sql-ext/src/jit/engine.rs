@@ -68,7 +68,7 @@ pub(super) fn invoke(ir: String, data: &Source, rows: usize, out: &mut [i64]) ->
         let entry = pair.1.entry;
         cache.push_front(pair);
         let p = match data {
-            Source::Bytes(b) => b.as_ptr().cast(),
+            Source::Bytes(b) | Source::Words(b) => b.as_ptr().cast(),
             Source::Values(v) => v.as_ptr().cast(),
         };
         // SAFETY: run() builds the loop and buffers together. It checks a

@@ -109,7 +109,7 @@ impl PartialEq for Ranked<'_> {
 }
 impl Eq for Ranked<'_> {}
 
-fn mapping(a: &pb::AggregateRel) -> Result<&[i32]> {
+pub(crate) fn mapping(a: &pb::AggregateRel) -> Result<&[i32]> {
     let Some(EmitKind::Emit(e)) = a.common.as_ref().and_then(|c| c.emit_kind.as_ref()) else {
         bail!("missing aggregate mapping")
     };
@@ -182,7 +182,7 @@ impl Query<'_> {
         };
         let mut output = vec![];
         let width = self.columns()?.len();
-        self.visit(child(self.root()?.input.as_ref())?, &b, &mut |row| {
+        self.visit(child(self.checked.root().input.as_ref())?, &b, &mut |row| {
             ensure!(row.len() == width, "result schema mismatch");
             ensure!(
                 output.len() < limits.max_cells / width,
@@ -202,8 +202,8 @@ impl Query<'_> {
             names: vec!["value".into()],
         };
         let leaf = Plan {
-            version: self.plan.version.clone(),
-            expected_type_urls: self.plan.expected_type_urls.clone(),
+            version: self.checked.plan().version.clone(),
+            expected_type_urls: self.checked.plan().expected_type_urls.clone(),
             relations: vec![PlanRel {
                 rel_type: Some(plan_rel::RelType::Root(root)),
                 ..Default::default()
@@ -517,7 +517,7 @@ impl Query<'_> {
     }
 }
 
-fn decode(p: &program::Program, mut input: &[u8], emit: &mut Sink<'_>) -> Result<()> {
+pub(crate) fn decode(p: &program::Program, mut input: &[u8], emit: &mut Sink<'_>) -> Result<()> {
     let mut prev = 0;
     let mut stack = Vec::with_capacity(program::MAX_OPS);
     for i in 0..p.rows {

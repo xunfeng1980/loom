@@ -8,8 +8,11 @@ description = "Verify and run Substrait Kernels and generate bound physical plan
 name = "loom"
 path = "src/main.rs"
 
+[features]
+jit = ["loom-sql/jit"]
+
 [dependencies]
-loom-sql = { path = "../../contrib/sql-ext", features = ["frontend"] }
+loom-sql = { path = "../../contrib/sql-ext", features = ["frontend", "duckdb"] }
 arrow = { workspace = true }
 hex = "0.4.3"
 loom-sensor = { path = "../loom-sensor" }

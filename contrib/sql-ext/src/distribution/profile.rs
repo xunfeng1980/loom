@@ -32,7 +32,7 @@ macro_rules! only {
 }
 
 pub(super) fn check(q: &Query) -> Result<Option<program::Input>> {
-    let p = q.plan.as_ref();
+    let p = q.checked.plan();
     only!(
         p,
         version,
@@ -90,7 +90,7 @@ pub(super) fn check(q: &Query) -> Result<Option<program::Input>> {
         );
     }
     let mut input = None;
-    let root = q.root()?;
+    let root = q.checked.root();
     let types = relation(q, root.input.as_ref(), &mut input, 0)?;
     ensure!(
         !types.is_empty() && types.len() == root.names.len(),

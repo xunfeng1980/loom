@@ -55,6 +55,22 @@ impl Serialize for Cell {
     }
 }
 impl Cell {
+    pub(crate) fn matches(&self, ty: &substrait_prost::Type) -> bool {
+        use substrait_prost::r#type::Nullability;
+        let (valid, nullability) = match &ty.kind {
+            Some(Kind::I32(t)) => (
+                matches!(self,Int(i) if i32::try_from(*i).is_ok()),
+                t.nullability,
+            ),
+            Some(Kind::I64(t)) => (matches!(self, Int(_)), t.nullability),
+            Some(Kind::Fp64(t)) => (matches!(self, Double(_)), t.nullability),
+            Some(Kind::Bool(t)) => (matches!(self, Bool(_)), t.nullability),
+            Some(Kind::String(t)) => (matches!(self, Text(_)), t.nullability),
+            _ => return false,
+        };
+        valid || (matches!(self, Null) && nullability == Nullability::Nullable as i32)
+    }
+
     pub(crate) fn double(v: f64) -> Result<Self> {
         ensure!(v.is_finite(), "DOUBLE overflow");
         Ok(Double(Real(if v == 0.0 { 0 } else { v.to_bits() })))
@@ -122,7 +138,8 @@ pub(crate) fn index(x: &Expression) -> Result<usize> {
 impl Query<'_> {
     pub(crate) fn signature(&self, anchor: u32) -> Result<&str> {
         let Some(MappingType::ExtensionFunction(f)) = self
-            .plan
+            .checked
+            .plan()
             .extensions
             .get(anchor as usize)
             .and_then(|d| d.mapping_type.as_ref())

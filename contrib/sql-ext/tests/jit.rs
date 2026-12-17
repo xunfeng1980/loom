@@ -34,6 +34,8 @@ fn standalone_pipelines_match() {
         "SELECT sum(x),count(*),min(x),max(x),count(x) FROM (VALUES (2)) AS t(x) WHERE FALSE",
         "SELECT sum(x),count(*),min(x),max(x),count(x) FROM (VALUES (NULL)) AS t(x)",
         "SELECT sum(x) FROM (VALUES (2147483647),(2147483647)) AS t(x)",
+        "SELECT avg(x), avg(y), count(*) FROM (VALUES(1,NULL),(NULL,3),(2,9)) AS t(x,y)",
+        "SELECT avg(x) FROM (VALUES(1),(2)) AS t(x) WHERE FALSE",
         "SELECT TRUE IS NULL, NOT NULL, NULL IS NOT NULL"
     ]{compare(sql,None)}
     for a in ["TRUE", "FALSE", "NULL"] {
@@ -134,7 +136,7 @@ fn auto_uses_interpreter_for_other_verified_plans() {
         include_str!("../examples/report.sql"),
         "SELECT 2147483648",
         "SELECT 5 ORDER BY 1 LIMIT 1",
-        "SELECT avg(x) FROM (VALUES(1),(2)) AS t(x)",
+        "SELECT avg(x) FROM (VALUES(1.5),(2.5)) AS t(x)",
     ] {
         let q = compile(sql, None).unwrap();
         assert!(q.run(Backend::Jit, &Limits::default()).is_err());

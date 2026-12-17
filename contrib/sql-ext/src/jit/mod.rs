@@ -17,7 +17,7 @@ pub(crate) struct Unsupported;
 impl std::fmt::Display for Unsupported {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(
-            "JIT supports INTEGER/BOOLEAN scans, filters, projections and global SUM/COUNT/MIN/MAX",
+            "JIT supports INTEGER/BOOLEAN scans, filters, projections and global SUM/COUNT/MIN/MAX/AVG",
         )
     }
 }
@@ -32,6 +32,7 @@ fn boolean(t: &Type) -> Result<bool> {
 }
 enum Source<'a> {
     Bytes(&'a [u8]),
+    Words(&'a [u8]),
     Values(Vec<i64>),
 }
 struct Scan<'a> {
@@ -89,17 +90,27 @@ fn scan<'a>(q: &'a Query, rel: &Rel, e: &mut Emitter, limits: &Limits) -> Result
         Some(ReadType::ExtensionTable(_)) => {
             let p = q.program(rel)?;
             let data = q.input.context("missing input")?;
-            if p.next == [Op::ReadI32Le] {
+            let rows = p.rows as usize;
+            if cfg!(target_endian = "big") || p.first != [Op::ReadI32Le] {
                 return Err(Unsupported.into());
             }
-            let rows = p.rows as usize;
+            if p.next == [Op::ReadI32Le] {
+                ensure!(
+                    rows.checked_mul(4) == Some(data.len()),
+                    "invalid word input size"
+                );
+                let addr = e.temp("getelementptr i32, ptr %data, i64 %i".into());
+                let word = e.temp(format!("load i32, ptr {addr}, align 1"));
+                let value = e.temp(format!("sext i32 {word} to i64"));
+                return Ok(Scan {
+                    source: Source::Words(data),
+                    rows,
+                    fields: vec![Slot::int(value)],
+                });
+            }
             // Row zero uses the seed. Its load at offset 3 is the last
             // header byte and is ignored. All later offsets are in [4,len).
-            ensure!(
-                rows > 0 && data.len() == rows + 3 && p.first == [Op::ReadI32Le],
-                "unexpected decoder layout"
-            );
-            if cfg!(target_endian = "big") {
+            if rows == 0 || data.len() != rows + 3 {
                 return Err(Unsupported.into());
             }
             let first = e.test("eq", "%i", "0");
@@ -146,10 +157,22 @@ fn cell(v: i64, boolean: bool) -> Cell {
     }
 }
 pub(super) fn run(q: &Query, limits: &Limits) -> Result<Execution> {
-    let mut rel = q.root()?.input.as_ref().context("missing relation")?;
+    let mut rel = q
+        .checked
+        .root()
+        .input
+        .as_ref()
+        .context("missing relation")?;
     let mut measures = vec![];
     if let Some(R::Aggregate(a)) = &rel.rel_type {
-        if !a.grouping_expressions.is_empty() {
+        // Native output slots are in measure order. A foreign Emit can
+        // reorder, omit or repeat measures even at the same result width.
+        if !a.grouping_expressions.is_empty()
+            || !crate::runtime::mapping(a)?
+                .iter()
+                .copied()
+                .eq(0..a.measures.len() as i32)
+        {
             return Err(Unsupported.into());
         }
         for m in &a.measures {
@@ -157,14 +180,22 @@ pub(super) fn run(q: &Query, limits: &Limits) -> Result<Execution> {
             let sig = q.signature(f.function_reference)?;
             if !matches!(
                 sig,
-                "sum:i32" | "min:i32" | "max:i32" | "count:" | "count:any"
+                "sum:i32" | "min:i32" | "max:i32" | "avg:fp64" | "count:" | "count:any"
             ) {
                 return Err(Unsupported.into());
             }
-            measures.push((
-                q.op(f.function_reference)?,
-                f.arguments.first().map(argument).transpose()?,
-            ))
+            let mut arg = f.arguments.first().map(argument).transpose()?;
+            if sig == "avg:fp64" {
+                // Only lift an exact INTEGER -> DOUBLE conversion. The emitter
+                // rejects non-i32 numeric operands, including BIGINT and FP64.
+                let Some(substrait_prost::expression::RexType::Cast(c)) =
+                    arg.and_then(|x| x.rex_type.as_ref())
+                else {
+                    return Err(Unsupported.into());
+                };
+                arg = Some(c.input.as_deref().context("missing AVG operand")?);
+            }
+            measures.push((q.op(f.function_reference)?, arg))
         }
         rel = a.input.as_deref().context("missing aggregate input")?;
     }
@@ -223,24 +254,41 @@ pub(super) fn run(q: &Query, limits: &Limits) -> Result<Execution> {
     let width = q.columns()?.len();
     let mut end = String::new();
     let aggregate = !measures.is_empty();
+    let mut averages = Vec::new();
     let size = if aggregate {
         ensure!(measures.len() == width, "aggregate width mismatch");
         for (i, (op, arg)) in measures.into_iter().enumerate() {
             let init = if op == "count" { "0" } else { NULL };
             let v = if let Some(x) = arg {
-                e.expr(q, x, &fields, &live)?.value
+                let field = e.expr(q, x, &fields, &live)?;
+                if op == "avg" && field.boolean {
+                    return Err(Unsupported.into());
+                }
+                field.value
             } else {
                 "1".into()
             };
             let valid = e.test("ne", &v, NULL);
             let include = e.both(&live, &valid);
+            if op == "avg" {
+                // At most 2^22 rows times |i32::MIN| fits exactly in f64.
+                // Count only active non-null operands, independently per AVG.
+                let index = width + averages.len();
+                averages.push(i);
+                let n = e.temp(format!("zext i1 {include} to i64"));
+                let count = e.temp(format!("add i64 %count{i}, {n}"));
+                phis.push_str(&format!(
+                    "  %count{i} = phi i64 [ 0, %entry ], [ {count}, %latch ]\n"
+                ));
+                end.push_str(&format!("  %n{i} = getelementptr i64, ptr %out, i64 {index}\n  store i64 {count}, ptr %n{i}, align 8\n"));
+            }
             let acc = format!("%acc{i}");
             let update = if op == "count" {
                 e.temp(format!("add i64 {acc}, 1"))
             } else {
                 // The verified row ceiling times any INTEGER fits in i64.
                 let empty = e.test("eq", &acc, NULL);
-                let next = if op == "sum" {
+                let next = if matches!(op, "sum" | "avg") {
                     e.temp(format!("add i64 {acc}, {v}"))
                 } else {
                     let take = e.test(if op == "min" { "slt" } else { "sgt" }, &v, &acc);
@@ -254,7 +302,7 @@ pub(super) fn run(q: &Query, limits: &Limits) -> Result<Execution> {
             ));
             end.push_str(&format!("  %out{i} = getelementptr i64, ptr %out, i64 {i}\n  store i64 {result}, ptr %out{i}, align 8\n"));
         }
-        width
+        width + averages.len()
     } else {
         ensure!(fields.len() == width, "output width mismatch");
         // One live bit (stored as a word) followed by the projected fields.
@@ -307,16 +355,21 @@ overflow:
     } else {
         out.chunks_exact(width + 1).filter(|r| r[0] != 0).count()
     };
-    ensure!(
-        accepted <= limits.max_cells / width,
-        "result cell budget exceeded"
-    );
-    ensure!(
-        accepted * (64 + width * std::mem::size_of::<Cell>()) <= limits.max_bytes - scratch,
-        "materialization byte budget exceeded"
-    );
+    limits.check_output(accepted, width, scratch)?;
     let rows = if aggregate {
-        vec![out.into_iter().map(|v| cell(v, false)).collect()]
+        let mut row = out[..width]
+            .iter()
+            .map(|&v| cell(v, false))
+            .collect::<Vec<_>>();
+        for (j, i) in averages.into_iter().enumerate() {
+            let count = out[width + j];
+            row[i] = if count == 0 {
+                Cell::Null
+            } else {
+                Cell::double(out[i] as f64 / count as f64)?
+            };
+        }
+        vec![row]
     } else {
         out.chunks_exact(width + 1)
             .filter(|r| r[0] != 0)

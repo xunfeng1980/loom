@@ -2,6 +2,8 @@
 #[cfg(feature = "frontend")]
 mod decode;
 pub mod distribution;
+#[cfg(feature = "duckdb")]
+mod duckdb;
 #[cfg(feature = "frontend")]
 mod expr;
 #[cfg(feature = "frontend")]
@@ -14,7 +16,7 @@ pub use value::Cell;
 
 use anyhow::{bail, ensure, Context, Result};
 use prost::Message;
-use substrait_prost::{plan_rel, rel::RelType, Plan, RelRoot};
+use substrait_prost::rel::RelType;
 
 pub const MAX_INPUT: usize = loom_substrait_scan::program::MAX_ROWS as usize + 3;
 pub const MAX_SQL: usize = 16 * 1024;
@@ -24,6 +26,7 @@ pub enum Backend {
     Interpreter,
     Auto,
     Jit,
+    DuckDb,
 }
 
 #[derive(Debug)]
@@ -34,7 +37,7 @@ pub struct Execution {
 }
 
 pub struct Query<'a> {
-    plan: std::sync::Arc<Plan>,
+    checked: std::sync::Arc<loom_substrait_scan::ValidatedPlan>,
     // Only portable programs have a pre-verified anonymous input.
     decoder: Option<&'a loom_substrait_scan::program::Input>,
     input: Option<&'a [u8]>,
@@ -50,40 +53,23 @@ pub fn compile<'a>(sql: &str, input: Option<&'a [u8]>) -> Result<Query<'a>> {
     let bytes = plan.encode_to_vec();
     let checked = loom_substrait_scan::validate_plan(&bytes, 0).map_err(anyhow::Error::msg)?;
     ensure!(!checked.has_opaque_extensions(), "unverified extension");
-    // An in-memory grant carries bytes, never a SQL-controlled path.
     checked
-        .authorize(&[], input.map(|_| "source_bytes"))
+        .authorize_buffer(input.is_some())
         .map_err(anyhow::Error::msg)?;
-    ensure!(
-        input.is_some() != plan.expected_type_urls.is_empty(),
-        "unused --input"
-    );
     Ok(Query {
-        plan: plan.into(),
+        checked: checked.into(),
         decoder: None,
         input,
     })
 }
 
 impl Query<'_> {
-    fn root(&self) -> Result<&RelRoot> {
-        let Some(plan_rel::RelType::Root(root)) = self
-            .plan
-            .relations
-            .first()
-            .and_then(|r| r.rel_type.as_ref())
-        else {
-            bail!("missing query root")
-        };
-        Ok(root)
-    }
-
     pub fn to_substrait(&self) -> Vec<u8> {
-        self.plan.encode_to_vec()
+        self.checked.plan().encode_to_vec()
     }
 
     pub fn columns(&self) -> Result<&[String]> {
-        Ok(&self.root()?.names)
+        Ok(&self.checked.root().names)
     }
 
     pub fn explain(&self) -> Result<String> {
@@ -130,12 +116,12 @@ impl Query<'_> {
             };
             Ok(format!("{} -> {label}", stages(q, input)?))
         }
-        stages(self, self.root()?.input.as_ref())
+        stages(self, self.checked.root().input.as_ref())
     }
 
     /// Compatibility adapter for callers using only integer projections.
     pub fn execute(&self) -> Result<Vec<Vec<Option<i64>>>> {
-        self.interpret(&Limits::default())?
+        self.execute_with(&Limits::default())?
             .into_iter()
             .map(|row| {
                 row.into_iter()
@@ -151,6 +137,38 @@ impl Query<'_> {
     /// Automatic selection falls back only for unsupported plan shapes.
     /// Verification, compilation and execution errors are never retried.
     pub fn run(&self, backend: Backend, limits: &Limits) -> Result<Execution> {
+        self.checked
+            .authorize_buffer(self.input.is_some())
+            .map_err(anyhow::Error::msg)?;
+        if let (Some(decoder), Some(data)) = (self.decoder, self.input) {
+            let rows = decoder
+                .rows_for_len(data.len())
+                .map_err(anyhow::Error::msg)?;
+            ensure!(rows <= limits.max_steps, "step budget exceeded");
+        }
+        let result = self.dispatch(backend, limits)?;
+        ensure!(
+            backend == Backend::Auto || result.backend == backend,
+            "unexpected backend change"
+        );
+        let types = self.checked.output_types();
+        limits.check_output(result.rows.len(), types.len(), 0)?;
+        for row in &result.rows {
+            ensure!(
+                row.len() == types.len() && row.iter().zip(types).all(|(c, t)| c.matches(t)),
+                "backend result violates the verified schema"
+            );
+        }
+        Ok(result)
+    }
+
+    fn dispatch(&self, backend: Backend, limits: &Limits) -> Result<Execution> {
+        if backend == Backend::DuckDb {
+            #[cfg(feature = "duckdb")]
+            return duckdb::run(self, limits);
+            #[cfg(not(feature = "duckdb"))]
+            bail!("DuckDB adapter not enabled");
+        }
         #[cfg(feature = "jit")]
         if backend != Backend::Interpreter {
             match jit::run(self, limits) {
@@ -171,7 +189,7 @@ impl Query<'_> {
     }
 
     pub fn execute_with(&self, limits: &Limits) -> Result<Vec<Vec<Cell>>> {
-        self.interpret(limits)
+        Ok(self.run(Backend::Interpreter, limits)?.rows)
     }
 }
 
@@ -184,6 +202,22 @@ pub struct Limits {
     pub max_sort_rows: usize,
     pub max_cells: usize,
     pub max_bytes: usize,
+}
+impl Limits {
+    /// Minimum storage for fixed cells. Text and operators with retained
+    /// state additionally charge their variable-sized data while running.
+    fn check_output(&self, rows: usize, width: usize, scratch: usize) -> Result<()> {
+        ensure!(
+            width != 0 && rows <= self.max_cells / width,
+            "result cell budget exceeded"
+        );
+        let row_bytes = 64 + width * std::mem::size_of::<Cell>();
+        ensure!(
+            scratch <= self.max_bytes && rows <= (self.max_bytes - scratch) / row_bytes,
+            "materialization byte budget exceeded"
+        );
+        Ok(())
+    }
 }
 impl Default for Limits {
     fn default() -> Self {

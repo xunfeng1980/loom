@@ -27,6 +27,7 @@ path = "src/device.rs"
 [features]
 default = ["frontend"]
 frontend = ["dep:sqlparser"]
+duckdb = ["serde_json/float_roundtrip"]
 portable = ["blake3/pure"]
 jit = ["dep:cc"]
 
