@@ -122,3 +122,37 @@ The test decodes each export independently and runs `loom verify-plan`
 with full grants and one grant removed. This measures correctness.
 The [audit timings](../contrib/duckdb-ext/README.md#local-results-on-macos-arm64)
 exclude replay.
+
+## Inspect an MP4 through trusted SQL fallback
+
+The [MP4 query](../scripts/duckdb-mp4.sql) walks nested boxes, maps sample
+numbers to chunks, applies the edit and composition offsets, then extracts
+one compressed packet per row. It reads the original file without a plan.
+It uses DuckDB's native execution with the active connection's permissions,
+including on the LLVM build. Loom emits no verified decoder for this query.
+
+Use the [MDN flower clip](https://developer.mozilla.org/shared-assets/videos/flower.mp4)
+as `flower.mp4` in the repository root. Run with DuckDB 1.5.3 in unsigned mode.
+
+```sql
+LOAD 'contrib/duckdb-ext/build/loom.duckdb_extension';
+SET VARIABLE mp4 = 'flower.mp4';
+SET VARIABLE decoder = (SELECT content FROM read_text('scripts/duckdb-mp4.sql'));
+SELECT route, reason FROM loom_decode_info(getvariable('decoder'));
+CREATE TEMP TABLE packets AS SELECT * FROM loom_decode_sql(getvariable('decoder'));
+
+SELECT codec, track_seconds, count(*) AS packets, sum(octet_length(payload)) AS bytes
+FROM packets GROUP BY ALL ORDER BY codec;
+
+SELECT packet_no, pts_s FROM packets WHERE codec='avc1' AND is_sync ORDER BY pts_s;
+```
+
+Expect 150 H.264 packets, 237 AAC packets and video sync points at 0 and
+3.003 seconds. To check every packet against FFprobe and compare the video
+frame hashes after FFmpeg decoding, run `uv run scripts/duckdb-mp4.py flower.mp4`
+with both tools on PATH. The test checks the fixture hash before parsing.
+
+This experiment reads the entire file into memory. It assumes a single
+non-fragmented MP4 with one media data box, 32-bit box sizes and chunk
+offsets, version-zero timing tables, one normal-speed edit per track and
+the sample descriptions used by this clip. Use only trusted input.
