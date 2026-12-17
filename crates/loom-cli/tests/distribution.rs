@@ -42,6 +42,23 @@ fn compile_without_input_then_execute_without_sql() {
         assert_eq!(json["rows"].to_string(), expected);
         assert_eq!(fs::read(path.join("analyze.substrait")).unwrap(), program);
     }
+    for backend in ["interp", "duckdb"] {
+        let base = ["run", "analyze.substrait", "--backend", backend];
+        let denied = run(&base);
+        assert!(!denied.status.success() && denied.stdout.is_empty());
+        for (flags, reason) in [
+            (["--max-steps", "4"], "step budget exceeded"),
+            (["--backend", "interp"], "duplicate option"),
+        ] {
+            let args = [&base[..], &["--input", "sensor.bin"], &flags].concat();
+            let out = run(&args);
+            assert!(!out.status.success() && out.stdout.is_empty());
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains(reason),
+                "{out:?}"
+            );
+        }
+    }
     fs::write(path.join("bad.substrait"), "SELECT 42").unwrap();
     let rejected = run(&["run", "bad.substrait", "--input", "missing.bin"]);
     assert!(!rejected.status.success() && rejected.stdout.is_empty());

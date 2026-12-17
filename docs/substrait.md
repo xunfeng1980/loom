@@ -105,11 +105,16 @@ a catalog or file grant. Each later stage requires that check to succeed.
 | `authorize` | Does the read-only policy permit all requested resources? | Granting just `orders` fails because the right side of the join also reads `customers`. |
 | `all` (default) | Do both checks pass on the same validated plan? | A valid insert reports both the missing capability and the denied mutation. |
 
-The [two decisions](../crates/loom-ir-core/src/substrait/plan/policy.rs)
-are independent. In Rust, call `loom_substrait_scan::validate_plan` once,
-then `check_capabilities()` and `authorize(tables, input)` on its result.
-Only `bind(tables, input)` can release SQL. It always enforces both checks,
-including on unselected roots. DuckDB's `loom_plan` uses this path. No CLI
+In Rust, `loom_substrait_scan::validate_plan` returns a reusable
+[ValidatedPlan](../crates/loom-ir-core/src/substrait/plan/policy.rs).
+It holds the normalized Substrait tree, selected result, resolved output
+types and requirements from every entry. SQL and host grants are per-call.
+The [DuckDB adapter](../crates/loom-ir-core/src/substrait/plan/duckdb.rs)
+checks backend capabilities and authorization independently, then generates
+SQL from that same tree. It verifies that the second traversal preserves
+the selected result, types and requirements. Existing `check_capabilities()`
+and `bind(tables, input)` calls forward to this adapter. DuckDB's `loom_plan`
+uses this path, including the checks on unselected roots. No CLI
 stage executes a statement, opens a data source or contacts an exchange
 target. The capability check covers the backend's operator profile. Loading a
 suitable extension build, checking the live catalog and enforcing physical

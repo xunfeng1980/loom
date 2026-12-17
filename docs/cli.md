@@ -16,7 +16,7 @@ read before running the decoder. This command only prints JSON. The
 [reporting experiment](../assets/sensor-report/README.md) adds a host policy
 and a loopback HTTP receiver.
 
-Use [`loom compile` and `loom run`](program-distribution.md) to ship a reusable query to an ARM64 Linux device without a SQL parser.
+Use [`loom compile` and `loom run`](program-distribution.md) to ship a reusable query to an ARM64 Linux device without a SQL parser. On a development host, [compare the same plan](program-distribution.md#choose-an-executor-on-the-development-machine) with `--backend interp|jit|duckdb`.
 
 ## Choose an input
 

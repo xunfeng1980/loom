@@ -10,6 +10,7 @@ Loom supports a subset of Substrait and is still experimental.
 | Input | Validation and execution |
 | --- | --- |
 | [Relational `Plan`](substrait.md#run-a-complete-query-plan) | Loom checks supported operators, expressions, sources and physical leaves. DuckDB binds and executes the selected root. |
+| [Portable `loom-program/1` Plan](program-distribution.md#choose-an-executor-on-the-development-machine) | Loom checks the input grant and budgets on every run. The interpreter, LLVM JIT and host DuckDB adapter can execute different subsets. An explicit backend must run the requested plan or return an error. |
 | `Kernel` | The L2Core verifier checks bounded reads, loops, types and budgets. General programs run in the interpreter. A matching fixed-width reader can scan columns directly. |
 | `IndexedScan` | The reader checks the schema, file bindings and byte spans before projecting Arrow columns. |
 | `FixedWidthScan` | The reader checks the input digest, dimensions and contiguous ranges, then uses the indexed reader. |

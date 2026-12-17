@@ -74,14 +74,15 @@ target/release/loom-sql contrib/sql-ext/examples/fused.sql \
 
 - `--backend interp` always uses the interpreter.
 - `--backend jit` (or `--jit`) requires native execution. The [emitter](src/jit)
-  fuses an INTEGER/BOOLEAN VALUES scan or signed byte decoder, filters,
-  projections, CASE and optional global integer SUM, COUNT, MIN and MAX
-  into one loop. A fused aggregate keeps state in the loop and writes
-  only the final measures. An unsupported plan fails in this mode.
+  fuses an INTEGER/BOOLEAN VALUES scan, a little-endian i32 decoder or
+  a signed byte decoder with filters, projections, CASE and optional
+  global SUM, COUNT, MIN, MAX and AVG. AVG accepts i32 converted to DOUBLE.
+  A fused aggregate keeps state in the loop and writes only the final
+  measures. An unsupported plan fails in this mode.
 - `--backend auto` is the CLI default. It uses native execution when built
   and supported. The interpreter handles joins, grouping, sorting, LIMIT,
-  wider arithmetic, text and AVG. A failed check, compilation error,
-  overflow or exhausted budget terminates execution.
+  wider arithmetic, text and other AVG inputs. A failed check, compilation
+  error, overflow or exhausted budget terminates execution.
 - The thread-local LRU holds up to 16 compiled modules keyed by exact
   generated LLVM IR. Different inputs can share code. Each run verifies
   the decoder and its byte binding, including on a cache hit. The cache
@@ -90,6 +91,11 @@ target/release/loom-sql contrib/sql-ext/examples/fused.sql \
 The Rust API exposes `compile(sql, input)?.run(backend, &limits)` for typed
 rows, actual backend and cache status. `execute_with(&limits)` uses the
 interpreter. `execute()` retains the original integer-only interface.
+
+For a distributed program, [loom run](../../docs/program-distribution.md#choose-an-executor-on-the-development-machine)
+defaults to the interpreter. The developer CLI also supports an explicit
+LLVM JIT or a bounded host DuckDB adapter. Each invocation checks the
+input grant and limits again, including when the plan is reused.
 
 ## SQL profile and bounds
 

@@ -120,10 +120,10 @@ jobs:
       - name: Compare pandas and Loom plans on DuckDB
         run: python -m unittest discover -s contrib/pandas-ext/tests -v
 
-      - name: Compare standalone SQL with its LLVM backend
+      - name: Compare the same plans on the interpreter, LLVM and DuckDB
         run: |
           sudo apt-get install -y llvm-dev
-          cargo test --release --locked -p loom-sql --features jit
+          cargo test --release --locked -p loom-sql --features jit,duckdb
 
       - name: Compare LLVM scalar UDFs with C++ and SQL
         run: |

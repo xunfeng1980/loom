@@ -30,6 +30,7 @@ FROM loom_scan(
 ## 继续探索
 
 - [把 SQL 编译成程序，在 ARM64 Linux 上重复执行](docs/program-distribution.md)。设备只需独立运行时和输入数据。
+- [用解释器、LLVM JIT 和 DuckDB 执行同一份计划](docs/program-distribution.md#choose-an-executor-on-the-development-machine)，对照结果与拒绝条件。
 - 用同一个 DuckDB 扩展[读取 Parquet 和 Lance](docs/duckdb.md)。
 - [对一列数据执行标量表达式](docs/duckdb-udf.md)，可选用 LLVM JIT。
 - [运行完整的 Substrait 查询计划](docs/substrait.md#run-a-complete-query-plan)，了解 [Loom 会做哪些检查](docs/runtime.md)。
