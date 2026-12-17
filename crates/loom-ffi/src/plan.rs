@@ -31,7 +31,7 @@ pub unsafe extern "C" fn loom_plan_compile(
     if out.is_null() {
         return Status::NullPointer.code();
     }
-    out.write(std::ptr::null_mut());
+    out.write(ptr::null_mut());
     if bytes.is_null() || (table_count != 0 && tables.is_null()) {
         return Status::NullPointer.code();
     }
