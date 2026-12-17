@@ -74,6 +74,12 @@ impl Input {
         (&self.first, &self.next)
     }
 
+    /// Verified byte widths of the seed and each subsequent row. Incremental
+    /// readers can retain just the incomplete suffix without guessing sizes.
+    pub fn widths(&self) -> (usize, usize) {
+        (self.head as usize, self.stride as usize)
+    }
+
     /// All instructions used by either record layout.
     pub fn operations(&self) -> impl Iterator<Item = Op> + '_ {
         self.first.iter().chain(&self.next).copied()

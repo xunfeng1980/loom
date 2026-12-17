@@ -42,6 +42,52 @@ pub struct FixedField {
 }
 
 impl Input {
+    /// A validated unconditional row integer, relative to its own start.
+    /// Cursor-based backends determine the actual offset and output position.
+    pub fn integer_field(&self, index: usize) -> Option<FixedField> {
+        let f = self.layout().row.get(index)?;
+        if f.when.is_some() {
+            return None;
+        }
+        use Kind::*;
+        let (width, signed, big_endian) = match f.kind() {
+            U1 => (1, false, false),
+            S1 => (1, true, false),
+            U2le => (2, false, false),
+            U2be => (2, false, true),
+            S2le => (2, true, false),
+            S2be => (2, true, true),
+            U4le => (4, false, false),
+            U4be => (4, false, true),
+            S4le => (4, true, false),
+            S4be => (4, true, true),
+            U8le => (8, false, false),
+            U8be => (8, false, true),
+            S8le => (8, true, false),
+            S8be => (8, true, true),
+            _ => return None,
+        };
+        let mut field = FixedField {
+            offset: 0,
+            width,
+            signed,
+            big_endian,
+            output: None,
+            min: None,
+            max: None,
+            name: f.name.clone(),
+            wide: width == 8 || (width == 4 && !signed),
+        };
+        if let Some(expr) = &f.valid {
+            let mut terms = expr.terms.iter().rev();
+            field.restrict(&mut terms)?;
+            if terms.next().is_some() {
+                return None;
+            }
+        }
+        Some(field)
+    }
+
     /// Recognize a prefix-free stream of integer records. A single unsupported
     /// field or predicate disqualifies the entire layout, even if hidden.
     pub fn fixed_layout(&self) -> Option<FixedLayout> {
@@ -52,51 +98,16 @@ impl Input {
         let mut fields = Vec::with_capacity(input.row.len());
         let mut stride = 0;
         let mut outputs = 0;
-        for f in &input.row {
-            if f.when.is_some() || f.size.is_some() || f.size_eos {
-                return None;
+        for (index, f) in input.row.iter().enumerate() {
+            // A verified inline group contributes no bytes of its own.
+            if f.kind() == Kind::Group && f.when.is_none() && f.size.is_none() && !f.size_eos {
+                continue;
             }
-            use Kind::*;
-            let (width, signed, big_endian) = match f.kind() {
-                // Verified groups are hidden and cannot have predicates.
-                // Their children follow inline, with no padding or substream.
-                Group => continue,
-                U1 => (1, false, false),
-                S1 => (1, true, false),
-                U2le => (2, false, false),
-                U2be => (2, false, true),
-                S2le => (2, true, false),
-                S2be => (2, true, true),
-                U4le => (4, false, false),
-                U4be => (4, false, true),
-                S4le => (4, true, false),
-                S4be => (4, true, true),
-                U8le => (8, false, false),
-                U8be => (8, false, true),
-                S8le => (8, true, false),
-                S8be => (8, true, true),
-                _ => return None,
-            };
-            let mut field = FixedField {
-                offset: stride,
-                width,
-                signed,
-                big_endian,
-                output: (!f.hidden).then_some(outputs),
-                min: None,
-                max: None,
-                name: f.name.clone(),
-                wide: width == 8 || (width == 4 && !signed),
-            };
-            if let Some(expr) = &f.valid {
-                let mut terms = expr.terms.iter().rev();
-                field.restrict(&mut terms)?;
-                if terms.next().is_some() {
-                    return None;
-                }
-            }
+            let mut field = self.integer_field(index)?;
+            field.offset = stride;
+            field.output = (!f.hidden).then_some(outputs);
             outputs += usize::from(!f.hidden);
-            stride += width;
+            stride += field.width;
             fields.push(field);
         }
         // Validation guarantees a consuming field and at least one output.

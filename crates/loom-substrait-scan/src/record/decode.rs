@@ -7,6 +7,10 @@ use record_input::Repeat;
 use std::collections::HashSet;
 use substrait_prost::r#type as ty;
 
+mod stream;
+pub use stream::RecordStream;
+use stream::{Fragment, Span};
+
 const MAX_FIELDS: usize = 128;
 const MAX_COLUMNS: usize = 32;
 const MAX_TERMS: usize = 1024;
@@ -340,9 +344,10 @@ pub(super) fn validate(layout: &RecordInput) -> Result<Checked, String> {
 }
 
 // pos is the byte position reported to expressions. Up to seven residual
-// bits from data[pos - 1] are available for the next unaligned bit read.
-struct Reader<'a> {
-    data: &'a [u8],
+// bits of the last consumed byte survive both chunk and row boundaries.
+struct Reader {
+    size: usize,
+    byte: u8,
     pos: usize,
     bits_left: u32,
     little: bool,
@@ -353,41 +358,25 @@ struct Reader<'a> {
     text_left: usize,
 }
 
-impl<'a> Reader<'a> {
+impl Reader {
     fn expr(&self, expr: &Prepared, current: Option<i64>) -> Result<i64, String> {
         expr.eval(Context {
             fields: &self.slots,
             current,
             index: self.index,
-            size: self.data.len(),
+            size: self.size,
             pos: self.pos,
         })
     }
 
-    fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
-        let bytes = self.data[self.pos..].get(..n).ok_or("truncated record")?;
-        self.bits_left = 0;
-        self.pos += n;
-        self.progressed |= n > 0;
-        Ok(bytes)
-    }
-
-    fn fixed<const N: usize>(&mut self) -> Result<[u8; N], String> {
-        self.take(N)?
-            .try_into()
-            .map_err(|_| "truncated number".into())
-    }
-
-    fn bits(&mut self, width: u32, little: bool) -> Result<Value, String> {
-        if self.bits_left != 0 && self.little != little {
-            return Err("bit order changed inside a byte".into());
-        }
+    fn bits(&mut self, width: u32, little: bool, bytes: &[u8]) -> Result<Value, String> {
+        let mut bytes = bytes.iter();
         self.little = little;
         let mut value = 0u64;
         let mut read = 0;
         while read < width {
             if self.bits_left == 0 {
-                self.take(1)?;
+                self.byte = *bytes.next().ok_or("truncated bits")?;
                 self.bits_left = 8;
             }
             let n = self.bits_left.min(width - read);
@@ -396,7 +385,7 @@ impl<'a> Reader<'a> {
             } else {
                 self.bits_left - n
             };
-            let byte = self.data[self.pos - 1] as u64;
+            let byte = u64::from(self.byte);
             let part = (byte >> shift) & ((1 << n) - 1);
             if little {
                 value |= part << read;
@@ -414,42 +403,63 @@ impl<'a> Reader<'a> {
         }
     }
 
-    fn size(&self, f: &PreparedField) -> Result<Option<usize>, String> {
-        if let Some(size) = &f.size {
-            Ok(Some(
-                usize::try_from(self.expr(size, None)?).map_err(|_| "invalid field size")?,
-            ))
-        } else if f.size_eos {
-            Ok(Some(self.data.len() - self.pos))
-        } else {
-            Ok(None)
+    // Evaluate guards and dynamic lengths once, even for a field split
+    // across thousands of chunks. Inline group markers consume no bytes.
+    fn span(&mut self, f: &PreparedField) -> Result<Span, String> {
+        if f.align || f.kind == Kind::Group {
+            self.bits_left = 0;
         }
+        if let Some(expr) = &f.when {
+            if self.expr(expr, None)? == 0 {
+                return Ok(Span::Skip);
+            }
+        }
+        use Kind::*;
+        Ok(Span::Exact(match f.kind {
+            Invalid => return Err("invalid scalar kind".into()),
+            U1 | S1 => 1,
+            U2le | U2be | S2le | S2be => 2,
+            U4le | U4be | S4le | S4be | F4le | F4be => 4,
+            U8le | U8be | S8le | S8be | F8le | F8be => 8,
+            BitsLe | BitsBe => {
+                if self.bits_left != 0 && self.little != (f.kind == BitsLe) {
+                    return Err("bit order changed inside a byte".into());
+                }
+                f.bits.saturating_sub(self.bits_left).div_ceil(8) as usize
+            }
+            Value => 0,
+            Group | Bytes | Utf8 | Ascii => {
+                if let Some(size) = &f.size {
+                    usize::try_from(self.expr(size, None)?).map_err(|_| "invalid field size")?
+                } else if f.size_eos {
+                    self.size
+                        .checked_sub(self.pos)
+                        .ok_or("invalid field size")?
+                } else if let Some(end) = f.terminator {
+                    return Ok(Span::Terminated(end));
+                } else {
+                    f.contents.len()
+                }
+            }
+        }))
     }
 
-    fn bytes(&mut self, f: &PreparedField) -> Result<Value, String> {
-        let mut bytes = if !f.contents.is_empty() {
-            let bytes = self.take(f.contents.len())?;
-            if bytes != f.contents.as_ref() {
-                return Err("record contents mismatch".into());
-            }
-            bytes
-        } else if let Some(n) = self.size(f)? {
-            self.take(n)?
-        } else {
-            let end = f.terminator.ok_or("missing byte length")?;
-            let n = self.data[self.pos..]
-                .iter()
-                .position(|&b| b == end)
-                .ok_or("unterminated record field")?;
-            &self.take(n + 1)?[..n]
-        };
+    fn bytes(&mut self, f: &PreparedField, mut bytes: &[u8]) -> Result<Value, String> {
+        if !f.contents.is_empty() && bytes != f.contents.as_ref() {
+            return Err("record contents mismatch".into());
+        }
         if let Some(pad) = f.pad_right {
             while let Some(rest) = bytes.strip_suffix(&[pad]) {
                 bytes = rest;
             }
         }
         if let Some(term) = f.terminator {
-            if let Some(end) = bytes.iter().position(|&b| b == term) {
+            if f.size.is_none() && !f.size_eos {
+                // The span already ended at the first terminator.
+                bytes = bytes
+                    .strip_suffix(&[term])
+                    .ok_or("unterminated record field")?;
+            } else if let Some(end) = bytes.iter().position(|&b| b == term) {
                 bytes = &bytes[..end];
             }
         }
@@ -490,29 +500,32 @@ impl<'a> Reader<'a> {
         Ok(())
     }
 
-    fn read(&mut self, f: &PreparedField) -> Result<Value, String> {
+    fn read(&mut self, f: &PreparedField, bytes: &[u8]) -> Result<Value, String> {
+        fn fixed<const N: usize>(bytes: &[u8]) -> Result<[u8; N], String> {
+            bytes.try_into().map_err(|_| "truncated number".into())
+        }
         let value = match f.kind {
             Kind::Invalid | Kind::Group => return Err("invalid scalar kind".into()),
-            Kind::U1 => u8::from_le_bytes(self.fixed()?) as i64,
-            Kind::S1 => i8::from_le_bytes(self.fixed()?) as i64,
-            Kind::U2le => u16::from_le_bytes(self.fixed()?) as i64,
-            Kind::U2be => u16::from_be_bytes(self.fixed()?) as i64,
-            Kind::S2le => i16::from_le_bytes(self.fixed()?) as i64,
-            Kind::S2be => i16::from_be_bytes(self.fixed()?) as i64,
-            Kind::U4le => u32::from_le_bytes(self.fixed()?) as i64,
-            Kind::U4be => u32::from_be_bytes(self.fixed()?) as i64,
-            Kind::S4le => i32::from_le_bytes(self.fixed()?) as i64,
-            Kind::S4be => i32::from_be_bytes(self.fixed()?) as i64,
-            Kind::U8le => return unsigned(u64::from_le_bytes(self.fixed()?)),
-            Kind::U8be => return unsigned(u64::from_be_bytes(self.fixed()?)),
-            Kind::S8le => i64::from_le_bytes(self.fixed()?),
-            Kind::S8be => i64::from_be_bytes(self.fixed()?),
-            Kind::F4le => return float(f32::from_le_bytes(self.fixed()?) as f64),
-            Kind::F4be => return float(f32::from_be_bytes(self.fixed()?) as f64),
-            Kind::F8le => return float(f64::from_le_bytes(self.fixed()?)),
-            Kind::F8be => return float(f64::from_be_bytes(self.fixed()?)),
-            Kind::Bytes | Kind::Ascii | Kind::Utf8 => return self.bytes(f),
-            Kind::BitsLe | Kind::BitsBe => return self.bits(f.bits, f.kind == Kind::BitsLe),
+            Kind::U1 => u8::from_le_bytes(fixed(bytes)?) as i64,
+            Kind::S1 => i8::from_le_bytes(fixed(bytes)?) as i64,
+            Kind::U2le => u16::from_le_bytes(fixed(bytes)?) as i64,
+            Kind::U2be => u16::from_be_bytes(fixed(bytes)?) as i64,
+            Kind::S2le => i16::from_le_bytes(fixed(bytes)?) as i64,
+            Kind::S2be => i16::from_be_bytes(fixed(bytes)?) as i64,
+            Kind::U4le => u32::from_le_bytes(fixed(bytes)?) as i64,
+            Kind::U4be => u32::from_be_bytes(fixed(bytes)?) as i64,
+            Kind::S4le => i32::from_le_bytes(fixed(bytes)?) as i64,
+            Kind::S4be => i32::from_be_bytes(fixed(bytes)?) as i64,
+            Kind::U8le => return unsigned(u64::from_le_bytes(fixed(bytes)?)),
+            Kind::U8be => return unsigned(u64::from_be_bytes(fixed(bytes)?)),
+            Kind::S8le => i64::from_le_bytes(fixed(bytes)?),
+            Kind::S8be => i64::from_be_bytes(fixed(bytes)?),
+            Kind::F4le => return float(f32::from_le_bytes(fixed(bytes)?) as f64),
+            Kind::F4be => return float(f32::from_be_bytes(fixed(bytes)?) as f64),
+            Kind::F8le => return float(f64::from_le_bytes(fixed(bytes)?)),
+            Kind::F8be => return float(f64::from_be_bytes(fixed(bytes)?)),
+            Kind::Bytes | Kind::Ascii | Kind::Utf8 => return self.bytes(f, bytes),
+            Kind::BitsLe | Kind::BitsBe => return self.bits(f.bits, f.kind == Kind::BitsLe, bytes),
             Kind::Value => {
                 let expr = f.value.as_ref().ok_or("missing computed value")?;
                 let n = self.expr(expr, None)?;
@@ -525,36 +538,52 @@ impl<'a> Reader<'a> {
         Ok(Value::Int(value))
     }
 
-    fn field(&mut self, f: &PreparedField, children: &[PreparedField]) -> Result<(), String> {
-        if f.align || f.kind == Kind::Group {
+    fn field(
+        &mut self,
+        f: &PreparedField,
+        children: &[PreparedField],
+        skipped: bool,
+        bytes: &[u8],
+    ) -> Result<(), String> {
+        self.pos = self
+            .pos
+            .checked_add(bytes.len())
+            .ok_or("record position overflow")?;
+        self.progressed |= !bytes.is_empty();
+        if !skipped && !matches!(f.kind, Kind::BitsLe | Kind::BitsBe | Kind::Value) {
             self.bits_left = 0;
         }
-        let skipped = match &f.when {
-            Some(expr) => self.expr(expr, None)? == 0,
-            None => false,
-        };
         if f.kind == Kind::Group {
             self.slots.push(None);
             if skipped {
                 self.slots.resize(self.slots.len() + children.len(), None);
                 self.values
                     .extend(children.iter().filter(|f| !f.hidden).map(|_| Value::Null));
-            } else if let Some(n) = self.size(f)? {
-                // Reserve the whole region up front. Nested positions are local
+            } else if f.size.is_some() || f.size_eos {
+                // The whole region is available. Nested positions are local
                 // and unused bytes in the region are padding, never peers.
-                let region = self.take(n)?;
-                let outer = (self.data, self.pos);
-                self.data = region;
+                let outer = (self.size, self.pos);
+                self.size = bytes.len();
                 self.pos = 0;
-                self.fields(children)?;
-                (self.data, self.pos) = outer;
+                let mut region = bytes;
+                self.fields(
+                    children,
+                    &mut region,
+                    &mut Fragment::default(),
+                    MAX_BYTES,
+                    true,
+                )?;
+                (self.size, self.pos) = outer;
                 self.bits_left = 0;
-            } else {
-                self.fields(children)?;
             }
+            // Unsized children follow inline in the same checked block.
             return Ok(());
         }
-        let value = if skipped { Value::Null } else { self.read(f)? };
+        let value = if skipped {
+            Value::Null
+        } else {
+            self.read(f, bytes)?
+        };
         let current = match value {
             Value::Int(n) => Some(n),
             Value::Bool(b) => Some(i64::from(b)),
@@ -572,15 +601,35 @@ impl<'a> Reader<'a> {
         Ok(())
     }
 
-    fn fields(&mut self, mut fields: &[PreparedField]) -> Result<(), String> {
+    // Each completed field contributes exactly one slot, including hidden
+    // fields, skipped descendants and group markers. The slot count is thus
+    // also the continuation point in the flat, verified instruction block.
+    fn fields(
+        &mut self,
+        mut fields: &[PreparedField],
+        data: &mut &[u8],
+        fragment: &mut Fragment,
+        mut budget: usize,
+        eof: bool,
+    ) -> Result<bool, String> {
         while let Some((f, rest)) = fields.split_first() {
-            // validate() has proved both the extent and the nesting depth.
-            let (children, next) = rest.split_at(f.children);
-            self.field(f, children)
-                .map_err(|e| format!("record {} field {}: {e}", self.index, f.name))?;
-            fields = next;
+            let index = self.index;
+            let annotate = |e| format!("record {index} field {}: {e}", f.name);
+            let span = match fragment.pending {
+                Some(span) => span,
+                None => self.span(f).map_err(annotate)?,
+            };
+            let Some(bytes) = fragment.take(span, data, budget, eof).map_err(annotate)? else {
+                return Ok(false);
+            };
+            budget -= bytes.len();
+            let before = self.slots.len();
+            self.field(f, &rest[..f.children], matches!(span, Span::Skip), bytes)
+                .map_err(annotate)?;
+            fragment.clear();
+            fields = &fields[self.slots.len() - before..];
         }
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -604,73 +653,7 @@ pub(super) fn visit(
     max_bytes: usize,
     emit: &mut impl FnMut(&[Value]) -> Result<(), String>,
 ) -> Result<(), String> {
-    let mut reader = Reader {
-        data,
-        pos: 0,
-        bits_left: 0,
-        little: false,
-        progressed: false,
-        index: 0,
-        slots: Vec::with_capacity(layout.prefix.len() + layout.row.len()),
-        values: Vec::with_capacity(layout.columns.len()),
-        text_left: max_bytes,
-    };
-    reader.fields(&layout.prefix)?;
-    let prefix_values = reader.values.len();
-    let prefix_text = max_bytes - reader.text_left;
-    let rows = match &layout.repeat {
-        Repetition::Once => Some(1),
-        Repetition::Count(count) => {
-            Some(usize::try_from(reader.expr(count, None)?).map_err(|_| "invalid record count")?)
-        }
-        _ => None,
-    };
-    if rows.is_some_and(|n| n > max_rows) {
-        return Err("record row budget exceeded".into());
-    }
-    loop {
-        if rows == Some(reader.index) {
-            break;
-        }
-        if let Repetition::Eos { aligned } = layout.repeat {
-            if reader.pos == data.len() && (reader.bits_left == 0 || aligned) {
-                // Like DecodeInput, an EOF-terminated stream needs a first row.
-                // Reading the header alone does not satisfy that contract.
-                if reader.index == 0 {
-                    return Err("incomplete input row".into());
-                }
-                break;
-            }
-        }
-        if reader.index >= max_rows {
-            return Err("record row budget exceeded".into());
-        }
-        if reader.index != 0 {
-            reader.charge(prefix_text)?;
-            reader.slots.truncate(layout.prefix.len());
-            reader.values.truncate(prefix_values);
-        }
-        reader.progressed = false;
-        reader.fields(&layout.row)?;
-        if !reader.progressed {
-            return Err("record row made no progress".into());
-        }
-        // KSC 0.11 increments the counter before testing repeat-until.
-        // Inside the field itself it is still the zero-based element index.
-        reader.index += 1;
-        let done = match &layout.repeat {
-            Repetition::Until(expr) => reader.expr(expr, None)? != 0,
-            _ => false,
-        };
-        emit(&reader.values)?;
-        if done {
-            break;
-        }
-    }
-    if reader.pos != data.len() {
-        return Err("trailing bytes after last record".into());
-    }
-    Ok(())
+    RecordStream::new(layout, data.len(), max_rows, MAX_BYTES, max_bytes).drive(data, true, emit)
 }
 
 #[cfg(test)]
@@ -719,12 +702,238 @@ mod tests {
     }
 
     fn rows(layout: &RecordInput, data: &[u8]) -> Result<Vec<Vec<Value>>, String> {
+        let input = Input {
+            layout: layout.clone(),
+            checked: validate(layout)?,
+        };
         let mut output = Vec::new();
-        visit(layout, data, 100, 1024, &mut |row| {
+        let result = input
+            .visit(data, 100, 1024, |row| {
+                output.push(row.to_vec());
+                Ok(())
+            })
+            .map(|_| output);
+
+        // Exercise every supported fixture, including invalid data, in the
+        // most fragmented case. In particular, test bit and group boundaries.
+        if input.supports_streaming() {
+            let incremental = streamed(&input, data.chunks(1), MAX_BYTES, 1024);
+            assert_eq!(incremental, result);
+        }
+        result
+    }
+
+    fn streamed<'a>(
+        input: &Input,
+        chunks: impl IntoIterator<Item = &'a [u8]>,
+        bytes: usize,
+        text: usize,
+    ) -> Result<Vec<Vec<Value>>, String> {
+        let mut output = Vec::new();
+        let mut emit = |row: &[Value]| {
             output.push(row.to_vec());
             Ok(())
-        })?;
+        };
+        let mut stream = input.stream(bytes, text)?;
+        for chunk in chunks {
+            stream.push(chunk, &mut emit)?;
+        }
+        stream.finish(emit)?;
         Ok(output)
+    }
+
+    #[test]
+    fn stream_variable_rows_preserve_position_index_and_emit_before_eof() {
+        let layout = RecordInput {
+            row: vec![
+                field("len", Kind::U1),
+                RecordField {
+                    size: expr(&[Field(0)]),
+                    ..field("raw", Kind::Bytes)
+                },
+                field("tail", Kind::S2be),
+                RecordField {
+                    value: expr(&[Op(RecordOp::Position as i32)]),
+                    ..field("end", Kind::Value)
+                },
+                RecordField {
+                    value: expr(&[Op(RecordOp::Index as i32)]),
+                    ..field("row", Kind::Value)
+                },
+            ],
+            repeat: Repeat::Eos as i32,
+            ..Default::default()
+        };
+        let input = verify_input(&encode(&layout).unwrap()).unwrap();
+        let data = [2, 0xa0, 0x07, 0xff, 0xfe, 0, 0, 1];
+        let expected = [
+            vec![Int(2), Text("a007".into()), Int(-2), Int(5), Int(0)],
+            vec![Int(0), Text("".into()), Int(1), Int(8), Int(1)],
+        ];
+        for cut in 0..=data.len() {
+            let mut stream = input.stream(5, 4).unwrap();
+            let mut seen = Vec::new();
+            stream
+                .push(&data[..cut], |row| {
+                    seen.push(row.to_vec());
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(
+                seen.len(),
+                usize::from(cut >= 5) + usize::from(cut == data.len())
+            );
+            stream.push(&[], |_| panic!("no new row")).unwrap();
+            stream
+                .push(&data[cut..], |row| {
+                    seen.push(row.to_vec());
+                    Ok(())
+                })
+                .unwrap();
+            stream.finish(|_| panic!("already emitted")).unwrap();
+            assert_eq!(seen, expected);
+        }
+        assert!(streamed(&input, data.chunks(1), 4, 4).is_err());
+        assert!(streamed(&input, data.chunks(1), 5, 3).is_err());
+        assert!(streamed(&input, data[..7].chunks(1), 5, 4).is_err());
+        let mut stream = input.stream(5, 4).unwrap();
+        // A declared span that cannot fit fails before any payload arrives.
+        assert!(stream.push(&[127], |_| panic!()).is_err());
+        assert!(stream.push(&data, |_| panic!()).is_err());
+        assert!(stream.finish(|_| panic!()).is_err());
+        let mut stream = input.stream(5, 4).unwrap();
+        assert_eq!(
+            stream.push(&data, |_| Err("cancel".into())).unwrap_err(),
+            "cancel"
+        );
+        assert!(stream.finish(|_| panic!()).is_err());
+    }
+
+    #[test]
+    fn stream_terminated_fields_are_bounded_and_cannot_replay_after_unwind() {
+        let layout = once(vec![RecordField {
+            terminator: Some(0),
+            ..field("name", Kind::Ascii)
+        }]);
+        let input = verify_input(&encode(&layout).unwrap()).unwrap();
+        let mut data = vec![b'x'; 65536];
+        data.push(0);
+        assert!(streamed(&input, data.chunks(1), data.len(), 65536).is_ok());
+        let mut stream = input.stream(65536, 65536).unwrap();
+        assert!(stream.push(&data[..65536], |_| panic!()).is_err());
+        assert!(stream.push(&[0], |_| panic!()).is_err());
+
+        let mut stream = input.stream(1, 0).unwrap();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            stream.push(&[0], |_| panic!("cancel reader"))
+        }));
+        assert!(result.is_err());
+        assert!(stream.finish(|_| panic!("replayed")).is_err());
+    }
+
+    #[test]
+    fn stream_header_and_row_limits_and_cumulative_text() {
+        let layout = RecordInput {
+            prefix: vec![
+                field("count", Kind::U2be),
+                RecordField {
+                    terminator: Some(0),
+                    ..field("title", Kind::Utf8)
+                },
+            ],
+            row: vec![
+                field("len", Kind::U1),
+                RecordField {
+                    size: expr(&[Field(2)]),
+                    ..field("name", Kind::Utf8)
+                },
+            ],
+            repeat: Repeat::Count as i32,
+            count: expr(&[Field(0)]),
+            ..Default::default()
+        };
+        let input = verify_input(&encode(&layout).unwrap()).unwrap();
+        let data = "\0\u{2}é\0\u{3}北\u{1}a".as_bytes();
+        let expected = [
+            vec![Int(2), Text("é".into()), Int(3), Text("北".into())],
+            vec![Int(2), Text("é".into()), Int(1), Text("a".into())],
+        ];
+        for cut in 0..=data.len() {
+            assert_eq!(
+                streamed(&input, [&data[..cut], &data[cut..]], 5, 8).unwrap(),
+                expected
+            );
+        }
+        assert_eq!(streamed(&input, data.chunks(1), 5, 8).unwrap(), expected);
+        assert!(streamed(&input, data.chunks(1), 4, 8).is_err());
+        assert!(streamed(&input, data.chunks(1), 5, 7).is_err());
+        for cut in 0..data.len() {
+            assert!(streamed(&input, data[..cut].chunks(1), 5, 8).is_err());
+        }
+        assert!(streamed(&input, [data, &[0]], 5, 8).is_err());
+        assert!(streamed(&input, [b"\0\x01\0\x01\xff".as_slice()], 5, 8).is_err());
+    }
+
+    #[test]
+    fn stream_preflight_rejects_only_unbounded_length_dependencies() {
+        let mut layout = once(vec![
+            group("g", 2),
+            RecordField {
+                value: expr(&[Op(RecordOp::Length as i32)]),
+                ..field("size", Kind::Value)
+            },
+            RecordField {
+                size_eos: true,
+                ..field("rest", Kind::Utf8)
+            },
+        ]);
+        let check = |layout: &RecordInput| verify_input(&encode(layout).unwrap()).unwrap();
+        let input = check(&layout);
+        assert!(!input.supports_streaming());
+        assert!(input.stream(8, 8).is_err());
+        layout.row[0].size = expr(&[Integer(3)]);
+        let input = check(&layout);
+        assert_eq!(
+            streamed(&input, b"abc".chunks(1), 3, 3).unwrap(),
+            [[Int(3), Text("abc".into())]]
+        );
+        layout.row[0].size = expr(&[Op(RecordOp::Length as i32)]);
+        assert!(!check(&layout).supports_streaming());
+        layout.row[0].size = expr(&[Integer(3)]);
+        layout.repeat = Repeat::Count as i32;
+        layout.count = expr(&[Op(RecordOp::Length as i32)]);
+        assert!(!check(&layout).supports_streaming());
+    }
+
+    #[test]
+    fn stream_total_can_exceed_the_slice_budget() {
+        let layout = RecordInput {
+            row: vec![
+                field("kind", Kind::U1),
+                RecordField {
+                    hidden: true,
+                    size: expr(&[Integer(65535)]),
+                    ..field("padding", Kind::Bytes)
+                },
+            ],
+            repeat: Repeat::Eos as i32,
+            ..Default::default()
+        };
+        let input = verify_input(&encode(&layout).unwrap()).unwrap();
+        let chunk = vec![0; 65536];
+        let mut stream = input.stream(chunk.len(), 0).unwrap();
+        let mut seen = 0;
+        for _ in 0..=MAX_BYTES / chunk.len() {
+            stream
+                .push(&chunk, |row| {
+                    assert_eq!(row, &[Int(0)]);
+                    seen += 1;
+                    Ok(())
+                })
+                .unwrap();
+        }
+        stream.finish(|_| panic!()).unwrap();
+        assert_eq!(seen, MAX_BYTES / chunk.len() + 1);
     }
 
     #[test]
