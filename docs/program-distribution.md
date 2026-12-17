@@ -69,12 +69,13 @@ required capabilities, exact function signatures, possible failures and
 nullable output fields. It runs on both the development machine and the
 device without an input buffer or database. It never grants permissions.
 
-The `backends` object lists `interp`, `jit` and `duckdb` for this build.
+The `backends` object lists `interp`, `jit`, `duckdb` and `duckdb-native` for this build.
 Each `status` is `supported`, `disabled` (excluded from this build),
 `unsupported` (this plan cannot run there) or `error` (preflight failed).
 Refusals give a reason. For programs with a decoder, supported backends
 report `max_input_rows`. The input contract includes `min_rows`,
-`header_steps` and `row_steps`. These checks use the plan alone. They do
+`header_steps` and `row_steps`. A recognized fixed record layout also reports
+`fixed_stride` in bytes. These checks use the plan alone. They do
 not probe the DuckDB installation, compile native code or establish that a
 particular file fits the host's limits.
 
@@ -154,10 +155,11 @@ again against the actual buffer before decoding.
 | Executor | Portable execution boundary |
 | --- | --- |
 | `interp` (default) | Full supported standalone profile, including bounded joins, groups and sorts |
-| `jit` | LLVM integer and boolean pipelines, fixed-width i8, u8, i16 or i32 and supported signed deltas, and global integer aggregates. AVG accepts an exact i32 to DOUBLE conversion. Non-identity aggregate output mappings are rejected. |
+| `jit` | LLVM integer and boolean pipelines, simple integer streams, supported signed deltas, fixed integer records, and global integer aggregates. AVG accepts an exact i32 to DOUBLE conversion. Non-identity aggregate output mappings are rejected. |
 | `duckdb` | Host adapter for a direct decoded scan in input order or a single global aggregate with simple comparisons and field projections. Up to 1,024 decoded i32 values or literal integer rows. No joins, grouped results, arbitrary expressions or free-form result names. |
+| `duckdb-native` | In-process DuckDB table function for fixed integer records and simple integer streams. Column projections, integer comparisons and a single global aggregate. No CLI row cap. |
 
-The portable DuckDB adapter passes verified integers as a generated
+The `duckdb` adapter passes verified integers as a generated
 `VALUES` relation to a fresh, safe-mode, in-memory DuckDB CLI process.
 The host decodes the input. DuckDB orders raw scans by record number
 or evaluates the filter, projection and aggregate. The process receives no source file path. Process startup and
@@ -173,8 +175,9 @@ rows and join output, `--max-cells` limits result cells and `--max-bytes`
 limits accounted data materialization. These are logical limits. Process
 RSS, LLVM compilation, generated SQL text and database internals are
 outside this byte counter. The shared plan walker still uses transient
-SQL fragments for some type checks. Only the DuckDB adapter assembles
-the final query after authorization.
+SQL fragments for some type checks. The native adapter prepares a bounded
+query from verified operators and generated column names. Only an authorized
+execution can load the host library or open a connection.
 
 The [independent conformance suite](../conformance/README.md) provides
 versioned wire fixtures, inputs, grants and expected outcomes for a new
@@ -185,6 +188,59 @@ repeated calls and denied runs.
 
 ```sh
 cargo test --release --locked -p loom-sql --features jit,duckdb
+```
+
+## Run fixed records on native backends
+
+The [example layout](../assets/program-distribution/kaitai/fixed.ksy)
+packs a signed timestamp, unsigned device ID, signed temperature and
+unsigned humidity into 16 bytes with mixed byte order. Use a trusted
+DuckDB 1.5.3 C library. Set `DUCKDB_LIBRARY` to its absolute path on the host.
+The process caches the first library and rejects path changes.
+
+```sh
+cargo build --release --locked -p loom-cli --features jit,duckdb-native
+loom=target/release/loom
+s=assets/program-distribution/kaitai
+work=$(mktemp -d)
+"$loom" compile "$s/analyze.sql" --schema "$s/fixed.ksy" -o "$work/fixed.substrait"
+"$loom" inspect "$work/fixed.substrait"
+for backend in interp jit duckdb-native; do
+  "$loom" run "$work/fixed.substrait" --input "$s/fixed.bin" --backend "$backend" --max-steps 60
+done
+```
+
+Each returns `[[3,25.0,31]]`. Each record costs 12 steps. Setting
+`--max-steps 59` rejects the file. The [fixed-layout rules](kaitai.md#runtime-and-limits)
+apply to both native paths.
+
+- LLVM fuses fixed reads, field checks and supported SQL operators in
+  one loop. Required BIGINT columns support direct projection and COUNT.
+  BIGINT arithmetic, other BIGINT aggregates and nullable BIGINT expressions
+  are outside the SQL JIT profile.
+- The native DuckDB adapter registers a table function in a private
+  single-threaded in-memory database per call. It disables external access
+  and optimizer rewrites to preserve mandatory reads. With `jit` enabled,
+  LLVM writes the requested record columns directly into DuckDB vectors.
+  A build with only `duckdb-native` uses checked Rust reads. The host still
+  supplies the whole input buffer. The adapter charges one full vector
+  batch plus result cells against the materialization limit.
+- The native adapter accepts COUNT, MIN and MAX of integer fields, SUM of
+  32-bit fields and AVG of 32-bit fields widened to DOUBLE. Unselected
+  constraints are checked even for COUNT(*). It rejects joins, grouping,
+  raw scans and computed projections. The old `duckdb` backend retains
+  its CLI behavior.
+
+The [benchmark](../contrib/sql-ext/examples/fixed_records.rs) repeats the
+five-record input to one million rows. First runs include loading the
+plan, preparation, authorization and execution. The nine timed repeats
+reuse prepared programs and keep database setup inside each DuckDB call.
+The hand-written Rust loop checks the same temperature range. Input
+generation, original SQL compilation and file I/O are outside the timings.
+
+```sh
+cargo run --release --locked -p loom-sql --example fixed_records --features jit,duckdb-native
+cargo run --release --locked -p loom-sql --example fixed_records --features duckdb-native
 ```
 
 ## Build a device package
@@ -199,7 +255,7 @@ bash scripts/program-distribution.sh
 The [script](../scripts/program-distribution.sh) builds the CLI and the
 device binary separately. It checks the device dependency tree, recompiles
 the examples, compares the versioned fixtures and packages the runtime,
-four programs, three sample files and SHA-256 checksums.
+five programs, four sample files and SHA-256 checksums.
 Copy `target/program-demo/loom-aarch64-linux.tar.gz` to the device and
 extract it into an empty directory.
 
@@ -212,6 +268,7 @@ sha256sum --check SHA256SUMS
 ./loom run analyze.substrait --input sensor2.bin
 ./loom run combined.substrait --input sensor2.bin
 ./loom run packets.substrait --input packets.bin
+./loom run fixed.substrait --input fixed.bin --max-steps 60
 ```
 
 The runtime uses a bounded interpreter. The device needs no SQL or YAML parser,

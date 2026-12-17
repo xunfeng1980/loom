@@ -106,9 +106,24 @@ costs. Loading an existing record plan preserves its encoding.
 The example aggregate on the simple layout runs on the interpreter, LLVM
 JIT and the host DuckDB adapter. Other layouts use the
 [`RecordInput` extension](../crates/loom-substrait-scan/scan.proto).
-The standalone interpreter implements it. Explicit JIT and DuckDB requests
-reject it. Generic Substrait consumers need an implementation of this
-extension to decode the data.
+The interpreter implements the full supported layout profile. Generic
+Substrait consumers need the same extension to decode the data.
+
+The [fixed sensor example](../assets/program-distribution/kaitai/fixed.ksy)
+also runs on LLVM and the native DuckDB adapter. The
+[layout checker](../crates/loom-substrait-scan/src/record/fixed.rs)
+recognizes prefix-free EOF streams of signed and unsigned integers
+(1, 2, 4 or 8 bytes, either byte order). Unsized groups can nest.
+Unsigned 64-bit values above the signed 64-bit range fail. The checker
+accepts literal true and conjunctions of equality or inclusive lower and
+upper bounds on the current value against integer constants. Any remaining
+predicate, variable-width field, substream, condition or computed field
+keeps the record layout on the interpreter.
+
+The fixed path checks the entire byte count and step budget before a
+native loop. Even hidden fields and records dropped by a SQL filter must
+pass validation. The [host commands](program-distribution.md#run-fixed-records-on-native-backends)
+show how to inspect support and compare the same plan on all three paths.
 
 The [runtime](../crates/loom-substrait-scan/src/record.rs) rechecks field
 types, child spans, dependencies, nullability, expressions and the declared

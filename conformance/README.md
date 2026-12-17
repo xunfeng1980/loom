@@ -16,15 +16,16 @@ device interpreter without the SQL or Kaitai frontends.
 cargo test --locked --release -p loom-sql --no-default-features --features portable --test conformance
 ```
 
-For all three executors, install shared LLVM and a trusted DuckDB CLI.
+For all four executors, install shared LLVM, a trusted DuckDB CLI and the
+DuckDB 1.5.3 C library. Set `DUCKDB_LIBRARY` to its absolute path.
 Set `LLVM_CONFIG` if the build cannot find `llvm-config`. The DuckDB test
 uses the same opt-in pair of features as the
 [backend parity tests](../contrib/sql-ext/tests/backend_parity.rs). A
 missing CLI fails that test. You can add `--no-default-features` to run
-all three executors without either frontend.
+all four executors without either frontend.
 
 ```sh
-DUCKDB_CLI="$PWD/.tools/duckdb" cargo test --locked --release -p loom-sql --features jit,duckdb --test conformance
+DUCKDB_CLI="$PWD/.tools/duckdb" cargo test --locked --release -p loom-sql --features jit,duckdb,duckdb-native --test conformance
 ```
 
 ## Implement a runner
@@ -37,6 +38,8 @@ DUCKDB_CLI="$PWD/.tools/duckdb" cargo test --locked --release -p loom-sql --feat
 2. For each backend, load each entry in `programs` once, verify the
    ordered column names and run its cases in order. The sensor and
    temperature plans use the same signed little-endian 32-bit samples.
+   The fixed plan reads 16-byte mixed-endian records with a temperature
+   range check. Each row costs 12 steps, including the hidden group.
    The packets plan composes a nested Kaitai layout and SQL. The interpreter
    decodes mixed-endian, bit-packed, conditional and variable-width fields.
    Its computed field requires an arithmetic grant even though the SQL only
@@ -69,7 +72,7 @@ DUCKDB_CLI="$PWD/.tools/duckdb" cargo test --locked --release -p loom-sql --feat
 | `error` | Report the specified reason and return no rows, including when a later row fails. |
 
 The error names distinguish missing and unused input, incomplete rows,
-step, cell and byte limits, and checked decoder and scalar overflow.
+step, cell and byte limits, field validation and checked decoder and scalar overflow.
 Map native diagnostics to these categories in the adapter. The manifest
 contains no backend-specific error strings.
 

@@ -96,7 +96,9 @@ interpreter. `execute()` retains the original integer-only interface.
 
 For a distributed program, [loom run](../../docs/program-distribution.md#choose-an-executor-on-the-development-machine)
 defaults to the interpreter. The developer CLI also supports an explicit
-LLVM JIT or a bounded host DuckDB adapter. Each invocation checks the
+LLVM JIT, a bounded DuckDB CLI adapter and an optional
+[in-process DuckDB vector path](../../docs/program-distribution.md#run-fixed-records-on-native-backends)
+for fixed integer records and global aggregates. Each invocation checks the
 input grant and limits again, including when the plan is reused.
 
 ## SQL profile and bounds
