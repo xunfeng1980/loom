@@ -3,25 +3,29 @@
 //! projections append expressions before applying an emit mapping.
 use super::{
     expr::{Expr, ExprOp},
-    Field, Object, Result,
+    Field, Kind, Object, Result,
 };
 use crate::sql::{
-    wire::{lit, rel},
-    Kind, MAX_COLUMNS,
+    wire::{col, lit, rel},
+    MAX_COLUMNS,
 };
 use serde::Deserialize;
 use substrait_prost::{
     aggregate_rel::Grouping,
     expression::literal::LiteralType,
     join_rel::JoinType,
+    plan_rel,
     r#type::{Nullability, Struct},
     read_rel::{NamedTable, ReadType},
     rel::RelType,
     rel_common::{Emit, EmitKind},
     sort_field::{SortDirection, SortKind},
-    AggregateRel, CrossRel, FetchRel, FilterRel, JoinRel, NamedStruct, Plan, ProjectRel, ReadRel,
-    Rel, RelCommon, SortField, SortRel,
+    AggregateRel, CrossRel, FetchRel, FilterRel, NamedStruct, Plan, PlanRel, ProjectRel, ReadRel,
+    ReferenceRel, Rel, RelCommon, SortField, SortRel,
 };
+
+mod joins;
+use joins::{DependentJoin, Join};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -56,15 +60,29 @@ pub(super) enum RelOp {
         input: Box<Node>,
         condition: Expr,
     },
-    Join {
-        left: Box<Node>,
-        right: Box<Node>,
-        condition: Expr,
+    Join(Join),
+    LeftJoin(Join),
+    RightJoin(Join),
+    FullJoin(Join),
+    SemiJoin(Join),
+    AntiJoin(Join),
+    RightSemiJoin(Join),
+    RightAntiJoin(Join),
+    MarkJoin(Join),
+    SingleJoin(Join),
+    ExistsJoin(DependentJoin),
+    ScalarJoin(DependentJoin),
+    Distinct {
+        input: Box<Node>,
     },
-    LeftJoin {
-        left: Box<Node>,
-        right: Box<Node>,
-        condition: Expr,
+    Cte {
+        index: u64,
+        input: Box<Node>,
+        body: Box<Node>,
+    },
+    CteRef {
+        index: u64,
+        types: Vec<String>,
     },
     Cross {
         left: Box<Node>,
@@ -93,8 +111,56 @@ fn width(n: usize) -> Result<()> {
     Ok(())
 }
 
+struct CteBinding {
+    index: u64,
+    ordinal: i32,
+    fields: Vec<Field>,
+}
+
+#[derive(Default)]
+struct Scope {
+    ctes: Vec<CteBinding>,
+    outers: Vec<Vec<Field>>,
+    last_anchor: u32,
+}
+
+fn aggregate(input: Rel, keys: usize) -> AggregateRel {
+    AggregateRel {
+        input: Some(Box::new(input)),
+        groupings: vec![Grouping {
+            expression_references: (0..keys as u32).collect(),
+        }],
+        ..Default::default()
+    }
+}
+
+fn project(
+    input: Rel,
+    output_mapping: Vec<i32>,
+    expressions: Vec<substrait_prost::Expression>,
+) -> RelType {
+    RelType::Project(Box::new(ProjectRel {
+        input: Some(Box::new(input)),
+        common: Some(RelCommon {
+            emit_kind: Some(EmitKind::Emit(Emit { output_mapping })),
+            ..Default::default()
+        }),
+        expressions,
+        ..Default::default()
+    }))
+}
+
 impl Node {
     pub(super) fn lower(self, plan: &mut Plan, depth: usize) -> Result<(Rel, Vec<Field>)> {
+        self.lower_in(plan, depth, &mut Scope::default())
+    }
+
+    fn lower_in(
+        self,
+        plan: &mut Plan,
+        depth: usize,
+        scope: &mut Scope,
+    ) -> Result<(Rel, Vec<Field>)> {
         if depth >= 20 {
             return Err(c"bound relation nesting limit exceeded");
         }
@@ -126,7 +192,7 @@ impl Node {
             }
             RelOp::Project { input, exprs } => {
                 width(exprs.len())?;
-                let (input, fields) = input.lower(plan, depth + 1)?;
+                let (input, fields) = input.lower_in(plan, depth + 1, scope)?;
                 let mut output_mapping = vec![];
                 let mut expressions = vec![];
                 let mut output = vec![];
@@ -135,61 +201,101 @@ impl Node {
                         output.push(Field::at(&fields, index)?);
                         output_mapping.push(index as i32);
                     } else {
-                        let (node, field) = expr.scalar(plan, &fields, 0)?;
+                        let (node, field) = expr.scalar(plan, &fields, 0, &scope.outers)?;
                         output_mapping.push((fields.len() + expressions.len()) as i32);
                         expressions.push(node);
                         output.push(field);
                     }
                 }
                 width(fields.len() + expressions.len())?;
-                let project = ProjectRel {
-                    input: Some(Box::new(input)),
-                    common: Some(RelCommon {
-                        emit_kind: Some(EmitKind::Emit(Emit { output_mapping })),
-                        ..Default::default()
-                    }),
-                    expressions,
-                    ..Default::default()
-                };
-                (RelType::Project(Box::new(project)), output)
+                (project(input, output_mapping, expressions), output)
             }
             RelOp::Filter { input, condition } => {
-                let (input, fields) = input.lower(plan, depth + 1)?;
+                let (input, fields) = input.lower_in(plan, depth + 1, scope)?;
                 let filter = FilterRel {
                     input: Some(Box::new(input)),
-                    condition: Some(Box::new(condition.scalar(plan, &fields, 0)?.0)),
+                    condition: Some(Box::new(
+                        condition.scalar(plan, &fields, 0, &scope.outers)?.0,
+                    )),
                     ..Default::default()
                 };
                 (RelType::Filter(Box::new(filter)), fields)
             }
-            RelOp::Join {
-                left,
-                right,
-                condition,
-            } => {
-                return join(
-                    plan,
-                    depth,
-                    *left,
-                    *right,
-                    Some((JoinType::Inner, condition)),
-                );
-            }
-            RelOp::LeftJoin {
-                left,
-                right,
-                condition,
-            } => {
-                return join(
-                    plan,
-                    depth,
-                    *left,
-                    *right,
-                    Some((JoinType::Left, condition)),
-                );
-            }
+            RelOp::Join(j) => return j.lower(plan, depth, scope, JoinType::Inner),
+            RelOp::LeftJoin(j) => return j.lower(plan, depth, scope, JoinType::Left),
+            RelOp::RightJoin(j) => return j.lower(plan, depth, scope, JoinType::Right),
+            RelOp::FullJoin(j) => return j.lower(plan, depth, scope, JoinType::Outer),
+            RelOp::SemiJoin(j) => return j.lower(plan, depth, scope, JoinType::LeftSemi),
+            RelOp::AntiJoin(j) => return j.lower(plan, depth, scope, JoinType::LeftAnti),
+            RelOp::RightSemiJoin(j) => return j.lower(plan, depth, scope, JoinType::RightSemi),
+            RelOp::RightAntiJoin(j) => return j.lower(plan, depth, scope, JoinType::RightAnti),
+            RelOp::MarkJoin(j) => return j.lower(plan, depth, scope, JoinType::LeftMark),
+            RelOp::SingleJoin(j) => return j.lower(plan, depth, scope, JoinType::LeftSingle),
+            RelOp::ExistsJoin(j) => return j.lower(plan, depth, scope, JoinType::LeftMark),
+            RelOp::ScalarJoin(j) => return j.lower(plan, depth, scope, JoinType::LeftSingle),
             RelOp::Cross { left, right } => {
-                return join(plan, depth, *left, *right, None);
+                let (left, mut fields) = left.lower_in(plan, depth + 1, scope)?;
+                let (right, right_fields) = right.lower_in(plan, depth + 1, scope)?;
+                width(fields.len() + right_fields.len())?;
+                fields.extend(right_fields);
+                let cross = CrossRel {
+                    left: Some(Box::new(left)),
+                    right: Some(Box::new(right)),
+                    ..Default::default()
+                };
+                (RelType::Cross(Box::new(cross)), fields)
+            }
+            RelOp::Distinct { input } => {
+                let (input, fields) = input.lower_in(plan, depth + 1, scope)?;
+                // GROUP BY () would manufacture a row even for an empty input.
+                if fields.is_empty() {
+                    return Err(c"empty bound DISTINCT schema");
+                }
+                let mut aggregate = aggregate(input, fields.len());
+                aggregate.grouping_expressions = (0..fields.len()).map(col).collect();
+                (RelType::Aggregate(Box::new(aggregate)), fields)
+            }
+            RelOp::Cte { index, input, body } => {
+                if scope.ctes.iter().any(|b| b.index == index) {
+                    return Err(c"duplicate bound CTE index");
+                }
+                // A shared PlanRel can see earlier CTEs but has its own outer-row scope.
+                let outers = std::mem::take(&mut scope.outers);
+                let (input, fields) = input.lower_in(plan, depth + 1, scope)?;
+                scope.outers = outers;
+                let ordinal = plan.relations.len() as i32;
+                plan.relations.push(PlanRel {
+                    rel_type: Some(plan_rel::RelType::Rel(input)),
+                    ..Default::default()
+                });
+                scope.ctes.push(CteBinding {
+                    index,
+                    ordinal,
+                    fields,
+                });
+                let result = body.lower_in(plan, depth + 1, scope);
+                scope.ctes.pop();
+                return result;
+            }
+            RelOp::CteRef { index, types } => {
+                let binding = scope
+                    .ctes
+                    .iter()
+                    .find(|b| b.index == index)
+                    .ok_or(c"unresolved bound CTE reference")?;
+                if types.len() != binding.fields.len()
+                    || types
+                        .iter()
+                        .zip(&binding.fields)
+                        .any(|(ty, f)| Kind::from_catalog(ty).ok() != Some(f.kind))
+                {
+                    return Err(c"bound CTE schema mismatch");
+                }
+                let reference = ReferenceRel {
+                    subtree_ordinal: binding.ordinal,
+                    ..Default::default()
+                };
+                (RelType::Reference(reference), binding.fields.clone())
             }
             RelOp::Aggregate {
                 input,
@@ -197,30 +303,51 @@ impl Node {
                 measures,
             } => {
                 width(groups.len() + measures.len())?;
-                let (input, fields) = input.lower(plan, depth + 1)?;
+                let (input, fields) = input.lower_in(plan, depth + 1, scope)?;
                 let mut output = vec![];
-                let mut aggregate = AggregateRel {
-                    input: Some(Box::new(input)),
-                    groupings: vec![Grouping {
-                        expression_references: (0..groups.len() as u32).collect(),
-                    }],
-                    ..Default::default()
-                };
+                let mut aggregate = aggregate(input, groups.len());
                 for group in groups {
-                    let (node, field) = group.scalar(plan, &fields, 0)?;
+                    let (node, field) = group.scalar(plan, &fields, 0, &scope.outers)?;
                     aggregate.grouping_expressions.push(node);
                     output.push(field);
                 }
+                // A decimal AVG expands to two physical measures and one
+                // projection. Restore the original group and measure positions.
+                let keys = output.len();
+                let mut mapping: Vec<i32> = (0..keys as i32).collect();
+                let mut computed = vec![];
                 for measure in measures {
-                    let (node, field) = measure.measure(plan, &fields)?;
-                    aggregate.measures.push(node);
+                    let index = keys + aggregate.measures.len();
+                    let (field, expression) = measure.measure(
+                        plan,
+                        &fields,
+                        &scope.outers,
+                        index,
+                        &mut aggregate.measures,
+                    )?;
+                    if let Some(expr) = expression {
+                        computed.push((mapping.len(), expr));
+                    }
+                    mapping.push(index as i32);
                     output.push(field);
                 }
-                (RelType::Aggregate(Box::new(aggregate)), output)
+                let n = keys + aggregate.measures.len();
+                width(n + computed.len())?;
+                let node = RelType::Aggregate(Box::new(aggregate));
+                if computed.is_empty() {
+                    (node, output)
+                } else {
+                    let mut expressions = vec![];
+                    for (position, expr) in computed {
+                        mapping[position] = (n + expressions.len()) as i32;
+                        expressions.push(expr);
+                    }
+                    (project(rel(node), mapping, expressions), output)
+                }
             }
             RelOp::Sort { input, keys } => {
                 width(keys.len())?;
-                let (input, fields) = input.lower(plan, depth + 1)?;
+                let (input, fields) = input.lower_in(plan, depth + 1, scope)?;
                 let mut sorts = vec![];
                 for Object(key) in keys {
                     let direction = match (key.asc, key.nulls_first) {
@@ -230,7 +357,7 @@ impl Node {
                         (false, false) => SortDirection::DescNullsLast,
                     };
                     sorts.push(SortField {
-                        expr: Some(key.expr.scalar(plan, &fields, 0)?.0),
+                        expr: Some(key.expr.scalar(plan, &fields, 0, &scope.outers)?.0),
                         sort_kind: Some(SortKind::Direction(direction as i32)),
                     });
                 }
@@ -249,7 +376,7 @@ impl Node {
                 if count < 0 || offset < 0 {
                     return Err(c"negative bound fetch or offset");
                 }
-                let (input, fields) = input.lower(plan, depth + 1)?;
+                let (input, fields) = input.lower_in(plan, depth + 1, scope)?;
                 let fetch = FetchRel {
                     input: Some(Box::new(input)),
                     count_expr: Some(Box::new(lit(LiteralType::I64(count)))),
@@ -263,46 +390,6 @@ impl Node {
     }
 }
 
-fn join(
-    plan: &mut Plan,
-    depth: usize,
-    left: Node,
-    right: Node,
-    condition: Option<(JoinType, Expr)>,
-) -> Result<(Rel, Vec<Field>)> {
-    let (left, mut fields) = left.lower(plan, depth + 1)?;
-    let (right, right_fields) = right.lower(plan, depth + 1)?;
-    let split = fields.len();
-    width(split + right_fields.len())?;
-    fields.extend(right_fields);
-    let left = Some(Box::new(left));
-    let right = Some(Box::new(right));
-    let node = match condition {
-        Some((kind, expr)) => {
-            // The predicate sees the original schema. Only the result of a
-            // left join can acquire NULLs for unmatched right rows.
-            let (predicate, field) = expr.scalar(plan, &fields, 0)?;
-            if field.kind != Kind::Bool {
-                return Err(c"expected boolean join predicate");
-            }
-            if kind == JoinType::Left {
-                for field in &mut fields[split..] {
-                    field.nullable = true;
-                }
-            }
-            RelType::Join(Box::new(JoinRel {
-                left,
-                right,
-                r#type: kind as i32,
-                expression: Some(Box::new(predicate)),
-                ..Default::default()
-            }))
-        }
-        None => RelType::Cross(Box::new(CrossRel {
-            left,
-            right,
-            ..Default::default()
-        })),
-    };
-    Ok((rel(node), fields))
-}
+#[cfg(test)]
+#[path = "join_tests.rs"]
+mod join_tests;

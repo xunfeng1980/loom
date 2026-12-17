@@ -1,10 +1,7 @@
 //! Audit a complete DuckDB bound tree without rebinding or running it.
 //! The private JSON bridge carries resolved ordinals, types and table identities.
 
-use crate::{
-    sql::{Kind, MAX_COLUMNS},
-    LoomSqlResult,
-};
+use crate::{sql::MAX_COLUMNS, LoomSqlResult};
 use loom_ffi::plan::{validate_plan, LOOM_PLAN_MAX_BYTES};
 use prost::Message;
 use serde::de::{value::MapAccessDeserializer, Deserializer, MapAccess, Visitor};
@@ -16,10 +13,16 @@ use substrait_prost::{
     RelRoot, Type, Version,
 };
 
+mod decimal;
 mod expr;
 mod relation;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod type_tests;
+mod types;
+
+use types::Kind;
 
 type Result<T> = std::result::Result<T, &'static CStr>;
 
@@ -66,7 +69,7 @@ struct Field {
 
 impl Field {
     fn new(ty: &str, nullable: bool) -> Result<Self> {
-        let kind = Kind::from_catalog(ty).map_err(|_| c"unsupported DuckDB type")?;
+        let kind = Kind::from_catalog(ty)?;
         Ok(Self { kind, nullable })
     }
 
