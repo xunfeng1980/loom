@@ -10,6 +10,7 @@ or [build the DuckDB extension](duckdb.md) to query files with SQL.
 | Read a model checkpoint directly | [MiniLM embeddings in SafeTensors](duckdb-safetensors.md) |
 | Check compatibility across file versions | [Parquet and Lance](duckdb-file-versions.md) |
 | Query a dataset at a specific version | [Lance snapshots, embeddings and FSST](duckdb-ai.md) |
+| Validate an MCAP container and uncompressed chunks | [MCAP ingress and real rosbag2 checks](mcap.md) |
 | Change a decoder in a running DuckDB process | [FooZip with LLVM](duckdb-foozip.md) |
 
 ## Run computations

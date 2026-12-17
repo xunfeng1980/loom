@@ -1,0 +1,24 @@
+{
+  "plan": {
+    "Values": {
+      "expr": "ShortCircuit",
+      "rows": [
+        {
+          "x": 2147483647,
+          "b": false
+        },
+        {
+          "x": 7,
+          "b": true
+        }
+      ],
+      "scale": 1,
+      "threshold": 0
+    }
+  },
+  "budgets": {
+    "steps": "Default",
+    "cells": "Default",
+    "bytes": "Default"
+  }
+}

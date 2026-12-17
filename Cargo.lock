@@ -3691,6 +3691,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "loom-mcap-ingress"
+version = "0.1.0"
+dependencies = [
+ "crc32fast",
+]
+
+[[package]]
 name = "loom-mcp"
 version = "0.1.0"
 dependencies = [
@@ -3760,6 +3767,7 @@ dependencies = [
  "blake3",
  "cc",
  "libloading",
+ "loom-ir-core",
  "loom-substrait-scan",
  "prost",
  "serde",

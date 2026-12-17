@@ -8,11 +8,12 @@
 #![forbid(unsafe_code)]
 
 pub mod error;
-pub mod l2_core;
-pub mod substrait;
+pub mod execution;
+pub mod fixed_width;
 pub mod full_verifier;
+pub mod l2_core;
 pub mod sidecar;
 pub mod sidecar_routing;
-pub mod fixed_width;
+pub mod substrait;
 
 pub mod indexed;

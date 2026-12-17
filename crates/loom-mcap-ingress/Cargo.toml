@@ -1,0 +1,8 @@
+[package]
+name = "loom-mcap-ingress"
+version = "0.1.0"
+edition = "2021"
+description = "Bounded host-owned MCAP container validation for Loom"
+
+[dependencies]
+crc32fast = "=1.5.0"

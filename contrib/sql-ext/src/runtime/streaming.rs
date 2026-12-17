@@ -1,10 +1,17 @@
 //! Incremental interpreter for one input, row-local expressions and an
 //! optional global aggregate. State belongs to a session, never a read.
 use super::*;
-use crate::distribution::StreamOptions;
+use crate::distribution::{StreamEnd, StreamOptions};
 use loom_substrait_scan::record::{RecordStream, Value};
 
-type Output<'a> = dyn FnMut(Vec<Vec<Cell>>) -> Result<()> + 'a;
+pub(crate) struct WindowOutput {
+    pub(crate) window_id: u64,
+    pub(crate) first: u64,
+    pub(crate) last: u64,
+    pub(crate) rows: Vec<Vec<Cell>>,
+}
+
+type Output<'a> = dyn FnMut(WindowOutput) -> Result<()> + 'a;
 
 struct Aggregate<'a> {
     measures: Vec<Measure<'a>>,
@@ -97,6 +104,9 @@ struct Pipeline<'a> {
     window: Option<usize>,
     in_window: usize,
     any_rows: bool,
+    source_rows: u64,
+    window_id: u64,
+    window_first: u64,
     output: Vec<Vec<Cell>>,
 }
 
@@ -143,6 +153,9 @@ impl<'a> Pipeline<'a> {
             window: options.window_rows,
             in_window: 0,
             any_rows: false,
+            source_rows: 0,
+            window_id: 0,
+            window_first: 0,
             output: Vec::new(),
         })
     }
@@ -193,6 +206,7 @@ impl<'a> Pipeline<'a> {
             .context("step budget exceeded")?;
         self.process(cells)?;
         self.any_rows = true;
+        self.source_rows += 1;
         self.in_window += 1;
         if Some(self.in_window) == self.window {
             self.flush(emit)?;
@@ -206,7 +220,15 @@ impl<'a> Pipeline<'a> {
             self.store(row)?;
         }
         self.in_window = 0;
-        emit(std::mem::take(&mut self.output))
+        let output = WindowOutput {
+            window_id: self.window_id,
+            first: self.window_first,
+            last: self.source_rows,
+            rows: std::mem::take(&mut self.output),
+        };
+        self.window_id += 1;
+        self.window_first = self.source_rows;
+        emit(output)
     }
 }
 
@@ -330,7 +352,7 @@ impl<'a> Interpreter<'a> {
         }
     }
 
-    pub(crate) fn finish(mut self, emit: &mut Output<'_>) -> Result<()> {
+    pub(crate) fn finish(mut self, emit: &mut Output<'_>) -> Result<StreamEnd> {
         let p = &mut self.pipeline;
         match self.input {
             Source::Fold(f) => ensure!(
@@ -345,6 +367,9 @@ impl<'a> Interpreter<'a> {
         if p.in_window != 0 || !p.any_rows {
             p.flush(emit)?;
         }
-        Ok(())
+        Ok(StreamEnd {
+            window_count: p.window_id,
+            source_rows: p.source_rows,
+        })
     }
 }

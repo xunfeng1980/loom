@@ -43,6 +43,26 @@ impl StreamOptions {
     }
 }
 
+#[derive(Debug)]
+pub struct Window {
+    pub window_id: u64,
+    pub first: u64,
+    pub last: u64,
+    pub execution: Execution,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StreamEnd {
+    pub window_count: u64,
+    pub source_rows: u64,
+}
+
+#[derive(Debug)]
+pub enum StreamEvent {
+    Window(Window),
+    End(StreamEnd),
+}
+
 enum Engine<'a> {
     Interpreter(Box<Interpreter<'a>>),
     #[cfg(feature = "jit")]
@@ -171,12 +191,24 @@ impl InputStream<'_> {
         }
     }
 
-    /// Accept arbitrary fragments. A failing consumer or invalid input makes
-    /// the session terminal, including if the caller catches a panic.
+    /// Accept arbitrary fragments and discard window metadata for legacy callers.
     pub fn push(
         &mut self,
         bytes: &[u8],
         mut emit: impl FnMut(Execution) -> Result<()>,
+    ) -> Result<()> {
+        self.push_events(bytes, |event| match event {
+            StreamEvent::Window(window) => emit(window.execution),
+            StreamEvent::End(_) => Ok(()),
+        })
+    }
+
+    /// Accept arbitrary fragments. A failing consumer or invalid input makes
+    /// the session terminal, including if the caller catches a panic.
+    pub fn push_events(
+        &mut self,
+        bytes: &[u8],
+        mut emit: impl FnMut(StreamEvent) -> Result<()>,
     ) -> Result<()> {
         ensure!(!self.failed, "stream is poisoned");
         self.failed = true;
@@ -186,13 +218,18 @@ impl InputStream<'_> {
         self.left -= allowed as u64;
         for chunk in bytes[..allowed].chunks(self.options.chunk_bytes) {
             match &mut self.engine {
-                Engine::Interpreter(i) => i.push(chunk, &mut |rows| {
-                    self.query.check_rows(&rows, &self.limits)?;
-                    emit(Execution {
-                        rows,
-                        backend: Backend::Interpreter,
-                        cache_hit: None,
-                    })
+                Engine::Interpreter(i) => i.push(chunk, &mut |window| {
+                    self.query.check_rows(&window.rows, &self.limits)?;
+                    emit(StreamEvent::Window(Window {
+                        window_id: window.window_id,
+                        first: window.first,
+                        last: window.last,
+                        execution: Execution {
+                            rows: window.rows,
+                            backend: Backend::Interpreter,
+                            cache_hit: None,
+                        },
+                    }))
                 })?,
                 #[cfg(feature = "jit")]
                 Engine::Jit(j) => j.push(chunk)?,
@@ -203,34 +240,70 @@ impl InputStream<'_> {
         Ok(())
     }
 
-    /// Require a clean boundary. An incomplete final record is always an error.
+    /// Require a clean boundary and discard the independent EOF event.
     pub fn finish(self, mut emit: impl FnMut(Execution) -> Result<()>) -> Result<()> {
+        self.finish_events(|event| match event {
+            StreamEvent::Window(window) => emit(window.execution),
+            StreamEvent::End(_) => Ok(()),
+        })
+    }
+
+    /// Require a clean boundary. An incomplete final record is always an error.
+    pub fn finish_events(self, mut emit: impl FnMut(StreamEvent) -> Result<()>) -> Result<()> {
         ensure!(!self.failed, "stream is poisoned");
-        match self.engine {
-            Engine::Interpreter(i) => i.finish(&mut |rows| {
-                self.query.check_rows(&rows, &self.limits)?;
-                emit(Execution {
-                    rows,
-                    backend: Backend::Interpreter,
-                    cache_hit: None,
-                })
-            }),
+        let end = match self.engine {
+            Engine::Interpreter(i) => i.finish(&mut |window| {
+                self.query.check_rows(&window.rows, &self.limits)?;
+                emit(StreamEvent::Window(Window {
+                    window_id: window.window_id,
+                    first: window.first,
+                    last: window.last,
+                    execution: Execution {
+                        rows: window.rows,
+                        backend: Backend::Interpreter,
+                        cache_hit: None,
+                    },
+                }))
+            })?,
             #[cfg(feature = "jit")]
             Engine::Jit(j) => {
+                let source_rows = j.source_rows();
                 let result = j.finish()?;
                 ensure!(result.backend == Backend::Jit, "unexpected backend change");
                 self.query.check_rows(&result.rows, &self.limits)?;
-                emit(result)
+                emit(StreamEvent::Window(Window {
+                    window_id: 0,
+                    first: 0,
+                    last: source_rows,
+                    execution: result,
+                }))?;
+                StreamEnd {
+                    window_count: 1,
+                    source_rows,
+                }
             }
-        }
+        };
+        emit(StreamEvent::End(end))
+    }
+
+    /// Drain a reader and discard window metadata and the EOF event.
+    pub fn read_from(
+        self,
+        reader: impl Read,
+        mut emit: impl FnMut(Execution) -> Result<()>,
+    ) -> Result<()> {
+        self.read_from_events(reader, |event| match event {
+            StreamEvent::Window(window) => emit(window.execution),
+            StreamEvent::End(_) => Ok(()),
+        })
     }
 
     /// Drain a file, pipe or socket using a single fixed-size read buffer.
     /// After consuming the byte allowance read at most one EOF probe byte.
-    pub fn read_from(
+    pub fn read_from_events(
         self,
         mut reader: impl Read,
-        mut emit: impl FnMut(Execution) -> Result<()>,
+        mut emit: impl FnMut(StreamEvent) -> Result<()>,
     ) -> Result<()> {
         let mut stream = self;
         let mut buffer = vec![0; stream.options.chunk_bytes];
@@ -243,8 +316,8 @@ impl InputStream<'_> {
                 Err(e) => return Err(e.into()),
             };
             ensure!(n <= cap, "reader exceeded requested length");
-            stream.push(&buffer[..n], &mut emit)?;
+            stream.push_events(&buffer[..n], &mut emit)?;
         }
-        stream.finish(emit)
+        stream.finish_events(emit)
     }
 }

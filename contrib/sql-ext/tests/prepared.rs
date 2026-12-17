@@ -1,4 +1,5 @@
 //! Exercise the same frozen programs with and without producer features.
+use loom_ir_core::execution::{BackendSupport, StageError};
 use loom_sql::{
     distribution::{BackendCapability, HostPolicy, PolicyDenial, Program},
     Backend, Limits,
@@ -11,6 +12,70 @@ const A: &[u8] = include_bytes!("../../../assets/program-distribution/sensor.bin
 const B: &[u8] = include_bytes!("../../../assets/program-distribution/sensor2.bin");
 const PACKETS: &[u8] = include_bytes!("../../../conformance/v1/plans/packets.substrait");
 const DATA: &[u8] = include_bytes!("../../../assets/program-distribution/kaitai/packets.bin");
+
+#[test]
+fn shared_backend_support_preserves_the_public_wire() {
+    let cases = [
+        (
+            BackendSupport::Supported {
+                max_input_rows: Some(7),
+            },
+            json!({"status": "supported", "max_input_rows": 7}),
+        ),
+        (
+            BackendSupport::Disabled { reason: "off" },
+            json!({"status": "disabled", "reason": "off"}),
+        ),
+        (
+            BackendSupport::Unsupported {
+                reason: "shape".into(),
+                detail: Some("detail"),
+            },
+            json!({"status": "unsupported", "reason": "shape", "detail": "detail"}),
+        ),
+        (
+            BackendSupport::Error {
+                reason: "failed".into(),
+            },
+            json!({"status": "error", "reason": "failed"}),
+        ),
+    ];
+    for (support, expected) in cases {
+        let compatibility: BackendCapability = support;
+        assert_eq!(serde_json::to_value(compatibility).unwrap(), expected);
+    }
+}
+
+#[test]
+fn preflight_errors_have_a_shared_stage_without_changing_text() {
+    let p = Program::load(PACKETS).unwrap();
+    let support = p.backend_capabilities().jit;
+    let expected = match &support {
+        BackendCapability::Disabled { reason } => (*reason).to_owned(),
+        BackendCapability::Unsupported { reason, .. } | BackendCapability::Error { reason } => {
+            reason.clone()
+        }
+        BackendCapability::Supported { .. } => panic!("record JIT unexpectedly supported"),
+    };
+    let expected_chain = match &support {
+        BackendCapability::Unsupported {
+            reason,
+            detail: Some(detail),
+        } => format!("{reason}: {detail}"),
+        _ => expected.clone(),
+    };
+    let expected_code = match &support {
+        BackendCapability::Error { .. } => "preflight",
+        _ => "capability",
+    };
+    let error = p.prepare(Backend::Jit).unwrap_err();
+    assert_eq!(error.to_string(), expected);
+    assert_eq!(format!("{error:#}"), expected_chain);
+    assert_eq!(
+        error.downcast_ref::<StageError>().unwrap().code(),
+        expected_code
+    );
+}
 
 #[test]
 fn prepared_views_rebind_without_carrying_authority_or_limits() {

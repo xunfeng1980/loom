@@ -1,0 +1,54 @@
+{
+  "plan": {
+    "Variable": {
+      "signed_length": true,
+      "rows": [
+        {
+          "temperature": 19,
+          "length": "Exact",
+          "payload": [
+            1,
+            2,
+            3,
+            4
+          ],
+          "humidity": 0
+        },
+        {
+          "temperature": 20,
+          "length": "Exact",
+          "payload": [],
+          "humidity": 0
+        },
+        {
+          "temperature": 31,
+          "length": "Exact",
+          "payload": [
+            9
+          ],
+          "humidity": 45
+        }
+      ],
+      "mutation": "InvalidValue"
+    }
+  },
+  "query": "CountAvg",
+  "budgets": {
+    "steps": "Default",
+    "cells": "Default",
+    "bytes": "Default",
+    "record_bytes": "Default",
+    "input_bytes": "Default"
+  },
+  "shape": {
+    "chunk_bytes": 3,
+    "partitions": [
+      1,
+      0,
+      2,
+      7,
+      1
+    ],
+    "empty_tail": 1
+  }
+}

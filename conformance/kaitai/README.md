@@ -82,6 +82,28 @@ When a previously rejected schema compiles, add a complete row adapter
 in [cases.cjs](cases.cjs), run `node conformance/kaitai/check.cjs --update`
 and review the diff to [results.md](results.md).
 
+## Real-producer samples
+
+The independent core suite keeps four whole real-producer inputs under
+[`real/files/`](real/files/), with immutable provenance, SHA-256 and license
+evidence in [`real/manifest.json`](real/manifest.json). It covers UDP, binary
+STL, Natural Earth SHX and fictional glibc utmp records. Frozen
+[`expected/`](real/expected/) matrices are reviewed artifacts; normal checks
+never regenerate them.
+
+```sh
+node conformance/kaitai/real-check.cjs --offline --suite core
+```
+
+Each case compares the original KSY through the official parser, an independent
+native byte reader and Loom, in buffered and one-byte streaming modes. Nineteen
+structural truncations must fail without Loom rows. The zero-length utmp case is
+recorded separately: the official parser accepts zero records while Loom rejects
+it. The SHX case also exposes the upstream schema's big-endian bounding-box
+declaration; the native reader validates the actual little-endian file bounds.
+See [real-results.md](real-results.md) for the separate four-case results.
+`--update-expected` and `--update` are explicit review-only regeneration flags.
+
 ## Incremental and LLVM checks
 
 The same suite runs the four original matches and 14 projections one

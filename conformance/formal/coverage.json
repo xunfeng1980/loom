@@ -1,0 +1,291 @@
+{
+  "schema_version": 1,
+  "description": "Evidence baseline for Loom's scoped verification claims. Categories are deliberately separate and cannot be combined into an end-to-end proof claim.",
+  "categories": {
+    "model-proved": "Lean theorems about the checked-in model and its explicitly modeled programs; the Rust and native implementations are outside the theorem unless a separate refinement proof exists.",
+    "rust-checked": "Executable Rust validation or runtime checks over accepted inputs; these checks are not independent soundness certificates.",
+    "differential": "Finite comparisons between Loom implementations or semantics, limited to the checked-in cases and modeled vocabulary.",
+    "externally-verified": "Finite observations compared with an external reference implementation; this is neither general compatibility nor a formal proof.",
+    "unverified": "No model-level or end-to-end correctness proof for the named component; supporting tests and runtime checks do not change this category."
+  },
+  "end_to_end_proof": {
+    "status": "unverified",
+    "statement": "Loom has scoped model theorems and implementation evidence. The components listed here lack an end-to-end correctness proof spanning parsing, lowering, execution, and their external interfaces.",
+    "excluded_components": [
+      "RecordInput",
+      "Streaming",
+      "SQL",
+      "LLVM",
+      "DuckDB",
+      "Arrow ABI",
+      "format readers"
+    ]
+  },
+  "entries": [
+    {
+      "id": "l2core-model",
+      "component": "L2Core Lean model",
+      "category": "model-proved",
+      "scope": "For accepted modeled programs: slice-contained reads, fixed-cost loop effects, typed append events, step and event budgets, and schema matching under the stated schema-equality premise.",
+      "evidence": [
+        "contrib/kloom/formal/LoomCore.lean",
+        "contrib/kloom/docs/SEMANTICS.md"
+      ],
+      "limits": [
+        "The theorems concern the Lean model; Substrait parsing and lowering, Rust execution, Arrow payloads, native pointers, and filesystem behavior are outside their scope."
+      ],
+      "end_to_end_proof": false
+    },
+    {
+      "id": "indexed-model",
+      "component": "Indexed Lean model",
+      "category": "model-proved",
+      "scope": "Fixed-width windows, split spans, FSST table and row ranges, symbol slots, row-local escapes, and modeled token and output bounds.",
+      "evidence": [
+        "contrib/kloom/formal/Indexed.lean",
+        "contrib/kloom/docs/SEMANTICS.md"
+      ],
+      "limits": [
+        "The decoder starts with an already bound compressed span and ordered active symbols; layout discovery, arbitrary files, producers, Arrow, FFI, JIT, and DuckDB are outside the model."
+      ],
+      "end_to_end_proof": false
+    },
+    {
+      "id": "l2core-rust-verifier",
+      "component": "L2Core Rust verifier",
+      "category": "rust-checked",
+      "scope": "Executable structural, type, loop, conservative interval-address, capability, and resource checks with diagnostics and artifact facts.",
+      "evidence": [
+        "crates/loom-ir-core/src/full_verifier.rs",
+        "crates/loom-ffi/tests/semantic_parity.rs"
+      ],
+      "limits": [
+        "The verifier and its ProofObligationTrace are not independent proof certificates; SMT-style constraints are emitted as comments or obligations and are not discharged by a solver."
+      ],
+      "end_to_end_proof": false
+    },
+    {
+      "id": "record-layout-rust-checks",
+      "component": "Record layout Rust checks",
+      "category": "rust-checked",
+      "scope": "Checked record layouts, field validation, checked offset and size arithmetic, input bounds, and decoder runtime checks.",
+      "evidence": [
+        "crates/loom-substrait-scan/src/record",
+        "crates/loom-substrait-scan/src/record/decode"
+      ],
+      "limits": [
+        "These implementation checks do not establish model-level correctness or compatibility with arbitrary record schemas and inputs."
+      ],
+      "end_to_end_proof": false
+    },
+    {
+      "id": "k-l2core-differential",
+      "component": "K and Rust L2Core traces",
+      "category": "differential",
+      "scope": "Finite shared cases compare acceptance plus ordered read, append, and terminal traces, including fail-closed behavior in the modeled subset.",
+      "evidence": [
+        "contrib/kloom/src/kloom.k",
+        "crates/loom-ffi/src/interp/kloom_harness.rs",
+        "crates/loom-ffi/tests/semantic_parity.rs"
+      ],
+      "limits": [
+        "If and Bitcast are outside the K oracle vocabulary; finite traces do not establish value-level, floating-point, complete error-class, or universal semantic equivalence."
+      ],
+      "end_to_end_proof": false
+    },
+    {
+      "id": "portable-backend-differential",
+      "component": "Portable backend conformance",
+      "category": "differential",
+      "scope": "The versioned manifest checks fixed rows, errors, grants, limits, and explicit backend refusals across requested executors.",
+      "evidence": [
+        "conformance/v1/cases.json",
+        "contrib/sql-ext/tests/conformance.rs",
+        "contrib/sql-ext/tests/backend_parity.rs"
+      ],
+      "limits": [
+        "Fixed cases do not establish arbitrary-input or arbitrary-partition behavior, universal backend equivalence, or generated-code correctness."
+      ],
+      "end_to_end_proof": false
+    },
+    {
+      "id": "kaitai-official-oracle",
+      "component": "Kaitai external oracle corpus",
+      "category": "externally-verified",
+      "scope": "Selected original schemas and separately counted projections are compared with the official Kaitai compiler and runtime on finite samples, including incremental runs where supported.",
+      "evidence": [
+        "conformance/kaitai/check.cjs",
+        "conformance/kaitai/README.md",
+        "conformance/kaitai/results.md"
+      ],
+      "limits": [
+        "The samples and schemas are finite and predominantly synthetic; projections and raw-field extraction are not full original-schema or real-world format compatibility."
+      ],
+      "end_to_end_proof": false
+    },
+    {
+      "id": "kaitai-real-producer-official-oracle",
+      "component": "Kaitai real-producer official oracle",
+      "category": "externally-verified",
+      "scope": "Four whole real-producer inputs use unmodified original KSY files and frozen expected matrices checked with the official Kaitai 0.11.0 parser; original-schema results remain separate from projections.",
+      "evidence": [
+        "conformance/kaitai/real/manifest.json",
+        "conformance/kaitai/real/expected",
+        "conformance/kaitai/real-check.cjs",
+        "conformance/kaitai/real-results.md"
+      ],
+      "limits": [
+        "The corpus contains three tool-generated producer inputs and one real-world input; four finite samples do not establish general format compatibility, and the official-valid empty utmp that Loom rejects is recorded as a separate behavioral difference."
+      ],
+      "end_to_end_proof": false
+    },
+    {
+      "id": "kaitai-real-producer-native-differential",
+      "component": "Kaitai real-producer native and streaming differential",
+      "category": "differential",
+      "scope": "Independent native byte readers cross-check the four adapted matrices, while Loom buffered and one-byte streaming executions are checked against the same expected outputs; selected structural truncation behavior is compared explicitly.",
+      "evidence": [
+        "conformance/kaitai/real-cases.cjs",
+        "conformance/kaitai/real-check.cjs",
+        "conformance/kaitai/real-results.md"
+      ],
+      "limits": [
+        "The independent native byte readers are finite test oracles, not Loom native execution backends or formal models; one-byte streaming and selected truncations do not establish arbitrary-partition or arbitrary-malformation equivalence."
+      ],
+      "end_to_end_proof": false
+    },
+    {
+      "id": "mcap-m0-m1-rust-container",
+      "component": "MCAP M0/M1 Rust container checks",
+      "category": "rust-checked",
+      "scope": "The host-owned complete-buffer reader checks MCAP 0 framing, section ordering and membership, summary boundaries and offsets, applicable CRC32 values, limits, and borrowed records in uncompressed chunks, with malformed-input and no-partial-output tests.",
+      "evidence": [
+        "crates/loom-mcap-ingress/src/lib.rs",
+        "crates/loom-mcap-ingress/tests/container.rs",
+        "crates/loom-mcap-ingress/tests/real_rosbag2.rs",
+        "docs/mcap.md"
+      ],
+      "limits": [
+        "M1 does not decompress zstd or LZ4, decode CDR or Twist, execute message queries, or seek through ChunkIndex or MessageIndex; executable container checks are not a model-level or end-to-end proof."
+      ],
+      "end_to_end_proof": false
+    },
+    {
+      "id": "mcap-rosbag2-official-oracle",
+      "component": "MCAP rosbag2 official oracle",
+      "category": "externally-verified",
+      "scope": "The unmodified upstream rosbag2 cdr_test recording has a frozen oracle generated by the official MCAP Python SDK 1.7.0 with CRC validation, covering container structure, summary metadata, and raw message lengths and SHA-256 values for comparison with the Rust inventory.",
+      "evidence": [
+        "conformance/mcap/manifest.json",
+        "conformance/mcap/expected.json",
+        "conformance/mcap/official_oracle.py",
+        "conformance/mcap/check.py",
+        "docs/mcap.md"
+      ],
+      "limits": [
+        "One uncompressed rosbag2 sample does not cover the final zstd, Twist, three-nonempty-chunk scenario; ROS 2 decoded rows, SQL results, and ChunkIndex-pruning oracles remain outside this evidence."
+      ],
+      "end_to_end_proof": false
+    },
+    {
+      "id": "record-input-end-to-end",
+      "component": "RecordInput",
+      "category": "unverified",
+      "scope": "End-to-end correctness of checked RecordExpr and layout evaluation, record decoding, and their execution interfaces.",
+      "evidence": [
+        "crates/loom-substrait-scan/src/record",
+        "conformance/v1/cases.json"
+      ],
+      "limits": [
+        "No model currently proves checked evaluation, span safety, sized-group isolation, row progress, schema preservation, record and text budgets, or buffered and whole-input equivalence."
+      ],
+      "end_to_end_proof": false
+    },
+    {
+      "id": "streaming-end-to-end",
+      "component": "Streaming",
+      "category": "unverified",
+      "scope": "End-to-end correctness of resumable decoding and streaming execution over arbitrary input partitions and failures.",
+      "evidence": [
+        "contrib/sql-ext/src/distribution/stream.rs",
+        "contrib/sql-ext/tests/streaming.rs"
+      ],
+      "limits": [
+        "No model currently proves partition invariance, empty-push identity, cumulative budgets, persistent poisoning, publication-prefix behavior, exact window completion, or pre-EOF non-publication for arbitrary streams."
+      ],
+      "end_to_end_proof": false
+    },
+    {
+      "id": "sql-end-to-end",
+      "component": "SQL",
+      "category": "unverified",
+      "scope": "End-to-end correctness of the supported SQL frontend, typed-plan lowering, and execution semantics.",
+      "evidence": [
+        "contrib/sql-ext/src/frontend.rs",
+        "conformance/v1/cases.json"
+      ],
+      "limits": [
+        "No model currently establishes SQL-to-plan refinement, NULL three-valued logic, checked numeric behavior, empty aggregates, or ordering semantics for the supported typed-plan core."
+      ],
+      "end_to_end_proof": false
+    },
+    {
+      "id": "llvm-end-to-end",
+      "component": "LLVM",
+      "category": "unverified",
+      "scope": "End-to-end correctness of LLVM lowering, target ABI interactions, and generated native machine code.",
+      "evidence": [
+        "contrib/sql-ext/src/jit",
+        "contrib/sql-ext/tests/backend_parity.rs"
+      ],
+      "limits": [
+        "LLVM module verification, fixed tests, and differential results do not prove lowering refinement, ABI safety, or generated machine-code semantics."
+      ],
+      "end_to_end_proof": false
+    },
+    {
+      "id": "duckdb-end-to-end",
+      "component": "DuckDB",
+      "category": "unverified",
+      "scope": "End-to-end correctness of DuckDB adapters, host execution, and their interaction with Loom validation and authorization.",
+      "evidence": [
+        "contrib/sql-ext/src/duckdb.rs",
+        "contrib/sql-ext/src/duckdb_native",
+        "contrib/sql-ext/tests/conformance.rs"
+      ],
+      "limits": [
+        "External execution and finite output comparisons do not verify DuckDB internals or establish a refinement proof for Loom's adapters."
+      ],
+      "end_to_end_proof": false
+    },
+    {
+      "id": "arrow-abi-end-to-end",
+      "component": "Arrow ABI",
+      "category": "unverified",
+      "scope": "End-to-end correctness and memory safety of Arrow buffers and the Rust to C++ FFI boundary.",
+      "evidence": [
+        "crates/loom-ffi/src",
+        "crates/loom-ffi/include/loom.h",
+        "docs/runtime.md"
+      ],
+      "limits": [
+        "The Lean models do not materialize arbitrary Arrow payloads or prove native pointer, buffer-lifetime, and FFI behavior."
+      ],
+      "end_to_end_proof": false
+    },
+    {
+      "id": "format-readers-end-to-end",
+      "component": "format readers",
+      "category": "unverified",
+      "scope": "End-to-end correctness of file binding, layout discovery, format readers, and producer-selected ranges.",
+      "evidence": [
+        "crates/loom-substrait-scan/src",
+        "docs/runtime.md"
+      ],
+      "limits": [
+        "Model theorems begin after their modeled inputs are bound; filesystem access, arbitrary files, manifest visibility, and producer behavior remain outside those proofs."
+      ],
+      "end_to_end_proof": false
+    }
+  ]
+}

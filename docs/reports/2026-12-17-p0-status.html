@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Loom 状态汇报 · P0 全部完成</title>
+<style>
+:root{--bg:#f4f6f3;--paper:#fff;--ink:#172b29;--muted:#586a67;--line:#d8e0dc;--tint:#edf2ef;--green:#08745e;--soft:#e2f3ec;--amber:#9a5717;--warn:#fff1dd;--mono:ui-monospace,SFMono-Regular,Consolas,monospace}
+@media(prefers-color-scheme:dark){:root{--bg:#101817;--paper:#172321;--ink:#e4eeea;--muted:#a8bbb5;--line:#334641;--tint:#21322e;--green:#87dfc2;--soft:#173d32;--amber:#ffc486;--warn:#48321c}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.7 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;overflow-wrap:anywhere}main,header,footer{width:min(1080px,91%);margin:auto}a{color:var(--green);text-underline-offset:3px}code,.num,.eyebrow,.idx,.tag{font-family:var(--mono)}code{font-size:.91em}h1,h2,h3,p,ul{margin:0}h1,h2,h3{line-height:1.3;text-wrap:balance}h1{font-size:clamp(32px,5vw,52px);letter-spacing:-.045em;margin:14px 0 17px}h2{font-size:clamp(23px,2.8vw,30px);letter-spacing:-.025em}h3{font-size:17px}ul{padding-left:21px}li+li{margin-top:7px}.muted,small,.sub{color:var(--muted)}small{font-size:13px}header{padding:18px 0;border-bottom:1px solid var(--line);display:flex;justify-content:space-between;align-items:center;gap:18px;flex-wrap:wrap}.brand{font-size:24px;font-weight:700;letter-spacing:-.04em}.brand span{font-size:13px;color:var(--muted);font-weight:500;border-left:1px solid var(--line);padding-left:12px;margin-left:5px}nav{display:flex;gap:20px;flex-wrap:wrap}nav a{font-size:13px;color:var(--muted);text-decoration:none}.hero{padding:45px 0 35px}.eyebrow{display:flex;gap:14px;flex-wrap:wrap;color:var(--green);font-size:12px;font-weight:650;letter-spacing:.04em}.eyebrow time{color:var(--muted)}.hero>p{max-width:880px;font-size:clamp(16px,1.8vw,19px);color:var(--muted)}strong{font-weight:650}.metrics{display:grid;grid-template-columns:repeat(4,1fr);margin-top:28px;border-top:1px solid var(--line);padding-top:22px}.metric{padding:0 21px;border-left:1px solid var(--line)}.metric:first-child{border-left:0;padding-left:0}.num{display:block;color:var(--green);font-size:clamp(26px,3vw,36px);line-height:1.25;letter-spacing:-.05em}.metric strong{display:block;font-size:14px;margin:4px 0}.metric small{display:block;line-height:1.5}section{padding:34px 0 39px;border-top:1px solid var(--line);scroll-margin-top:10px}.secthead{display:flex;align-items:baseline;gap:14px;margin-bottom:12px}.idx{color:var(--green);font-weight:650}.sub{max-width:900px;margin-bottom:21px}.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:16px}.grid.two{grid-template-columns:repeat(2,1fr)}.card,.box{background:var(--paper);border:1px solid var(--line);border-radius:15px;padding:20px}.card h3{margin:7px 0 9px}.card p,.card li,.box li{font-size:14px}.card p{color:var(--muted)}.card ul{margin-top:10px}.tag{display:inline-block;padding:2px 8px;border-radius:6px;background:var(--soft);color:var(--green);font-size:12px;line-height:1.6;white-space:nowrap}.tag.next{background:var(--warn);color:var(--amber)}.callout{margin-top:19px;padding:16px 18px;border-left:4px solid var(--green);background:var(--soft);border-radius:0 11px 11px 0}.callout.warn{border-color:var(--amber);background:var(--warn)}.tablewrap{overflow:auto;border:1px solid var(--line);border-radius:13px;background:var(--paper);margin-top:17px}table{border-collapse:collapse;width:100%;min-width:720px;font-size:13.5px}th,td{text-align:left;vertical-align:top;padding:11px 13px;border-bottom:1px solid var(--line)}th{background:var(--tint);font-weight:650}tr:last-child td{border-bottom:0}.ok{color:var(--green);font-weight:650}.next{color:var(--amber);font-weight:650}.flow{display:flex;align-items:center;gap:9px;margin:20px 0}.node{flex:1;background:var(--tint);padding:13px;border-radius:10px;text-align:center}.node b{display:block}.node small{display:block}.arrow{color:var(--muted);font:21px var(--mono)}footer{padding:20px 0 30px;border-top:1px solid var(--line);color:var(--muted);font-size:13px;display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap}
+@media(max-width:850px){.metrics{grid-template-columns:repeat(2,1fr);gap:17px}.metric:nth-child(3){border-left:0;padding-left:0}.grid,.grid.two{grid-template-columns:1fr}.flow{flex-wrap:wrap}.node{flex-basis:40%}}
+@media(max-width:560px){nav{width:100%;gap:14px}.hero{padding:29px 0}.metrics{grid-template-columns:1fr}.metric,.metric:nth-child(3){border-left:0;padding:0;display:grid;grid-template-columns:100px 1fr;gap:0 11px}.metric .num{grid-row:1/3}.card,.box{padding:16px}.flow{display:grid;grid-template-columns:1fr}.arrow{transform:rotate(90deg);margin:auto}section{padding:28px 0}}
+@media print{:root{--bg:#fff;--paper:#fff;--ink:#172b29;--muted:#465a56;--line:#ccd8d2;--green:#08745e;--soft:#e8f3ed;--tint:#eff3f0;--amber:#8a4d12;--warn:#fff1dd}*{print-color-adjust:exact;-webkit-print-color-adjust:exact}main,header,footer{width:100%}body{font-size:11.5px}nav{display:none}.hero,section{padding:18px 0}.card,.box,tr,.metric{break-inside:avoid}h1{font-size:31px}.tablewrap{overflow:visible}table{min-width:0;font-size:10px}th,td{padding:7px}}
+</style>
+</head>
+<body>
+<header><div class="brand">Loom <span>整体状态汇报</span></div><nav aria-label="章节"><a href="#delivery">P0 交付</a><a href="#verification">验证</a><a href="#architecture">当前架构</a><a href="#next">下一阶段</a></nav></header>
+<main>
+<div class="hero">
+  <div class="eyebrow"><time datetime="2026-12-17">2026.12.17</time><span>main · P0 已交付</span><span>多 agent 实现 + 交叉复审</span></div>
+  <h1>P0 全部完成，执行与证据链已落地</h1>
+  <p>六项 P0 工作流已经实现、集成并通过复审。当前状态不是“只有方案”：<strong>JIT 差分 fuzz、真实格式样本、MCAP M0/M1、窗口 v1、共享控制面和形式化证据矩阵</strong> 均已有可运行代码、样本、测试和 CI 门槛。</p>
+  <div class="metrics">
+    <div class="metric"><span class="num">6 / 6</span><strong>P0 工作流完成</strong><small>实现、集成、审查修复均完成</small></div>
+    <div class="metric"><span class="num">111</span><strong>loom-sql JIT 测试</strong><small>含 20 项 streaming，0 失败</small></div>
+    <div class="metric"><span class="num">4 / 4</span><strong>真实原始布局样本</strong><small>UDP / STL / SHX / glibc utmp</small></div>
+    <div class="metric"><span class="num">0</span><strong>复审 P0 blocker</strong><small>两项独立复审均确认</small></div>
+  </div>
+</div>
+<section id="delivery">
+  <div class="secthead"><span class="idx">01</span><h2>本轮真正交付了什么</h2></div>
+  <p class="sub">每个方向都包含实现、负例、可重放证据和文档，不只是分析或 TODO。</p>
+  <div class="grid">
+    <article class="card"><span class="tag">完成</span><h3>JIT 差分 fuzz</h3><p>独立 workspace 和两个 libFuzzer target，覆盖合法计划、定向损坏、任意分片、预算和 poison。</p><ul><li>13 项确定性测试通过</li><li>修复预算豁免漏报</li><li>CI 每个 target 60 秒短跑</li></ul></article>
+    <article class="card"><span class="tag">完成</span><h3>真实格式样本</h3><p>四个原始布局都有真实生产者、完整 provenance、许可证、冻结 expected 和独立 native reader。</p><ul><li>19 个结构截断全部拒绝</li><li>buffered / native / 1-byte stream</li><li>原 20 KSY 结果无回归</li></ul></article>
+    <article class="card"><span class="tag">完成</span><h3>MCAP M0/M1</h3><p>新增独立 ingress crate，固定官方 rosbag2 样本及官方 SDK oracle。</p><ul><li>17 项测试通过</li><li>容器 / summary / CRC / uncompressed chunk</li><li>默认 gate 核对全部 7 条消息及 SHA</li></ul></article>
+    <article class="card"><span class="tag">完成</span><h3>窗口 windows-v1</h3><p>新增 Rust 事件 API 和 opt-in NDJSON 协议，legacy 默认输出保持兼容。</p><ul><li>window / end / error</li><li>源行范围、实际 backend、稳定错误码</li><li>20 项 JIT streaming 测试通过</li></ul></article>
+    <article class="card"><span class="tag">完成</span><h3>Portable 控制面</h3><p>共享 BackendSupport、StageError、StaticBounds 和 RunLimits，原公共路径保持兼容。</p><ul><li>82 项 ir-core 测试通过</li><li>显式与 Auto 阶段码一致</li><li>prepared/cache 不携带权限</li></ul></article>
+    <article class="card"><span class="tag">完成</span><h3>形式化证据基线</h3><p>机器可读地区分模型定理、Rust 检查、差分和外部 oracle，不再混用“已验证”表述。</p><ul><li>18 个 coverage 条目</li><li>52 个本地文档链接通过</li><li>未新增或虚报证明</li></ul></article>
+  </div>
+</section>
+<section id="verification">
+  <div class="secthead"><span class="idx">02</span><h2>验证状态</h2></div>
+  <p class="sub">以下为本地实际执行结果；不将其写成 GitHub Actions 已通过，也不把差分测试称为形式化证明。</p>
+  <div class="tablewrap"><table><thead><tr><th>检查</th><th>状态</th><th>覆盖</th></tr></thead><tbody>
+    <tr><td><code>cargo test --release --locked --workspace --no-default-features</code></td><td class="ok">通过</td><td>完整 Rust workspace、Lance、Vortex、MCAP 和 doc-tests</td></tr>
+    <tr><td><code>cargo test --release --locked -p loom-sql --features jit</code></td><td class="ok">111 passed</td><td>JIT、record、variable、streaming 和共享控制面</td></tr>
+    <tr><td>Portable runtime</td><td class="ok">32 passed</td><td>无 frontend 的受限设备路径和窗口事件</td></tr>
+    <tr><td>fuzz / MCAP / scan / loom-cli policy</td><td class="ok">13 / 17 / 36 / 3 passed</td><td>差分 oracle、真实容器、record reader、顶层协议</td></tr>
+    <tr><td>原 Kaitai + real core + MCAP + formal coverage</td><td class="ok">全部通过</td><td>20 原基线、4 真实样本、7 消息 SHA、18 证据条目</td></tr>
+    <tr><td>1200 万记录流式测试</td><td class="ok">通过</td><td>两种 backend 结果一致，截断尾部无输出</td></tr>
+    <tr><td>格式、Clippy、CI YAML、git diff check</td><td class="ok">通过</td><td>本次 Rust 文件、目标 crate、工作流和补丁完整性</td></tr>
+  </tbody></table></div>
+  <div class="callout warn"><strong>验证边界：</strong>本机没有 cargo-fuzz，因此覆盖引导短跑已配置到 CI，未在本地虚报执行。完整 DuckDB native、Lean/K、ARM64 和远程 GitHub Actions 结果仍需以各自实际运行记录为准。</div>
+</section>
+<section id="architecture">
+  <div class="secthead"><span class="idx">03</span><h2>当前整体架构</h2></div>
+  <p class="sub">主线仍是 Substrait 驱动的受限执行系统。P0 增强了执行一致性、流式完成语义和真实证据，没有改成“支持所有格式”的通用运行时。</p>
+  <div class="flow">
+    <div class="node"><b>Substrait Plan</b><small>结构 / 类型 / 扩展验证</small></div><div class="arrow">→</div>
+    <div class="node"><b>Host 控制面</b><small>授权 / preflight / limits</small></div><div class="arrow">→</div>
+    <div class="node"><b>执行与恢复边界</b><small>Interpreter / JIT / DuckDB</small></div><div class="arrow">→</div>
+    <div class="node"><b>证据与协议</b><small>window event / oracle / coverage</small></div>
+  </div>
+  <div class="grid two">
+    <div class="box"><h3>已具备</h3><ul><li>host-owned 输入、授权、backend 和累计预算</li><li>可恢复 RecordInput 与有界单 session streaming</li><li>旧 Execution API 和 legacy CLI 兼容</li><li>真实 Kaitai 与 MCAP 的可重复离线证据</li><li>独立 JIT 差分 fuzz 和公开形式化覆盖边界</li></ul></div>
+    <div class="box"><h3>仍未宣称</h3><ul><li>完整 Kaitai、SQL、ROS 2 或 MCAP 兼容</li><li>zstd、Twist/CDR、ChunkIndex 查询</li><li>持久 checkpoint、跨进程恢复、exactly-once</li><li>DuckDB streaming 或 JIT row windows</li><li>RecordInput/SQL/LLVM 端到端形式化证明</li></ul></div>
+  </div>
+</section>
+<section id="next">
+  <div class="secthead"><span class="idx">04</span><h2>下一阶段建议</h2></div>
+  <p class="sub">优先级从“补真实产品闭环”开始，再扩大恢复和形式化深度，避免同时扩张所有执行器。</p>
+  <div class="tablewrap"><table><thead><tr><th>优先级</th><th>工作</th><th>完成判据</th></tr></thead><tbody>
+    <tr><td><span class="next">P1 · 产品</span></td><td><strong>MCAP M2–M4</strong>：zstd、ros2msg/CDR Twist、ChunkIndex 时间剪枝</td><td>真实 rosbag2 全链路与官方全扫描/ROS 2 oracle 一致，至少跳过一个 chunk 解压</td></tr>
+    <tr><td><span class="next">P1 · 一致性</span></td><td>guard-page fuzz、nightly 长跑、更多真实变体和 cache/错误矩阵</td><td>无未解释 mismatch，artifact 可重放并结构化缩减</td></tr>
+    <tr><td><span class="next">P1 · 恢复</span></td><td>不可变输入 replay、确定性窗口 ID、payload hash、幂等发布账本</td><td>sink/checkpoint 前后崩溃测试不丢失，同 ID 不同 hash fail closed</td></tr>
+    <tr><td><span class="next">P1+ · 证明</span></td><td>RecordInput → Streaming → SQL core → JIT 抽象 IR</td><td>模型定理、规范 trace 和 Rust 差分各自标明，不宣称机器码端到端证明</td></tr>
+    <tr><td><span class="next">P1+ · 控制面</span></td><td>FunctionFacts、RunLimits、输入句柄绑定，逐 adapter 迁移</td><td>legacy 兼容，权限不进入 cache，MCP 不被迫改成 Substrait</td></tr>
+  </tbody></table></div>
+  <div class="callout"><strong>当前结论：</strong>P0 已形成可继续迭代的工程基线。下一阶段最重要的不是再增加孤立功能，而是完成真实 MCAP 消息闭环，并让 fuzz、恢复和形式化模型复用本轮统一的窗口与控制面契约。</div>
+</section>
+</main>
+<footer><span>Loom · 整体状态与 P0 进展 · 2026-12-17</span><span><a href="2026-12-17-jit-fuzz-formats-streaming.html">查看七专题完整技术分析</a></span></footer>
+</body>
+</html>

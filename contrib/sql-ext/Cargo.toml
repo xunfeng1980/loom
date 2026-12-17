@@ -9,6 +9,7 @@ description = "Standalone SQL frontend and bounded Substrait executor for Loom"
 libloading = { version = "0.8", optional = true }
 anyhow = "1"
 blake3.workspace = true
+loom-ir-core = { path = "../../crates/loom-ir-core" }
 loom-substrait-scan = { path = "../../crates/loom-substrait-scan" }
 prost = "0.14"
 serde.workspace = true

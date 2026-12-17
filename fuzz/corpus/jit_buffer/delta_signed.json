@@ -1,0 +1,17 @@
+{
+  "plan": {
+    "Delta": {
+      "initial": 104,
+      "deltas": [
+        -2,
+        3
+      ],
+      "mutation": "None"
+    }
+  },
+  "budgets": {
+    "steps": "Default",
+    "cells": "Default",
+    "bytes": "Default"
+  }
+}

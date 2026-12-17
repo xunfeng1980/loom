@@ -3,7 +3,7 @@
   Loom
 </h1>
 
-<p align="center">验证并执行 Substrait 查询计划、表达式和解码程序。</p>
+<p align="center"><a href="docs/runtime.md#what-the-host-must-check">验证</a>并执行 Substrait 查询计划、表达式和解码程序。</p>
 
 <p align="center">
   <a href="docs/cli.md">快速上手</a> ·
@@ -34,4 +34,4 @@ FROM loom_scan(
 - [用解释器、LLVM JIT 和 DuckDB 执行同一份计划](docs/program-distribution.md#choose-an-executor-on-the-development-machine)，对照结果与拒绝条件。
 - 用同一个 DuckDB 扩展[读取 Parquet 和 Lance](docs/duckdb.md)。
 - [对一列数据执行标量表达式](docs/duckdb-udf.md)，可选用 LLVM JIT。
-- [运行完整的 Substrait 查询计划](docs/substrait.md#run-a-complete-query-plan)，了解 [Loom 会做哪些检查](docs/runtime.md)。
+- [运行完整的 Substrait 查询计划](docs/substrait.md#run-a-complete-query-plan)，了解 [Loom 会做哪些检查](docs/runtime.md#what-runs)。

@@ -152,6 +152,31 @@ jobs:
           cargo test --release --locked -p loom-sql --features jit,duckdb,duckdb-native
           cargo test --release --locked -p loom-sql --features duckdb-native --test duckdb_native
 
+      - name: Run deterministic and coverage-guided JIT differential fuzz
+        run: |
+          cargo test --manifest-path fuzz/Cargo.toml --locked
+          cargo check --manifest-path fuzz/Cargo.toml --locked --bins
+          rustup toolchain install nightly --component rust-src
+          cargo +nightly install cargo-fuzz --locked
+          mkdir -p fuzz/artifacts/jit_buffer fuzz/artifacts/jit_stream
+          cd fuzz
+          cargo +nightly fuzz run jit_buffer corpus/jit_buffer -- \
+            -max_total_time=60 -timeout=20 -rss_limit_mb=2048 -max_len=16384 \
+            -artifact_prefix=artifacts/jit_buffer/
+          cargo +nightly fuzz run jit_stream corpus/jit_stream -- \
+            -max_total_time=60 -timeout=20 -rss_limit_mb=2048 -max_len=16384 \
+            -artifact_prefix=artifacts/jit_stream/
+
+      - name: Upload JIT differential fuzz failures
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: jit-differential-fuzz
+          path: |
+            fuzz/artifacts/
+            fuzz/fuzz.log
+          if-no-files-found: warn
+
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
@@ -161,6 +186,9 @@ jobs:
           cargo build --release --locked -p loom-cli --features jit
           npm ci --ignore-scripts --prefix conformance/kaitai
           node conformance/kaitai/check.cjs --jit
+          node conformance/kaitai/real-check.cjs --offline --suite core
+          cargo test --release --locked -p loom-mcap-ingress
+          python3 conformance/mcap/check.py
           python3 scripts/stream-input.py
 
       - name: Compare LLVM scalar UDFs with C++ and SQL
@@ -226,6 +254,9 @@ jobs:
           key: ${{ runner.os }}-verifier-cargo-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-verifier-cargo-
+
+      - name: Check formal evidence coverage and claims
+        run: python3 conformance/formal/check_coverage.py
 
       - name: Run verifier gate
         run: bash scripts/full-verifier-test.sh

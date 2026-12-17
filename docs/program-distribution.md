@@ -267,6 +267,61 @@ before filtering. Each full window is flushed immediately. A clean EOF
 publishes a final partial window. An error aborts the pending result and
 leaves previously published windows intact.
 
+### Window event output
+
+The default `--output-format legacy` prints the original `columns`/`rows`
+JSON objects, byte-for-byte. Opt into versioned NDJSON with
+`--output-format windows-v1` on a streaming invocation:
+
+```sh
+"$loom" run "$plan" --input - --window-rows 2 \
+  --output-format windows-v1 < "$s/variable.bin"
+```
+
+The format flag does not enable streaming. Using `windows-v1` without
+`--stream`, `--input -` or another stream option is rejected before the input
+is opened. Every event has `"protocol":"loom-window-output/v1"` and a `type`
+of `window`, `end` or `error`:
+
+```json
+{"protocol":"loom-window-output/v1","type":"window","window_id":2,"first":4,"last":5,"final":false,"backend":"interp","columns":["samples"],"rows":[[1]]}
+{"protocol":"loom-window-output/v1","type":"end","final":true,"window_count":3,"source_rows":5}
+```
+
+Window IDs start at zero within one session. `first` and `last` are decoded
+source-row ordinals before filtering and form a half-open `[first,last)` range.
+The `backend` is the executor that actually produced the rows. Aggregate state
+is reset after each window. Every `window` has `final=false`, including the
+last partial window written during EOF handling. An exact window boundary does
+not create an extra empty window. A legal zero-row input still writes one
+`[0,0)` window: a projection has `rows=[]`, while `COUNT(*)` is zero and other
+empty aggregates retain their SQL NULL semantics.
+
+Successful EOF writes a separate `end` with the total window and source-row
+counts. Only `end` and `error` have `final=true`; consumers must treat a log
+without either terminal event as incomplete. A later decode, execution, I/O or
+resource error retains already written windows, discards the pending window,
+and writes no `end`. It instead writes an `error` and the process still exits
+with status 1:
+
+```json
+{"protocol":"loom-window-output/v1","type":"error","final":true,"next_window_id":1,"next_source_row":2,"error":{"code":"invalid_input","message":"incomplete input row"}}
+```
+
+`next_window_id` and `next_source_row` describe the next position after the
+last successfully written window. Stable error codes are `policy_denied`,
+`preflight_error`, `input_io`, `resource_limit` and `invalid_input`. The
+message is diagnostic text, not a machine matching contract. Preflight errors
+also use this envelope and are reported before opening the input whenever the
+existing host-authorization order requires it.
+
+A stdout failure while writing a window or terminal event returns a nonzero
+status without recursively writing an `error` to the failed sink. A sink can
+accept bytes and then return an error, so delivery of that event is unknown.
+The protocol does not add acknowledgements, checkpoints, replay, rollback or
+exactly-once delivery. JIT streams have one no-window result and source-row
+count; JIT window execution and DuckDB streaming remain unsupported.
+
 - `--stream`, `--input -` or any stream option enables incremental I/O.
   `--chunk-bytes` defaults to 64 KiB and accepts up to 16 MiB. Chunks
   may end inside a field. A decoder retains incomplete data and carries
@@ -295,6 +350,16 @@ Rust callers open a session with
 [`StreamOptions`](../contrib/sql-ext/src/distribution/stream.rs) and
 uses `read_from(reader, emit)` or successive `push(bytes, emit)` calls
 followed by `finish(emit)`. A failed session cannot resume.
+
+Window-aware hosts use `push_events`, `finish_events` or `read_from_events`.
+Their callback receives `StreamEvent::Window(Window)` and, after successful
+EOF, one `StreamEvent::End(StreamEnd)`. `Window` contains `window_id`, `first`,
+`last` and the existing `Execution`; `StreamEnd` contains `window_count` and
+`source_rows`. Rust failures remain `Result::Err` and never appear as a second
+in-band error channel. The legacy methods are compatibility adapters: they
+forward only `Window.execution`, preserve their callback count and discard the
+independent `End`. An emit error poisons the session; consuming `finish` or
+`read_from` cannot be retried.
 
 Run [the large-input check](../scripts/stream-input.py) with
 `python3 scripts/stream-input.py` after the release build. It compares

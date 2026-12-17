@@ -135,6 +135,10 @@ impl<'a> Stream<'a> {
         Ok(())
     }
 
+    pub(crate) fn source_rows(&self) -> u64 {
+        self.rows as u64
+    }
+
     pub(crate) fn finish(self) -> Result<Execution> {
         ensure!(!self.failed, "failed JIT stream");
         if !self.pending.is_empty() {

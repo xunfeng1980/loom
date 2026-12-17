@@ -1,0 +1,440 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Loom 整体技术评估 · 七项风险与实施路线</title>
+<style>
+:root{--bg:#f4f6f3;--paper:#fff;--ink:#172b29;--muted:#586a67;--line:#d8e0dc;--tint:#edf2ef;--green:#08745e;--soft:#e2f3ec;--amber:#9a5717;--warn:#fff1dd;--blue:#42669a;--mono:ui-monospace,SFMono-Regular,Consolas,monospace;--shadow:0 12px 34px rgba(25,55,46,.055)}
+@media(prefers-color-scheme:dark){:root{--bg:#101817;--paper:#172321;--ink:#e4eeea;--muted:#a8bbb5;--line:#334641;--tint:#21322e;--green:#87dfc2;--soft:#173d32;--amber:#ffc486;--warn:#48321c;--blue:#a5c3ef;--shadow:none}}
+*{box-sizing:border-box}html{scroll-behavior:smooth}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.72 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}a{color:var(--green);text-underline-offset:3px}code,pre,.num,.eyebrow,.idx,.tag{font-family:var(--mono)}code{font-size:.91em}pre{padding:16px;overflow:auto;background:var(--tint);border:1px solid var(--line);border-radius:12px;line-height:1.55;font-size:12.5px}h1,h2,h3,p,ul,ol,figure{margin:0}h1,h2,h3{line-height:1.3;text-wrap:balance}h1{font-size:clamp(31px,4.7vw,52px);letter-spacing:-.045em;margin:13px 0 18px}h2{font-size:clamp(23px,2.8vw,31px);letter-spacing:-.025em}h3{font-size:18px}ul,ol{padding-left:22px}li+li{margin-top:7px}.muted,small,.sub{color:var(--muted)}small{font-size:13px}.shell,header,footer{width:min(1120px,91%);margin:auto}header{padding:18px 0;border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;gap:20px;flex-wrap:wrap}.brand{font-size:24px;font-weight:700;letter-spacing:-.04em}.brand span{font-size:13px;font-weight:500;color:var(--muted);letter-spacing:0;border-left:1px solid var(--line);padding-left:13px;margin-left:5px}nav{display:flex;gap:20px;flex-wrap:wrap}nav a{color:var(--muted);text-decoration:none;font-size:13px}nav a:hover{color:var(--green);text-decoration:underline}.hero{padding:48px 0 38px}.eyebrow{display:flex;gap:15px;flex-wrap:wrap;color:var(--green);font-size:12px;font-weight:650;letter-spacing:.04em}.eyebrow time,.eyebrow .base{color:var(--muted)}.hero>p{max-width:920px;font-size:clamp(16px,1.8vw,19px);color:var(--muted)}strong{font-weight:650}.metrics{display:grid;grid-template-columns:repeat(4,1fr);margin-top:28px;border-top:1px solid var(--line);padding-top:22px}.metric{padding:0 22px;border-left:1px solid var(--line)}.metric:first-child{border-left:0;padding-left:0}.num{display:block;color:var(--green);font-size:clamp(25px,3vw,35px);line-height:1.25;letter-spacing:-.05em}.metric strong{display:block;font-size:14px;margin:4px 0}.metric small{display:block;line-height:1.55}section{padding:38px 0 44px;border-top:1px solid var(--line);scroll-margin-top:10px}.secthead{display:flex;align-items:baseline;gap:15px;margin-bottom:12px}.idx{color:var(--green);font-weight:650}.sub{max-width:940px;margin-bottom:22px}.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:17px}.grid.two{grid-template-columns:repeat(2,1fr)}.card,.box{background:var(--paper);border:1px solid var(--line);border-radius:16px;padding:22px;box-shadow:var(--shadow)}.card h3{margin:7px 0 10px}.card p,.card li,.box li{font-size:14px}.card p{color:var(--muted)}.card ul{margin-top:12px}.tag{display:inline-block;padding:2px 8px;border-radius:6px;background:var(--soft);color:var(--green);font-size:12px;line-height:1.6;white-space:nowrap}.tag.p1{background:var(--warn);color:var(--amber)}.tag.info{background:var(--tint);color:var(--blue)}.callout{margin:20px 0;padding:17px 19px;border-left:4px solid var(--green);background:var(--soft);border-radius:0 12px 12px 0}.callout.warn{border-color:var(--amber);background:var(--warn)}.callout p+ul{margin-top:9px}.flow{display:flex;align-items:stretch;gap:9px;margin:22px 0}.node{flex:1;background:var(--tint);padding:14px;border-radius:11px;text-align:center;min-width:0}.node b{display:block}.node small{display:block}.arrow{align-self:center;color:var(--muted);font:22px var(--mono)}.tablewrap{overflow:auto;border:1px solid var(--line);border-radius:14px;background:var(--paper);margin:18px 0}table{border-collapse:collapse;width:100%;min-width:760px;font-size:13.5px}th,td{text-align:left;vertical-align:top;padding:12px 14px;border-bottom:1px solid var(--line)}th{background:var(--tint);font-weight:650}tr:last-child td{border-bottom:0}td ul{padding-left:17px}.tasks{list-style:none;padding:0}.tasks li{display:grid;grid-template-columns:58px 1fr;gap:14px;padding:15px 0;border-top:1px solid var(--line)}.tasks li:first-child{border-top:0}.tasks p{color:var(--muted);font-size:14px}.tasks .idx{padding-top:2px}.decision{display:grid;grid-template-columns:180px 1fr;gap:8px 18px;padding:17px 0;border-top:1px solid var(--line)}.decision:first-of-type{border-top:0}.decision p{color:var(--muted)}details{margin-top:15px;padding-top:13px;border-top:1px solid var(--line)}summary{cursor:pointer;color:var(--green);font-weight:650}details>*:not(summary){margin-top:12px}footer{padding:22px 0 34px;border-top:1px solid var(--line);color:var(--muted);font-size:13px;display:flex;justify-content:space-between;gap:15px;flex-wrap:wrap}.ok{color:var(--green)}.warning{color:var(--amber)}
+@media(max-width:900px){.metrics{grid-template-columns:repeat(2,1fr);gap:18px}.metric:nth-child(3){border-left:0;padding-left:0}.grid{grid-template-columns:1fr}.grid.two{grid-template-columns:1fr}.flow{flex-wrap:wrap}.node{flex-basis:42%}}
+@media(max-width:600px){header{gap:10px}nav{width:100%;gap:14px}.hero{padding:30px 0}.metrics{grid-template-columns:1fr}.metric,.metric:nth-child(3){border-left:0;padding:0;display:grid;grid-template-columns:100px 1fr;gap:0 12px}.metric .num{grid-row:1/3}.card,.box{padding:17px}.flow{display:grid;grid-template-columns:1fr}.arrow{transform:rotate(90deg);margin:auto}.decision{grid-template-columns:1fr;gap:4px}section{padding:29px 0}.tablewrap{border-radius:10px}}
+@media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}}
+@media print{:root{--bg:#fff;--paper:#fff;--ink:#172b29;--muted:#465a56;--line:#ccd8d2;--green:#08745e;--soft:#e8f3ed;--tint:#eff3f0;--amber:#8a4d12;--warn:#fff1dd}*{print-color-adjust:exact;-webkit-print-color-adjust:exact}.shell,header,footer{width:100%}body{font-size:11.5px}nav{display:none}.hero,section{padding:19px 0}.card,.box{box-shadow:none;break-inside:avoid}.metric,tr,.tasks li{break-inside:avoid}h1{font-size:31px}h2{font-size:22px}a{text-decoration:none}.tablewrap{overflow:visible}table{min-width:0;font-size:10px}th,td{padding:7px}pre{white-space:pre-wrap;font-size:9px}}
+</style>
+</head>
+<body>
+<header><div class="brand">Loom <span>整体技术评估</span></div><nav aria-label="章节"><a href="#summary">结论</a><a href="#fuzz">JIT Fuzz</a><a href="#formats">真实样本</a><a href="#mcap">MCAP</a><a href="#contract">窗口契约</a><a href="#architecture">架构统一</a><a href="#formal">形式化</a><a href="#recovery">持续流</a><a href="#roadmap">实施</a></nav></header>
+<main class="shell">
+<div class="hero">
+  <div class="eyebrow"><time datetime="2026-12-17">2026.12.17</time><span class="base">本地 main / 9f5d077</span><span>分析版 · 尚未实施</span></div>
+  <h1>先统一契约与证据，再扩大执行能力</h1>
+  <p>基于本地仓库和多 agent 的七项只读专题分析。报告同时评估 <strong>native 一致性、真实格式与 MCAP、窗口完成语义、执行控制面、形式化边界、持续流恢复</strong>，目标是形成可实施、可验证且不过度宣称能力的共同路线。</p>
+  <div class="metrics">
+    <div class="metric"><span class="num">97</span><strong>loom-sql JIT 测试</strong><small>本地复测通过，0 失败</small></div>
+    <div class="metric"><span class="num">36</span><strong>scan crate 测试</strong><small>本地复测通过，0 失败</small></div>
+    <div class="metric"><span class="num warning">4 / 20</span><strong>原始 KSY 完整匹配</strong><small>其余 projection 不计入原格式通过率</small></div>
+    <div class="metric"><span class="num">7</span><strong>专题分析方向</strong><small>三项工程强化 + 四项架构与产品风险</small></div>
+  </div>
+</div>
+<section id="summary">
+  <div class="secthead"><span class="idx">00</span><h2>执行摘要</h2></div>
+  <p class="sub">当前代码已经具备明确的验证和授权边界。下一阶段应把测试从“固定样例通过”升级为“任意切分和畸形输入下仍一致”，并让调用方能机器可辨地知道一个流是否真正完成。</p>
+  <div class="grid">
+    <article class="card"><span class="tag">P0 · 执行一致性</span><h3>建立结构化 JIT 差分 fuzz</h3><p>采用 cargo-fuzz/libFuzzer，在同一进程比较解释器与 JIT。拆分 whole-buffer 与 streaming 两个 target，以合法计划、定向损坏输入和任意分片驱动。</p><ul><li>逐 cell 精确比较，AVG 不用 epsilon</li><li>错误比较规范类别与 row/field</li><li>独立 fuzz workspace，不污染生产依赖</li></ul></article>
+    <article class="card"><span class="tag">P0 · 完成语义</span><h3>新增 opt-in 窗口事件协议</h3><p>推荐 <code>loom-window-output/v1</code> NDJSON：<code>window</code>、<code>end</code>、<code>error</code> 三类事件。默认 legacy 输出逐字兼容，Rust 旧 API 保留。</p><ul><li>窗口携带源行半开区间</li><li>只有 end/error 是 session 终态</li><li>缺失终态一律视为未完成</li></ul></article>
+    <article class="card"><span class="tag">P0 · 产品证据</span><h3>把真实样本纳入分层语料</h3><p>先覆盖当前原始 KSY 已匹配的格式，再扩展 projection 和 JIT 样本。每个样本固定来源、版本、SHA-256、许可证与参考输出。</p><ul><li>原始 KSY 与 projection 分开统计</li><li>真实、工具生成、合成输入分开标记</li><li>小文件入库，大文件固定下载缓存</li></ul></article>
+  </div>
+  <div class="tablewrap" style="margin-top:22px"><table><thead><tr><th>新增风险专题</th><th>核查结论</th><th>推荐控制点</th></tr></thead><tbody>
+    <tr><td><span class="tag p1">最高产品风险</span><br><strong>真实 MCAP 场景</strong></td><td>当前只解析去 magic 合成 record region 的 op/len/raw body，不支持完整容器、解压、消息或索引。</td><td>先做 zstd + ros2msg/CDR Twist + ChunkIndex 的真实 rosbag2 垂直切片。</td></tr>
+    <tr><td><span class="tag p1">控制面</span><br><strong>执行架构</strong></td><td>不是五条完全独立路径；关系 Plan 与 Portable 已共享验证骨架，真正分裂在资源、授权、阶段与求值语义。</td><td>统一 FunctionFacts、RunLimits、BackendSupport、StageError 和阶段顺序，不合并执行器。</td></tr>
+    <tr><td><span class="tag p1">证据边界</span><br><strong>形式化验证</strong></td><td>“具有部分形式化验证基础的受限执行引擎”准确；RecordInput、Streaming、SQL、LLVM 没有端到端证明。</td><td>RecordInput → Streaming → SQL core → JIT 抽象 IR，模型定理与 fuzz 互补。</td></tr>
+    <tr><td><span class="tag p1">生命周期</span><br><strong>持续流恢复</strong></td><td>当前是有界单 session、poison 后不重放；没有持久 checkpoint，sink 副作用存在不确定交付。</td><td>先 input replay + 幂等发布账本，再解释器逻辑快照；近期不统一 JIT/DuckDB 内部状态。</td></tr>
+  </tbody></table></div>
+  <div class="callout"><strong>推荐依赖顺序：</strong>先冻结窗口行为和执行阶段，再让 fuzz、形式化 trace 与恢复协议共享同一事件语义。真实样本和 MCAP 可并行推进，但不能用 projection、合成数据或有限 parity 替代完整场景与形式化证明。</div>
+</section>
+<section id="fuzz">
+  <div class="secthead"><span class="idx">01</span><h2>JIT 差分 fuzz：从固定回归走向覆盖引导</h2></div>
+  <p class="sub">目标不是随机 protobuf 字节，而是让合法、JIT-supported 的计划稳定抵达 native lowering，再组合输入突变、预算边界、任意切分与 cache 序列。所有计划仍必须经过 <code>Program::load</code> 重验。</p>
+  <div class="flow" aria-label="fuzz 数据流">
+    <div class="node"><b>结构化 Case</b><small>类型化 AST / record layout</small></div><div class="arrow">→</div>
+    <div class="node"><b>合法计划 + 输入</b><small>定向损坏 / 阈值预算</small></div><div class="arrow">→</div>
+    <div class="node"><b>Interpreter ↔ JIT</b><small>同进程、同一 Program</small></div><div class="arrow">→</div>
+    <div class="node"><b>规范化 Oracle</b><small>rows / errors / emissions</small></div>
+  </div>
+  <div class="grid two">
+    <article class="card"><span class="tag">Target A</span><h3><code>jit_buffer</code></h3><p>覆盖 VALUES、Fold、Delta、固定 RecordInput、变长 RecordInput 的整块执行。</p><ul><li>类型化 Filter / Project / CASE / NULL boolean</li><li>全整数宽度、端序、hidden 和范围约束</li><li>cold/warm、错误后重入、17-kernel LRU 淘汰</li><li>极值、截尾、unsigned 高 bit、负/超大 length</li></ul></article>
+    <article class="card"><span class="tag">Target B</span><h3><code>jit_stream</code></h3><p>覆盖固定/变长 RecordInput 与 global aggregate；首阶段固定 <code>window_rows=None</code>。</p><ul><li>外层 push partitions 与内部 chunk_bytes 独立生成</li><li>空 chunk、单字节、多切点、多记录同 chunk</li><li>晚期错误无部分聚合，之后保持 poisoned</li><li>record/input/text/step/cell 的 T−1/T/T+1</li></ul></article>
+  </div>
+  <h3 style="margin-top:25px">最高风险与对应不变量</h3>
+  <div class="tablewrap"><table><thead><tr><th>风险点</th><th>代码证据</th><th>必须保持的断言</th></tr></thead><tbody>
+    <tr><td>unsafe ABI 与实际 buffer extent</td><td><code>jit/engine.rs:82-109</code><br><code>jit/variable.rs:228-263</code></td><td>输入/输出长度、stride、frame 与 words 上界一致；warm cache 重绑不同输入仍安全。</td></tr>
+    <tr><td>变长记录暂停和恢复</td><td><code>jit/variable.rs:117-134</code><br><code>jit/stream.rs:111-135</code></td><td>短输入停在本行起点，不提交 SQL 状态、step 或 text；pending/need/field 可跨任意分片恢复。</td></tr>
+    <tr><td>失败行诊断覆盖聚合槽</td><td><code>jit/record.rs:14-18</code><br><code>jit/variable.rs:270-282</code></td><td>错误后不可 finish/reuse，不发布被诊断槽污染的部分聚合。</td></tr>
+    <tr><td>表达式活跃性与三值逻辑</td><td><code>jit/emit.rs:57-224</code></td><td>被 CASE/filter/短路跳过的 overflow 不触发；NULL、行序和 double bit pattern 精确一致。</td></tr>
+    <tr><td>线程局部 IR cache</td><td><code>jit/engine.rs:52-109</code></td><td>A/B/A、17 个 kernel、错误与 limits 交错不改变结果，不发生重入或 engine 生命周期错误。</td></tr>
+  </tbody></table></div>
+  <div class="grid two">
+    <div class="box"><h3>Oracle：成功与失败分开规范</h3><ul><li><strong>成功：</strong>实际 backend 正确，rows、NULL、行序、整数、boolean、double bit pattern 完全相等。</li><li><strong>失败：</strong>比较 IncompleteInput、RecordValidation、UnsignedI64、InvalidFieldSize、IntegerOverflow、各预算类别及可用的 row/field；不冻结完整错误字符串。</li><li><strong>流式：</strong>无窗口错误不得公开部分结果；不同实现可在不同 chunk 检出，但最终类别必须一致。</li><li><strong>异常：</strong>panic、crash、timeout、未知 LLVM verifier failure 全部保存 artifact，不能归类为 Unsupported。</li></ul></div>
+    <div class="box"><h3><code>max-bytes</code> 不能简单要求同阈值</h3><p>文档允许不同执行器对额外保留数据记账。单侧 MaterializationBudget 差异需要二次重放：</p><ol><li>用充足 max-bytes 重放同一 Case。</li><li>充足预算仍不一致，判为真正 differential failure。</li><li>充足预算一致，仅紧预算存在 materialization 差异，单独计数。</li><li>step、cell、record/input byte 和专门 text 预算仍严格比较。</li></ol><small>依据：<code>docs/program-distribution.md:169-176</code>。</small></div>
+  </div>
+  <div class="callout warn"><strong>ASan 不够：</strong>默认 ASan 能检查 Rust 和已插桩桥接代码，但运行时生成的 JIT 机器码没有 ASan 插桩。第二阶段应在 Linux fuzz-only harness 增加 guard-page 页尾输入，让越界读立即 fault；<code>libc</code> 仅进入 fuzz 依赖。</div>
+  <h3>实施拆分</h3>
+  <ol class="tasks">
+    <li><span class="idx">A</span><div><strong>独立 fuzz workspace + 可重放 oracle</strong><p>新增 <code>fuzz/</code> 的 <code>case.rs</code>、<code>plan.rs</code>、<code>oracle.rs</code>、<code>seeds.rs</code>、<code>bin/replay.rs</code> 和两个 target。根 workspace exclude fuzz，独立 Cargo.lock；<code>arbitrary</code>/<code>libfuzzer-sys</code> 不进入生产 crate。</p></div></li>
+    <li><span class="idx">B</span><div><strong>确定性 seed + PR 短跑</strong><p>先保存 values_expr、fixed_widths、variable_bad_lengths、stream_late_error、budget_boundaries、cache_sequence 等小型 seed。PR 每个 target 跑 60 秒，失败上传 crash、normalized case 和日志。</p></div></li>
+    <li><span class="idx">C</span><div><strong>guard page、cache 与错误矩阵</strong><p>加入 Linux 页尾输入、多 kernel 错误交错、任意 n-way 切分、generator 覆盖率统计。发现后同时保留 libFuzzer artifact 和可读结构化 Case。</p></div></li>
+    <li><span class="idx">D</span><div><strong>Nightly 长跑与结构化 shrinking</strong><p>新增 <code>.github/workflows/jit-fuzz.yml</code>，两个 target 各 30 分钟。先 tmin，再按字段/行/表达式/切点/预算结构化缩减，最后转成普通 deterministic Rust regression。</p></div></li>
+  </ol>
+  <details><summary>建议命令与验收门槛</summary>
+    <pre># 稳定工具链：确定性 seed 与 oracle 自测
+cargo test --manifest-path fuzz/Cargo.toml --locked
+
+# PR：每个 target 60 秒；需 nightly、cargo-fuzz、llvm-dev
+cd fuzz
+cargo +nightly fuzz run jit_buffer corpus/jit_buffer -- \
+  -max_total_time=60 -timeout=20 -rss_limit_mb=2048 -max_len=16384
+cargo +nightly fuzz run jit_stream corpus/jit_stream -- \
+  -max_total_time=60 -timeout=20 -rss_limit_mb=2048 -max_len=16384</pre>
+    <ul><li>所有 supported seed 真正到达 JIT 和两个后端执行，Unsupported 单独统计。</li><li>PR 无 crash、panic、timeout、RSS 超限或未解释 mismatch。</li><li>任何 artifact 都能通过稳定 replay 命令复现并缩小。</li><li>现有 <code>cargo test --release --locked -p loom-sql --features jit,duckdb,duckdb-native</code> 继续通过。</li></ul>
+  </details>
+  <details><summary>首阶段明确不做</summary><p>任意 malformed-plan / SQL / KSY parser fuzz；DuckDB、UDF JIT、vectors.rs 和数据库 FFI differential；当前不支持的 record 形状；JIT 窗口执行；真实格式扩展；性能基准；跨架构一致性；完整错误文本兼容。</p></details>
+</section>
+<section id="formats">
+  <div class="secthead"><span class="idx">02</span><h2>真实格式样本：先提升证据等级，不谈笼统兼容率</h2></div>
+  <p class="sub">本地检查确认：当前没有已入库的 Kaitai 真实二进制样本，20 格式 harness 的输入都由 <code>samples.py</code> 每次生成。大流脚本只是重复项目自制 variable sensor 数据，能证明规模，不能证明真实格式变体。</p>
+  <div class="metrics">
+    <div class="metric"><span class="num">4</span><strong>原始 KSY 匹配</strong><small>UDP / binary STL / SHX / glibc utmp；均为一个合成样本</small></div>
+    <div class="metric"><span class="num">14</span><strong>独立 projection</strong><small>选定字段和切片，不增加原始格式匹配数</small></div>
+    <div class="metric"><span class="num">17</span><strong>逐字节流式匹配</strong><small>18 个匹配布局中，TCP 需要总输入长度</small></div>
+    <div class="metric"><span class="num warning">0</span><strong>已入库真实样本</strong><small>也缺少逐文件 SHA、许可证和冻结 expected manifest</small></div>
+  </div>
+  <div class="callout warn"><strong>报告口径必须固定：</strong>“4 个原始布局的真实样本用例”与“14 个 projection 的选定字段用例”分别报告。即使全部完成，也不能写成“18/20 格式兼容”或“90% 兼容率”；16 个原始 KSY 的拒绝事实仍需单独展示。</div>
+  <h3>推荐接入顺序</h3>
+  <div class="tablewrap"><table><thead><tr><th>批次</th><th>样本</th><th>理由与来源</th><th>证据边界</th></tr></thead><tbody>
+    <tr><td><span class="tag">第一批</span></td><td>raw-IP UDP 网络包组</td><td>在隔离 Linux network namespace 生成固定 TEST-NET 流量；同时强化 UDP、DNS/PCAP projection，TCP 仅 buffered。</td><td>PCAP projection 当前要求 LINKTYPE_RAW=101，不能把普通 Ethernet capture 混入。</td></tr>
+    <tr><td><span class="tag">第一批</span></td><td>Natural Earth SHX</td><td>真实多记录、非零 bounding box 和 polygon 类型；选 <code>ne_110m_admin_0_countries</code>。数据为 <a href="https://www.naturalearthdata.com/about/terms-of-use/">public domain</a>。</td><td>只证明 SHX，不把伴生 SHP/DBF 或几何解码算作已支持。</td></tr>
+    <tr><td><span class="tag">第一批</span></td><td>真实 mesh writer 的 binary STL</td><td>项目自有低多边形模型，以固定版本 CAD/mesh 工具导出；覆盖多三角形、真实法向量与 exporter header。</td><td>不覆盖 ASCII STL；项目数据可按 CC0 发布。</td></tr>
+    <tr><td><span class="tag">第一批</span></td><td>虚构身份的 glibc utmp</td><td>用固定 Linux/glibc API 写多 entry、多记录临时文件，验证真实 ABI。</td><td><strong>禁止采集</strong> /var/run/utmp、wtmp 或开发机日志，避免身份/IP/时间泄露。</td></tr>
+    <tr><td><span class="tag p1">第二批</span></td><td>SQLite / ELF / gzip / ZIP / WAV / PNG</td><td>项目自有输入由真实 writer 生成；PNG 可选 <a href="https://www.schaik.com/pngsuite/">PngSuite</a>，保留其 notice。</td><td>只按具体 projection 声称选定字段匹配；CRC、解压、page tree 等未实现语义不额外宣称。</td></tr>
+    <tr><td><span class="tag p1">第三批</span></td><td>MCAP / GIF / BMP / AU / 小型 GGUF</td><td>固定官方 writer 和项目自有小输入；MCAP 另做完整场景垂直切片，见下一节。</td><td>大型 LFS、PCAP 和模型使用摘要寻址缓存，不为头部 projection 下载大模型。</td></tr>
+  </tbody></table></div>
+  <div class="grid two">
+    <div class="box"><h3>每个样本必须有完整身份</h3><ul><li>不可变来源 URL、完整版本/commit、producer 和生成命令。</li><li>原始文件与派生切片各自的 bytes 和 SHA-256。</li><li>许可证 ID、证据原文与 attribution。</li><li>KSY/projection 摘要、Kaitai 0.11.0、adapter 名称。</li><li>人工审核并冻结的 expected JSON：有序 columns/rows、消费位置、失败类别。</li><li>至少一个独立原生 writer/reader 或格式验证器，避免三个 Kaitai 路径共同接受坏文件。</li></ul></div>
+    <div><h3>Manifest 示例（获取后才填写真实值）</h3><pre>{
+  "id": "shapefile_index/natural-earth-110m",
+  "layout": "original:geospatial/shapefile_index",
+  "source": {"url": "https://...immutable...", "version": "..."},
+  "storage": "repo",
+  "bytes": 0,
+  "sha256": "&lt;actual-sha256&gt;",
+  "license": {"id": "LicenseRef-Public-Domain"},
+  "input": {"slice": "whole-file", "sha256": "&lt;actual-sha256&gt;"},
+  "oracle": {
+    "ksy_revision": "dec30633...",
+    "compiler": "0.11.0",
+    "expected": "expected/shapefile_index/natural-earth.json"
+  },
+  "tags": ["real-world", "multi-record", "polygon"]
+}</pre></div>
+  </div>
+  <h3>测试矩阵与当前 harness 空白</h3>
+  <div class="grid two">
+    <div class="box"><h3>新增覆盖</h3><ul><li>合法 nominal、多记录、多 chunk、当前 profile 的一个真实变体。</li><li>magic/version/flags、非法枚举、长度/计数矛盾、巨大 length。</li><li>0 字节、固定头−1、长度字段中、payload−1、最后 record−1。</li><li>trailing bytes、零记录、空 payload、1 MiB record 与 64 MiB 输入边界。</li><li>1/2/3/7/65533 字节及字段边界±1 的分片；TCP 单独预期流式拒绝。</li><li>profile 外合法变体标为 projection 限制，不能伪装成完整格式不兼容。</li></ul></div>
+    <div class="box"><h3>现有方法也需修正</h3><ul><li>expected 当前现场计算，缺独立可审计的历史冻结值。</li><li>原始匹配只测最后字节−1；projection 没有对应负例。</li><li>流式只有逐字节一种分片。</li><li>未统一断言官方 parser 消费完整输入。</li><li>零行合法输入会卡住当前 harness。</li><li>只记录原始 KSY 第一个拒绝原因，不能把它当作剩余功能清单。</li></ul><small>证据：<code>conformance/kaitai/check.cjs:37-205</code>、<code>samples.py:1-165</code>。</small></div>
+  </div>
+  <h3>实施与 CI</h3>
+  <ol class="tasks">
+    <li><span class="idx">A</span><div><strong>独立 real-sample harness</strong><p>新增 <code>real-check.cjs</code>、<code>real-cases.cjs</code>、<code>real/manifest.json</code>、<code>expected/</code>、<code>licenses/</code>、<code>files/</code> 和独立 <code>real-results.md</code>；抽出共享 reference/flatten/compare，原 20 格式结果保持不变。</p></div></li>
+    <li><span class="idx">B</span><div><strong>四个原始真实匹配</strong><p>UDP、SHX、STL、glibc utmp 各至少一个真实样本全字段匹配，包含 buffered、1-byte stream、三个结构截断点、一个多变体及独立原生验证。</p></div></li>
+    <li><span class="idx">C</span><div><strong>14 个 projection 真实文件</strong><p>按具体切片记录原始/派生 SHA；13 个可流式 projection 跑分片矩阵，TCP 只验收 buffered 与明确流式拒绝。</p></div></li>
+    <li><span class="idx">D</span><div><strong>extended 缓存与负例</strong><p>core 建议小文件入库并断网运行；大型第三方源包和 LFS 数据通过 <code>fetch-real.cjs</code> 固定摘要缓存。oracle 更新只能显式单独执行，CI 禁止自动重写。</p></div></li>
+  </ol>
+  <pre>cargo build --release --locked -p loom-cli --features jit
+npm ci --ignore-scripts --prefix conformance/kaitai
+node conformance/kaitai/check.cjs --jit
+node conformance/kaitai/real-check.cjs --offline --suite core
+
+# extended：先按 manifest 获取并校验，再断网执行
+node conformance/kaitai/real-check.cjs --offline --suite extended --matrix</pre>
+  <div class="callout"><strong>验收：</strong>100% 样本具有不可变来源、版本、大小、SHA、许可证证据和冻结 expected；core 可断网重跑；原始与 projection 指标分离；所有声明负例符合预期且失败运行无部分行输出。</div>
+</section>
+<section id="contract">
+  <div class="secthead"><span class="idx">03</span><h2>窗口输出契约：把“有结果”与“已完成”分开</h2></div>
+  <p class="sub">当前每个成功回调输出一个仅含 <code>columns</code> 和 <code>rows</code> 的 JSON 并立即 flush。它已经能提前交付窗口，但 stdout 没有 session 终态；调用方只能依赖 stderr 和进程退出码判断后续失败。</p>
+  <div class="grid two">
+    <div class="box"><h3>当前必须保留的语义</h3><ul><li>窗口按<strong>过滤前解码源行</strong>计数，不能从 rows.len() 推断。</li><li>窗口聚合在 flush 后重置，是窗口内独立聚合，不是累计聚合。</li><li>最终 partial 在成功 EOF 发布；精确整窗 EOF 不补空窗口。</li><li>合法零源行仍产生一次结果：投影 rows=[]，聚合 COUNT=0、其余空聚合 NULL。</li><li>后续失败保留已发布窗口，丢弃 pending window，并以 Err/exit 1 通知。</li></ul></div>
+    <div class="box"><h3>兼容性与交付风险</h3><ul><li>直接给 Execution 加 public 字段会破坏外部结构体字面量与解构。</li><li>默认 JSON 增加字段或 end/error 行会破坏精确相等消费者。</li><li>sink 可能已接受数据再返回错误；当前窗口交付状态不能自动确定。</li><li>emit 失败会 poison session，finish/read_from 消费 self，不能重试。</li><li>缺少终态必须视为 incomplete，不能根据最后一条 window 猜测 EOF。</li></ul></div>
+  </div>
+  <h3 style="margin-top:24px">方案比较</h3>
+  <div class="tablewrap"><table><thead><tr><th>方案</th><th>优点</th><th>不足</th><th>判断</th></tr></thead><tbody>
+    <tr><td>A · Execution 增加可选 metadata</td><td>Rust 表面改动较小</td><td>public 字段有源码兼容风险；仍缺独立 EOF 与带内错误终态</td><td>不推荐单独采用</td></tr>
+    <tr><td>B · 版本化 window envelope</td><td>每个数据窗口自描述，便于演进</td><td>后续失败仍依赖 stderr/exit；精确边界的 final 仍有歧义</td><td>不够完整</td></tr>
+    <tr><td>C · 版本化 NDJSON event protocol</td><td>window/end/error 可完整表达提前发布、成功 EOF 和运行后错误</td><td>需要新消费者；sink 失败仍不能保证终态送达</td><td><strong>推荐，opt-in</strong></td></tr>
+  </tbody></table></div>
+  <div class="callout"><strong>推荐：</strong>新增 <code>loom-window-output/v1</code>。所有 window 的 <code>final=false</code>，包括 EOF 发布的最终 partial；只有 <code>end</code> 或 <code>error</code> 的 <code>final=true</code>。这样精确整窗不需要伪造空数据窗口。</div>
+  <div class="grid two">
+    <div><h3>Window / End</h3><pre>{
+  "protocol": "loom-window-output/v1",
+  "type": "window",
+  "window_id": 2,
+  "first": 4,
+  "last": 5,
+  "final": false,
+  "backend": "interp",
+  "columns": ["samples"],
+  "rows": [[1]]
+}
+{
+  "protocol": "loom-window-output/v1",
+  "type": "end",
+  "final": true,
+  "window_count": 3,
+  "source_rows": 5
+}</pre><small>源行范围统一为 <code>[first,last)</code>。5 行、N=2 产生 [0,2)、[2,4)、[4,5)，再 end；4 行、N=2 只产生两个 window，再 end。</small></div>
+    <div><h3>Error</h3><pre>{
+  "protocol": "loom-window-output/v1",
+  "type": "error",
+  "final": true,
+  "next_window_id": 1,
+  "next_source_row": 2,
+  "error": {
+    "code": "invalid_input",
+    "message": "truncated record"
+  }
+}</pre><small>执行、解码、预算和输入 I/O 错误在新协议中带内，进程仍 exit 1。<code>code</code> 是稳定机器字段，message 仅用于诊断。stdout sink 自身失败时，不递归向同一 sink 写 error。</small></div>
+  </div>
+  <h3>Rust API 与 CLI 对齐</h3>
+  <div class="box"><p>保留 <code>Execution</code> 与现有 <code>push/finish/read_from</code>，新增并行类型和方法：</p><pre>pub struct Window {
+    pub window_id: u64,
+    pub first: u64,
+    pub last: u64,
+    pub execution: Execution,
+}
+pub struct StreamEnd { pub window_count: u64, pub source_rows: u64 }
+pub enum StreamEvent { Window(Window), End(StreamEnd) }
+
+// 新增 push_events / finish_events / read_from_events
+// 旧方法只转发 Window.execution，丢弃 metadata，不产生额外 End 回调。</pre><p>Rust 错误继续使用 <code>Result::Err</code>，由 CLI 映射为 error 事件，避免宿主同时处理两种错误渠道。CLI 增加 <code>--output-format legacy|windows-v1</code>，默认 legacy；格式 flag 本身不改变执行模式，无效组合在打开输入前拒绝。</p></div>
+  <h3>分阶段实施</h3>
+  <ol class="tasks">
+    <li><span class="idx">0</span><div><strong>先冻结当前行为</strong><p>在 <code>tests/streaming.rs</code> 补最终 partial、精确整窗、Count(0)、全过滤、窗口后错误、第一次/中间 sink 失败、finish sink 失败和任意切分表征测试；同步文档说明窗口聚合重置与零行语义。</p></div></li>
+    <li><span class="idx">1</span><div><strong>Rust 窗口元数据</strong><p><code>runtime/streaming.rs</code> 跟踪 source_rows、window_id 和窗口起点；<code>distribution/stream.rs</code> 新增事件 API；旧 API 委托并保持回调次数。JIT 无窗口流可暴露已有源行计数用于 end，但不新增 JIT 窗口。</p></div></li>
+    <li><span class="idx">2</span><div><strong>CLI opt-in 序列化</strong><p><code>distribution/cli.rs</code> 实现 window/end/error NDJSON，legacy 字节保持不变；区分执行错误与 stdout sink 错误。设备与顶层 loom 继续共享 run_cli。</p></div></li>
+    <li><span class="idx">3</span><div><strong>协议测试与 canonical 文档</strong><p>覆盖 Rust 新旧 API parity、loom-runtime 与顶层 loom 一致、legacy 精确 JSON、preflight denial、错误后无 end、实际 backend、缺失终态判 incomplete。docs/program-distribution.md 作为 v1 canonical contract。</p></div></li>
+  </ol>
+  <details><summary>关键验收矩阵</summary><div class="tablewrap"><table><thead><tr><th>场景</th><th>v1 必须结果</th><th>legacy</th></tr></thead><tbody>
+    <tr><td>非空无窗口成功</td><td>1 个 [0,N) window + end，exit 0</td><td>1 个 JSON</td></tr>
+    <tr><td>精确整窗</td><td>N 个 window + end，无空窗口</td><td>窗口数不变</td></tr>
+    <tr><td>合法零行</td><td>[0,0) 结果 + end；保留 SQL 空聚合语义</td><td>结果不变</td></tr>
+    <tr><td>完整窗口后截断/I/O/限额</td><td>前序 window + error，无 pending、无 end，exit 1</td><td>前序 JSON + stderr</td></tr>
+    <tr><td>preflight denial</td><td>error，无 window，不打开输入</td><td>stdout 空，不打开输入</td></tr>
+    <tr><td>emit / end sink 失败</td><td>非零退出，session poison；缺终态即 incomplete</td><td>行为不变</td></tr>
+    <tr><td>任意 chunk/read 切分</td><td>完全相同 window/end 序列</td><td>完全相同 JSON 序列</td></tr>
+  </tbody></table></div></details>
+  <details><summary>协议非目标</summary><p>跨窗口原子提交、撤回已发布结果、exactly-once、ack/checkpoint、跨 session 去重、全局唯一窗口 ID、累计窗口聚合、时间窗口、JIT 窗口执行、DuckDB 流式输入、默认切换 CLI 输出。</p></details>
+</section>
+<section id="mcap">
+  <div class="secthead"><span class="idx">04</span><h2>真实 MCAP：当前最大的产品证据缺口</h2></div>
+  <p class="sub">当前 MCAP 测试只证明：在一个去掉首尾 magic 的合成字节区域中读取 <code>op、u64 len_body、raw body</code>，JIT 另做 count/min(op)/max(op)。它没有读取完整容器、解压 chunk、解释 Schema/Channel/Message、解析机器人 payload 或执行索引时间查询。</p>
+  <div class="callout warn"><strong>不能把 raw projection 当成真实 MCAP 支持。</strong>本地 <code>cases.cjs:117-120</code> 主动读取原始 parser 的 <code>_raw_body</code>；原始 KSY 因 <code>pos</code> 被拒绝。真实 oracle 必须来自官方 MCAP reader 和对应消息编码的解码器。</div>
+  <div class="tablewrap"><table><thead><tr><th>能力层</th><th>推荐最小范围</th><th>复用与新增边界</th></tr></thead><tbody>
+    <tr><td><strong>L1 · 完整容器</strong></td><td>验证首尾 magic、record framing、DataEnd/Footer、data/summary 区域和适用 CRC；其他 body 先作为带 opcode 的受控字节。</td><td>连续 record 可复用 RecordInput；需要小型宿主 container driver。当前 prefix + 一类重复 row 不能直接表达 footer magic 和任意 positioned instances。</td></tr>
+    <tr><td><strong>L2 · Chunk 解压</strong></td><td>首版只接受 <code>compression="zstd"</code>，校验声明/实际解压大小和 uncompressed CRC。</td><td>解压区域复用现有 reader/JIT envelope；<strong>解压必须由受控宿主完成</strong>，固定实现并限制大小、比例、chunk 数和累计字节。</td></tr>
+    <tr><td><strong>L3 · 嵌套消息</strong></td><td>只接受 ros2msg + CDR little-endian + <code>geometry_msgs/msg/Twist</code>，解析两个 Vector3 的六个 DOUBLE。</td><td>新增 Schema/Channel registry 和极窄 CDR reader；静态归一化后复用 Substrait。六个浮点字段首版走解释器，不宣称 JIT 消息解码。</td></tr>
+    <tr><td><strong>L4 · 索引时间查询</strong></td><td>只用 ChunkIndex 的起止时间跳过不相交 chunk；候选消息仍执行最终 log_time 谓词。</td><td>宿主提供 range reads，检查 offset+length、文件边界、chunk 类型和索引一致性。MessageIndex 首版只校验，不逐消息 seek。</td></tr>
+  </tbody></table></div>
+  <h3>最小真实垂直切片</h3>
+  <div class="flow">
+    <div class="node"><b>真实 rosbag2</b><small>/cmd_vel · Twist · CDR</small></div><div class="arrow">→</div>
+    <div class="node"><b>容器 + zstd</b><small>CRC · 资源上限</small></div><div class="arrow">→</div>
+    <div class="node"><b>ChunkIndex 剪枝</b><small>至少一个 chunk 不解压</small></div><div class="arrow">→</div>
+    <div class="node"><b>归一化消息</b><small>Substrait 最终时间过滤</small></div>
+  </div>
+  <div class="grid two">
+    <div class="box"><h3>输入必须满足</h3><ul><li>真实 ROS 2 rosbag2 MCAP writer 直接录制，不是截断生产 bag。</li><li>只录 /cmd_vel；schema=Twist，message_encoding=CDR little-endian。</li><li>zstd，至少三个非空 chunk，具有不同时间范围。</li><li>包含 DataEnd、Footer、summary、ChunkIndex、MessageIndex。</li><li>建议每 chunk &lt;1 MiB、总文件约 5 MiB 内；缩短录制而非截断文件。</li><li>不录相机、麦克风、点云、GNSS、地图、唯一 ID、用户目录或网络信息。</li></ul></div>
+    <div class="box"><h3>至少两个验收查询</h3><pre>-- ChunkIndex 剪枝后仍与全扫描一致
+SELECT count(*), min(log_time), max(log_time)
+FROM mcap_messages
+WHERE log_time >= :t0 AND log_time < :t1;
+
+-- 证明真正读取了嵌套 payload
+SELECT sequence, log_time,
+       linear_x, linear_y, linear_z,
+       angular_x, angular_y, angular_z
+FROM mcap_messages
+WHERE log_time = :one_exact_timestamp;</pre><p>处理链是<strong>宿主 MCAP ingress 验证并生成归一化消息流，再复用现有 Substrait/RecordInput</strong>，不是现有 loom run 自动获得完整 MCAP 支持。</p></div>
+  </div>
+  <h3>Oracle 与否定测试</h3>
+  <div class="grid two">
+    <div class="box"><h3>三层独立证据</h3><ol><li>固定官方 MCAP SDK/CLI 输出 record/chunk/summary/index 清单。</li><li>官方 reader 禁用索引优化做顺序全扫描，与索引查询比较。</li><li>固定 ROS 2 / mcap-ros2-support 解码 Twist，冻结 normalized JSON。</li></ol><p>expected 还记录文件/chunk/schema SHA、版本、两个 SQL 结果和实际跳过 chunk 数，防止“名为索引测试，实际仍全量解压”。</p></div>
+    <div class="box"><h3>必须 fail closed 的类别</h3><ul><li>magic、DataEnd/Footer、summary bounds、CRC、record 截断。</li><li>未知 compression、坏 zstd、大小不符、高压缩比、内部 trailing bytes。</li><li>未知/重复 Schema/Channel、错误 encoding、额外 Twist 字段。</li><li>错误 CDR encapsulation、BE、payload 截断、NaN/Inf、时间值域。</li><li>索引 offset 溢出、指向非 Chunk、时间范围不一致。</li><li>空时间区间、精确边界、未知 topic、资源超限。</li></ul></div>
+  </div>
+  <h3>M0–M5 实施顺序</h3>
+  <ol class="tasks">
+    <li><span class="idx">M0</span><div><strong>先取得真实证据</strong><p>新增 <code>conformance/mcap/</code> 的 manifest、core sample、expected、licenses 和 check.py；固化官方容器清单、ROS 2 rows 与两个 SQL oracle。现有 Kaitai raw projection 报告保持独立。</p></div></li>
+    <li><span class="idx">M1</span><div><strong>完整容器</strong><p>建议新增 <code>crates/loom-mcap-ingress</code>，实现 magic、record、DataEnd/Footer、summary bounds 和 CRC；未压缩区域继续复用 RecordInput。</p></div></li>
+    <li><span class="idx">M2</span><div><strong>单算法 chunk 解压</strong><p>宿主固定 zstd，加入大小、CRC、压缩比和累计预算；LZ4 留作独立后续任务。</p></div></li>
+    <li><span class="idx">M3</span><div><strong>Twist 嵌套消息</strong><p>窄 ros2msg registry + CDR reader，仅接受 Twist/Vector3；不做通用 Protobuf/JSON/ROS1/动态 CDR 或多 topic join。</p></div></li>
+    <li><span class="idx">M4</span><div><strong>ChunkIndex 时间剪枝</strong><p>宿主 summary/index range reads 与 chunk header 交叉校验；最终 log_time 谓词仍由 Substrait 执行，至少一个非候选 chunk 未解压。</p></div></li>
+    <li><span class="idx">M5</span><div><strong>文档与 CI</strong><p>新增 docs/mcap.md，逐层列出支持范围；真实 core gate 加入 CI，扩展公开大文件继续使用 SHA 缓存。</p></div></li>
+  </ol>
+  <div class="callout"><strong>最终允许表述：</strong>“真实 rosbag2 的 zstd + ros2msg/CDR Twist + ChunkIndex 时间查询垂直切片”。验收要求原始文件完整、两个 SQL 与官方 oracle 一致、索引与全扫描一致且至少跳过一个 chunk 解压、负例无部分结果、core 可断网重现。不能写成“完整 MCAP 兼容”。</div>
+</section>
+<section id="architecture">
+  <div class="secthead"><span class="idx">05</span><h2>执行架构：统一控制面，不制造超级执行器</h2></div>
+  <p class="sub">用户判断准确，但当前并不是五条完全独立路径。关系 Plan 与 Portable 已共享较强的 ValidatedPlan 验证骨架；L2Core 共享物理封装和叶子验证；Scalar UDF 使用独立 ExtendedExpression；MCP 是封闭应用操作与发布授权层。</p>
+  <div class="tablewrap"><table><thead><tr><th>路径</th><th>已经共享</th><th>真正分裂</th></tr></thead><tbody>
+    <tr><td><strong>L2Core 物理解码</strong></td><td>Substrait Kernel 封装、绑定、物理 verifier</td><td>独立 ScalarExpr/ResourceBudget/RuntimeSafetyPolicy；部分预算未形成运行时扣费；route 与 fallback 词汇漂移。</td></tr>
+    <tr><td><strong>Substrait 关系查询</strong></td><td>ValidatedPlan、需求收集、capability 与 authorization 分离</td><td>执行资源主要由 DuckDB/host 控制；文件授权与打开句柄未和 L2/Portable 统一。</td></tr>
+    <tr><td><strong>Portable Program</strong></td><td>与关系 Plan 共用验证骨架；最完整的 preflight 和每次运行 Limits</td><td>独立 HostPolicy、Cell evaluator、RecordExpr postfix；但与公共函数声明事实可进一步复用。</td></tr>
+    <tr><td><strong>Scalar UDF</strong></td><td>Substrait URN/signature、checked steps</td><td>独立 4 KiB/16 ops 编译器、缓存和 DuckDB vector 执行；没有 Portable HostPolicy。</td></tr>
+    <tr><td><strong>MCP 操作授权</strong></td><td>通用 verify/execute 网关形状</td><td>封闭 OrderIr、registration revision、字段发布规则、HTTP/DB 应用预算；不应改写成 Substrait。</td></tr>
+  </tbody></table></div>
+  <div class="callout"><strong>统一目标：</strong>共享函数事实、阶段顺序、每次运行资源上下文、backend 支持状态、错误分类和输出后置条件。<strong>不统一</strong>求值器、所有 Capability、Arrow/DuckDB batch、应用授权粒度或可信 SQL fallback。</div>
+  <h3>推荐共同阶段</h3>
+  <div class="flow">
+    <div class="node"><b>Load / Validate</b><small>结构和扩展</small></div><div class="arrow">→</div>
+    <div class="node"><b>DeriveFacts</b><small>函数 / 资源 / schema</small></div><div class="arrow">→</div>
+    <div class="node"><b>Authorize</b><small>当前调用 grants</small></div><div class="arrow">→</div>
+    <div class="node"><b>Preflight</b><small>纯 plan backend 判定</small></div><div class="arrow">→</div>
+    <div class="node"><b>Bind → Execute → Release</b><small>输入身份 · limits · 输出门</small></div>
+  </div>
+  <div class="grid two">
+    <div class="box"><h3><code>loom-ir-core/execution</code> 最小类型</h3><ul><li><code>FunctionId / FunctionFacts</code>：URN、签名、类型、NULL、fallibility、操作类别。</li><li><code>ResourceRequest</code>：逻辑资源和访问类型；具体 path/table/URL 匹配留在 adapter。</li><li><code>StaticBounds</code>：程序验证后推导的静态界限。</li><li><code>RunLimits</code>：宿主每次调用上限，不进入 prepared plan/cache。</li><li><code>BackendSupport</code>：Supported / Disabled / Unsupported / Error。</li><li><code>StageError</code>：Validate / Capability / Authorize / BindInput / Preflight / Execute / Release / ResourceLimit。</li></ul></div>
+    <div class="box"><h3>资源和 backend 规则</h3><ul><li>有效上限是程序静态界限与宿主 RunLimits 的交集，宿主不能扩大已验证边界。</li><li>公共最小字段先限 steps、input bytes、output cells/bytes、scratch；groups/build/sort 留关系扩展。</li><li>L2 的 max_input_bytes_read 与 max_scratch_bytes 需要定义并实现扣费，或对非零值明确拒绝；不能继续看似有效。</li><li>显式 backend 的 Unsupported/Error/denial/data error 不得换 backend。</li><li>Auto 只能由宿主选择，在输入前依据 Disabled/Unsupported 确定性选择；Error 不降级。</li></ul></div>
+  </div>
+  <div class="grid two">
+    <div class="box"><h3>文件授权与身份</h3><p>引入宿主侧 <code>HostInput</code>，区分 Buffer / OpenedFile / Dataset，以及 plan 来源、数据资源、授权决定、实际句柄、内容 digest 和 snapshot。</p><ul><li>plan grant 与 data grant 分开。</li><li>buffer 不能隐式授权路径、表或第二输入。</li><li>验证与后续读取尽量复用同一打开句柄。</li><li>canonical path、symlink、URI、Lance 规则逐 adapter 迁移。</li></ul><small>文件 I/O 不放进 Arrow-free 的 loom-ir-core。</small></div>
+    <div class="box"><h3>输出只共享逻辑后置条件</h3><ul><li>ordered columns、logical type、nullability。</li><li>row/cell/byte limits 和失败不发布。</li><li>batch 所有权与释放责任。</li></ul><p>Arrow C Data 留在 loom-ffi/扩展；UDF/native 继续直接写 DuckDB vectors；Portable/MCP 继续 Cell/JSON。统一 batch 只会增加拷贝和依赖。</p></div>
+  </div>
+  <h3>兼容迁移</h3>
+  <ol class="tasks">
+    <li><span class="idx">0</span><div><strong>固定当前语义</strong><p>在 docs/runtime.md 增加五路径阶段表；澄清 HostNativeReader 是路由建议，是否 fallback 由宿主 policy 决定；补 decode 失败无 host rows 的表征测试。</p></div></li>
+    <li><span class="idx">1</span><div><strong>Portable 先接公共控制面</strong><p>抽 BackendSupport、StageError、StaticBounds/RunLimits；原 distribution 类型保留 re-export，wire 和错误文本暂不变。</p></div></li>
+    <li><span class="idx">2</span><div><strong>共享函数声明事实</strong><p>关系 Plan、Portable、UDF 共用 FunctionFacts；registry 是语义超集，各路径仍保留自己的支持白名单，UDF 不自动获得新函数。</p></div></li>
+    <li><span class="idx">3</span><div><strong>每次运行资源上下文</strong><p>Portable Limits 映射 RunLimits；L2 新增 with_limits API，旧 API 保留。可能改变旧 artifact 接受结果的预算修复单独版本化发布。</p></div></li>
+    <li><span class="idx">4</span><div><strong>收敛输入绑定</strong><p>逐 adapter 复用已授权句柄并统一 StageError；覆盖 symlink、URI、内容变化、授权后变化和缺失文件，不一次性改变 canonicalization。</p></div></li>
+    <li><span class="idx">5</span><div><strong>MCP 只接控制面报告</strong><p>输出统一阶段和错误分类，保留 registry、token、字段发布与隐私阈值。发布前复查只能阻止结果发布，不能撤回已发生的 HTTP/read。</p></div></li>
+  </ol>
+  <details><summary>验收重点与风险</summary><ul><li>授权拒绝先于数据打开和 backend 启动；显式 backend 永不静默替换。</li><li>prepared/cache 不携带权限；每次运行重新传入 input、policy、limits。</li><li>plan/data grant 不可互换，文件身份与 snapshot 单独验证。</li><li>逻辑 max_bytes 不替代 DuckDB/OS RSS、deadline、线程与隔离。</li><li>公共 StageError 区分稳定外部 code 与内部 detail，避免泄露路径、SQL 或敏感字面量。</li><li>建立独立控制面 conformance manifest，五条路径逐格标注支持、拒绝和宿主责任。</li></ul></details>
+</section>
+<section id="formal">
+  <div class="secthead"><span class="idx">06</span><h2>形式化验证：把模型定理、实现检查、有限差分分开</h2></div>
+  <div class="callout"><strong>准确定位：</strong>Loom 是一个<strong>具有部分形式化验证基础的受限执行引擎</strong>。当前证据不支持“端到端已验证执行引擎”“Rust verifier 已证明 sound”或“LLVM 机器码已证明正确”。README 的 Verified execution 应始终链接到具体范围。</div>
+  <div class="tablewrap"><table><thead><tr><th>证据层</th><th>当前实际覆盖</th><th>不能外推为</th></tr></thead><tbody>
+    <tr><td><strong>Lean L2Core 模型</strong></td><td>声明 slice 内模型读取、固定成本循环效果、类型化 append 事件、step/event 预算，以及 schema 等式前提下的输出类型。</td><td>Rust parser/lowering/interpreter 对所有程序正确；真实 Arrow payload、文件读取或 native pointer 安全。</td></tr>
+    <tr><td><strong>Lean Indexed 模型</strong></td><td>fixed window、split span、FSST row endpoint、escape 行边界、token/输出预算。</td><td>布局发现、任意文件、producer、Arrow/FFI/JIT/DuckDB 正确。</td></tr>
+    <tr><td><strong>Rust verifier</strong></td><td>结构、类型、循环、interval 地址分析和部分资源检查；输出检查报告与事实。</td><td>独立证明证书。SMT 风格 constraints 目前只是注释/obligations，未由求解器 discharge。</td></tr>
+    <tr><td><strong>K spec-oracle</strong></td><td>有限共享用例的 acceptance、read/append/terminal trace 和 failClosed 差分。</td><td>值级、浮点、If/Bitcast 或完整错误分类的形式化等价。K README 的“没有 construct 触发 UnsupportedProgram”已过时，应修正。</td></tr>
+    <tr><td><strong>Record / Stream / SQL / JIT</strong></td><td>Rust 运行时检查、固定 conformance、部分切分和多后端差分测试。</td><td>RecordInput、任意 streaming、SQL compiler、DuckDB 或 LLVM 机器码的端到端证明。</td></tr>
+  </tbody></table></div>
+  <p class="sub">形式化与 fuzz 的关系：<strong>模型定理给出已建模性质的全称保证，fuzz/差分探索实现偏差和模型外缺陷。</strong>二者互补，任何一方都不能替代另一方。</p>
+  <h3>分层路线与可交付证据</h3>
+  <ol class="tasks">
+    <li><span class="idx">P0</span><div><strong>证据基线和术语收口</strong><p>建立机器可读 coverage matrix：<code>model-proved / rust-checked / differential / externally-verified / unverified</code>。修正 K README，明确 SMT obligations 未求解，首页链接范围说明。Lean 禁止新增 sorry/admit/axiom 作为完成证据，新增未分类构造使严格 job 失败。</p></div></li>
+    <li><span class="idx">P1</span><div><strong>RecordInput 核心模型</strong><p>从 checked layout/RecordExpr 而不是 YAML 建模。先证 checked eval、span 范围、sized group 隔离、row progress、schema、record/text budgets、buffered 与 whole-input stream 一致。Lean executable semantics 输出 canonical trace，Rust Input::visit 对照；exporter 必须 exhaustive，未建模构造不能 skip。</p></div></li>
+    <li><span class="idx">P2</span><div><strong>Streaming 状态机</strong><p>证明 chunk_partition_invariant、empty_push_identity、累计预算、failed_session_stays_poisoned、later_failure_preserves_only_published_prefix、精确整窗无额外空结果、无窗口 EOF 前不发布。Rust 侧对有界输入枚举 partition 并注入 decode/I/O/limit/callback error。</p></div></li>
+    <li><span class="idx">P3</span><div><strong>受限 SQL typed-plan 核心</strong><p>先含 VALUES、Project、Filter、标量表达式和 global aggregate；覆盖 NULL 三值逻辑、checked integer、finite double、empty aggregate 和明确顺序。Lean relational semantics 与 Rust interpreter 对照，DuckDB 仅作有限外部 oracle。</p></div></li>
+    <li><span class="idx">P4</span><div><strong>JIT 抽象 IR 与 translation validation</strong><p>定义 support predicate、ABI contract 和抽象整数/record IR；先做直线整数块与 FixedLayout 精化，可选 Alive2/SMT per-function validation。保存 plan/IR hash、target triple、ABI contract、执行 trace 和未证明项。LLVM module verify 仍是结构门槛，不是语义证明。</p></div></li>
+  </ol>
+  <div class="grid two">
+    <div class="box"><h3>每层 CI 必须保存</h3><ul><li>canonical typed plan/layout 与源码版本。</li><li>规范 read/field/value/error/publication trace。</li><li>operator/Kind/Op 的 modeled / rejected / differential-only 清单。</li><li>模型定理、parity 结果和可重放 artifact。</li><li>oracle 缺失、超时、无法序列化或新增未分类构造即失败。</li></ul></div>
+    <div class="box"><h3>允许的逐步表述</h3><ul><li>“RecordInput 核心子集具有抽象读取、进度和预算的模型级定理，并有 Rust 差分证据。”</li><li>“受限流式会话模型具有切分无关性、预算和发布前缀定理。”</li><li>“受限 SQL typed-plan 子集具有形式化语义和部分执行/翻译验证。”</li><li>“部分 JIT lowering 具有抽象 IR 级翻译验证；最终机器码未做端到端形式化证明。”</li></ul></div>
+  </div>
+  <details><summary>当前非目标与禁止的高风险声明</summary><ul><li>不直接形式化完整 SQL/Substrait/Kaitai、DuckDB 内部、Arrow/FFI、ORC、目标 ABI 和机器码。</li><li>不把 ProofObligationTrace 当独立证书，不把 K LLVM backend feasibility 当 Loom JIT 证明。</li><li>不说“所有输出 Arrow 已由 Lean 证明”“K 与 Rust 语义等价”“streaming 失败不产生任何输出”。</li><li>不用逻辑 byte budget 代替进程 RSS、wall-clock、DuckDB 内存或生产者身份认证。</li><li>不把差分测试、fuzz 或 replay evidence 称为形式化证明。</li></ul></details>
+</section>
+<section id="recovery">
+  <div class="secthead"><span class="idx">07</span><h2>持续流：先定义恢复语义，再设计 checkpoint</h2></div>
+  <p class="sub">当前是有界单 session 流执行：宿主拥有 reader，授权在 session 创建时完成，输入、执行、文本与物化预算跨窗口累计；失败使 session poison，未发布状态随 drop 丢失。没有持久 session、输入日志、发布账本或恢复 API。</p>
+  <div class="callout warn"><strong>不能承诺 exactly-once。</strong>一个存活 session 中，每个窗口至多一次 emit 调用；但 sink 已产生部分副作用再返回错误时，交付状态未知。进程崩溃后，窗口发布与 checkpoint 持久化之间也存在不可避免的窗口。</div>
+  <div class="grid two">
+    <div class="box"><h3>近期明确契约</h3><ol><li>一个 InputStream 对应一次授权、一个输入身份和一套累计预算。</li><li>emit 返回 Ok 的窗口已发布，后续错误不会撤回。</li><li>失败/drop 后 pending window 和 partial record 不再可用。</li><li>sink 部分副作用后返回错误属于未知交付。</li><li>新 session 是新的逻辑执行，当前没有内建恢复。</li><li>max_input_bytes/steps/cells/bytes 仍存在，不是无限流服务。</li></ol></div>
+    <div class="box"><h3>为什么 read_from 不是首个恢复入口</h3><p><code>push</code> 只借用片段，宿主保留 reader、offset 和重放能力，最适合恢复。<code>read_from</code> 同时消费 session 和 reader，I/O 或 emit 错误后无法交还 reader 与 read-ahead。</p><p>首个 checkpoint API 应限定为<strong>宿主驱动 push</strong>；以后 reader 模式只能在完整 push 后提供 checkpoint hook。</p><small>依据：<code>distribution/stream.rs:228-249</code>、<code>record/decode/stream.rs:142-143</code>。</small></div>
+  </div>
+  <h3>推荐：input replay 先于私有状态快照</h3>
+  <div class="tablewrap"><table><thead><tr><th>维度</th><th>Input replay · 首版推荐</th><th>Checkpoint snapshot · 后续</th></tr></thead><tbody>
+    <tr><td>恢复方式</td><td>从不可变文件或宿主持久日志重新执行，重建游标、聚合和预算。</td><td>恢复版本化逻辑 DTO，从 input offset 后继续。</td></tr>
+    <tr><td>额外契约</td><td>plan/input identity、stream ID、确定性窗口 ID、payload hash、幂等发布账本。</td><td>另需 record phase、bit/field fragment、slots/values、聚合、pending output、source ordinal 和全部累计消费。</td></tr>
+    <tr><td>输入要求</td><td>必须保留完整前缀；普通 pipe 需要宿主 tee 到持久日志。</td><td>只需保留最新可回退 checkpoint 后的后缀，但仍需要 ingress 日志。</td></tr>
+    <tr><td>重复发布</td><td>重放会重新生成已发布窗口，需要幂等 sink。</td><td>publish 与 checkpoint 之间崩溃仍需要幂等 sink 或共同事务。</td></tr>
+    <tr><td>backend</td><td>解释器窗口最直接；JIT 全局流和 DuckDB buffered 也可重跑。</td><td>首版仅解释器；JIT 独立 state_version；DuckDB 无需内部快照。</td></tr>
+  </tbody></table></div>
+  <div class="callout"><strong>为什么 replay 先：</strong>先用独立、简单的方式固定输入身份、确定性窗口 ID、发布账本、预算重建和崩溃测试，再要求 snapshot 的后续窗口与 replay 完全一致。这样快照有语义参照，而不是把 Rust 私有格式误当契约。</div>
+  <h3>三个水位与持久化顺序</h3>
+  <div class="grid two">
+    <div class="box"><ul><li><strong>input offset：</strong>宿主字节已交给执行器的位置。</li><li><strong>processed source ordinal：</strong>已完成解码和状态更新的源行数。</li><li><strong>published watermark：</strong>sink 已持久确认的最高连续窗口。</li></ul><p>三者不能合并：一个 push 可产生多个窗口和额外 partial row，input offset 也可能领先最后发布窗口。</p></div>
+    <div class="box"><ol><li>从最新一致 checkpoint 或 offset 0 开始。</li><li>执行器生成确定性 window_id 和 payload hash。</li><li>sink 以 (stream_id, plan_digest, window_id) 为幂等键记录结果。</li><li>sink 持久成功后 emit 才返回 Ok。</li><li>push 完整返回后，在静止边界生成并原子持久化 checkpoint。</li><li>恢复时同 ID/hash 可抑制；同 ID 不同 hash 必须 fail closed。</li></ol></div>
+  </div>
+  <h3>Snapshot 只能在静止边界生成</h3>
+  <p class="sub">emit 回调执行时，InputStream.failed 和 RecordStream phase 都处于临时失败标记，当前 chunk 还可能含未处理后缀；output/聚合也已部分移动或重置。此时快照会遗漏后缀或重放/跳过行。</p>
+  <div class="grid two">
+    <div class="box"><h3>版本化 envelope 包含</h3><ul><li>magic、format_version、payload length、checksum、generation。</li><li>canonical plan digest、schema digest、实际 backend、state/semantic version。</li><li>stream UUID、input generation、长度/内容或前缀 BLAKE3、host offset。</li><li>source ordinal、next_window_id、最后发布窗口及 payload hash。</li><li>record phase、bit/field fragment、slots/values、row_start、prefix。</li><li>聚合 State、pending output、window 进度和累计 input/steps/cells/bytes/text。</li></ul></div>
+    <div class="box"><h3>明确不包含</h3><ul><li>HostPolicy、grants、host path、reader handle。</li><li>Rust Vec 容量、usize ABI、指针、LLJIT entry、cache、JIT module。</li><li>可重建的 Query、Checked layout、Project scratch、Fold stack。</li></ul><p>恢复是新授权：重新提供当前 policy、limits、backend 和 expected input；先验证 plan、授权和身份，再打开输入。快照按不可信输入做有界解析，不能自行扩大预算或权限。</p></div>
+  </div>
+  <pre>// 仅在 !failed、!emit_active、成功 push 后的静止边界
+InputStream::checkpoint() -> Result&lt;(CheckpointInfo, Vec&lt;u8&gt;)&gt;
+
+// 首版 backend 要求 Interpreter，禁止 Auto 改变执行身份
+Program::resume(snapshot, expected_input, backend, limits, policy, options)
+    -&gt; Result&lt;InputStream&gt;</pre>
+  <h3>实施切片</h3>
+  <ol class="tasks">
+    <li><span class="idx">0</span><div><strong>单 session 表征</strong><p>文档和测试固定 at-most-once 发布尝试、无自动恢复、reader 所有权、drop pending 和预算生命周期。</p></div></li>
+    <li><span class="idx">1</span><div><strong>Replay 恢复</strong><p>新增 distribution/recovery.rs，加入 plan/input identity、统一 source ordinal、window ID、payload hash、replay manifest 和幂等发布适配层。重放已确认窗口仍执行解码、聚合和逻辑预算，只跳过外部副作用。</p></div></li>
+    <li><span class="idx">2</span><div><strong>解释器 Snapshot DTO</strong><p>新增 stream_checkpoint.proto，为 RecordStream/Reader/Fragment/Pipeline/Aggregate 编写显式 DTO 和严格校验。首切片限固定 RecordInput、无 header/bit prefix、解释器聚合与 row windows。</p></div></li>
+    <li><span class="idx">3</span><div><strong>Resume API 与跨进程测试</strong><p>验证当前 policy/limits、plan/schema/backend/state version、input identity；snapshot 后续事件必须与 replay oracle 一致。</p></div></li>
+    <li><span class="idx">4</span><div><strong>可选 CLI</strong><p>先支持常规文件 replay；checkpoint 文件若加入，仍由宿主选路，先授权后打开输入，原子写入并保持设备/开发机一致。</p></div></li>
+  </ol>
+  <details><summary>关键验收矩阵</summary><ul><li>不同 chunk、不同进程下 window ID、source range、payload hash 和 rows 完全一致。</li><li>sink 前崩溃可重发避免丢失；sink 后/checkpoint 前崩溃由同 ID/hash 幂等抑制。</li><li>同 ID 不同 hash、同路径不同内容、错误 stream UUID、版本不匹配全部 fail closed。</li><li>mid-header/mid-field/mid-row/bit residual、NULL/AVG、pending output、最终 partial 与不中断执行一致。</li><li>emit 中、failed、finish 后请求 checkpoint 必须拒绝；超长 Vec、非法 phase、计数倒退、预算负值有界拒绝。</li><li>恢复时当前 HostPolicy 生效，consumed 超过新 Limits 则拒绝；损坏 checkpoint generation 不可恢复。</li></ul></details>
+  <div class="callout"><strong>近期不统一内部执行状态：</strong>DuckDB 继续完整 buffer 重跑，JIT 继续全局聚合 EOF 单结果；统一只发生在 plan/input identity、stream/window 标识和恢复测试契约。没有幂等 sink 或共同事务时，只能承诺 at-least-once 外部发布。非重放来源还必须由宿主持久化 ingress 字节。</div>
+</section>
+<section id="roadmap">
+  <div class="secthead"><span class="idx">08</span><h2>整体实施路线：四条并行线，两个共同契约</h2></div>
+  <p class="sub">不建议七个专题各自扩张。共同语义应先收口到<strong>版本化窗口事件</strong>和<strong>执行控制面阶段</strong>；真实格式/MCAP 与 JIT fuzz 可独立推进，形式化和恢复复用同一 trace/window 身份。</p>
+  <ol class="tasks">
+    <li><span class="idx">S0</span><div><strong>基线与表征，不改变执行结果</strong><p>完成窗口边界、五路径阶段、形式化 coverage 和真实样本证据基线；修正过时术语。明确 legacy 输出、单 session、有限 parity 和 raw projection 的当前含义。</p></div></li>
+    <li><span class="idx">S1</span><div><strong>三个可独立交付的 P0 切片</strong><p><strong>A：</strong>fuzz workspace + 两个 target + 确定性 seed/replay；<strong>B：</strong>真实样本 manifest + 四个原始真实匹配 + MCAP M0/M1；<strong>C：</strong>窗口表征 + opt-in windows-v1 + Portable 接入公共 BackendSupport/StageError。</p></div></li>
+    <li><span class="idx">S2</span><div><strong>真实场景闭环与恢复语义</strong><p>MCAP M2–M4 完成 zstd/Twist/ChunkIndex；实现 input replay + 幂等发布账本；RecordInput Lean 核心模型；fuzz guard-page、错误矩阵和 nightly；共享 FunctionFacts 与 RunLimits。</p></div></li>
+    <li><span class="idx">S3</span><div><strong>长期增强，按证据逐层推进</strong><p>解释器 snapshot → Streaming 模型 → SQL typed-plan 核心 → JIT 抽象 IR translation validation；输入绑定逐 adapter 收敛，MCP 只接控制面报告。每一步保留 legacy 适配与明确未覆盖项。</p></div></li>
+  </ol>
+  <h3>依赖关系</h3>
+  <div class="tablewrap"><table><thead><tr><th>共同契约</th><th>谁先使用</th><th>约束</th></tr></thead><tbody>
+    <tr><td><strong>window/end/error + window_id/source range</strong></td><td>CLI、stream fuzz、Streaming 模型、replay/snapshot</td><td>先冻结 legacy 和 EOF/失败语义；后续所有 oracle 复用同一事件日志，不各自发明窗口编号。</td></tr>
+    <tr><td><strong>Validate → Authorize → Preflight → Bind → Execute → Release</strong></td><td>Portable、关系 Plan、L2、UDF、MCP、恢复</td><td>先抽类型和报告，不改求值器；恢复是新授权，cache/prepared 不携带权限。</td></tr>
+    <tr><td><strong>样本与 plan/input identity</strong></td><td>真实语料、MCAP、fuzz artifact、恢复</td><td>统一记录不可变版本、SHA、schema、producer 和 expected；digest 不冒充来源认证。</td></tr>
+    <tr><td><strong>证据等级标签</strong></td><td>README、报告、CI、coverage manifest</td><td>original/projection、synthetic/real、proved/checked/differential/unverified 分开，禁止混算。</td></tr>
+  </tbody></table></div>
+  <h3>建议多 agent 实施分工</h3>
+  <div class="grid two">
+    <div class="box"><h3>可并行</h3><ul><li><strong>Fuzz agent：</strong>fuzz/、确定性回归和 nightly。</li><li><strong>Corpus agent：</strong>conformance/kaitai/real*、样本和 oracle。</li><li><strong>MCAP agent：</strong>conformance/mcap、loom-mcap-ingress、docs/mcap.md。</li><li><strong>Formal agent：</strong>coverage matrix、RecordCore/StreamModel。</li></ul></div>
+    <div class="box"><h3>需要串行或单一 owner</h3><ul><li><code>distribution/stream.rs</code>、<code>runtime/streaming.rs</code>、<code>distribution/cli.rs</code>：窗口事件 owner。</li><li><code>docs/program-distribution.md</code>：由窗口 owner 统一修改，其他专题提供评审。</li><li><code>loom-ir-core/execution</code>：控制面 owner，Portable 先接，其他 adapter 后迁移。</li><li>recovery 在窗口 ID/source ordinal 稳定后开始，避免重复改 API。</li></ul></div>
+  </div>
+  <div class="callout"><strong>完成定义不是“代码合入”，而是证据闭环：</strong>每个切片必须有真实输入或结构化 seed、可重放 oracle、负例与预算边界、legacy 兼容验证、精确支持范围和 CI 命令。任何未完成的形式化、完整格式或 exactly-once 声称都必须留在 unverified/非目标栏。</div>
+  <h3>总体验收门槛</h3>
+  <div class="grid two">
+    <div class="box"><h3>工程正确性</h3><ul><li>现有 loom-sql JIT、portable、scan 测试保持通过，相关 DuckDB/ARM64/formal gates 按改动运行。</li><li>fuzz 无未解释 mismatch、crash、timeout，artifact 可重放和缩减。</li><li>legacy CLI 和 Rust API 保持兼容；显式 backend 与授权顺序不回归。</li><li>流式后续失败有终态，缺失 end/error 判 incomplete。</li></ul></div>
+    <div class="box"><h3>产品与证据</h3><ul><li>四个原始布局各有真实样本；projection 单独报告。</li><li>真实 MCAP 的 zstd/Twist/ChunkIndex 切片与官方全扫描/ROS 2 oracle 一致。</li><li>恢复以 replay 为参照，ID/hash 冲突和版本/输入变化 fail closed。</li><li>coverage matrix 能区分模型证明、Rust 检查、有限差分与未验证项。</li></ul></div>
+  </div>
+</section>
+<section id="evidence">
+  <div class="secthead"><span class="idx">09</span><h2>基线、方法与验证范围</h2></div>
+  <p class="sub">报告基于本地 <code>/Users/macintoshhd/src/loom</code>，HEAD 与 <code>origin/main</code> 一致。七项专题均由只读 agent 核查本地实现、测试和文档后交叉整合；报告中的新增模块、协议、样本和命令均为建议，<strong>不代表对应功能已经实现</strong>。</p>
+  <div class="tablewrap"><table><thead><tr><th>已实际执行</th><th>结果</th><th>没有据此宣称</th></tr></thead><tbody>
+    <tr><td><code>cargo test --release --locked -p loom-sql --features jit</code></td><td class="ok">97 passed / 0 failed</td><td>不等于生成 native code 已被形式化证明</td></tr>
+    <tr><td><code>cargo test --release --locked -p loom-sql --no-default-features --features portable</code></td><td class="ok">20 passed / 0 failed</td><td>不等于所有真实格式和任意输入均兼容</td></tr>
+    <tr><td><code>cargo test --release --locked -p loom-substrait-scan</code></td><td class="ok">36 passed / 0 failed</td><td>不等于完整 workspace、DuckDB、Lean/K、ARM64 CI 已通过</td></tr>
+    <tr><td><code>cargo clippy --release --locked -p loom-sql --features jit -- -D warnings</code></td><td class="ok">通过</td><td>静态 lint 通过不等于 native 执行语义或内存安全证明</td></tr>
+  </tbody></table></div>
+  <div class="box">
+    <h3>主要本地证据</h3>
+    <ul>
+      <li><code>contrib/sql-ext/src/jit/</code>：LLVM lowering、native cache、固定与可变 record 执行。</li>
+      <li><code>crates/loom-substrait-scan/src/record/decode/stream.rs</code>：可恢复解码状态机。</li>
+      <li><code>conformance/kaitai/results.md</code>：20 个上游 schema 的逐项结果与拒绝原因。</li>
+      <li><code>contrib/sql-ext/src/distribution/stream.rs</code>：授权、输入上限、push/finish 和 poison 语义。</li>
+      <li><code>contrib/sql-ext/tests/streaming.rs</code>：切分、窗口、失败、pipe 和预算回归。</li>
+      <li><code>docs/runtime.md</code>：形式化与宿主必须承担的验证边界。</li>
+      <li><code>conformance/kaitai/samples.py</code>、<code>cases.cjs</code>：MCAP 合成输入和 raw-body oracle 的实际范围。</li>
+      <li><code>crates/loom-ir-core/src/substrait/plan/</code>、<code>contrib/sql-ext/src/distribution/</code>：共享验证骨架与控制面差异。</li>
+      <li><code>contrib/kloom/formal/</code>、<code>src/kloom.k</code>、<code>crates/loom-ffi/tests/semantic_parity.rs</code>：模型定理、K spec 和有限 parity 的证据等级。</li>
+      <li><code>contrib/sql-ext/src/runtime/streaming.rs</code>、<code>jit/stream.rs</code>：聚合、游标、预算与恢复所需逻辑状态。</li>
+    </ul>
+  </div>
+</section>
+</main>
+<footer><span>Loom · 技术方案评估 · 2026-12-17</span><span>基线 9f5d077 · 方案待评审后实施</span></footer>
+</body>
+</html>

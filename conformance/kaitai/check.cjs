@@ -15,14 +15,13 @@ const repo = 'kaitai-io/kaitai_struct_formats'
 const target = path.resolve(__dirname, '../../target')
 const loom = process.env.LOOM || path.join(target, 'release/loom')
 const cache = path.join(target, 'program-demo/ilf-compat')
-const flags = new Set(process.argv.slice(2))
-for (const flag of flags) assert(['--offline', '--update', '--jit'].includes(flag), 'unknown flag ' + flag)
+const flags = new Set()
 
-function sources(work) {
+function sources(work, offline = flags.has('--offline')) {
   const archive = path.join(cache, revision + '.tar.gz')
   let source = archive
   if (!fs.existsSync(archive)) {
-    assert(!flags.has('--offline'), 'missing cached ' + archive)
+    assert(!offline, 'missing cached ' + archive)
     source = path.join(work, 'download.tar.gz')
     execFileSync('curl', ['-fsSL', '--retry', '3', '--max-time', '90', '-o', source,
       'https://codeload.github.com/' + repo + '/tar.gz/' + revision])
@@ -209,6 +208,14 @@ async function check(work) {
     tests.filter(t => t.full).length, tests.filter(t => !t.full).length, tests.filter(t => t.project).length)
 }
 
-fs.mkdirSync(cache, { recursive: true })
-const work = fs.mkdtempSync(path.join(cache, 'check-'))
-check(work).finally(() => fs.rmSync(work, { recursive: true, force: true }))
+module.exports = { compare, flatten, invoke, matrix, reference, sources }
+
+if (require.main === module) {
+  for (const arg of process.argv.slice(2)) {
+    assert(['--offline', '--update', '--jit'].includes(arg), 'unknown flag ' + arg)
+    flags.add(arg)
+  }
+  fs.mkdirSync(cache, { recursive: true })
+  const work = fs.mkdtempSync(path.join(cache, 'check-'))
+  check(work).finally(() => fs.rmSync(work, { recursive: true, force: true }))
+}

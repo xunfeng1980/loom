@@ -32,6 +32,18 @@ pub enum Backend {
     DuckDbNative,
 }
 
+impl Backend {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Interpreter => "interp",
+            Self::Auto => "auto",
+            Self::Jit => "jit",
+            Self::DuckDb => "duckdb",
+            Self::DuckDbNative => "duckdb-native",
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Execution {
     pub rows: Vec<Vec<Cell>>,

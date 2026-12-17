@@ -1,0 +1,129 @@
+{
+  "format": "loom-kaitai-real-expected/1",
+  "case": "stl/numpy-stl-tetrahedron",
+  "consumedBytes": 284,
+  "columns": [
+    "header",
+    "num_triangles",
+    "normal_x",
+    "normal_y",
+    "normal_z",
+    "vertices_0_x",
+    "vertices_0_y",
+    "vertices_0_z",
+    "vertices_1_x",
+    "vertices_1_y",
+    "vertices_1_z",
+    "vertices_2_x",
+    "vertices_2_y",
+    "vertices_2_z",
+    "abr"
+  ],
+  "rows": [
+    [
+      "6e756d70792d73746c2028332e322e302920323032362d31322d31372032323a33363a34352e343031343334204c6f6f6d207465747261686564726f6e20202020202020202020202020202020202020",
+      4,
+      0,
+      0,
+      1,
+      0,
+      0,
+      0,
+      1,
+      0,
+      0,
+      0,
+      1,
+      0,
+      0
+    ],
+    [
+      "6e756d70792d73746c2028332e322e302920323032362d31322d31372032323a33363a34352e343031343334204c6f6f6d207465747261686564726f6e20202020202020202020202020202020202020",
+      4,
+      1,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      1,
+      0,
+      0,
+      0,
+      1,
+      0
+    ],
+    [
+      "6e756d70792d73746c2028332e322e302920323032362d31322d31372032323a33363a34352e343031343334204c6f6f6d207465747261686564726f6e20202020202020202020202020202020202020",
+      4,
+      0,
+      1,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      1,
+      1,
+      0,
+      0,
+      0
+    ],
+    [
+      "6e756d70792d73746c2028332e322e302920323032362d31322d31372032323a33363a34352e343031343334204c6f6f6d207465747261686564726f6e20202020202020202020202020202020202020",
+      4,
+      -1,
+      -1,
+      -1,
+      1,
+      0,
+      0,
+      0,
+      0,
+      1,
+      0,
+      1,
+      0,
+      0
+    ]
+  ],
+  "truncations": [
+    {
+      "bytes": 0,
+      "label": "empty",
+      "category": "unexpected-eof",
+      "loomStatus": 1,
+      "emittedRows": 0
+    },
+    {
+      "bytes": 79,
+      "label": "header-minus-1",
+      "category": "unexpected-eof",
+      "loomStatus": 1,
+      "emittedRows": 0
+    },
+    {
+      "bytes": 83,
+      "label": "triangle-count-minus-1",
+      "category": "unexpected-eof",
+      "loomStatus": 1,
+      "emittedRows": 0
+    },
+    {
+      "bytes": 133,
+      "label": "first-triangle-minus-1",
+      "category": "unexpected-eof",
+      "loomStatus": 1,
+      "emittedRows": 0
+    },
+    {
+      "bytes": 283,
+      "label": "last-triangle-minus-1",
+      "category": "unexpected-eof",
+      "loomStatus": 1,
+      "emittedRows": 0
+    }
+  ]
+}

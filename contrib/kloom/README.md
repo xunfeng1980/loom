@@ -35,7 +35,7 @@ The Rust harness that invokes krun returns one of four typed outcomes:
 |---------|---------|--------------|
 | `ProducedTrace` | krun ran and emitted a reference trace | Compared against native trace |
 | `SkippedRefereeAbsent` | krun/kompile missing or timed out | Recorded skip; route proceeds |
-| `UnsupportedProgram` | Reserved for unmodelled constructs the harness cannot serialize. With `Min`/`Max` and `Bytes` now modelled, no construct currently triggers it — kept as a forward guard. | Recorded skip; route proceeds |
+| `UnsupportedProgram` | The program contains an unmodelled construct that the harness cannot faithfully serialize. `If` and `Bitcast` currently trigger this outcome; `Min`/`Max` and `Bytes` are modelled. | Recorded skip; route proceeds |
 | Hard error (garbled / non-zero exit) | K present but output unusable | Fail-closed |
 
 - `SkippedRefereeAbsent` and `UnsupportedProgram` do **not** disable the native

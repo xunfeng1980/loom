@@ -2,47 +2,55 @@
 //! limits, machine code or external connection are retained here.
 use super::{Decoder, HostPolicy, Program};
 use crate::{Backend, Execution, Limits};
-use anyhow::{bail, ensure, Result};
+use anyhow::{ensure, Result};
 use serde::Serialize;
 use std::sync::OnceLock;
 
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-#[serde(tag = "status", rename_all = "snake_case")]
-pub enum BackendCapability {
-    Supported {
-        /// Limit on supplied decoder rows. Host budgets can be tighter.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        max_input_rows: Option<usize>,
-    },
-    Disabled {
-        reason: &'static str,
-    },
-    Unsupported {
-        reason: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        detail: Option<&'static str>,
-    },
-    /// An unexpected preflight failure must never select another backend.
-    Error {
-        reason: String,
-    },
+pub use loom_ir_core::execution::{BackendSupport as BackendCapability, StageError};
+
+fn preflight_error(reason: &str) -> StageError {
+    StageError::Preflight(reason.to_owned())
 }
 
-impl BackendCapability {
-    pub fn supported(&self) -> bool {
-        matches!(self, Self::Supported { .. })
+fn support_error(support: &BackendCapability) -> Option<StageError> {
+    match support {
+        BackendCapability::Supported { .. } => None,
+        BackendCapability::Disabled { reason } => {
+            Some(StageError::Capability((*reason).to_owned()))
+        }
+        BackendCapability::Unsupported { reason, detail } => Some(StageError::Capability(
+            detail.map_or_else(|| reason.clone(), |detail| (*detail).to_owned()),
+        )),
+        BackendCapability::Error { reason } => Some(preflight_error(reason)),
     }
+}
 
+trait BackendCapabilityExt {
+    fn require(&self) -> Result<()>;
+}
+
+impl BackendCapabilityExt for BackendCapability {
     fn require(&self) -> Result<()> {
+        let Some(error) = support_error(self) else {
+            return Ok(());
+        };
         match self {
-            Self::Supported { .. } => Ok(()),
-            Self::Disabled { reason } => bail!(*reason),
             Self::Unsupported {
                 reason,
-                detail: Some(detail),
-            } => Err(anyhow::Error::msg(*detail).context(reason.clone())),
-            Self::Unsupported { reason, .. } | Self::Error { reason } => bail!(reason.clone()),
+                detail: Some(_),
+            } => Err(anyhow::Error::new(error).context(reason.clone())),
+            _ => Err(error.into()),
         }
+    }
+}
+
+fn auto_backend(support: &BackendCapability) -> Result<Backend> {
+    match support {
+        BackendCapability::Supported { .. } => Ok(Backend::Jit),
+        BackendCapability::Disabled { .. } | BackendCapability::Unsupported { .. } => {
+            Ok(Backend::Interpreter)
+        }
+        BackendCapability::Error { reason } => Err(preflight_error(reason).into()),
     }
 }
 
@@ -210,13 +218,7 @@ impl Program {
                 self.duckdb_native().require()?;
                 Backend::DuckDbNative
             }
-            Backend::Auto => match self.jit() {
-                BackendCapability::Supported { .. } => Backend::Jit,
-                BackendCapability::Disabled { .. } | BackendCapability::Unsupported { .. } => {
-                    Backend::Interpreter
-                }
-                BackendCapability::Error { reason } => bail!(reason.clone()),
-            },
+            Backend::Auto => auto_backend(self.jit())?,
         };
         Ok(PreparedProgram {
             program: self,
@@ -304,4 +306,32 @@ pub(crate) fn check_len(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unexpected_support_error_is_preflight_for_explicit_and_auto() {
+        let support = BackendCapability::Error {
+            reason: "internal preflight failure".into(),
+        };
+        assert_eq!(
+            support_error(&support),
+            Some(StageError::Preflight("internal preflight failure".into()))
+        );
+
+        let explicit = support.require().unwrap_err();
+        let automatic = auto_backend(&support).unwrap_err();
+        for error in [&explicit, &automatic] {
+            let stage = error.downcast_ref::<StageError>().unwrap();
+            assert_eq!(stage.code(), "preflight");
+            assert_eq!(stage.detail(), "internal preflight failure");
+            assert_eq!(error.to_string(), "internal preflight failure");
+            assert_eq!(format!("{error:#}"), "internal preflight failure");
+        }
+        assert_eq!(explicit.to_string(), automatic.to_string());
+        assert_eq!(format!("{explicit:#}"), format!("{automatic:#}"));
+    }
 }

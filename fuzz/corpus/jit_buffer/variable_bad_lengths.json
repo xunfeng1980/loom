@@ -1,0 +1,41 @@
+{
+  "plan": {
+    "Variable": {
+      "query": "GlobalAggregate",
+      "signed_length": true,
+      "rows": [
+        {
+          "temperature": 19,
+          "length": "Exact",
+          "payload": [
+            1,
+            2,
+            3,
+            4
+          ],
+          "humidity": 0
+        },
+        {
+          "temperature": 20,
+          "length": "Exact",
+          "payload": [],
+          "humidity": 0
+        },
+        {
+          "temperature": 31,
+          "length": "NegativeOne",
+          "payload": [
+            9
+          ],
+          "humidity": 45
+        }
+      ],
+      "mutation": "None"
+    }
+  },
+  "budgets": {
+    "steps": "Default",
+    "cells": "Default",
+    "bytes": "Default"
+  }
+}

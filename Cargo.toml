@@ -11,11 +11,13 @@ members = [
     "crates/loom-lance-ingress",
     "crates/loom-lance-layout",
     "crates/loom-parquet-ingress",
+    "crates/loom-mcap-ingress",
     "crates/loom-safetensors-layout",
     "crates/loom-substrait-scan",
     "contrib/duckdb-ext/rust",
     "contrib/sql-ext",
 ]
+exclude = ["fuzz"]
 
 # Shared dependency versions — all downstream crates reference these via `.workspace = true`.
 # Pinned to exact versions from STACK.md to prevent version skew (PITFALLS P9).

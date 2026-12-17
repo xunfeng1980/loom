@@ -21,7 +21,11 @@ Use [`loom compile` and `loom run`](program-distribution.md) to ship a reusable 
 Use [`loom compile analyze.sql --schema sensor.ksy -o analyze.substrait`](kaitai.md) to package a Kaitai reader and SQL together.
 Use [`loom run --input -`](program-distribution.md#stream-files-and-pipes)
 for stdin or `--stream` for incremental file reads. The interpreter can
-publish JSON results before EOF with `--window-rows N`.
+publish JSON results before EOF with `--window-rows N`. The default
+`--output-format legacy` preserves the original JSON lines. Streaming callers
+can opt into `--output-format windows-v1` for versioned `window`, `end` and
+`error` NDJSON events with source-row ranges and an explicit terminal state.
+See the [window output contract](program-distribution.md#window-event-output).
 
 Use [`loom inspect`](program-distribution.md#check-host-permissions-and-data-errors)
 on the host or device to list supported backends and input limits along

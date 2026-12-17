@@ -1,12 +1,84 @@
-use super::{HostPolicy, Program, StreamOptions, MAX_PROGRAM};
-use crate::{Backend, Cell, Execution, Limits};
+use super::{HostPolicy, Program, StreamEvent, StreamOptions, MAX_PROGRAM};
+use crate::{Backend, Cell, Limits};
 use anyhow::{bail, ensure, Context, Result};
 use std::{
     fs::File,
     io::{Read, Write},
 };
 
-pub const USAGE: &str = "loom run PROGRAM.substrait [--input FILE|-] [--stream] [--chunk-bytes N] [--max-input-bytes N] [--max-record-bytes N] [--window-rows N] [--backend interp|jit|duckdb|duckdb-native] [--allow CAP,...|none] [--allow-functions SIG,...|none] [--on-error abort|reject] [--reject-nullable] [--max-steps N] [--max-cells N] [--max-bytes N]";
+pub const USAGE: &str = "loom run PROGRAM.substrait [--input FILE|-] [--stream] [--chunk-bytes N] [--max-input-bytes N] [--max-record-bytes N] [--window-rows N] [--output-format legacy|windows-v1] [--backend interp|jit|duckdb|duckdb-native] [--allow CAP,...|none] [--allow-functions SIG,...|none] [--on-error abort|reject] [--reject-nullable] [--max-steps N] [--max-cells N] [--max-bytes N]";
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum OutputFormat {
+    Legacy,
+    WindowsV1,
+}
+
+#[derive(Default)]
+struct OutputProgress {
+    next_window_id: u64,
+    next_source_row: u64,
+    started: bool,
+}
+
+#[derive(Debug)]
+struct SinkError(anyhow::Error);
+
+impl std::fmt::Display for SinkError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for SinkError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.0.source()
+    }
+}
+
+fn write_output(output: &mut dyn Write, value: &impl serde::Serialize) -> Result<()> {
+    (|| {
+        serde_json::to_writer(&mut *output, value)?;
+        writeln!(output)?;
+        output.flush()?;
+        Ok(())
+    })()
+    .map_err(|error| SinkError(error).into())
+}
+
+fn error_code(error: &anyhow::Error, progress: &OutputProgress) -> &'static str {
+    if error.chain().any(|e| e.is::<super::PolicyDenial>()) {
+        return "policy_denied";
+    }
+    if error.chain().any(|e| e.is::<std::io::Error>()) {
+        return "input_io";
+    }
+    let message = format!("{error:#}");
+    if message.contains("budget exceeded") || message.contains("limit exceeded") {
+        return "resource_limit";
+    }
+    if !progress.started {
+        "preflight_error"
+    } else {
+        "invalid_input"
+    }
+}
+
+#[derive(serde::Serialize)]
+struct ErrorEvent<'a> {
+    protocol: &'static str,
+    r#type: &'static str,
+    r#final: bool,
+    next_window_id: u64,
+    next_source_row: u64,
+    error: ErrorDetail<'a>,
+}
+
+#[derive(serde::Serialize)]
+struct ErrorDetail<'a> {
+    code: &'static str,
+    message: &'a str,
+}
 #[cfg(feature = "frontend")]
 pub const COMPILE_USAGE: &str = "loom compile (QUERY.sql [--schema FORMAT.ksy] | FORMAT.ksy) -o PROGRAM.substrait [--on-error abort|reject] [--reject-nullable]";
 pub const INSPECT_USAGE: &str = "loom inspect PROGRAM.substrait";
@@ -148,7 +220,63 @@ pub fn inspect_cli(mut args: impl Iterator<Item = String>) -> Result<()> {
     Ok(())
 }
 
-pub fn run_cli(mut args: impl Iterator<Item = String>) -> Result<()> {
+pub fn run_cli(args: impl Iterator<Item = String>) -> Result<()> {
+    run_cli_with_io(args, std::io::stdin().lock(), std::io::stdout().lock())
+}
+
+#[doc(hidden)]
+pub fn run_cli_with_io(
+    args: impl Iterator<Item = String>,
+    mut input: impl Read,
+    mut output: impl Write,
+) -> Result<()> {
+    let args = args.collect::<Vec<_>>();
+    let format = if args
+        .windows(2)
+        .any(|arg| arg == ["--output-format", "windows-v1"])
+    {
+        OutputFormat::WindowsV1
+    } else {
+        OutputFormat::Legacy
+    };
+    let mut progress = OutputProgress::default();
+    let result = run_cli_inner(
+        args.into_iter(),
+        format,
+        &mut progress,
+        &mut input,
+        &mut output,
+    );
+    if let Err(error) = result {
+        if format == OutputFormat::WindowsV1 && !error.chain().any(|e| e.is::<SinkError>()) {
+            let message = format!("{error:#}");
+            write_output(
+                &mut output,
+                &ErrorEvent {
+                    protocol: "loom-window-output/v1",
+                    r#type: "error",
+                    r#final: true,
+                    next_window_id: progress.next_window_id,
+                    next_source_row: progress.next_source_row,
+                    error: ErrorDetail {
+                        code: error_code(&error, &progress),
+                        message: &message,
+                    },
+                },
+            )?;
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn run_cli_inner(
+    mut args: impl Iterator<Item = String>,
+    format: OutputFormat,
+    progress: &mut OutputProgress,
+    input_reader: &mut dyn Read,
+    output: &mut dyn Write,
+) -> Result<()> {
     let path = args.next().context(USAGE)?;
     if matches!(path.as_str(), "-h" | "--help") {
         println!("{USAGE}");
@@ -187,12 +315,29 @@ pub fn run_cli(mut args: impl Iterator<Item = String>) -> Result<()> {
             "--max-input-bytes" => stream.max_input_bytes = value.parse()?,
             "--max-record-bytes" => stream.max_record_bytes = value.parse()?,
             "--window-rows" => stream.window_rows = Some(value.parse()?),
+            "--output-format" => {
+                ensure!(matches!(value.as_str(), "legacy" | "windows-v1"), USAGE)
+            }
             "--max-steps" => limits.max_steps = value.parse()?,
             "--max-cells" => limits.max_cells = value.parse()?,
             "--max-bytes" => limits.max_bytes = value.parse()?,
             _ => anyhow::bail!(USAGE),
         }
     }
+    let streaming = input.as_deref() == Some("-")
+        || [
+            "--stream",
+            "--chunk-bytes",
+            "--max-input-bytes",
+            "--max-record-bytes",
+            "--window-rows",
+        ]
+        .iter()
+        .any(|flag| seen.contains(*flag));
+    ensure!(
+        format == OutputFormat::Legacy || streaming,
+        "--output-format windows-v1 requires streaming execution"
+    );
     let program = Program::load(&read(&path, MAX_PROGRAM)?)?;
     let mut policy = match allow {
         Some(v) => HostPolicy::only(&list(&v))?,
@@ -216,43 +361,91 @@ pub fn run_cli(mut args: impl Iterator<Item = String>) -> Result<()> {
         columns: &'a [String],
         rows: Vec<Vec<Cell>>,
     }
-    let emit = |result: Execution| -> Result<()> {
-        let mut stdout = std::io::stdout().lock();
-        serde_json::to_writer(
-            &mut stdout,
-            &Output {
-                columns,
-                rows: result.rows,
-            },
-        )?;
-        writeln!(stdout)?;
-        stdout.flush()?;
+    #[derive(serde::Serialize)]
+    struct WindowOutput<'a> {
+        protocol: &'static str,
+        r#type: &'static str,
+        window_id: u64,
+        first: u64,
+        last: u64,
+        r#final: bool,
+        backend: &'static str,
+        columns: &'a [String],
+        rows: Vec<Vec<Cell>>,
+    }
+    #[derive(serde::Serialize)]
+    struct EndOutput {
+        protocol: &'static str,
+        r#type: &'static str,
+        r#final: bool,
+        window_count: u64,
+        source_rows: u64,
+    }
+    let emit_event = |event: StreamEvent| -> Result<()> {
+        match event {
+            StreamEvent::Window(window) => {
+                write_output(
+                    output,
+                    &WindowOutput {
+                        protocol: "loom-window-output/v1",
+                        r#type: "window",
+                        window_id: window.window_id,
+                        first: window.first,
+                        last: window.last,
+                        r#final: false,
+                        backend: window.execution.backend.as_str(),
+                        columns,
+                        rows: window.execution.rows,
+                    },
+                )?;
+                progress.next_window_id = window.window_id + 1;
+                progress.next_source_row = window.last;
+            }
+            StreamEvent::End(end) => write_output(
+                output,
+                &EndOutput {
+                    protocol: "loom-window-output/v1",
+                    r#type: "end",
+                    r#final: true,
+                    window_count: end.window_count,
+                    source_rows: end.source_rows,
+                },
+            )?,
+        }
         Ok(())
     };
-    if input.as_deref() == Some("-")
-        || [
-            "--stream",
-            "--chunk-bytes",
-            "--max-input-bytes",
-            "--max-record-bytes",
-            "--window-rows",
-        ]
-        .iter()
-        .any(|flag| seen.contains(*flag))
-    {
+    if streaming {
         let name = input.context("stream requires --input")?;
         let session = program.stream(backend, &limits, &policy, stream)?;
-        if name == "-" {
-            return session.read_from(std::io::stdin().lock(), emit);
-        }
-        let file = File::open(&name).with_context(|| format!("open {name}"))?;
-        let metadata = file.metadata()?;
-        ensure!(metadata.is_file(), "expected regular file or --input -");
-        ensure!(
-            metadata.len() <= stream.max_input_bytes,
-            "stream input byte limit exceeded"
-        );
-        return session.read_from(file, emit);
+        let mut file = if name == "-" {
+            None
+        } else {
+            let file = File::open(&name).with_context(|| format!("open {name}"))?;
+            let metadata = file.metadata()?;
+            ensure!(metadata.is_file(), "expected regular file or --input -");
+            ensure!(
+                metadata.len() <= stream.max_input_bytes,
+                "stream input byte limit exceeded"
+            );
+            Some(file)
+        };
+        let reader: &mut dyn Read = match &mut file {
+            Some(file) => file,
+            None => input_reader,
+        };
+        progress.started = true;
+        return match format {
+            OutputFormat::Legacy => session.read_from(reader, |result| {
+                write_output(
+                    output,
+                    &Output {
+                        columns,
+                        rows: result.rows,
+                    },
+                )
+            }),
+            OutputFormat::WindowsV1 => session.read_from_events(reader, emit_event),
+        };
     }
     let prepared = program.prepare(backend)?;
     let bytes = input
@@ -270,5 +463,13 @@ pub fn run_cli(mut args: impl Iterator<Item = String>) -> Result<()> {
             })
         })
         .transpose()?;
-    emit(prepared.run_authorized(bytes.as_deref(), &limits, &policy)?)
+    write_output(
+        output,
+        &Output {
+            columns,
+            rows: prepared
+                .run_authorized(bytes.as_deref(), &limits, &policy)?
+                .rows,
+        },
+    )
 }

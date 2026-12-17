@@ -1,0 +1,61 @@
+{
+  "format": "loom-mcap-corpus/v1",
+  "samples": [
+    {
+      "id": "rosbag2/cdr_test",
+      "evidence": "real-rosbag2-test-recording",
+      "path": "cdr_test_0.mcap",
+      "bytes": 10626,
+      "sha256": "deb2e9e548cb853b04c7e005eb34ecbc95034fbf1e4bf442bade6b6e7bec561f",
+      "source": {
+        "repository": "https://github.com/ros2/rosbag2",
+        "commit": "de2c32d9d06e75375ad8369dd3bf00632473177c",
+        "path": "rosbag2_tests/resources/mcap/cdr_test/cdr_test_0.mcap",
+        "url": "https://raw.githubusercontent.com/ros2/rosbag2/de2c32d9d06e75375ad8369dd3bf00632473177c/rosbag2_tests/resources/mcap/cdr_test/cdr_test_0.mcap",
+        "git_blob_sha1": "d9fdc0210aa32ce590eb1ad0a5956fd32cc2159f"
+      },
+      "producer": {
+        "name": "rosbag2 MCAP storage plugin / libmcap",
+        "library_record": "libmcap 0.8.0",
+        "profile": "ros2",
+        "metadata_path": "cdr_test_metadata.yaml",
+        "metadata_sha256": "0bb895d8b84dd3b24cc34bac1b93bed5f4da1422df73f60e51dffe892c67d5aa"
+      },
+      "license": {
+        "spdx_id": "Apache-2.0",
+        "path": "LICENSE-rosbag2.txt",
+        "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+        "evidence": "https://raw.githubusercontent.com/ros2/rosbag2/de2c32d9d06e75375ad8369dd3bf00632473177c/LICENSE"
+      },
+      "privacy_review": "Upstream deterministic test data only: test_msgs BasicTypes and Arrays on /test_topic and /array_topic. No camera, microphone, location, personal identity, host path, or network capture fields.",
+      "container_scope": {
+        "compression": "uncompressed",
+        "chunk_count": 1,
+        "message_count": 7,
+        "message_encoding": "cdr",
+        "schema_encoding": "ros2msg",
+        "has_data_end": true,
+        "has_summary": true,
+        "has_summary_offsets": true,
+        "has_chunk_index": true,
+        "has_message_indexes": true
+      },
+      "oracle": {
+        "path": "expected.json",
+        "sha256": "4edbd2fd5092b0aa7dcd3ec7b880056bb0adef4199a49edd59e8338d66083f16",
+        "kind": "official MCAP container and raw-message metadata; no CDR decoding",
+        "implementation": "https://github.com/foxglove/mcap/tree/main/python/mcap",
+        "package": "mcap",
+        "version": "1.7.0",
+        "wheel_sha256": "472c93a96511a24342b1b6c70fe3021a555de27c1d91ecfd3c6a2e2fb9ba37b3",
+        "generator": "official_oracle.py",
+        "validate_crcs": true
+      },
+      "acceptance": [
+        "M0 real rosbag2 container evidence",
+        "M1 complete uncompressed container validation"
+      ],
+      "out_of_scope": "This is not the report's final zstd / geometry_msgs Twist / three-nonempty-chunk core. ROS 2 decoded rows, SQL results, and ChunkIndex pruning oracles remain blocked on a matching privacy-cleared Twist recording and ROS 2 conditions."
+    }
+  ]
+}

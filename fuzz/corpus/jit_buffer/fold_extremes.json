@@ -1,0 +1,18 @@
+{
+  "plan": {
+    "Fold": {
+      "values": [
+        -2147483648,
+        20,
+        21,
+        2147483647
+      ],
+      "mutation": "None"
+    }
+  },
+  "budgets": {
+    "steps": "Default",
+    "cells": "Default",
+    "bytes": "Default"
+  }
+}

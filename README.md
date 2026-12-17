@@ -3,7 +3,7 @@
   Loom
 </h1>
 
-<p align="center">Verified execution for Substrait queries, expressions and decoders.</p>
+<p align="center"><a href="docs/runtime.md#what-the-host-must-check">Verified execution</a> for Substrait queries, expressions and decoders.</p>
 
 <p align="center">
   <a href="docs/cli.md">Quick start</a> ·
@@ -37,7 +37,7 @@ The result is **30,522 tokens × 384 dimensions**. You can now use SQL to
 
 - [Query binary records with SQL and a Kaitai schema](docs/kaitai.md).
 - [Compile SQL once and run it on ARM64 Linux](docs/program-distribution.md) with a standalone interpreter.
-- [Run one verified program on the interpreter, LLVM JIT and DuckDB](docs/program-distribution.md#choose-an-executor-on-the-development-machine).
+- Run one [checked program](docs/runtime.md#what-runs) on the [interpreter, LLVM JIT and DuckDB](docs/program-distribution.md#choose-an-executor-on-the-development-machine).
 - [Read Parquet and Lance](docs/duckdb.md) with the same DuckDB extension.
 - [Run a scalar expression](docs/duckdb-udf.md) on a column, optionally with LLVM JIT.
-- [Run a Substrait query plan](docs/substrait.md#run-a-complete-query-plan) and see [what Loom verifies](docs/runtime.md).
+- [Run a Substrait query plan](docs/substrait.md#run-a-complete-query-plan) and see [what Loom verifies](docs/runtime.md#what-runs).

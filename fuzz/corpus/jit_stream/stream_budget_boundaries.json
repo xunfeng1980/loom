@@ -1,0 +1,56 @@
+{
+  "plan": {
+    "Variable": {
+      "signed_length": false,
+      "rows": [
+        {
+          "temperature": 20,
+          "length": "Exact",
+          "payload": [],
+          "humidity": 0
+        },
+        {
+          "temperature": 20,
+          "length": "Exact",
+          "payload": [],
+          "humidity": 0
+        },
+        {
+          "temperature": 20,
+          "length": "Exact",
+          "payload": [],
+          "humidity": 0
+        }
+      ],
+      "mutation": "None"
+    }
+  },
+  "query": "Extremes",
+  "budgets": {
+    "steps": "Default",
+    "cells": "Default",
+    "bytes": "Default",
+    "record_bytes": {
+      "Around": {
+        "base": 5,
+        "offset": "Exact"
+      }
+    },
+    "input_bytes": {
+      "Around": {
+        "base": 15,
+        "offset": "Exact"
+      }
+    }
+  },
+  "shape": {
+    "chunk_bytes": 1,
+    "partitions": [
+      4,
+      1,
+      0,
+      8
+    ],
+    "empty_tail": 2
+  }
+}

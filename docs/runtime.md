@@ -22,6 +22,33 @@ The default DuckDB build runs without LLVM. Enable `LOOM_UDF_JIT` for
 and [`DecodeScan`](duckdb-foozip.md). The separate Rust MLIR/LLVM backend
 is tested offline against the interpreter.
 
+## Control-plane stages
+
+The five execution paths share stage vocabulary, while their validators,
+capabilities, evaluators and output representations remain path-specific.
+Authorization uses the current call's grants; preflight checks plan support
+without opening input; binding and execution apply fresh input and limits.
+
+| Path | Validate / derive | Authorize / preflight | Bind / execute / release |
+| --- | --- | --- | --- |
+| L2Core physical decode | Verify the Substrait physical extension, kernel, reads and static budgets. | Check host resource grants, then choose a supported lowering or reader. | Bind verified input identity, execute with host limits, then release buffers and reader state. |
+| Substrait relational `Plan` | Validate the relation tree and derive function and source requirements. | Check host grants and selected-backend support separately. | Bind authorized sources, execute in the selected host adapter, then release host batches and connections. |
+| Portable `loom-program/1` | Revalidate the canonical program and derive its closed requirements. | Recheck `HostPolicy` on every run; `prepare` performs pure-plan backend preflight. | Bind a fresh optional buffer and `Limits`, execute the pinned backend, then release owned cells and backend state. |
+| Scalar `ExtendedExpression` UDF | Validate functions, types, steps and the expression-specific limits. | Apply the host UDF policy and compile only a supported expression. | Bind host vectors, execute the interpreter or JIT, then release compiled code and output buffers. |
+| MCP operation | Validate the closed operation and registration revision. | Authenticate and authorize the application operation, then preflight its application budgets. | Bind authorized application resources, execute, apply publication rules, then release operation state. |
+
+`loom_ir_core::execution` defines the host-neutral `BackendSupport` and
+`StageError` types plus minimal `StaticBounds` and `RunLimits`. Portable uses
+these shared types through its existing `distribution::BackendCapability`
+compatibility export. Its JSON wire representation and displayed preflight
+errors remain unchanged. The other paths retain their current execution APIs.
+
+A `HostNativeReader` sidecar routing result is a recommendation to the host,
+not authorization to open or read the input. The host policy decides whether
+fallback is allowed and must separately authorize the selected reader, input
+identity and resource access. An explicitly selected Loom backend still must
+execute the requested plan or return an error.
+
 ## What the host must check
 
 A valid program can still read the wrong field. A BLAKE3 digest detects
@@ -83,6 +110,10 @@ Run from the repository root. Choose the checks for the components you changed.
 | Command | Coverage |
 | --- | --- |
 | `cargo test --release --locked --workspace --no-default-features` | Rust workspace including the Lance and Vortex SDK adapters. Requires `protoc` and `rg`. |
+| `cargo test --manifest-path fuzz/Cargo.toml --locked` | Deterministic interpreter/JIT differential seeds and oracle checks. Coverage-guided runs additionally need nightly and cargo-fuzz; see [fuzz README](../fuzz/README.md). |
+| `cargo test --release --locked -p loom-mcap-ingress && python3 conformance/mcap/check.py` | Bounded MCAP M1 container checks and the real rosbag2 sample. |
+| `node conformance/kaitai/real-check.cjs --offline --suite core` | Four original Kaitai layouts against independently sourced real-producer samples. |
+| `python3 conformance/formal/check_coverage.py` | Machine-readable evidence categories, scoped claims and local documentation links. |
 | `bash scripts/e2e-full.sh` | C ABI, workspace tests, Rust JIT with LLVM/MLIR 22, and K when installed. |
 | `bash scripts/duckdb-smoke-test.sh` | [DuckDB build](duckdb.md#build-and-test), SQL, UDF, HTTP and interpreter checks. Requires Python with Substrait bindings or `uv`. |
 | `bash scripts/full-verifier-test.sh` | Lean, Rust validation, CLI rejection and sensor tests. |

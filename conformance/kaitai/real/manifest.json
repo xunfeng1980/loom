@@ -1,0 +1,134 @@
+{
+  "format": "loom-kaitai-real-samples/1",
+  "ksyRevision": "dec30633bf27276ce2135e1bf294a1eeb9c716a7",
+  "kaitaiCompiler": "0.11.0",
+  "cases": [
+    {
+      "id": "udp/isolated-test-net",
+      "layout": "original:network/udp_datagram",
+      "source": {
+        "url": "https://hub.docker.com/_/gcc",
+        "version": "gcc 14.2.0-bookworm; linux/arm64; image sha256:b99b86a28812b1e6453a231a947dc43d76fe192788a12f344a9b568bf9f5d24c",
+        "producer": "Linux UDP socket sendto plus AF_INET/SOCK_RAW capture",
+        "producerSource": "producers/udp.c",
+        "producerSha256": "ce1fbda03e94eac2920c58f54110ee04e799c05f6508ad99dd2d335dd6468050",
+        "command": "docker network create --driver bridge --internal --subnet 192.0.2.0/24 loom-real-udp && docker run --rm --network loom-real-udp --ip 192.0.2.2 --cap-drop ALL --cap-add NET_RAW -v \"$PWD/conformance/kaitai/real:/work\" -w /work gcc@sha256:b99b86a28812b1e6453a231a947dc43d76fe192788a12f344a9b568bf9f5d24c bash -c 'gcc -std=c11 -O2 -Wall -Wextra -Werror producers/udp.c -o /tmp/produce-udp && /tmp/produce-udp 192.0.2.2 files/isolated-test-net.udp'; status=$?; docker network rm loom-real-udp; exit $status"
+      },
+      "storage": "repo",
+      "file": "files/isolated-test-net.udp",
+      "bytes": 35,
+      "sha256": "fe85e1569180e4296f57d84ffddc2a4fb5ae36cc24ced97d09e82f04d627a20a",
+      "license": {
+        "id": "CC0-1.0",
+        "evidence": "licenses/CC0-1.0.txt",
+        "evidenceSha256": "a2010f343487d3f7618affe54f789f5487602331c0a8d03f49e9a7c547cf0499",
+        "attribution": "Loom contributors; deterministic payload sent only inside an isolated TEST-NET network namespace."
+      },
+      "input": { "slice": "whole-file", "bytes": 35, "sha256": "fe85e1569180e4296f57d84ffddc2a4fb5ae36cc24ced97d09e82f04d627a20a" },
+      "oracle": {
+        "ksy": "network/udp_datagram",
+        "ksySha256": "ed599e447a760b85a154e2f9b0e00f7433977e75ea4f29dca4f814ae2bd1b8a2",
+        "adapter": "real-cases.cjs:udp/isolated-test-net",
+        "expected": "expected/udp-isolated-test-net.json"
+      },
+      "native": { "reader": "real-cases.cjs:udp", "checks": "UDP length, ports, checksum field and payload bytes" },
+      "tags": ["real-producer", "tool-generated", "isolated-network", "TEST-NET"]
+    },
+    {
+      "id": "stl/numpy-stl-tetrahedron",
+      "layout": "original:media/stl",
+      "source": {
+        "url": "https://pypi.org/project/numpy-stl/3.2.0/",
+        "version": "numpy-stl 3.2.0; numpy 2.0.2; Python 3.9.6; macOS arm64",
+        "producer": "numpy-stl binary Mesh.save",
+        "producerSource": "producers/export_stl.py",
+        "producerSha256": "c67e2e24b3ba7d59ada00c1da0b7d66f1320424ac2b43be348ef26914491dbc5",
+        "command": "python3 -m venv target/real-sample-tools && target/real-sample-tools/bin/python -m pip install numpy==2.0.2 numpy-stl==3.2.0 && target/real-sample-tools/bin/python conformance/kaitai/real/producers/export_stl.py conformance/kaitai/real/files/tetrahedron-numpy-stl.stl"
+      },
+      "storage": "repo",
+      "file": "files/tetrahedron-numpy-stl.stl",
+      "bytes": 284,
+      "sha256": "6d3b779cc2ed4fd48d29906b0fc84f2886713c92247cb8477e53ba1475fd26a8",
+      "license": {
+        "id": "CC0-1.0",
+        "evidence": "licenses/CC0-1.0.txt",
+        "evidenceSha256": "a2010f343487d3f7618affe54f789f5487602331c0a8d03f49e9a7c547cf0499",
+        "attribution": "Loom contributors; project-owned tetrahedron geometry."
+      },
+      "producerLicense": {
+        "id": "BSD-3-Clause",
+        "evidence": "licenses/numpy-stl-BSD.txt",
+        "evidenceSha256": "5efff88799d180a757b4db4528d1292922dcd0c27667c885460f9f0e45f88f8c"
+      },
+      "input": { "slice": "whole-file", "bytes": 284, "sha256": "6d3b779cc2ed4fd48d29906b0fc84f2886713c92247cb8477e53ba1475fd26a8" },
+      "oracle": {
+        "ksy": "media/stl",
+        "ksySha256": "bf9fac93edff1b49e795a15a4abb311d690166fe7b38b6400f6958cd72ae67cd",
+        "adapter": "real-cases.cjs:stl/numpy-stl-tetrahedron",
+        "expected": "expected/stl-numpy-stl-tetrahedron.json"
+      },
+      "native": { "reader": "real-cases.cjs:stl", "checks": "80-byte exporter header, triangle count, all float32 vectors and attribute fields" },
+      "tags": ["real-producer", "tool-generated", "multi-record", "nonzero-normals", "exporter-header"]
+    },
+    {
+      "id": "shapefile_index/natural-earth-110m-countries",
+      "layout": "original:geospatial/shapefile_index",
+      "source": {
+        "url": "https://raw.githubusercontent.com/nvkelso/natural-earth-vector/ca96624a56bd078437bca8184e78163e5039ad19/110m_cultural/ne_110m_admin_0_countries.shx",
+        "version": "natural-earth-vector commit ca96624a56bd078437bca8184e78163e5039ad19",
+        "producer": "Natural Earth project shapefile exporter",
+        "command": "curl -fsSL --retry 3 -o conformance/kaitai/real/files/natural-earth-110m-countries.shx https://raw.githubusercontent.com/nvkelso/natural-earth-vector/ca96624a56bd078437bca8184e78163e5039ad19/110m_cultural/ne_110m_admin_0_countries.shx"
+      },
+      "storage": "repo",
+      "file": "files/natural-earth-110m-countries.shx",
+      "bytes": 1516,
+      "sha256": "8b0be2ad97dd484aee5c2ebc98697d5372e832b8ae58a35a661aeef6b985668d",
+      "license": {
+        "id": "LicenseRef-Public-Domain",
+        "evidence": "licenses/Natural-Earth-public-domain.md",
+        "evidenceSha256": "2631b5b39b6d1acc56de75235109b5af2dbb4b0ac5a127b6f06185977247fd4b",
+        "attribution": "Made with Natural Earth. Free vector and raster map data @ naturalearthdata.com."
+      },
+      "input": { "slice": "whole-file", "bytes": 1516, "sha256": "8b0be2ad97dd484aee5c2ebc98697d5372e832b8ae58a35a661aeef6b985668d" },
+      "oracle": {
+        "ksy": "geospatial/shapefile_index",
+        "ksySha256": "6b9067e7e76e4166ddbd66d7f06c33c39d1019f021dbbd62d9a7356855035f75",
+        "adapter": "real-cases.cjs:shapefile_index/natural-earth-110m-countries",
+        "expected": "expected/shapefile-index-natural-earth-110m-countries.json"
+      },
+      "native": { "reader": "real-cases.cjs:shapefileIndex", "checks": "SHX constants, file length, polygon type, nonzero bounding box and every offset/content length" },
+      "tags": ["real-world", "multi-record", "polygon", "nonzero-bounding-box"]
+    },
+    {
+      "id": "glibc_utmp/fictional-multi",
+      "layout": "original:log/glibc_utmp",
+      "source": {
+        "url": "https://hub.docker.com/_/gcc",
+        "version": "gcc 14.2.0-bookworm; Debian glibc 2.36-9+deb12u10; linux/amd64; struct utmp=384; image sha256:b99b86a28812b1e6453a231a947dc43d76fe192788a12f344a9b568bf9f5d24c",
+        "producer": "glibc utmpname/setutent/pututline/endutent API",
+        "producerSource": "producers/utmp.c",
+        "producerSha256": "bc04c854cca80bcb39d9078ce72678d528aaf3b0e6f195b0692b76b2861e5df6",
+        "command": "docker run --rm --platform linux/amd64 --network none --cap-drop ALL -v \"$PWD/conformance/kaitai/real:/work\" -w /work gcc@sha256:b99b86a28812b1e6453a231a947dc43d76fe192788a12f344a9b568bf9f5d24c bash -c 'gcc -std=c11 -O2 -Wall -Wextra -Werror -D_DEFAULT_SOURCE producers/utmp.c -o /tmp/produce-utmp && /tmp/produce-utmp files/fictional-multi.glibc.utmp'"
+      },
+      "storage": "repo",
+      "file": "files/fictional-multi.glibc.utmp",
+      "bytes": 1152,
+      "sha256": "9df414862799c80262fe260ddbada645ad7042f47958e72704a61505eb494fd3",
+      "license": {
+        "id": "CC0-1.0",
+        "evidence": "licenses/CC0-1.0.txt",
+        "evidenceSha256": "a2010f343487d3f7618affe54f789f5487602331c0a8d03f49e9a7c547cf0499",
+        "attribution": "Loom contributors; all identities, timestamps and addresses are fictional constants written to a temporary standalone file."
+      },
+      "input": { "slice": "whole-file", "bytes": 1152, "sha256": "9df414862799c80262fe260ddbada645ad7042f47958e72704a61505eb494fd3" },
+      "oracle": {
+        "ksy": "log/glibc_utmp",
+        "ksySha256": "597d52eaaaeb7374e676e38b3a12ba8ef95745155bc3b71ee899c8cbee849bdf",
+        "adapter": "real-cases.cjs:glibc_utmp/fictional-multi",
+        "expected": "expected/glibc-utmp-fictional-multi.json"
+      },
+      "native": { "reader": "real-cases.cjs:glibcUtmp", "checks": "384-byte ABI records, enums, NUL-preserving strings, exit/session/time/address/reserved fields" },
+      "tags": ["real-producer", "tool-generated", "multi-record", "fictional-identities", "glibc-2.36", "linux-amd64"]
+    }
+  ]
+}

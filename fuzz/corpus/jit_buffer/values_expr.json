@@ -1,0 +1,32 @@
+{
+  "plan": {
+    "Values": {
+      "expr": "Case",
+      "rows": [
+        {
+          "x": -5,
+          "b": true
+        },
+        {
+          "x": 3,
+          "b": null
+        },
+        {
+          "x": 2147483647,
+          "b": false
+        },
+        {
+          "x": null,
+          "b": true
+        }
+      ],
+      "scale": 3,
+      "threshold": 0
+    }
+  },
+  "budgets": {
+    "steps": "Default",
+    "cells": "Default",
+    "bytes": "Default"
+  }
+}
