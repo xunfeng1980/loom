@@ -3737,6 +3737,19 @@ name = "loom-source-ingress"
 version = "0.1.0"
 
 [[package]]
+name = "loom-sql"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "loom-substrait-scan",
+ "prost",
+ "serde_json",
+ "sqlparser",
+ "substrait-prost",
+]
+
+[[package]]
 name = "loom-substrait-scan"
 version = "0.1.0"
 dependencies = [

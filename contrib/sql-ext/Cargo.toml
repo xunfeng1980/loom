@@ -1,0 +1,14 @@
+[package]
+name = "loom-sql"
+version = "0.1.0"
+edition = "2021"
+description = "Standalone SQL frontend and bounded Substrait executor for Loom"
+
+[dependencies]
+anyhow = "1"
+blake3.workspace = true
+loom-substrait-scan = { path = "../../crates/loom-substrait-scan" }
+prost = "0.14"
+serde_json.workspace = true
+sqlparser = { version = "=0.61.0", default-features = false, features = ["std"] }
+substrait-prost = { version = "=0.110.0", features = ["protox"] }
