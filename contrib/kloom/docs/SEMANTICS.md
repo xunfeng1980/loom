@@ -66,6 +66,17 @@ each modeled event also matches that schema’s type and nullability.
 has fixed cost. The model tracks types, address values and effects. It does
 not materialize arbitrary Arrow payloads.
 
+[KRefinement.lean](../formal/KRefinement.lean) proves a narrow refinement for
+successful `Verified` pure-append programs only. Each accepted Lean pure-append
+execution is proved equal to the trace of an independent K-style chronological
+append executor, so the safety proved for the Lean execution transfers to that
+reference trace. The reference models the chronological append rules in
+[kloom.k](../src/kloom.k); their correspondence is manually represented and
+audited, not mechanically extracted. The theorem does not establish general
+K ≡ Lean equivalence. Rejected programs, reads, loops, full failure parity,
+Rust/JIT, parsers, Arrow and FFI are outside its scope. Existing K/Lean/Rust
+differential tests remain separate evidence.
+
 [Indexed.lean](../formal/Indexed.lean) covers fixed-width windows, split
 embeddings, FSST table and row ranges, symbol slots, escapes, and the
 64 MiB column-window budget. The decoder takes an already bound compressed

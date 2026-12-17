@@ -37,6 +37,23 @@
       "end_to_end_proof": false
     },
     {
+      "id": "k-lean-pure-append-refinement",
+      "component": "Lean and K-style reference pure-append refinement",
+      "category": "model-proved",
+      "scope": "Successful Verified pure-append programs only: accepted Lean executions are proved equal to the independent K-style chronological append executor's trace, transferring Lean safety to that reference trace.",
+      "evidence": [
+        "contrib/kloom/formal/KRefinement.lean",
+        "contrib/kloom/formal/LoomCore.lean",
+        "contrib/kloom/src/kloom.k",
+        "contrib/kloom/docs/SEMANTICS.md"
+      ],
+      "limits": [
+        "The independent reference models K's chronological append rules; their correspondence is manually represented and audited, not mechanically extracted.",
+        "Rejected programs, reads, loops, full failure parity, Rust/JIT, parsers, Arrow, and FFI are outside this theorem; existing K/Lean/Rust differential tests remain separate finite evidence."
+      ],
+      "end_to_end_proof": false
+    },
+    {
       "id": "indexed-model",
       "component": "Indexed Lean model",
       "category": "model-proved",

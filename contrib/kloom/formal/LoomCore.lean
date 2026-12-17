@@ -998,9 +998,9 @@ example : (execProgram failClosedProgram).status = .failClosed := by
    direct-predicate style: checkAppendTrace true implies the trace satisfies
    eventWellTyped (builder-type match + nullable match) and length <= maxRows.
 
-   The execAppendTrace family (independent executor for pure-append programs)
-   is provided as executable evidence that the trace vocabulary aligns with
-   the modeled executor; its full inductive proof is deferred.
+   The execAppend family is an independent chronological executor for
+   pure-append programs. KRefinement.lean proves its accepted-run trace
+   equivalence with the modeled executor and transfers the safety invariants.
 -/
 
 -- ---------------------------------------------------------------------------
@@ -1080,8 +1080,8 @@ theorem checkAppendTrace_sound_length
   exact h.right
 
 -- ---------------------------------------------------------------------------
--- Executable evidence: execAppendTrace produces well-typed events
--- (full inductive proof deferred; proof obligation kept outside Phase 13 gate)
+-- Pure-append vocabulary used by the independent reference executor.
+-- Accepted-run equivalence and safety transfer are proved in KRefinement.lean.
 -- ---------------------------------------------------------------------------
 
 def isPureAppendStmt : Stmt -> Bool

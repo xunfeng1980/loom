@@ -7,8 +7,9 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/loom-verifier.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 
 python3 scripts/l2core-sync-checklist.py
-lean -DwarningAsError=true contrib/kloom/formal/LoomCore.lean
+lean -DwarningAsError=true -R contrib/kloom/formal -o "$work/LoomCore.olean" contrib/kloom/formal/LoomCore.lean
 lean -DwarningAsError=true contrib/kloom/formal/Indexed.lean
+LEAN_PATH="$work${LEAN_PATH:+:$LEAN_PATH}" lean -DwarningAsError=true contrib/kloom/formal/KRefinement.lean
 LOOM_PARITY=lean cargo test --locked --release --no-default-features -p loom-ffi --test semantic_parity
 LOOM_PARITY=lean cargo test --locked --release --no-default-features -p loom-ffi --lib indexed_scan::tests
 cargo test --locked --release --no-default-features -p loom-ir-core
