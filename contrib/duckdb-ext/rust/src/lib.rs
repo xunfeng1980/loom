@@ -1,6 +1,7 @@
 //! DuckDB extension ABI. The static library also includes the shared loom-ffi ABI.
 
 mod audit;
+mod decode;
 mod sql;
 
 use std::ffi::c_char;

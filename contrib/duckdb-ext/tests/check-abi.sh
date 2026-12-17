@@ -19,8 +19,10 @@ if grep -Eq '[[:space:]][TDB][[:space:]]_?((je_|mi_|tc_)?(malloc|free|calloc|rea
     echo "Unexpected allocator exported by loom-duckdb" >&2
     exit 1
 fi
-grep -Eq "^int32_t loom_duckdb_audit[(]" "$header"
-for name in loom_duckdb_audit loom_plan_compile loom_scan_open loom_udf_compile \
+for name in loom_duckdb_audit loom_duckdb_decode_plan; do
+    grep -Eq "^int32_t ${name}[(]" "$header"
+done
+for name in loom_duckdb_audit loom_duckdb_decode_plan loom_plan_compile loom_scan_open loom_udf_compile \
             loom_http_start loom_decode_verify loom_index_open loom_free_cstr loom_free_bytes; do
     grep -Eq "[[:space:]]T[[:space:]]_?$name$" "$work/symbols"
 done

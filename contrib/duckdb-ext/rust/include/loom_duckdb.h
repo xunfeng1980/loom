@@ -7,8 +7,11 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include "loom.h"
 
 #define LOOM_SQL_MAX_BYTES (16 * 1024)
+
+#define LOOM_SQL_DECODE_MAX_INPUT (((4 * 1024) * 1024) + 3)
 
 typedef struct LoomSqlResult {
   uint8_t *bytes;
@@ -27,5 +30,18 @@ typedef struct LoomSqlResult {
  * accessible and disjoint from the input.
  */
 int32_t loom_duckdb_audit(const char *json, struct LoomSqlResult *out);
+
+/**
+ * Return a verified Substrait plan. The caller frees its bytes with loom_free_bytes.
+ *
+ * # Safety
+ * input and ops must describe readable arrays of the stated lengths, with
+ * valid enum values. out must be writable and disjoint from both inputs.
+ */
+int32_t loom_duckdb_decode_plan(const uint8_t *input,
+                                uintptr_t len,
+                                const LoomDecodeOp *ops,
+                                uintptr_t count,
+                                struct LoomSqlResult *out);
 
 #endif  /* LOOM_DUCKDB_H */

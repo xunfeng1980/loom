@@ -3597,6 +3597,7 @@ version = "0.1.0"
 dependencies = [
  "cbindgen",
  "loom-ffi",
+ "loom-substrait-scan",
  "prost",
  "serde",
  "serde_json",

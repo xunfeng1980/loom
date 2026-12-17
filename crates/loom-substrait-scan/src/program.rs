@@ -6,7 +6,7 @@ use prost::Message;
 
 const URL: &str = "type.googleapis.com/loom.scan.v1.DecodeScan";
 pub const MAX_OPS: usize = 16;
-const MAX_ROWS: u64 = 4 * 1024 * 1024;
+pub const MAX_ROWS: u64 = 4 * 1024 * 1024;
 const MAX_INPUT: u64 = 64 * 1024 * 1024;
 
 pub struct Program {
@@ -57,6 +57,33 @@ fn field() -> Field {
     }
 }
 
+/// Produce the same bounded, digest-bound extension table accepted by the
+/// reader. Derive the row count from byte consumption, never from SQL text.
+pub fn encode(input: &[u8], first: &[Op], next: &[Op]) -> Result<Vec<u8>, String> {
+    if input.len() as u64 > MAX_INPUT || first.len() > MAX_OPS || next.len() > MAX_OPS {
+        return Err("program or stream exceeds budget".into());
+    }
+    let first: Vec<_> = first.iter().map(|op| *op as i32).collect();
+    let next: Vec<_> = next.iter().map(|op| *op as i32).collect();
+    let (_, head) = verify_row(&first, false)?;
+    let (_, stride) = verify_row(&next, true)?;
+    let size = input.len() as u64;
+    if size < head || !(size - head).is_multiple_of(stride) {
+        return Err("incomplete input row".into());
+    }
+    let scan = DecodeScan {
+        file_size: size,
+        file_blake3: blake3::hash(input).as_bytes().to_vec(),
+        rows: 1 + (size - head) / stride,
+        first,
+        next,
+    };
+    let bytes =
+        super::envelope(&[field()], scan.encode_to_vec(), "loom".into(), URL).encode_to_vec();
+    verify(&bytes)?;
+    Ok(bytes)
+}
+
 pub fn verify(bytes: &[u8]) -> Result<Program, String> {
     let plan = parse(bytes)?;
     let read = read_table(&plan).ok_or("missing root read")?;
@@ -102,6 +129,21 @@ mod tests {
 
     fn bytes(scan: DecodeScan) -> Vec<u8> {
         envelope(&[field()], scan.encode_to_vec(), "fixture".into(), URL).encode_to_vec()
+    }
+
+    #[test]
+    fn producer_derives_rows_and_rejects_partial_streams() {
+        use Op::*;
+        let head = [ReadI32Le];
+        let body = [Previous, ReadI16Le, Add];
+        let data = [42, 0, 0, 0, 1, 0, 2, 0];
+        let p = verify(&encode(&data, &head, &body).unwrap()).unwrap();
+        assert_eq!((p.rows, p.size), (3, 8));
+        assert_eq!(p.hash, blake3::hash(&data));
+        assert_eq!(p.next, body);
+        assert!(encode(&data[..7], &head, &body).is_err());
+        assert!(encode(&data[..2], &head, &body).is_err());
+        assert!(encode(&data, &head, &[Previous]).is_err());
     }
 
     #[test]

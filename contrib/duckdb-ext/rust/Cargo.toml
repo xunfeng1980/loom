@@ -11,6 +11,7 @@ crate-type = ["staticlib", "rlib"]
 [dependencies]
 # Link the shared C ABI into the extension archive without the optional LLVM backend.
 loom-ffi = { path = "../../../crates/loom-ffi", default-features = false }
+loom-substrait-scan = { path = "../../../crates/loom-substrait-scan" }
 prost = "0.14"
 serde = { workspace = true }
 serde_json = { workspace = true }
