@@ -5,6 +5,12 @@ physical reads and scalar expressions.
 Physical plans use typed read extensions. The verified internal Kernel model,
 interpreter, LLVM paths and scoped Lean and K checks remain in place.
 
+Quick task 261217-ejr on 2026-12-17 expanded the independent
+[SQL runtime](../contrib/sql-ext/README.md) with typed groups, bounded
+hash joins, recursive state, sorting and optional LLVM ORC execution.
+The interpreter and JIT agreed on seven examples. The fused million-row
+query produced 249,625,000 with a 4.306 ms warm JIT median on macOS arm64.
+
 Quick task 261217-e52 on 2026-12-17 added the standalone
 [SQL frontend and interpreter](../contrib/sql-ext/README.md). Four SQL
 examples produced verified Substrait plans and ran without a database.
@@ -123,3 +129,4 @@ scalar wire format. Regenerate old artifacts using the [producer guide](../docs/
 | 261217-dwn | Decode MiniLM using trusted DuckDB SQL fallback and verify all tensors against the SDK | 2026-12-17 | 22803e2 | [Summary](quick/261217-dwn-parse-safetensors-in-duckdb-with-loom-de/261217-dwn-SUMMARY.md) |
 | 261217-e0v | Read MP4 packets in DuckDB SQL and check packet and frame hashes | 2026-12-17 | 42654fc | [Summary](quick/261217-e0v-parse-h264-mp4-packets-via-duckdb-loom-d/261217-e0v-SUMMARY.md) |
 | 261217-e52 | Run a bounded SQL subset through verified Substrait without DuckDB | 2026-12-17 | 4208862, e987673 | [Summary](quick/261217-e52-run-trino-style-sql-as-verified-substrai/261217-e52-SUMMARY.md) |
+| 261217-ejr | Extend standalone SQL with reports, resource bounds and LLVM execution | 2026-12-17 | aa4bb51, 55e67d1, 9e3e80e, af1f7b0 | [Summary](quick/261217-ejr-extend-standalone-sql-grouping-joins-rec/261217-ejr-SUMMARY.md) |
