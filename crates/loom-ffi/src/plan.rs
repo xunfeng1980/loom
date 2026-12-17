@@ -1,9 +1,12 @@
-//! Compile one root of an untrusted binary Plan for the DuckDB binder.
+//! Translate a restricted SELECT or compile one root of a Plan for DuckDB.
+
+mod sql;
 
 use crate::ffi::LoomSidecarError as Status;
 pub use loom_substrait_scan::{compile_plan, validate_plan};
-use std::ffi::{c_char, CStr, CString};
+use std::ffi::{c_char, c_void, CStr, CString};
 use std::panic::catch_unwind;
+use std::ptr;
 
 pub const LOOM_PLAN_MAX_BYTES: usize = 1048576;
 
@@ -63,11 +66,6 @@ pub unsafe extern "C" fn loom_plan_compile(
     .unwrap_or(Status::Panicked.code())
 }
 
-mod sql;
-
-use std::ffi::c_void;
-use std::ptr;
-
 pub const LOOM_SQL_MAX_BYTES: usize = 16 * 1024;
 
 #[repr(C)]
@@ -77,28 +75,30 @@ pub struct LoomSqlColumn {
     pub nullable: bool,
 }
 
+/// A host-resolved DuckDB base table. The three identifier parts are
+/// passed separately and quoted by the plan compiler.
+#[derive(Default)]
+#[repr(C)]
+pub struct LoomSqlTable {
+    pub catalog: *const c_char,
+    pub schema: *const c_char,
+    pub name: *const c_char,
+    pub columns: *const LoomSqlColumn,
+    pub count: usize,
+}
+
 pub type LoomSqlLookup = unsafe extern "C" fn(
     context: *mut c_void,
     table: *const c_char,
-    columns: *mut *const LoomSqlColumn,
-    count: *mut usize,
+    result: *mut LoomSqlTable,
 ) -> *const c_char;
 
+#[derive(Default)]
 #[repr(C)]
 pub struct LoomSqlResult {
     pub bytes: *mut u8,
     pub len: usize,
     pub text: *mut c_char,
-}
-
-impl Default for LoomSqlResult {
-    fn default() -> Self {
-        Self {
-            bytes: ptr::null_mut(),
-            len: 0,
-            text: ptr::null_mut(),
-        }
-    }
 }
 
 unsafe fn utf8<'a>(s: *const c_char) -> Result<&'a str, String> {
@@ -111,9 +111,6 @@ unsafe fn utf8<'a>(s: *const c_char) -> Result<&'a str, String> {
 }
 
 unsafe fn grants(tables: *const *const c_char, count: usize) -> Result<Vec<String>, String> {
-    if count > 2048 {
-        return Err("too many table grants".into());
-    }
     (0..count)
         .map(|i| utf8(*tables.add(i)).map(str::to_owned))
         .collect()
@@ -127,8 +124,9 @@ unsafe fn grants(tables: *const *const c_char, count: usize) -> Result<Vec<Strin
 /// # Safety
 /// All strings must be NUL terminated. Tables must contain table_count valid
 /// pointers, or may be null for zero. The lookup callback must not unwind
-/// and its strings and column array must live until the next lookup. Context
-/// must be valid for that callback. Out must be writable and disjoint.
+/// and returns NULL on success or a diagnostic on failure. Its strings and
+/// column array must live until the next lookup. Context must be valid for
+/// the callback. Out must be writable and disjoint from all inputs.
 #[no_mangle]
 pub unsafe extern "C" fn loom_sql_prepare(
     sql: *const c_char,
@@ -152,23 +150,39 @@ pub unsafe extern "C" fn loom_sql_prepare(
             if !(1..=LOOM_SQL_MAX_BYTES).contains(&statement.len()) {
                 return Err("expected a nonempty SELECT up to 16 KiB".into());
             }
+            if table_count > 2048 {
+                return Err("too many table grants".into());
+            }
             let allowed = grants(tables, table_count)?;
+            let mut resolved_grants = Vec::new();
             let bytes = sql::compile(statement, &mut |name| {
                 // Check before asking the host even for schema metadata.
                 if !export_plan && !allowed.iter().any(|t| t == name) {
                     return Err("denied: named table not granted in tables".into());
                 }
                 let name = CString::new(name).map_err(|_| "NUL in table name")?;
-                let mut cols = ptr::null();
-                let mut n = 0;
-                let err = lookup(context, name.as_ptr(), &mut cols, &mut n);
+                let mut table = LoomSqlTable::default();
+                let err = lookup(context, name.as_ptr(), &mut table);
                 if !err.is_null() {
                     return Err(utf8(err)?.to_owned());
                 }
-                if cols.is_null() || !(1..=1024).contains(&n) {
+                if table.columns.is_null() || !(1..=1024).contains(&table.count) {
                     return Err("invalid column count for table".into());
                 }
-                std::slice::from_raw_parts(cols, n)
+                // Keep portable names for export. Inline, pin the exact catalog
+                // object chosen by the host so outer CTEs cannot shadow it.
+                let resolved = if export_plan {
+                    None
+                } else {
+                    let parts = [
+                        utf8(table.catalog)?.to_owned(),
+                        utf8(table.schema)?.to_owned(),
+                        utf8(table.name)?.to_owned(),
+                    ];
+                    resolved_grants.push(parts.join("."));
+                    Some(parts)
+                };
+                let columns = std::slice::from_raw_parts(table.columns, table.count)
                     .iter()
                     .map(|c| {
                         Ok((
@@ -177,7 +191,8 @@ pub unsafe extern "C" fn loom_sql_prepare(
                             c.nullable,
                         ))
                     })
-                    .collect()
+                    .collect::<Result<_, String>>()?;
+                Ok(sql::Schema { resolved, columns })
             })?;
             let plan = validate_plan(&bytes, 0)?;
             if export_plan {
@@ -189,8 +204,8 @@ pub unsafe extern "C" fn loom_sql_prepare(
                     ..Default::default()
                 })
             } else {
-                let text =
-                    CString::new(plan.bind(&allowed, None)?).map_err(|_| "NUL in generated SQL")?;
+                let text = CString::new(plan.bind(&resolved_grants, None)?)
+                    .map_err(|_| "NUL in generated SQL")?;
                 Ok(LoomSqlResult {
                     text: text.into_raw(),
                     ..Default::default()
@@ -224,16 +239,20 @@ mod abi_tests {
     unsafe extern "C" fn lookup(
         context: *mut c_void,
         table: *const c_char,
-        columns: *mut *const LoomSqlColumn,
-        count: *mut usize,
+        result: *mut LoomSqlTable,
     ) -> *const c_char {
         let catalog = &mut *context.cast::<Catalog>();
         catalog.calls += 1;
         if CStr::from_ptr(table) != c"orders" {
             return c"unknown table".as_ptr();
         }
-        columns.write(&catalog.field);
-        count.write(1);
+        result.write(LoomSqlTable {
+            catalog: c"temp".as_ptr(),
+            schema: c"main".as_ptr(),
+            name: table,
+            columns: &catalog.field,
+            count: 1,
+        });
         ptr::null()
     }
 
@@ -280,7 +299,10 @@ mod abi_tests {
             );
             assert_eq!(catalog.calls, 2);
             assert!(out.bytes.is_null() && out.len == 0);
-            assert_eq!(utf8(out.text).unwrap(), expected);
+            assert_eq!(
+                utf8(out.text).unwrap(),
+                expected.replace(r#""orders""#, r#""temp"."main"."orders""#)
+            );
             loom_free_cstr(out.text);
         }
     }

@@ -57,10 +57,19 @@ typedef struct LoomSqlColumn {
   bool nullable;
 } LoomSqlColumn;
 
-typedef const char *(*LoomSqlLookup)(void *context,
-                                     const char *table,
-                                     const struct LoomSqlColumn **columns,
-                                     uintptr_t *count);
+/**
+ * A host-resolved DuckDB base table. The three identifier parts are
+ * passed separately and quoted by the plan compiler.
+ */
+typedef struct LoomSqlTable {
+  const char *catalog;
+  const char *schema;
+  const char *name;
+  const struct LoomSqlColumn *columns;
+  uintptr_t count;
+} LoomSqlTable;
+
+typedef const char *(*LoomSqlLookup)(void *context, const char *table, struct LoomSqlTable *result);
 
 typedef struct LoomSqlResult {
   uint8_t *bytes;
@@ -369,8 +378,9 @@ int32_t loom_plan_compile(const uint8_t *bytes,
  * # Safety
  * All strings must be NUL terminated. Tables must contain table_count valid
  * pointers, or may be null for zero. The lookup callback must not unwind
- * and its strings and column array must live until the next lookup. Context
- * must be valid for that callback. Out must be writable and disjoint.
+ * and returns NULL on success or a diagnostic on failure. Its strings and
+ * column array must live until the next lookup. Context must be valid for
+ * the callback. Out must be writable and disjoint from all inputs.
  */
 int32_t loom_sql_prepare(const char *sql,
                          LoomSqlLookup lookup,
