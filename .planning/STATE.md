@@ -5,6 +5,12 @@ physical reads and scalar expressions.
 Physical plans use typed read extensions. The verified internal Kernel model,
 interpreter, LLVM paths and scoped Lean and K checks remain in place.
 
+Quick task 261217-gy9 on 2026-12-17 added [SQL over Kaitai records](../docs/kaitai.md).
+The same SQL can use either an anonymous integer stream or structured
+records. Both compiled programs ran in an ARM64 Linux VM without source
+parsers. Structured RecordInput currently requires the interpreter.
+The portable corpus now has 38 execution cases and two invalid plans.
+
 Quick task 261217-gh4 on 2026-12-17 added a bounded Kaitai Struct frontend,
 per-run function and operator grants, and a conservative check for possible
 data errors and nullable outputs. The [portable test corpus](../conformance/README.md)
@@ -150,3 +156,4 @@ scalar wire format. Regenerate old artifacts using the [producer guide](../docs/
 | 261217-f2t | Distribute verified SQL programs to a parser-free ARM64 Linux runtime | 2026-12-17 | c862b5a, d29f1dd, 88f6717 | [Summary](quick/261217-f2t-distribute-verified-sql-programs-to-pars/261217-f2t-SUMMARY.md) |
 | 261217-fhu | Separate plan validation and enforce per-run grants across three executors | 2026-12-17 | d93cf1b, f64fc35, a5e3f32 | [Summary](quick/261217-fhu-separate-verified-plans-from-duckdb-lowe/261217-fhu-SUMMARY.md) |
 | 261217-gh4 | Add a portable conformance suite, host grants, fallibility checks and Kaitai schemas | 2026-12-17 | 29a5eb6, 9ae5675, 0a9a858 | [Summary](quick/261217-gh4-portable-conformance-capabilities-fallib/261217-gh4-SUMMARY.md) |
+| 261217-gy9 | Compile SQL with Kaitai schemas and verify nested records on ARM64 Linux | 2026-12-17 | 1984a2b, 9976a79, ef56299 | [Summary](quick/261217-gy9-compose-portable-sql-with-verified-kaita/261217-gy9-SUMMARY.md) |
