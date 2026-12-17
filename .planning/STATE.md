@@ -5,6 +5,13 @@ physical reads and scalar expressions.
 Physical plans use typed read extensions. The verified internal Kernel model,
 interpreter, LLVM paths and scoped Lean and K checks remain in place.
 
+Quick task 261217-cyo on 2026-12-17 unified [public DuckDB SQL](../docs/duckdb-sql.md)
+with the bound audit producer. All 22 TPC-H queries matched native results
+through inline and exported plans at SF 0.01 and 0.1. The
+[plan host](../contrib/duckdb-ext/host/README.md) enforces revocable grants.
+The Linux GCC duplicate symbols were resolved in a cross-link check.
+Native Linux execution remains to be confirmed.
+
 Quick task 261217-cmv on 2026-12-17 brought DuckDB audit coverage to
 22/22 TPC-H queries using exact decimal multiplication and signed 128-bit
 sums. Local replay matched the native results at SF 0.01 and 0.1.
@@ -91,3 +98,4 @@ scalar wire format. Regenerate old artifacts using the [producer guide](../docs/
 | 261217-bsa | Expand DuckDB audit coverage for dates, decimals and joins | 2026-12-17 | b29ac36, b453c6a, c105180 | [Summary](quick/261217-bsa-expand-duckdb-audit-date-decimal-and-joi/261217-bsa-SUMMARY.md) |
 | 261217-c7a | Add a lazy pandas frontend and replay SQL and pandas plans | 2026-12-17 | 534f1c6, d8d211c, 908944e | [Summary](quick/261217-c7a-add-a-lazy-pandas-ext-frontend-with-veri/261217-c7a-SUMMARY.md) |
 | 261217-cmv | Verify all 22 DuckDB TPC-H queries with exact numeric results | 2026-12-17 | 1547b93, 115486d | [Summary](quick/261217-cmv-verify-remaining-duckdb-tpc-h-decimal-mu/261217-cmv-SUMMARY.md) |
+| 261217-cyo | Unify bound SQL, enforce current grants and fix Linux DuckDB linking | 2026-12-17 | 4c1c6a1, 42d9710, 6c9e192, 9f1354c | [Summary](quick/261217-cyo-unify-duckdb-bound-sql-plans-enforce-rev/261217-cyo-SUMMARY.md) |
