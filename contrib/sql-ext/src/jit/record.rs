@@ -1,4 +1,4 @@
-//! Lower the verifier's fixed layout directly into the SQL loop. Field
+//! Lower the verifier's integer fields directly into the SQL loop. Field
 //! names are used only in host diagnostics, never as LLVM identifiers.
 use super::*;
 
@@ -11,7 +11,7 @@ declare i64 @llvm.bswap.i64(i64)
 // Status 0 is success, 1 is SQL overflow. Other statuses identify a field
 // by its one-based index plus one, negated for an unsigned conversion error.
 // On failure the first output word is available to report the row index.
-fn guard(e: &mut Emitter, bad: &str, code: i32) {
+pub(super) fn guard(e: &mut Emitter, bad: &str, code: i32) {
     e.body.push_str(&format!(
         "  br i1 {bad}, label %invalid{code}, label %valid{code}\n\
          invalid{code}:\n  store i64 %i, ptr %out, align 8\n  ret i32 {code}\n\
@@ -47,31 +47,8 @@ pub(super) fn scan(layout: &FixedLayout, e: &mut Emitter) -> Result<Vec<Slot>> {
                     .is_some_and(|end| end <= layout.stride),
             "invalid fixed record extent"
         );
-        let ty = format!("i{}", field.width * 8);
         let offset = e.temp(format!("add i64 {base}, {}", field.offset));
-        let addr = e.temp(format!("getelementptr i8, ptr %data, i64 {offset}"));
-        let mut value = e.temp(format!("load {ty}, ptr {addr}, align 1"));
-        if field.width > 1 && field.big_endian != cfg!(target_endian = "big") {
-            value = e.temp(format!("call {ty} @llvm.bswap.{ty}({ty} {value})"));
-        }
-        let code = i32::try_from(i)? + 2;
-        if field.width < 8 {
-            let extend = if field.signed { "sext" } else { "zext" };
-            value = e.temp(format!("{extend} {ty} {value} to i64"));
-        } else if !field.signed {
-            let high_bit = e.test("slt", &value, "0");
-            guard(e, &high_bit, -code);
-        }
-        // Validate even hidden and unselected fields before any SQL filter.
-        let below = field.min.map(|n| e.test("slt", &value, &n.to_string()));
-        let above = field.max.map(|n| e.test("sgt", &value, &n.to_string()));
-        let bad = match (below, above) {
-            (Some(lo), Some(hi)) => Some(e.temp(format!("or i1 {lo}, {hi}"))),
-            (one, other) => one.or(other),
-        };
-        if let Some(bad) = bad {
-            guard(e, &bad, code);
-        }
+        let value = integer(e, field, &offset, i32::try_from(i)? + 2);
         if let Some(output) = field.output {
             ensure!(output == fields.len(), "invalid fixed record column");
             let ty = if field.wide {
@@ -83,4 +60,37 @@ pub(super) fn scan(layout: &FixedLayout, e: &mut Emitter) -> Result<Vec<Slot>> {
         }
     }
     Ok(fields)
+}
+
+// The caller proves the entire extent, statically or via a dominating guard.
+pub(super) fn integer(
+    e: &mut Emitter,
+    field: &loom_substrait_scan::record::FixedField,
+    offset: &str,
+    code: i32,
+) -> String {
+    let ty = format!("i{}", field.width * 8);
+    let addr = e.temp(format!("getelementptr i8, ptr %data, i64 {offset}"));
+    let mut value = e.temp(format!("load {ty}, ptr {addr}, align 1"));
+    if field.width > 1 && field.big_endian != cfg!(target_endian = "big") {
+        value = e.temp(format!("call {ty} @llvm.bswap.{ty}({ty} {value})"));
+    }
+    if field.width < 8 {
+        let extend = if field.signed { "sext" } else { "zext" };
+        value = e.temp(format!("{extend} {ty} {value} to i64"));
+    } else if !field.signed {
+        let high_bit = e.test("slt", &value, "0");
+        guard(e, &high_bit, -code);
+    }
+    // Validate even hidden and unselected fields before any SQL filter.
+    let below = field.min.map(|n| e.test("slt", &value, &n.to_string()));
+    let above = field.max.map(|n| e.test("sgt", &value, &n.to_string()));
+    let bad = match (below, above) {
+        (Some(lo), Some(hi)) => Some(e.temp(format!("or i1 {lo}, {hi}"))),
+        (one, other) => one.or(other),
+    };
+    if let Some(bad) = bad {
+        guard(e, &bad, code);
+    }
+    value
 }

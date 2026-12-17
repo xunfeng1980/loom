@@ -7,11 +7,13 @@ pub mod kaitai;
 mod policy;
 mod prepare;
 mod profile;
+mod stream;
 #[cfg(feature = "frontend")]
 pub use cli::{compile_cli, COMPILE_USAGE};
 pub use cli::{inspect_cli, run_cli, INSPECT_USAGE, USAGE};
 pub use policy::{Capability, HostPolicy, PolicyDenial, Requirements};
 pub use prepare::{BackendCapabilities, BackendCapability, PreparedProgram};
+pub use stream::{InputStream, StreamOptions};
 
 use crate::{Backend, Cell, Execution, Limits, Query};
 use anyhow::{ensure, Context, Result};

@@ -1,12 +1,12 @@
-use super::{HostPolicy, Program, MAX_PROGRAM};
-use crate::{Backend, Cell, Limits};
+use super::{HostPolicy, Program, StreamOptions, MAX_PROGRAM};
+use crate::{Backend, Cell, Execution, Limits};
 use anyhow::{bail, ensure, Context, Result};
 use std::{
     fs::File,
     io::{Read, Write},
 };
 
-pub const USAGE: &str = "loom run PROGRAM.substrait [--input FILE] [--backend interp|jit|duckdb|duckdb-native] [--allow CAP,...|none] [--allow-functions SIG,...|none] [--on-error abort|reject] [--reject-nullable] [--max-steps N] [--max-cells N] [--max-bytes N]";
+pub const USAGE: &str = "loom run PROGRAM.substrait [--input FILE|-] [--stream] [--chunk-bytes N] [--max-input-bytes N] [--max-record-bytes N] [--window-rows N] [--backend interp|jit|duckdb|duckdb-native] [--allow CAP,...|none] [--allow-functions SIG,...|none] [--on-error abort|reject] [--reject-nullable] [--max-steps N] [--max-cells N] [--max-bytes N]";
 #[cfg(feature = "frontend")]
 pub const COMPILE_USAGE: &str = "loom compile (QUERY.sql [--schema FORMAT.ksy] | FORMAT.ksy) -o PROGRAM.substrait [--on-error abort|reject] [--reject-nullable]";
 pub const INSPECT_USAGE: &str = "loom inspect PROGRAM.substrait";
@@ -134,6 +134,13 @@ pub fn inspect_cli(mut args: impl Iterator<Item = String>) -> Result<()> {
         "profile": super::PRODUCER,
         "input": input,
         "backends": program.backend_capabilities(),
+        "streaming": {
+            "interp": program.supports_streaming(Backend::Interpreter),
+            "jit": program.supports_streaming(Backend::Jit),
+            "duckdb": false,
+            "duckdb-native": false,
+            "window_rows": program.supports_streaming(Backend::Interpreter),
+        },
         "requirements": program.requirements(),
         "fallibility": program.fallibility(),
     });
@@ -149,10 +156,14 @@ pub fn run_cli(mut args: impl Iterator<Item = String>) -> Result<()> {
     }
     let (mut backend, mut input) = (Backend::Interpreter, None);
     let mut limits = Limits::default();
+    let mut stream = StreamOptions::default();
     let (mut allow, mut functions, mut errors, mut reject_null) = (None, None, None, false);
     let mut seen = std::collections::HashSet::new();
     while let Some(flag) = args.next() {
         ensure!(seen.insert(flag.clone()), "duplicate option {flag}");
+        if flag == "--stream" {
+            continue;
+        }
         if flag == "--reject-nullable" {
             reject_null = true;
             continue;
@@ -172,6 +183,10 @@ pub fn run_cli(mut args: impl Iterator<Item = String>) -> Result<()> {
                     _ => anyhow::bail!(USAGE),
                 }
             }
+            "--chunk-bytes" => stream.chunk_bytes = value.parse()?,
+            "--max-input-bytes" => stream.max_input_bytes = value.parse()?,
+            "--max-record-bytes" => stream.max_record_bytes = value.parse()?,
+            "--window-rows" => stream.window_rows = Some(value.parse()?),
             "--max-steps" => limits.max_steps = value.parse()?,
             "--max-cells" => limits.max_cells = value.parse()?,
             "--max-bytes" => limits.max_bytes = value.parse()?,
@@ -195,6 +210,50 @@ pub fn run_cli(mut args: impl Iterator<Item = String>) -> Result<()> {
     // A denied computation must not even open the caller's input file.
     policy.authorize(&program)?;
     program.check_input(input.is_some())?;
+    let columns = program.columns()?;
+    #[derive(serde::Serialize)]
+    struct Output<'a> {
+        columns: &'a [String],
+        rows: Vec<Vec<Cell>>,
+    }
+    let emit = |result: Execution| -> Result<()> {
+        let mut stdout = std::io::stdout().lock();
+        serde_json::to_writer(
+            &mut stdout,
+            &Output {
+                columns,
+                rows: result.rows,
+            },
+        )?;
+        writeln!(stdout)?;
+        stdout.flush()?;
+        Ok(())
+    };
+    if input.as_deref() == Some("-")
+        || [
+            "--stream",
+            "--chunk-bytes",
+            "--max-input-bytes",
+            "--max-record-bytes",
+            "--window-rows",
+        ]
+        .iter()
+        .any(|flag| seen.contains(*flag))
+    {
+        let name = input.context("stream requires --input")?;
+        let session = program.stream(backend, &limits, &policy, stream)?;
+        if name == "-" {
+            return session.read_from(std::io::stdin().lock(), emit);
+        }
+        let file = File::open(&name).with_context(|| format!("open {name}"))?;
+        let metadata = file.metadata()?;
+        ensure!(metadata.is_file(), "expected regular file or --input -");
+        ensure!(
+            metadata.len() <= stream.max_input_bytes,
+            "stream input byte limit exceeded"
+        );
+        return session.read_from(file, emit);
+    }
     let prepared = program.prepare(backend)?;
     let bytes = input
         .zip(program.decoder.as_ref())
@@ -211,22 +270,5 @@ pub fn run_cli(mut args: impl Iterator<Item = String>) -> Result<()> {
             })
         })
         .transpose()?;
-    let rows = prepared
-        .run_authorized(bytes.as_deref(), &limits, &policy)?
-        .rows;
-    #[derive(serde::Serialize)]
-    struct Output<'a> {
-        columns: &'a [String],
-        rows: Vec<Vec<Cell>>,
-    }
-    let mut stdout = std::io::stdout().lock();
-    serde_json::to_writer(
-        &mut stdout,
-        &Output {
-            columns: program.columns()?,
-            rows,
-        },
-    )?;
-    writeln!(stdout)?;
-    Ok(())
+    emit(prepared.run_authorized(bytes.as_deref(), &limits, &policy)?)
 }

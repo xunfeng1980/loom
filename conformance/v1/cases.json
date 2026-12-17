@@ -6,6 +6,27 @@
   ],
   "programs": [
     {
+      "plan": "variable",
+      "columns": ["column_1", "column_2", "column_3"],
+      "cases": [
+        {
+          "id": "variable-length-boundaries",
+          "grants": ["decode", "compare", "boolean", "aggregate"],
+          "input": [156, 255, 2, 255, 0, 0, 0, 19, 0, 4, 115, 107, 105, 112, 0, 12, 20, 0, 0, 0, 50, 31, 0, 1, 128, 0, 60, 150, 0, 3, 97, 98, 99, 0, 100],
+          "limits": { "max_steps": 80 },
+          "expect": { "rows": [[3, 67.0, 150]] },
+          "unsupported": ["duckdb", "duckdb-native"]
+        },
+        {
+          "id": "variable-validate-before-filter",
+          "grants": ["decode", "compare", "boolean", "aggregate"],
+          "input": [155, 255, 0, 0, 1],
+          "expect": { "error": "record_validation" },
+          "unsupported": ["duckdb", "duckdb-native"]
+        }
+      ]
+    },
+    {
       "plan": "fixed",
       "columns": ["column_1", "column_2", "column_3"],
       "cases": [

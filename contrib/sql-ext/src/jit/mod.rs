@@ -3,6 +3,9 @@
 mod emit;
 mod engine;
 mod record;
+mod stream;
+mod variable;
+pub(crate) use stream::Stream;
 #[cfg(feature = "duckdb-native")]
 mod vectors;
 use crate::{
@@ -52,6 +55,7 @@ enum Source<'a> {
 enum Layout {
     Values(usize),
     Records(FixedLayout),
+    Variable(variable::Cursor),
     Words(usize, Option<program::Program>),
     Delta(Option<program::Program>),
 }
@@ -87,7 +91,9 @@ fn scan(q: &Query, rel: &Rel, e: &mut Emitter) -> Result<(Layout, Vec<Slot>)> {
         }
         Some(ReadType::ExtensionTable(_)) => {
             if let Some(Decoder::Record(input)) = q.decoder {
-                let layout = input.fixed_layout().ok_or(Unsupported)?;
+                let Some(layout) = input.fixed_layout() else {
+                    return variable::scan(input, e);
+                };
                 let fields = record::scan(&layout, e)?;
                 return Ok((Layout::Records(layout), fields));
             }
@@ -207,6 +213,18 @@ fn bind<'a>(q: &'a Query, layout: &Layout, limits: &Limits) -> Result<(Source<'a
                 .map_err(anyhow::Error::msg)?;
             Ok((Source::Bytes(data), rows))
         }
+        Layout::Variable(layout) => {
+            let data = q.input.context("missing record input")?;
+            ensure!(!data.is_empty(), "incomplete input row");
+            ensure!(
+                data.len() <= layout.max_bytes,
+                "record input exceeds byte budget"
+            );
+            let capacity = (data.len() / layout.min_stride)
+                .min(limits.max_steps / layout.row_steps)
+                .min(program::MAX_ROWS as usize);
+            Ok((Source::Bytes(data), capacity))
+        }
         Layout::Words(width, pinned) => {
             let (data, rows) = input(q, pinned.as_ref())?;
             ensure!(
@@ -232,6 +250,7 @@ fn cell(v: i64, ty: SlotType) -> Cell {
         _ if v == i64::MIN => Cell::Null,
         SlotType::Boolean => Cell::Bool(v != 0),
         SlotType::Integer => Cell::Int(v),
+        SlotType::SkippedBytes => unreachable!("preflight rejects bytes outputs"),
     }
 }
 
@@ -242,6 +261,7 @@ pub(crate) struct Kernel {
     types: Vec<SlotType>,
     aggregate: bool,
     averages: Vec<usize>,
+    initial: Vec<i64>,
 }
 
 fn pipeline<'a>(
@@ -351,10 +371,16 @@ pub(crate) fn preflight(q: &Query) -> Result<Kernel> {
     let mut end = String::new();
     let aggregate = !measures.is_empty();
     let mut averages = Vec::new();
+    let mut initial = Vec::new();
+    let cursor = matches!(layout, Layout::Variable(_));
     if aggregate {
         ensure!(measures.len() == width, "aggregate width mismatch");
         for (i, (op, arg)) in measures.into_iter().enumerate() {
-            let init = if op == "count" { "0" } else { NULL };
+            initial.push(if matches!(op, "count" | "avg") {
+                0
+            } else {
+                i64::MIN
+            });
             let v = if let Some(x) = arg {
                 let field = e.project(q, x, &fields, &live)?;
                 match (op, field.ty) {
@@ -370,24 +396,36 @@ pub(crate) fn preflight(q: &Query) -> Result<Kernel> {
             let valid = e.test("ne", &v, NULL);
             let include = e.both(&live, &valid);
             if op == "avg" {
-                // At most 2^22 rows times |i32::MIN| fits exactly in f64.
                 // Count only active non-null operands, independently per AVG.
                 let index = width + averages.len();
                 averages.push(i);
                 let n = e.temp(format!("zext i1 {include} to i64"));
                 let count = e.temp(format!("add i64 %count{i}, {n}"));
-                phis.push_str(&format!(
-                    "  %count{i} = phi i64 [ 0, %entry ], [ {count}, %latch ]\n"
-                ));
-                end.push_str(&format!("  %n{i} = getelementptr i64, ptr %out, i64 {index}\n  store i64 {count}, ptr %n{i}, align 8\n"));
+                accumulator(
+                    &mut start,
+                    &mut phis,
+                    &mut end,
+                    &format!("count{i}"),
+                    &count,
+                    index,
+                    cursor,
+                );
             }
             let acc = format!("%acc{i}");
             let update = if op == "count" {
                 e.temp(format!("add i64 {acc}, 1"))
+            } else if op == "avg" {
+                // Preserve the interpreter's exact order of binary64 additions
+                // across chunks, even after the running sum exceeds 2^53.
+                // Keep the existing ABI by storing the accumulator's bit pattern.
+                let sum = e.temp(format!("bitcast i64 {acc} to double"));
+                let operand = e.temp(format!("sitofp i64 {v} to double"));
+                let next = e.temp(format!("fadd double {sum}, {operand}"));
+                e.temp(format!("bitcast double {next} to i64"))
             } else {
                 // The verified row ceiling times any INTEGER fits in i64.
                 let empty = e.test("eq", &acc, NULL);
-                let next = if matches!(op, "sum" | "avg") {
+                let next = if op == "sum" {
                     e.temp(format!("add i64 {acc}, {v}"))
                 } else {
                     let take = e.test(if op == "min" { "slt" } else { "sgt" }, &v, &acc);
@@ -396,12 +434,21 @@ pub(crate) fn preflight(q: &Query) -> Result<Kernel> {
                 e.choose(&empty, &v, &next)
             };
             let result = e.choose(&include, &update, &acc);
-            phis.push_str(&format!(
-                "  {acc} = phi i64 [ {init}, %entry ], [ {result}, %latch ]\n"
-            ));
-            end.push_str(&format!("  %out{i} = getelementptr i64, ptr %out, i64 {i}\n  store i64 {result}, ptr %out{i}, align 8\n"));
+            accumulator(
+                &mut start,
+                &mut phis,
+                &mut end,
+                &format!("acc{i}"),
+                &result,
+                i,
+                cursor,
+            );
         }
+        initial.resize(width + averages.len(), 0);
     } else {
+        if fields.iter().any(|f| f.ty == SlotType::SkippedBytes) {
+            return Err(Unsupported.into());
+        }
         ensure!(fields.len() == width, "output width mismatch");
         // One live bit (stored as a word) followed by the projected fields.
         let stride = width + 1;
@@ -423,7 +470,11 @@ pub(crate) fn preflight(q: &Query) -> Result<Kernel> {
     } else {
         ""
     };
-    let ir = loop_ir(intrinsics, &start, &phis, &body, &end);
+    let ir = if cursor {
+        variable::loop_ir(&start, &phis, &body, &end)
+    } else {
+        loop_ir(intrinsics, &start, &phis, &body, &end)
+    };
     Ok(Kernel {
         layout,
         ir,
@@ -431,7 +482,33 @@ pub(crate) fn preflight(q: &Query) -> Result<Kernel> {
         types: fields.into_iter().map(|f| f.ty).collect(),
         aggregate,
         averages,
+        initial,
     })
+}
+
+// Carry the exact accumulator and any AVG count across calls. Variable
+// kernels suspend at the loop header, fixed kernels exit from the latch.
+fn accumulator(
+    start: &mut String,
+    phis: &mut String,
+    end: &mut String,
+    name: &str,
+    update: &str,
+    index: usize,
+    cursor: bool,
+) {
+    start.push_str(&format!("  %slot{index} = getelementptr i64, ptr %out, i64 {index}\n  %init{index} = load i64, ptr %slot{index}, align 8\n"));
+    phis.push_str(&format!(
+        "  %{name} = phi i64 [ %init{index}, %entry ], [ {update}, %latch ]\n"
+    ));
+    let result = if cursor {
+        format!("%{name}")
+    } else {
+        update.to_owned()
+    };
+    end.push_str(&format!(
+        "  store i64 {result}, ptr %slot{index}, align 8\n"
+    ));
 }
 
 fn loop_ir(intrinsics: &str, start: &str, phis: &str, body: &str, end: &str) -> String {
@@ -465,7 +542,9 @@ pub(super) fn run(q: &Query, limits: &Limits) -> Result<Execution> {
         }
     };
     let (source, rows) = bind(q, &kernel.layout, limits)?;
-    ensure!(rows > 0 && rows <= limits.max_steps, "step budget exceeded");
+    if !matches!(kernel.layout, Layout::Variable(_)) {
+        ensure!(rows > 0 && rows <= limits.max_steps, "step budget exceeded");
+    }
     let width = kernel.width;
     let aggregate = kernel.aggregate;
     let size = if aggregate {
@@ -473,6 +552,7 @@ pub(super) fn run(q: &Query, limits: &Limits) -> Result<Execution> {
     } else {
         rows.checked_mul(width + 1)
             .context("output size overflow")?
+            .max(1)
     };
     let scratch = size * 8
         + match &source {
@@ -483,8 +563,44 @@ pub(super) fn run(q: &Query, limits: &Limits) -> Result<Execution> {
         scratch <= limits.max_bytes,
         "materialization byte budget exceeded"
     );
-    let mut out = vec![0_i64; size];
-    let hit = engine::invoke(kernel, &source, rows, &mut out)?;
+    let mut out = if aggregate {
+        kernel.initial.clone()
+    } else {
+        vec![0_i64; size]
+    };
+    let hit = if let (Layout::Variable(layout), Source::Bytes(data)) = (&kernel.layout, &source) {
+        let mut budget = variable::Budget {
+            rows: (program::MAX_ROWS as usize).min(limits.max_steps / layout.row_steps),
+            cap: layout.max_bytes,
+            text: layout.max_bytes.min(limits.max_bytes),
+        };
+        let progress = kernel.consume(data, &mut out, 0, &mut budget)?;
+        if progress.need != 0 {
+            return Err(layout.truncated(progress.rows, progress.field));
+        }
+        ensure!(
+            progress.used == data.len(),
+            "trailing bytes after last record"
+        );
+        if !aggregate {
+            out.truncate(progress.rows * (width + 1));
+        }
+        progress.hit
+    } else {
+        engine::invoke(kernel, &source, rows, &mut out, 0)?
+    };
+    finish(kernel, limits, scratch, &out, hit)
+}
+
+fn finish(
+    kernel: &Kernel,
+    limits: &Limits,
+    scratch: usize,
+    out: &[i64],
+    hit: bool,
+) -> Result<Execution> {
+    let width = kernel.width;
+    let aggregate = kernel.aggregate;
     let accepted = if aggregate {
         1
     } else {
@@ -501,7 +617,7 @@ pub(super) fn run(q: &Query, limits: &Limits) -> Result<Execution> {
             row[i] = if count == 0 {
                 Cell::Null
             } else {
-                Cell::double(out[i] as f64 / count as f64)?
+                Cell::double(f64::from_bits(out[i] as u64) / count as f64)?
             };
         }
         vec![row]

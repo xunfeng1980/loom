@@ -16,6 +16,8 @@ pub(super) enum SlotType {
     // Required BIGINTs from a fixed record use every bit pattern, including
     // the sentinel. Only direct projection and COUNT can consume them.
     RequiredBigInt,
+    // A validated span with no native SQL representation.
+    SkippedBytes,
 }
 #[derive(Clone)]
 pub(super) struct Slot {
@@ -85,7 +87,13 @@ impl Emitter {
                 }),
                 _ => Err(Unsupported.into()),
             },
-            RexType::Selection(_) => row.get(index(x)?).cloned().context("invalid field"),
+            RexType::Selection(_) => {
+                let field = row.get(index(x)?).context("invalid field")?;
+                if field.ty == SlotType::SkippedBytes {
+                    return Err(Unsupported.into());
+                }
+                Ok(field.clone())
+            }
             RexType::Cast(c) => {
                 narrow_type(c.r#type.as_ref().context("missing type")?)?;
                 self.expr(

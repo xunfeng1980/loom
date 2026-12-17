@@ -52,14 +52,26 @@ impl Engine {
 thread_local! {
     static CACHE: RefCell<VecDeque<(String,Engine)>>=const{RefCell::new(VecDeque::new())};
 }
-pub(super) fn invoke(kernel: &Kernel, data: &Source, rows: usize, out: &mut [i64]) -> Result<bool> {
-    // SAFETY: run() checks a nonzero row count and binds input and output
-    // buffers of exactly the layouts used to emit this SQL kernel.
+pub(super) fn invoke(
+    kernel: &Kernel,
+    data: &Source,
+    rows: usize,
+    out: &mut [i64],
+    offset: usize,
+) -> Result<bool> {
+    ensure!(
+        rows != 0 && !matches!(kernel.layout, Layout::Variable(_)),
+        "expected a nonempty fixed-width kernel"
+    );
+    // SAFETY: run() binds matching buffers. The record stream additionally
+    // limits each invocation to a whole number of validated strides.
     let (code, hit) = unsafe { call(&kernel.ir, data, rows, out.as_mut_ptr())? };
     match (code, &kernel.layout) {
         (0, _) => {}
         (1, _) => bail!("JIT INTEGER overflow"),
-        (_, Layout::Records(layout)) => record::failure(layout, code, usize::try_from(out[0])?)?,
+        (_, Layout::Records(layout)) => {
+            record::failure(layout, code, offset + usize::try_from(out[0])?)?
+        }
         _ => bail!("invalid JIT status"),
     }
     Ok(hit)

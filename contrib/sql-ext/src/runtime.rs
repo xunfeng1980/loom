@@ -1,5 +1,7 @@
 //! Stream the closed subset checked by the frontend or the portable loader. Materializing operators
 //! share a cumulative budget, including both inputs and all output rows.
+pub(crate) mod streaming;
+
 use crate::{
     distribution::Decoder,
     value::{argument, index},
@@ -150,7 +152,10 @@ impl State {
         if v == Null {
             return Ok(());
         }
-        self.count += 1;
+        self.count = self
+            .count
+            .checked_add(1)
+            .context("aggregate count overflow")?;
         self.value = match (m.op, &self.value, v) {
             ("count", _, _) => return Ok(()),
             (_, Null, v) => v,
@@ -246,7 +251,6 @@ impl Query<'_> {
         b: &Budget,
         emit: &mut Sink<'_>,
     ) -> Result<()> {
-        use loom_substrait_scan::record::Value;
         let mut row = Vec::with_capacity(input.columns().len());
         let data = self.input.context("missing input")?;
         let text_limit = b.limits.max_bytes.saturating_sub(b.bytes.get());
@@ -255,16 +259,7 @@ impl Query<'_> {
         input
             .visit(data, b.limits.max_steps, text_limit, |values| {
                 b.steps(row_steps).map_err(|e| e.to_string())?;
-                row.clear();
-                for v in values {
-                    row.push(match v {
-                        Value::Null => Null,
-                        Value::Int(i) => Int(*i),
-                        Value::Bool(v) => Bool(*v),
-                        Value::Float(v) => Cell::double(*v).map_err(|e| e.to_string())?,
-                        Value::Text(s) => Text(s.as_str().into()),
-                    });
-                }
+                record_cells(values, &mut row)?;
                 emit(&row).map_err(|e| e.to_string())
             })
             .map_err(anyhow::Error::msg)
@@ -569,36 +564,65 @@ pub(crate) fn decode(p: &program::Program, mut input: &[u8], emit: &mut Sink<'_>
     let mut stack = Vec::with_capacity(program::MAX_OPS);
     for i in 0..p.rows {
         stack.clear();
-        for op in if i == 0 { &p.first } else { &p.next } {
-            let value = match op {
-                Op::Previous => prev,
-                Op::ReadI32Le => {
-                    i32::from_le_bytes(input.split_off(..4).context("truncated seed")?.try_into()?)
-                }
-                Op::ReadU8 => i32::from(*input.split_off_first().context("missing byte")?),
-                Op::ReadI16Le => i32::from(i16::from_le_bytes(
-                    input.split_off(..2).context("truncated word")?.try_into()?,
-                )),
-                Op::ReadI8 => i32::from(*input.split_off_first().context("missing byte")? as i8),
-                Op::Add | Op::Sub | Op::Xor => {
-                    let rhs = stack.pop().context("missing right operand")?;
-                    let lhs: i32 = stack.pop().context("missing left operand")?;
-                    if *op == Op::Add {
-                        lhs.checked_add(rhs)
-                    } else if *op == Op::Sub {
-                        lhs.checked_sub(rhs)
-                    } else {
-                        Some(lhs ^ rhs)
-                    }
-                    .context("decoder INTEGER overflow")?
-                }
-                _ => bail!("unsupported decoder instruction"),
-            };
-            stack.push(value);
-        }
-        prev = stack.pop().context("missing decoded value")?;
+        prev = decode_value(
+            if i == 0 { &p.first } else { &p.next },
+            &mut input,
+            prev,
+            &mut stack,
+        )?;
         emit(&[Int(i64::from(prev))])?;
     }
     ensure!(input.is_empty(), "trailing input bytes");
+    Ok(())
+}
+
+// Shared by whole-buffer and incremental decoding. Previous is scoped to
+// the logical stream, including across read boundaries and SQL windows.
+fn decode_value(ops: &[Op], input: &mut &[u8], prev: i32, stack: &mut Vec<i32>) -> Result<i32> {
+    for op in ops {
+        let value = match op {
+            Op::Previous => prev,
+            Op::ReadI32Le => {
+                i32::from_le_bytes(input.split_off(..4).context("truncated seed")?.try_into()?)
+            }
+            Op::ReadU8 => i32::from(*input.split_off_first().context("missing byte")?),
+            Op::ReadI16Le => i32::from(i16::from_le_bytes(
+                input.split_off(..2).context("truncated word")?.try_into()?,
+            )),
+            Op::ReadI8 => i32::from(*input.split_off_first().context("missing byte")? as i8),
+            Op::Add | Op::Sub | Op::Xor => {
+                let rhs = stack.pop().context("missing right operand")?;
+                let lhs: i32 = stack.pop().context("missing left operand")?;
+                if *op == Op::Add {
+                    lhs.checked_add(rhs)
+                } else if *op == Op::Sub {
+                    lhs.checked_sub(rhs)
+                } else {
+                    Some(lhs ^ rhs)
+                }
+                .context("decoder INTEGER overflow")?
+            }
+            _ => bail!("unsupported decoder instruction"),
+        };
+        stack.push(value);
+    }
+    stack.pop().context("missing decoded value")
+}
+
+fn record_cells(
+    values: &[loom_substrait_scan::record::Value],
+    row: &mut Vec<Cell>,
+) -> Result<(), String> {
+    use loom_substrait_scan::record::Value;
+    row.clear();
+    for v in values {
+        row.push(match v {
+            Value::Null => Null,
+            Value::Int(i) => Int(*i),
+            Value::Bool(v) => Bool(*v),
+            Value::Float(v) => Cell::double(*v).map_err(|e| e.to_string())?,
+            Value::Text(s) => Text(s.as_str().into()),
+        });
+    }
     Ok(())
 }

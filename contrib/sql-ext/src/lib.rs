@@ -159,15 +159,20 @@ impl Query<'_> {
             backend == Backend::Auto || result.backend == backend,
             "unexpected backend change"
         );
+        self.check_rows(&result.rows, limits)?;
+        Ok(result)
+    }
+
+    pub(crate) fn check_rows(&self, rows: &[Vec<Cell>], limits: &Limits) -> Result<()> {
         let types = self.checked.output_types();
-        limits.check_output(result.rows.len(), types.len(), 0)?;
-        for row in &result.rows {
+        limits.check_output(rows.len(), types.len(), 0)?;
+        for row in rows {
             ensure!(
                 row.len() == types.len() && row.iter().zip(types).all(|(c, t)| c.matches(t)),
                 "backend result violates the verified schema"
             );
         }
-        Ok(result)
+        Ok(())
     }
 
     fn dispatch(&self, backend: Backend, limits: &Limits) -> Result<Execution> {
