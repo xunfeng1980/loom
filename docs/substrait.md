@@ -6,6 +6,7 @@ prefix, JSON body or fallback to a retired decoder.
 
 | Entry point | Top-level message | Required content |
 | --- | --- | --- |
+| [`loom_compile`, `loom_query`](duckdb-sql.md) | `Plan` | Produce a Plan from a restricted SELECT for export or inline execution |
 | `loom verify-plan`, `loom_plan` | `Plan` | A read-only relational query and explicit grants |
 | `loom run`, `loom verify-l2core` | `Plan` | Unbound `Kernel` |
 | `loom_scan` | `Plan` | A supported, file-bound read |

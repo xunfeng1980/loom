@@ -75,7 +75,9 @@ jobs:
         run: bash scripts/duckdb-smoke-test.sh
 
       - name: Compare whole Substrait plans with native DuckDB SQL
-        run: python scripts/duckdb-plan.py
+        run: |
+          python scripts/duckdb-plan.py
+          python scripts/duckdb-sql.py
 
       - name: Compare LLVM scalar UDFs with C++ and SQL
         run: |
@@ -87,7 +89,9 @@ jobs:
           python scripts/duckdb-serve.py --jit
 
       - name: Check whole plans on the LLVM build
-        run: python scripts/duckdb-plan.py --extension target/udf-jit/loom.duckdb_extension
+        run: |
+          python scripts/duckdb-plan.py --extension target/udf-jit/loom.duckdb_extension
+          python scripts/duckdb-sql.py --extension target/udf-jit/loom.duckdb_extension
 
       - name: Load the JIT extension before generating Substrait decode programs
         run: python scripts/duckdb-foozip.py --no-jit contrib/duckdb-ext/build/loom.duckdb_extension

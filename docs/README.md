@@ -14,6 +14,7 @@ or [build the DuckDB extension](duckdb.md) to query files with SQL.
 
 ## Run computations
 
+- [Compile SQL to Substrait](duckdb-sql.md) shows how to export a SELECT or use it as a subquery.
 - [Substrait query execution](substrait.md#run-a-complete-query-plan) covers table grants, joins, aggregates, windows and execution limits.
 - [DuckDB scalar functions](duckdb-udf.md) covers `loom_apply`, LLVM JIT and the C++ benchmark.
 - [HTTP serving](duckdb-serve.md) registers an expression and serves integer batches from DuckDB.
