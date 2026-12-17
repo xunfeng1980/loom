@@ -128,7 +128,10 @@ unique_ptr<TableRef> BindLoomSelect(ClientContext &context, TableFunctionBindInp
     throw BinderException("Loom requires DuckDB's built-in query(VARCHAR) binder");
 }
 
+void RegisterLoomDecodeSql(ExtensionLoader &loader);
+
 void RegisterLoomSql(ExtensionLoader &loader) {
+    RegisterLoomDecodeSql(loader);
     TableFunction query("loom_query", {LogicalType::VARCHAR}, nullptr);
     query.named_parameters["tables"] = LogicalType::LIST(LogicalType::VARCHAR);
     query.bind_replace = QueryBind;

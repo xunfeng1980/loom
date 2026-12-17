@@ -54,6 +54,7 @@ add_custom_target(loom_duckdb_build ALL
 add_library(loom_loadable_extension SHARED
     "${CMAKE_SOURCE_DIR}/loom_extension.cpp"
     "${CMAKE_SOURCE_DIR}/loom_sql.cpp"
+    "${CMAKE_SOURCE_DIR}/loom_decode_sql.cpp"
     "${CMAKE_SOURCE_DIR}/audit/bound.cpp"
     "${CMAKE_SOURCE_DIR}/audit/session.cpp"
     "${CMAKE_SOURCE_DIR}/loom_udf.cpp"
