@@ -5,9 +5,13 @@ physical reads and scalar expressions.
 Physical plans use typed read extensions. The verified internal Kernel model,
 interpreter, LLVM paths and scoped Lean and K checks remain in place.
 
-Last activity on 2026-12-17 included quick task 261217-b0w. It added
-[SQL export and inline queries](../docs/duckdb-sql.md) for a restricted
-DuckDB SELECT profile. Whole-query interception remains a design proposal.
+Last activity on 2026-12-17 included quick task 261217-bcp. It isolated
+the SQL producer in the DuckDB extension and added opt-in
+[whole-query audit](../contrib/duckdb-ext/README.md). The observer inspects
+bound read-only queries and records decisions without enforcing them.
+
+Quick task 261217-b0w added [SQL export and inline queries](../docs/duckdb-sql.md)
+for a restricted DuckDB SELECT profile.
 
 Quick task 261217-1lc separated
 [validation, DuckDB capabilities and authorization](../docs/substrait.md#check-each-stage-separately).
@@ -70,3 +74,4 @@ scalar wire format. Regenerate old artifacts using the [producer guide](../docs/
 | 261217-10h | Remove Docker isolation tests and execute read-only Substrait query plans | 2026-12-17 | 5d2d6ee, 16d66bb, ddae976, 4906567 | [Summary](quick/261217-10h-remove-docker-isolation-tests-and-suppor/261217-10h-SUMMARY.md) |
 | 261217-1lc | Validate all 26 relation forms and separate capabilities from grants | 2026-12-17 | bd385d6, e598df1, e76021b | [Summary](quick/261217-1lc-validate-all-substrait-relation-forms-an/261217-1lc-SUMMARY.md) |
 | 261217-b0w | Compile restricted DuckDB SELECTs to Substrait and run inline | 2026-12-17 | 9f3585d, 98118c0, 7c9aaf0, 4b665f0, e5d8a4d | [Summary](quick/261217-b0w-compile-duckdb-select-statements-into-su/261217-b0w-SUMMARY.md) |
+| 261217-bcp | Isolate DuckDB SQL and audit ordinary bound queries | 2026-12-17 | 4560688, dae4691, 4bb4621, 3522a01 | [Summary](quick/261217-bcp-isolate-duckdb-sql-under-the-extension-a/261217-bcp-SUMMARY.md) |
