@@ -11,6 +11,8 @@ use substrait_prost::Type;
 
 mod decode;
 pub mod expression;
+mod fixed;
+pub use fixed::{FixedField, FixedLayout};
 
 const MAX_BYTES: usize = 64 << 20;
 
