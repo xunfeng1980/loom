@@ -5,30 +5,19 @@ pub mod fallibility;
 #[cfg(feature = "frontend")]
 pub mod kaitai;
 mod policy;
+mod prepare;
 mod profile;
 #[cfg(feature = "frontend")]
-pub use cli::{compile_cli, inspect_cli, COMPILE_USAGE, INSPECT_USAGE};
-pub use cli::{run_cli, USAGE};
+pub use cli::{compile_cli, COMPILE_USAGE};
+pub use cli::{inspect_cli, run_cli, INSPECT_USAGE, USAGE};
 pub use policy::{Capability, HostPolicy, PolicyDenial, Requirements};
+pub use prepare::{BackendCapabilities, BackendCapability, PreparedProgram};
 
 use crate::{Backend, Cell, Execution, Limits, Query};
 use anyhow::{ensure, Context, Result};
-use loom_substrait_scan::{program, record};
+pub(crate) use loom_substrait_scan::PortableInput as Decoder;
+pub(crate) use prepare::check_len;
 use prost::Message;
-
-pub(crate) enum Decoder {
-    Fold(program::Input),
-    Record(record::Input),
-}
-
-impl Decoder {
-    fn max_bytes(&self) -> usize {
-        match self {
-            Self::Fold(d) => d.max_bytes(),
-            Self::Record(d) => d.max_bytes(),
-        }
-    }
-}
 
 const PRODUCER: &str = "loom-program/1";
 pub const MAX_PROGRAM: usize = 64 * 1024;
@@ -62,6 +51,7 @@ pub struct Program {
     query: Query<'static>,
     needs: Requirements,
     decoder: Option<Decoder>,
+    checks: prepare::Checks,
 }
 
 impl Program {
@@ -70,7 +60,7 @@ impl Program {
             !bytes.is_empty() && bytes.len() <= MAX_PROGRAM,
             "invalid program size"
         );
-        let checked = loom_substrait_scan::validate_plan(bytes, 0)
+        let (checked, decoder) = loom_substrait_scan::validate_portable_plan(bytes)
             .map_err(anyhow::Error::msg)
             .context("invalid Substrait program")?;
         ensure!(
@@ -81,14 +71,17 @@ impl Program {
         let query = Query {
             checked: checked.into(),
             decoder: None,
+            #[cfg(feature = "jit")]
+            kernel: None,
             input: None,
         };
         let mut needs = Requirements::default();
-        let decoder = profile::check(&query, &mut needs)?;
+        profile::check(&query, decoder.as_ref(), &mut needs)?;
         Ok(Self {
             query,
             decoder,
             needs,
+            checks: prepare::Checks::default(),
         })
     }
     pub fn requirements(&self) -> &Requirements {
@@ -121,13 +114,20 @@ impl Program {
         policy: &HostPolicy,
     ) -> Result<Execution> {
         policy.authorize(self)?;
+        self.check_input(input.is_some())?;
+        self.prepare(backend)?.execute(input, limits)
+    }
+
+    fn bind<'a>(&'a self, input: Option<&'a [u8]>) -> Query<'a> {
         Query {
             checked: self.query.checked.clone(),
             decoder: self.decoder.as_ref(),
+            #[cfg(feature = "jit")]
+            kernel: self.checks.kernel(),
             input,
         }
-        .run(backend, limits)
     }
+
     fn check_input(&self, supplied: bool) -> Result<()> {
         self.query
             .checked

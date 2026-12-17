@@ -250,6 +250,37 @@ fn run_suite(backend: Backend) -> Result<()> {
         let program = Program::load(&read_plan(&plan)?).with_context(|| plan.clone())?;
         ensure!(program.columns()? == columns, "{plan}: incorrect columns");
         ensure!(!cases.is_empty(), "{plan}: no cases");
+        // A shape refusal is known before a case supplies its grants or bytes.
+        // Policy and data errors still take precedence where the API requires.
+        let refused = cases.iter().any(|case| {
+            case.unsupported.iter().any(|b| {
+                matches!(
+                    (b, backend),
+                    (OptionalBackend::Jit, Backend::Jit)
+                        | (OptionalBackend::DuckDb, Backend::DuckDb)
+                )
+            })
+        });
+        let support = program.backend_capabilities();
+        let status = match backend {
+            Backend::Interpreter => support.interp,
+            Backend::Jit => support.jit,
+            Backend::DuckDb => support.duckdb,
+            Backend::Auto => anyhow::bail!("conformance requires an explicit backend"),
+        };
+        ensure!(
+            matches!(
+                (&status, refused),
+                (
+                    loom_sql::distribution::BackendCapability::Supported { .. },
+                    false
+                ) | (
+                    loom_sql::distribution::BackendCapability::Unsupported { .. },
+                    true
+                )
+            ) && program.prepare(backend).is_err() == refused,
+            "{plan}: unexpected {backend:?} preflight {status:?}"
+        );
         for case in cases {
             ensure!(ids.insert(case.id.clone()), "duplicate case {}", case.id);
             case.check(&program, backend)

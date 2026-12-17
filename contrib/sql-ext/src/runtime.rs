@@ -227,11 +227,17 @@ impl Query<'_> {
             return decoder.bind(input).map_err(anyhow::Error::msg);
         }
         let p = program::verify(&self.leaf(rel)).map_err(anyhow::Error::msg)?;
+        self.check_pinned(&p)?;
+        Ok(p)
+    }
+
+    pub(crate) fn check_pinned(&self, p: &program::Program) -> Result<()> {
+        let input = self.input.context("missing input")?;
         ensure!(
             input.len() as u64 == p.size && blake3::hash(input) == p.hash,
             "DecodeScan input digest mismatch"
         );
-        Ok(p)
+        Ok(())
     }
 
     fn records(

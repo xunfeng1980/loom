@@ -1,0 +1,249 @@
+//! Backend checks use only the verified plan. No caller's bytes, policy,
+//! limits, machine code or external connection are retained here.
+use super::{Decoder, HostPolicy, Program};
+use crate::{Backend, Execution, Limits};
+use anyhow::{bail, ensure, Result};
+use serde::Serialize;
+use std::sync::OnceLock;
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum BackendCapability {
+    Supported {
+        /// Limit on supplied decoder rows. Host budgets can be tighter.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        max_input_rows: Option<usize>,
+    },
+    Disabled {
+        reason: &'static str,
+    },
+    Unsupported {
+        reason: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        detail: Option<&'static str>,
+    },
+    /// An unexpected preflight failure must never select another backend.
+    Error {
+        reason: String,
+    },
+}
+
+impl BackendCapability {
+    pub fn supported(&self) -> bool {
+        matches!(self, Self::Supported { .. })
+    }
+
+    fn require(&self) -> Result<()> {
+        match self {
+            Self::Supported { .. } => Ok(()),
+            Self::Disabled { reason } => bail!(*reason),
+            Self::Unsupported {
+                reason,
+                detail: Some(detail),
+            } => Err(anyhow::Error::msg(*detail).context(reason.clone())),
+            Self::Unsupported { reason, .. } | Self::Error { reason } => bail!(reason.clone()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct BackendCapabilities {
+    pub interp: BackendCapability,
+    pub jit: BackendCapability,
+    pub duckdb: BackendCapability,
+}
+
+#[derive(Default)]
+pub(super) struct Checks {
+    jit: OnceLock<JitCheck>,
+    duckdb: OnceLock<BackendCapability>,
+}
+
+struct JitCheck {
+    capability: BackendCapability,
+    #[cfg(feature = "jit")]
+    kernel: Option<crate::jit::Kernel>,
+}
+
+#[cfg(feature = "jit")]
+impl Checks {
+    pub(super) fn kernel(&self) -> Option<&crate::jit::Kernel> {
+        self.jit.get()?.kernel.as_ref()
+    }
+}
+
+impl Program {
+    fn supported(&self, backend: Backend) -> BackendCapability {
+        BackendCapability::Supported {
+            max_input_rows: self.decoder.as_ref().map(|d| row_limit(d, backend)),
+        }
+    }
+
+    #[cfg(any(feature = "jit", feature = "duckdb"))]
+    fn unsupported(&self, err: anyhow::Error) -> BackendCapability {
+        BackendCapability::Unsupported {
+            reason: err.to_string(),
+            detail: matches!(self.decoder, Some(Decoder::Record(_)))
+                .then_some("RecordInput requires the portable interpreter"),
+        }
+    }
+
+    fn jit(&self) -> &BackendCapability {
+        &self
+            .checks
+            .jit
+            .get_or_init(|| {
+                #[cfg(feature = "jit")]
+                {
+                    let (capability, kernel) = match crate::jit::preflight(&self.bind(None)) {
+                        Ok(kernel) => (self.supported(Backend::Jit), Some(kernel)),
+                        Err(e) if e.is::<crate::jit::Unsupported>() => (self.unsupported(e), None),
+                        Err(e) => (
+                            BackendCapability::Error {
+                                reason: e.to_string(),
+                            },
+                            None,
+                        ),
+                    };
+                    JitCheck { capability, kernel }
+                }
+                #[cfg(not(feature = "jit"))]
+                JitCheck {
+                    capability: BackendCapability::Disabled {
+                        reason: "LLVM JIT not enabled",
+                    },
+                }
+            })
+            .capability
+    }
+
+    fn duckdb(&self) -> &BackendCapability {
+        self.checks.duckdb.get_or_init(|| {
+            #[cfg(feature = "duckdb")]
+            match crate::duckdb::preflight(&self.bind(None)) {
+                Ok(()) => self.supported(Backend::DuckDb),
+                Err(e) if e.is::<crate::duckdb::Unsupported>() => self.unsupported(e),
+                Err(e) => BackendCapability::Error {
+                    reason: e.to_string(),
+                },
+            }
+            #[cfg(not(feature = "duckdb"))]
+            BackendCapability::Disabled {
+                reason: "DuckDB adapter not enabled",
+            }
+        })
+    }
+
+    /// This build's structural support. Checking does not probe the filesystem,
+    /// look up the DuckDB executable, compile LLVM or grant access to data.
+    pub fn backend_capabilities(&self) -> BackendCapabilities {
+        BackendCapabilities {
+            interp: self.supported(Backend::Interpreter),
+            jit: self.jit().clone(),
+            duckdb: self.duckdb().clone(),
+        }
+    }
+
+    /// Pin a supported backend before binding input. Only Auto can substitute
+    /// the interpreter, and only before execution starts.
+    pub fn prepare(&self, requested: Backend) -> Result<PreparedProgram<'_>> {
+        let backend = match requested {
+            Backend::Interpreter => Backend::Interpreter,
+            Backend::Jit => {
+                self.jit().require()?;
+                Backend::Jit
+            }
+            Backend::DuckDb => {
+                self.duckdb().require()?;
+                Backend::DuckDb
+            }
+            Backend::Auto => match self.jit() {
+                BackendCapability::Supported { .. } => Backend::Jit,
+                BackendCapability::Disabled { .. } | BackendCapability::Unsupported { .. } => {
+                    Backend::Interpreter
+                }
+                BackendCapability::Error { reason } => bail!(reason.clone()),
+            },
+        };
+        Ok(PreparedProgram {
+            program: self,
+            backend,
+        })
+    }
+}
+
+/// A reusable view of an immutable, verified program with a concrete backend.
+/// Preparing a program never authorizes it. Every run receives fresh grants,
+/// limits and an optional input buffer.
+#[derive(Clone, Copy)]
+pub struct PreparedProgram<'a> {
+    program: &'a Program,
+    backend: Backend,
+}
+
+impl std::fmt::Debug for PreparedProgram<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreparedProgram")
+            .field("backend", &self.backend)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PreparedProgram<'_> {
+    pub fn backend(&self) -> Backend {
+        self.backend
+    }
+
+    pub fn run(&self, input: Option<&[u8]>, limits: &Limits) -> Result<Execution> {
+        self.run_authorized(input, limits, &HostPolicy::portable())
+    }
+
+    pub fn run_authorized(
+        &self,
+        input: Option<&[u8]>,
+        limits: &Limits,
+        policy: &HostPolicy,
+    ) -> Result<Execution> {
+        policy.authorize(self.program)?;
+        self.execute(input, limits)
+    }
+
+    pub(super) fn execute(&self, input: Option<&[u8]>, limits: &Limits) -> Result<Execution> {
+        self.program.bind(input).run(self.backend, limits)
+    }
+}
+
+fn row_limit(d: &Decoder, backend: Backend) -> usize {
+    if backend == Backend::DuckDb {
+        d.max_rows()
+            .min(loom_substrait_scan::duckdb::MAX_BUFFER_ROWS)
+    } else {
+        d.max_rows()
+    }
+}
+
+/// Static byte/row checks are also applied to the actual buffer after the
+/// CLI's metadata check. Variable record lengths are checked during decode.
+pub(crate) fn check_len(
+    decoder: &Decoder,
+    len: usize,
+    backend: Backend,
+    limits: &Limits,
+) -> Result<()> {
+    match decoder {
+        Decoder::Fold(d) => {
+            let rows = d.rows_for_len(len).map_err(anyhow::Error::msg)?;
+            ensure!(rows <= limits.max_steps, "step budget exceeded");
+            ensure!(
+                rows <= row_limit(decoder, backend),
+                "DuckDB decoded input row limit exceeded"
+            );
+        }
+        Decoder::Record(d) => {
+            ensure!(len <= d.max_bytes(), "record input exceeds byte budget");
+            let (header, _) = d.step_cost();
+            ensure!(header <= limits.max_steps, "step budget exceeded");
+        }
+    }
+    Ok(())
+}

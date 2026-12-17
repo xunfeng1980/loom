@@ -92,7 +92,7 @@ fn programs_are_checked_even_if_the_producer_name_matches() {
 }
 
 #[test]
-fn runtime_binary_accepts_only_the_run_operation() {
+fn runtime_binary_can_inspect_and_run_but_never_compile() {
     use std::process::Command;
     let run = |args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_loom-runtime"))
@@ -101,6 +101,16 @@ fn runtime_binary_accepts_only_the_run_operation() {
             .output()
             .unwrap()
     };
+    let info = run(&["inspect", "tests/fixtures/analyze.substrait"]);
+    assert!(info.status.success(), "{info:?}");
+    let info: serde_json::Value = serde_json::from_slice(&info.stdout).unwrap();
+    assert_eq!(info["backends"]["interp"]["status"], "supported");
+    assert_eq!(info["input"]["min_rows"], 1);
+    assert_eq!(info["input"]["row_steps"], 1);
+    #[cfg(not(feature = "jit"))]
+    assert_eq!(info["backends"]["jit"]["status"], "disabled");
+    #[cfg(not(feature = "duckdb"))]
+    assert_eq!(info["backends"]["duckdb"]["status"], "disabled");
     let output = run(&[
         "run",
         "tests/fixtures/analyze.substrait",

@@ -63,6 +63,14 @@ jobs:
           qemu-aarch64 ./loom run combined.substrait --input sensor.bin | grep -F '[[3,25.0,31]]'
           qemu-aarch64 ./loom run combined.substrait --input sensor2.bin | grep -F '[[4,33.0,50]]'
           qemu-aarch64 ./loom run packets.substrait --input packets.bin | grep -F '[[3,25.0,31]]'
+          qemu-aarch64 ./loom inspect packets.substrait > capabilities.json
+          python3 - <<'PY'
+          import json
+          with open("capabilities.json") as report:
+              backends = json.load(report)["backends"]
+          assert backends["interp"]["status"] == "supported"
+          assert backends["jit"]["status"] == backends["duckdb"]["status"] == "disabled"
+          PY
           if qemu-aarch64 ./loom run temperature.substrait --input missing.bin --allow none > rows 2> errors; then exit 1; fi
           test ! -s rows
           grep -F 'capability denied: decode' errors

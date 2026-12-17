@@ -9,7 +9,6 @@ use std::{
 pub const USAGE: &str = "loom run PROGRAM.substrait [--input FILE] [--backend interp|jit|duckdb] [--allow CAP,...|none] [--allow-functions SIG,...|none] [--on-error abort|reject] [--reject-nullable] [--max-steps N] [--max-cells N] [--max-bytes N]";
 #[cfg(feature = "frontend")]
 pub const COMPILE_USAGE: &str = "loom compile (QUERY.sql [--schema FORMAT.ksy] | FORMAT.ksy) -o PROGRAM.substrait [--on-error abort|reject] [--reject-nullable]";
-#[cfg(feature = "frontend")]
 pub const INSPECT_USAGE: &str = "loom inspect PROGRAM.substrait";
 
 fn list(value: &str) -> Vec<&str> {
@@ -29,10 +28,19 @@ fn error_policy(policy: HostPolicy, value: &str) -> Result<HostPolicy> {
 }
 
 fn read(path: &str, max: usize) -> Result<Vec<u8>> {
+    read_checked(path, max, |_| Ok(()))
+}
+
+fn read_checked(
+    path: &str,
+    max: usize,
+    check_len: impl FnOnce(usize) -> Result<()>,
+) -> Result<Vec<u8>> {
     let file = File::open(path).with_context(|| format!("open {path}"))?;
     let metadata = file.metadata()?;
     ensure!(metadata.is_file(), "expected regular file");
     ensure!(metadata.len() <= max as u64, "file exceeds byte budget");
+    check_len(metadata.len() as usize)?;
     let mut bytes = Vec::new();
     file.take(max as u64 + 1).read_to_end(&mut bytes)?;
     ensure!(bytes.len() <= max, "file exceeds byte budget");
@@ -84,7 +92,6 @@ pub fn compile_cli(mut args: impl Iterator<Item = String>) -> Result<()> {
 }
 
 /// Explain only the checked portable tree. No data access or backend dispatch.
-#[cfg(feature = "frontend")]
 pub fn inspect_cli(mut args: impl Iterator<Item = String>) -> Result<()> {
     let path = args.next().context(INSPECT_USAGE)?;
     ensure!(args.next().is_none(), INSPECT_USAGE);
@@ -107,6 +114,7 @@ pub fn inspect_cli(mut args: impl Iterator<Item = String>) -> Result<()> {
             serde_json::json!({
                 "kind": "record", "max_bytes": input.max_bytes(),
                 "repeat": layout.repeat().as_str_name(),
+                "min_rows": usize::from(layout.repeat() != loom_substrait_scan::record::record_input::Repeat::Count),
                 "header_steps": header_steps, "row_steps": row_steps,
                 "prefix": fields(&layout.prefix), "row": fields(&layout.row),
             })
@@ -115,6 +123,7 @@ pub fn inspect_cli(mut args: impl Iterator<Item = String>) -> Result<()> {
             let (first, next) = decoder.instructions();
             serde_json::json!({
                 "kind": "buffer", "max_bytes": decoder.max_bytes(),
+                "header_steps": 0, "row_steps": 1, "min_rows": 1,
                 "first": first.iter().map(|op| op.as_str_name()).collect::<Vec<_>>(),
                 "next": next.iter().map(|op| op.as_str_name()).collect::<Vec<_>>(),
             })
@@ -123,6 +132,7 @@ pub fn inspect_cli(mut args: impl Iterator<Item = String>) -> Result<()> {
     let report = serde_json::json!({
         "profile": super::PRODUCER,
         "input": input,
+        "backends": program.backend_capabilities(),
         "requirements": program.requirements(),
         "fallibility": program.fallibility(),
     });
@@ -166,14 +176,6 @@ pub fn run_cli(mut args: impl Iterator<Item = String>) -> Result<()> {
             _ => anyhow::bail!(USAGE),
         }
     }
-    ensure!(
-        backend != Backend::Jit || cfg!(feature = "jit"),
-        "LLVM JIT not enabled"
-    );
-    ensure!(
-        backend != Backend::DuckDb || cfg!(feature = "duckdb"),
-        "DuckDB adapter not enabled"
-    );
     let program = Program::load(&read(&path, MAX_PROGRAM)?)?;
     let mut policy = match allow {
         Some(v) => HostPolicy::only(&list(&v))?,
@@ -191,12 +193,17 @@ pub fn run_cli(mut args: impl Iterator<Item = String>) -> Result<()> {
     // A denied computation must not even open the caller's input file.
     policy.authorize(&program)?;
     program.check_input(input.is_some())?;
+    let prepared = program.prepare(backend)?;
     let bytes = input
         .zip(program.decoder.as_ref())
-        .map(|(name, decoder)| read(&name, decoder.max_bytes()))
+        .map(|(name, decoder)| {
+            read_checked(&name, decoder.max_bytes(), |len| {
+                super::check_len(decoder, len, prepared.backend(), &limits)
+            })
+        })
         .transpose()?;
-    let rows = program
-        .run_authorized(bytes.as_deref(), backend, &limits, &policy)?
+    let rows = prepared
+        .run_authorized(bytes.as_deref(), &limits, &policy)?
         .rows;
     #[derive(serde::Serialize)]
     struct Output<'a> {

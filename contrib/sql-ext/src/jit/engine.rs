@@ -52,18 +52,18 @@ impl Engine {
 thread_local! {
     static CACHE: RefCell<VecDeque<(String,Engine)>>=const{RefCell::new(VecDeque::new())};
 }
-pub(super) fn invoke(ir: String, data: &Source, rows: usize, out: &mut [i64]) -> Result<bool> {
+pub(super) fn invoke(ir: &str, data: &Source, rows: usize, out: &mut [i64]) -> Result<bool> {
     CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
-        let pos = cache.iter().position(|(key, _)| key == &ir);
+        let pos = cache.iter().position(|(key, _)| key == ir);
         let pair = if let Some(i) = pos {
             cache.remove(i).unwrap()
         } else {
-            let engine = Engine::compile(&ir)?;
+            let engine = Engine::compile(ir)?;
             if cache.len() == 16 {
                 cache.pop_back();
             }
-            (ir, engine)
+            (ir.to_owned(), engine)
         };
         let entry = pair.1.entry;
         cache.push_front(pair);
@@ -71,9 +71,9 @@ pub(super) fn invoke(ir: String, data: &Source, rows: usize, out: &mut [i64]) ->
             Source::Bytes(b) | Source::Words(b) => b.as_ptr().cast(),
             Source::Values(v) => v.as_ptr().cast(),
         };
-        // SAFETY: run() builds the loop and buffers together. It checks a
-        // nonzero row count and the exact source/output layouts before this
-        // call. No borrowed pointer is retained by the generated code.
+        // SAFETY: run() checks a nonzero row count and binds buffers of
+        // exactly the layouts used to emit this IR. No borrowed pointer
+        // is retained by the generated code.
         let code = unsafe { entry(p, rows as u64, out.as_mut_ptr()) };
         ensure!(code == 0, "JIT INTEGER overflow");
         Ok(pos.is_some())

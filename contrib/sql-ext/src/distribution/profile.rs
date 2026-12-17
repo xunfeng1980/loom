@@ -32,7 +32,7 @@ macro_rules! only {
     }}
 }
 
-pub(super) fn check(q: &Query, needs: &mut Requirements) -> Result<Option<Decoder>> {
+pub(super) fn check(q: &Query, input: Option<&Decoder>, needs: &mut Requirements) -> Result<()> {
     let p = q.checked.plan();
     only!(
         p,
@@ -83,22 +83,23 @@ pub(super) fn check(q: &Query, needs: &mut Requirements) -> Result<Option<Decode
             "wrong function library"
         );
     }
-    let mut input = None;
+    let mut pending = input;
     let root = q.checked.root();
-    let types = relation(q, root.input.as_ref(), &mut input, needs, 0)?;
+    let types = relation(q, root.input.as_ref(), &mut pending, needs, 0)?;
+    ensure!(pending.is_none(), "unused verified input");
     ensure!(
         !types.is_empty() && types.len() == root.names.len(),
         "result width mismatch"
     );
     ensure!(
-        match &input {
+        match input {
             Some(Decoder::Fold(_)) => p.expected_type_urls == [program::INPUT_URL],
             Some(Decoder::Record(_)) => p.expected_type_urls == [record::URL],
             None => p.expected_type_urls.is_empty(),
         },
         "unexpected input declarations"
     );
-    if let Some(decoder) = &input {
+    if let Some(decoder) = input {
         needs.capabilities.insert(Capability::Decode);
         match decoder {
             Decoder::Fold(d) => {
@@ -124,7 +125,7 @@ pub(super) fn check(q: &Query, needs: &mut Requirements) -> Result<Option<Decode
             }
         }
     }
-    Ok(input)
+    Ok(())
 }
 
 type Ty = &'static str;
@@ -258,7 +259,7 @@ fn mapping(c: Option<&pb::RelCommon>) -> Result<&[i32]> {
 fn relation(
     q: &Query,
     r: Option<&Rel>,
-    input: &mut Option<Decoder>,
+    input: &mut Option<&Decoder>,
     needs: &mut Requirements,
     depth: usize,
 ) -> Result<Vec<Ty>> {
@@ -269,27 +270,16 @@ fn relation(
         R::Read(read) => {
             only!(read, base_schema, read_type);
             match read.read_type.as_ref().context("missing read")? {
-                ReadType::ExtensionTable(table) => {
-                    ensure!(input.is_none(), "multiple inputs");
-                    let leaf = q.leaf(rel);
-                    if table
-                        .detail
-                        .as_ref()
-                        .is_some_and(|d| d.type_url == record::URL)
-                    {
-                        let decoder = record::verify_input(&leaf).map_err(anyhow::Error::msg)?;
-                        let types = decoder
+                ReadType::ExtensionTable(_) => {
+                    // The common validator checked the schema against this exact
+                    // leaf. Only one physical input is allowed in the whole plan.
+                    match input.take().context("missing verified input")? {
+                        Decoder::Fold(_) => vec!["i32"],
+                        Decoder::Record(d) => d
                             .columns()
                             .iter()
                             .map(|(_, t)| ty(Some(t)))
-                            .collect::<Result<_>>()?;
-                        *input = Some(Decoder::Record(decoder));
-                        types
-                    } else {
-                        *input = Some(Decoder::Fold(
-                            program::verify_input(&leaf).map_err(anyhow::Error::msg)?,
-                        ));
-                        vec!["i32"]
+                            .collect::<Result<_>>()?,
                     }
                 }
                 ReadType::VirtualTable(v) => {

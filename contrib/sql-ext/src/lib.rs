@@ -40,6 +40,8 @@ pub struct Query<'a> {
     checked: std::sync::Arc<loom_substrait_scan::ValidatedPlan>,
     // Only portable programs have a pre-verified anonymous input.
     decoder: Option<&'a distribution::Decoder>,
+    #[cfg(feature = "jit")]
+    kernel: Option<&'a jit::Kernel>,
     input: Option<&'a [u8]>,
 }
 
@@ -59,6 +61,8 @@ pub fn compile<'a>(sql: &str, input: Option<&'a [u8]>) -> Result<Query<'a>> {
     Ok(Query {
         checked: checked.into(),
         decoder: None,
+        #[cfg(feature = "jit")]
+        kernel: None,
         input,
     })
 }
@@ -140,12 +144,8 @@ impl Query<'_> {
         self.checked
             .authorize_buffer(self.input.is_some())
             .map_err(anyhow::Error::msg)?;
-        if let (Some(distribution::Decoder::Fold(decoder)), Some(data)) = (self.decoder, self.input)
-        {
-            let rows = decoder
-                .rows_for_len(data.len())
-                .map_err(anyhow::Error::msg)?;
-            ensure!(rows <= limits.max_steps, "step budget exceeded");
+        if let (Some(decoder), Some(data)) = (self.decoder, self.input) {
+            distribution::check_len(decoder, data.len(), backend, limits)?;
         }
         let result = self.dispatch(backend, limits)?;
         ensure!(

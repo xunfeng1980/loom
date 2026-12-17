@@ -1,7 +1,10 @@
 //! Opt-in host adapter for portable plans. Send only a generated read-only
 //! query with bounded integer values to the host's DuckDB CLI. No file names,
 //! source SQL, extension loading, or catalog grants cross this boundary.
-use crate::{runtime::decode, value::argument, Backend, Cell, Execution, Limits, Query};
+use crate::{
+    distribution::Decoder, runtime::decode, value::argument, Backend, Cell, Execution, Limits,
+    Query,
+};
 use anyhow::{bail, ensure, Context, Result};
 use loom_substrait_scan::duckdb;
 use std::{
@@ -11,12 +14,21 @@ use std::{
 use substrait_prost::{
     expression::{literal::LiteralType as L, RexType as X},
     r#type::Kind,
-    read_rel::ReadType,
+    read_rel::{ReadType, VirtualTable},
     rel::RelType as R,
     Expression, Rel,
 };
 
-const UNSUPPORTED: &str = "unsupported DuckDB portable profile";
+#[derive(Debug)]
+pub(crate) struct Unsupported;
+
+impl std::fmt::Display for Unsupported {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("unsupported DuckDB portable profile")
+    }
+}
+
+impl std::error::Error for Unsupported {}
 
 // A single global aggregate is independent of input order and has exactly
 // one output row. Admit only total predicates and field projections so that
@@ -34,7 +46,27 @@ fn literal(e: &Expression) -> bool {
         _ => false,
     }
 }
-fn source<'a>(q: &'a Query<'_>) -> Result<&'a Rel> {
+fn values(v: &VirtualTable) -> Result<usize> {
+    ensure!(
+        v.expressions.len() <= duckdb::MAX_BUFFER_ROWS
+            && v.expressions.iter().all(|r| r.fields.iter().all(literal)),
+        Unsupported
+    );
+    Ok(v.expressions.len())
+}
+
+enum Source<'a> {
+    Decoded {
+        rel: &'a Rel,
+        direct: Option<&'a str>,
+    },
+    Values(usize),
+}
+
+fn source<'a>(q: &'a Query<'_>) -> Result<Source<'a>> {
+    if matches!(q.decoder, Some(Decoder::Record(_))) {
+        bail!(Unsupported)
+    }
     let root = q.checked.root();
     // Avoid shell metacommands, multi-line SQL and ambiguous JSON keys.
     ensure!(
@@ -42,32 +74,42 @@ fn source<'a>(q: &'a Query<'_>) -> Result<&'a Rel> {
             .iter()
             .all(|name| name.len() <= 64
                 && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')),
-        UNSUPPORTED
+        Unsupported
     );
-    let input = root.input.as_ref().context(UNSUPPORTED)?;
-    if q.decoder.is_some() && matches!(input.rel_type, Some(R::Read(_))) {
+    let input = root.input.as_ref().context(Unsupported)?;
+    if let Some(R::Read(r)) = &input.rel_type {
         // The portable profile rejects Read filters, projections and mappings.
-        return Ok(input);
+        ensure!(
+            q.decoder.is_some() && matches!(r.read_type, Some(ReadType::ExtensionTable(_))),
+            Unsupported
+        );
+        let [name] = q.columns()? else {
+            bail!(Unsupported)
+        };
+        return Ok(Source::Decoded {
+            rel: input,
+            direct: Some(name),
+        });
     }
     let Some(R::Aggregate(a)) = &input.rel_type else {
-        bail!(UNSUPPORTED)
+        bail!(Unsupported)
     };
     ensure!(
         a.grouping_expressions.is_empty() && !a.measures.is_empty(),
-        UNSUPPORTED
+        Unsupported
     );
     for m in &a.measures {
-        let f = m.measure.as_ref().context(UNSUPPORTED)?;
+        let f = m.measure.as_ref().context(Unsupported)?;
         let x = f.arguments.first().map(argument).transpose()?;
         match (q.signature(f.function_reference)?, x) {
             ("count:", None) => (),
             ("count:any" | "sum:i32" | "min:i32" | "max:i32", Some(e)) if field(e) => (),
             ("avg:fp64", Some(e)) if matches!(&e.rex_type,Some(X::Cast(c)) if c.input.as_deref().is_some_and(field)) =>
                 {}
-            _ => bail!(UNSUPPORTED),
+            _ => bail!(Unsupported),
         }
     }
-    let mut rel = a.input.as_deref().context(UNSUPPORTED)?;
+    let mut rel = a.input.as_deref().context(Unsupported)?;
     loop {
         rel = match &rel.rel_type {
             Some(R::Project(p)) if p.expressions.iter().all(field) => p.input.as_deref(),
@@ -75,7 +117,7 @@ fn source<'a>(q: &'a Query<'_>) -> Result<&'a Rel> {
                 let Some(X::ScalarFunction(c)) =
                     f.condition.as_deref().and_then(|v| v.rex_type.as_ref())
                 else {
-                    bail!(UNSUPPORTED)
+                    bail!(Unsupported)
                 };
                 ensure!(
                     matches!(
@@ -88,30 +130,41 @@ fn source<'a>(q: &'a Query<'_>) -> Result<&'a Rel> {
                             | "is_null"
                             | "is_not_null"
                     ),
-                    UNSUPPORTED
+                    Unsupported
                 );
                 for a in &c.arguments {
                     let x = argument(a)?;
-                    ensure!(field(x) || literal(x), UNSUPPORTED);
+                    ensure!(field(x) || literal(x), Unsupported);
                 }
                 f.input.as_deref()
             }
-            Some(R::Read(_)) => return Ok(rel),
-            _ => bail!(UNSUPPORTED),
+            Some(R::Read(r)) => {
+                return match &r.read_type {
+                    Some(ReadType::ExtensionTable(_)) if q.decoder.is_some() => {
+                        Ok(Source::Decoded { rel, direct: None })
+                    }
+                    Some(ReadType::VirtualTable(v)) => Ok(Source::Values(values(v)?)),
+                    _ => bail!(Unsupported),
+                }
+            }
+            _ => bail!(Unsupported),
         }
-        .context(UNSUPPORTED)?;
+        .context(Unsupported)?;
     }
 }
 
+/// Check only the verified plan. Binding, row budgets and the host CLI
+/// remain per-execution decisions.
+pub(crate) fn preflight(q: &Query) -> Result<()> {
+    source(q).map(drop)
+}
+
 fn lower(q: &Query, limits: &Limits) -> Result<(String, usize)> {
-    let rel = source(q)?;
-    let Some(R::Read(read)) = &rel.rel_type else {
-        bail!(UNSUPPORTED)
-    };
+    let source = source(q)?;
     let width = q.columns()?.len();
     limits.check_output(1, width, 0)?;
-    match &read.read_type {
-        Some(ReadType::ExtensionTable(_)) if q.decoder.is_some() => {
+    match source {
+        Source::Decoded { rel, direct } => {
             let p = q.program(rel)?;
             let rows = usize::try_from(p.rows)?;
             ensure!(rows <= limits.max_steps, "step budget exceeded");
@@ -119,30 +172,19 @@ fn lower(q: &Query, limits: &Limits) -> Result<(String, usize)> {
                 rows <= duckdb::MAX_BUFFER_ROWS,
                 "DuckDB decoded input row limit exceeded"
             );
-            let direct = matches!(
-                q.checked
-                    .root()
-                    .input
-                    .as_ref()
-                    .and_then(|r| r.rel_type.as_ref()),
-                Some(R::Read(_))
-            );
-            let count = if direct { rows } else { 1 };
+            let count = if direct.is_some() { rows } else { 1 };
             limits.check_output(count, width, rows * std::mem::size_of::<i32>())?;
             let mut words = Vec::with_capacity(rows);
             decode(&p, q.input.context("missing input")?, &mut |row| {
                 let [Cell::Int(v)] = row else {
-                    bail!(UNSUPPORTED)
+                    bail!(Unsupported)
                 };
                 words.push(i32::try_from(*v)?);
                 Ok(())
             })?;
-            let sql = if direct {
+            let sql = if let Some(name) = direct {
                 // Preserve input order explicitly, even for duplicate values.
                 // source() accepts only simple ASCII column names.
-                let [name] = q.columns()? else {
-                    bail!(UNSUPPORTED)
-                };
                 let values = words
                     .iter()
                     .enumerate()
@@ -155,26 +197,14 @@ fn lower(q: &Query, limits: &Limits) -> Result<(String, usize)> {
             };
             Ok((sql, count))
         }
-        Some(ReadType::VirtualTable(v)) => {
-            ensure!(
-                v.expressions.len() <= limits.max_steps,
-                "step budget exceeded"
-            );
-            ensure!(
-                v.expressions.len() <= duckdb::MAX_BUFFER_ROWS
-                    && v.expressions.iter().all(|r| r.fields.iter().all(literal)),
-                UNSUPPORTED
-            );
+        Source::Values(rows) => {
+            ensure!(rows <= limits.max_steps, "step budget exceeded");
             Ok((q.checked.bind(&[], None).map_err(anyhow::Error::msg)?, 1))
         }
-        _ => bail!(UNSUPPORTED),
     }
 }
 
 pub(super) fn run(q: &Query, limits: &Limits) -> Result<Execution> {
-    if matches!(q.decoder, Some(crate::distribution::Decoder::Record(_))) {
-        bail!(UNSUPPORTED)
-    }
     let (sql, expected) = lower(q, limits)?;
     // Only the host selects the executable. A plan cannot opt into this backend.
     let bin = std::env::var_os("DUCKDB_CLI").unwrap_or_else(|| "duckdb".into());
@@ -215,7 +245,7 @@ pub(super) fn run(q: &Query, limits: &Limits) -> Result<Execution> {
                 }
                 Some(Kind::I64(_)) => Cell::Int(value.as_i64().context("expected BIGINT")?),
                 Some(Kind::Fp64(_)) => Cell::double(value.as_f64().context("expected DOUBLE")?)?,
-                _ => bail!(UNSUPPORTED),
+                _ => bail!(Unsupported),
             };
             row.push(cell);
         }
@@ -226,4 +256,33 @@ pub(super) fn run(q: &Query, limits: &Limits) -> Result<Execution> {
         backend: Backend::DuckDb,
         cache_hit: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fixed_row_limit_is_known_before_binding() {
+        let mut table = VirtualTable {
+            expressions: vec![Default::default(); duckdb::MAX_BUFFER_ROWS],
+        };
+        assert_eq!(values(&table).unwrap(), duckdb::MAX_BUFFER_ROWS);
+        table.expressions.push(Default::default());
+        assert!(values(&table).unwrap_err().is::<Unsupported>());
+    }
+
+    #[cfg(feature = "frontend")]
+    #[test]
+    fn aggregate_shape_alone_does_not_prove_leaf_support() -> Result<()> {
+        for literal in ["2147483648", "1.5", "TRUE", "'x'"] {
+            let sql = format!("SELECT count(*) FROM (VALUES ({literal})) AS t(x)");
+            let q = crate::compile(&sql, None)?;
+            assert!(preflight(&q).unwrap_err().is::<Unsupported>());
+            assert!(lower(&q, &Limits::default())
+                .unwrap_err()
+                .is::<Unsupported>());
+        }
+        Ok(())
+    }
 }

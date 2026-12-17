@@ -3,13 +3,16 @@
 mod emit;
 mod engine;
 use crate::{
+    distribution::Decoder,
     value::{argument, index},
     Backend, Cell, Execution, Limits, Query,
 };
 use anyhow::{bail, ensure, Context, Result};
 use emit::{Emitter, Slot};
-use loom_substrait_scan::program::Op;
-use substrait_prost::{r#type::Kind, read_rel::ReadType, rel::RelType as R, Expression, Rel, Type};
+use loom_substrait_scan::program::{self, Op};
+use substrait_prost::{
+    r#type::Kind, read_rel::ReadType, rel::RelType as R, AggregateRel, Expression, Rel, Type,
+};
 
 const NULL: &str = "-9223372036854775808";
 #[derive(Debug)]
@@ -35,25 +38,31 @@ enum Source<'a> {
     Words(&'a [u8]),
     Values(Vec<i64>),
 }
-struct Scan<'a> {
-    source: Source<'a>,
-    rows: usize,
-    fields: Vec<Slot>,
+
+// A portable kernel owns only the layout. A local DecodeScan also
+// carries its pinned size and digest, checked anew on every invocation.
+enum Layout {
+    Values(usize),
+    Words(usize, Option<program::Program>),
+    Delta(Option<program::Program>),
 }
 
-fn scan<'a>(q: &'a Query, rel: &Rel, e: &mut Emitter, limits: &Limits) -> Result<Scan<'a>> {
+fn scan(q: &Query, rel: &Rel, e: &mut Emitter) -> Result<(Layout, Vec<Slot>)> {
     let Some(R::Read(r)) = &rel.rel_type else {
         return Err(Unsupported.into());
     };
     match &r.read_type {
         Some(ReadType::VirtualTable(t)) => {
+            // The emitted loop enters unconditionally and needs at least one row.
+            if t.expressions.is_empty() {
+                return Err(Unsupported.into());
+            }
             let types = &r
                 .base_schema
                 .as_ref()
                 .and_then(|s| s.r#struct.as_ref())
                 .context("missing schema")?
                 .types;
-            let rows = t.expressions.len();
             let n = types.len();
             let mut fields = vec![];
             let base = e.temp(format!("mul i64 %i, {n}"));
@@ -65,60 +74,39 @@ fn scan<'a>(q: &'a Query, rel: &Rel, e: &mut Emitter, limits: &Limits) -> Result
                     boolean: boolean(ty)?,
                 });
             }
-            ensure!(
-                rows * n * 8 <= limits.max_bytes,
-                "materialization byte budget exceeded"
-            );
-            let mut data = Vec::with_capacity(rows * n);
-            for row in &t.expressions {
-                ensure!(row.fields.len() == n, "VALUES width mismatch");
-                for expr in &row.fields {
-                    data.push(match q.eval(expr, &[])? {
-                        Cell::Null => i64::MIN,
-                        Cell::Int(i) => i32::try_from(i)? as i64,
-                        Cell::Bool(b) => i64::from(b),
-                        _ => return Err(Unsupported.into()),
-                    });
-                }
-            }
-            Ok(Scan {
-                source: Source::Values(data),
-                rows,
-                fields,
-            })
+            Ok((Layout::Values(n), fields))
         }
         Some(ReadType::ExtensionTable(_)) => {
-            let p = q.program(rel)?;
-            let data = q.input.context("missing input")?;
-            let rows = p.rows as usize;
+            let pinned = match q.decoder {
+                Some(_) => None,
+                None => Some(program::verify(&q.leaf(rel)).map_err(anyhow::Error::msg)?),
+            };
+            let (first, next) = match (q.decoder, &pinned) {
+                (Some(Decoder::Fold(input)), _) => input.instructions(),
+                (None, Some(p)) => (p.first.as_slice(), p.next.as_slice()),
+                _ => return Err(Unsupported.into()),
+            };
             if cfg!(target_endian = "big") {
                 return Err(Unsupported.into());
             }
-            if p.first == p.next {
-                let (width, ty, extend) = match p.first.as_slice() {
+            if first == next {
+                let (width, ty, extend) = match first {
                     [Op::ReadI8] => (1, "i8", "sext"),
                     [Op::ReadU8] => (1, "i8", "zext"),
                     [Op::ReadI16Le] => (2, "i16", "sext"),
                     [Op::ReadI32Le] => (4, "i32", "sext"),
                     _ => return Err(Unsupported.into()),
                 };
-                ensure!(
-                    rows.checked_mul(width) == Some(data.len()),
-                    "invalid word input size"
-                );
                 // Constant element width, exactly one verified load per row.
                 let addr = e.temp(format!("getelementptr {ty}, ptr %data, i64 %i"));
                 let word = e.temp(format!("load {ty}, ptr {addr}, align 1"));
                 let value = e.temp(format!("{extend} {ty} {word} to i64"));
-                return Ok(Scan {
-                    source: Source::Words(data),
-                    rows,
-                    fields: vec![Slot::int(value)],
-                });
+                return Ok((Layout::Words(width, pinned), vec![Slot::int(value)]));
             }
             // Row zero uses the seed. Its load at offset 3 is the last
             // header byte and is ignored. All later offsets are in [4,len).
-            if p.first != [Op::ReadI32Le] || rows == 0 || data.len() != rows + 3 {
+            if first != [Op::ReadI32Le] || next.iter().filter(|&&op| op == Op::ReadI8).count() != 1
+            {
                 return Err(Unsupported.into());
             }
             let first = e.test("eq", "%i", "0");
@@ -128,7 +116,7 @@ fn scan<'a>(q: &'a Query, rel: &Rel, e: &mut Emitter, limits: &Limits) -> Result
             let delta = e.temp(format!("sext i8 {byte} to i64"));
             let active = e.test("ne", "%i", "0");
             let mut stack: Vec<String> = vec![];
-            for op in &p.next {
+            for op in next {
                 let v = match op {
                     Op::Previous => "%prev".into(),
                     Op::ReadI8 => delta.clone(),
@@ -145,13 +133,75 @@ fn scan<'a>(q: &'a Query, rel: &Rel, e: &mut Emitter, limits: &Limits) -> Result
                 bail!("invalid decoder stack")
             };
             let v = e.choose(&first, "%seed", next);
-            Ok(Scan {
-                source: Source::Bytes(data),
-                rows,
-                fields: vec![Slot::int(v)],
-            })
+            Ok((Layout::Delta(pinned), vec![Slot::int(v)]))
         }
         _ => Err(Unsupported.into()),
+    }
+}
+
+fn input<'a>(q: &'a Query, pinned: Option<&program::Program>) -> Result<(&'a [u8], usize)> {
+    let data = q.input.context("missing input")?;
+    let rows = match (q.decoder, pinned) {
+        (Some(Decoder::Fold(input)), None) => {
+            input.rows_for_len(data.len()).map_err(anyhow::Error::msg)?
+        }
+        (None, Some(p)) => {
+            q.check_pinned(p)?;
+            p.rows as usize
+        }
+        _ => bail!("decoder layout mismatch"),
+    };
+    Ok((data, rows))
+}
+
+fn bind<'a>(q: &'a Query, layout: &Layout, limits: &Limits) -> Result<(Source<'a>, usize)> {
+    match layout {
+        Layout::Values(n) => {
+            let n = *n;
+            // Borrow VALUES from the checked tree without cloning the table
+            // or evaluating expressions during preflight.
+            let (_, rel) = pipeline(q, |_| {})?;
+            let Some(R::Read(r)) = &rel.rel_type else {
+                bail!("missing VALUES input")
+            };
+            let Some(ReadType::VirtualTable(t)) = &r.read_type else {
+                bail!("missing VALUES table")
+            };
+            let rows = t.expressions.len();
+            ensure!(
+                rows * n * 8 <= limits.max_bytes,
+                "materialization byte budget exceeded"
+            );
+            let mut data = Vec::with_capacity(rows * n);
+            for row in &t.expressions {
+                ensure!(row.fields.len() == n, "VALUES width mismatch");
+                for expr in &row.fields {
+                    data.push(match q.eval(expr, &[])? {
+                        Cell::Null => i64::MIN,
+                        Cell::Int(i) => i32::try_from(i)? as i64,
+                        Cell::Bool(b) => i64::from(b),
+                        _ => return Err(Unsupported.into()),
+                    });
+                }
+            }
+            Ok((Source::Values(data), rows))
+        }
+        Layout::Words(width, pinned) => {
+            let (data, rows) = input(q, pinned.as_ref())?;
+            ensure!(
+                rows.checked_mul(*width) == Some(data.len()),
+                "invalid word input size"
+            );
+            Ok((Source::Words(data), rows))
+        }
+        Layout::Delta(pinned) => {
+            let (data, rows) = input(q, pinned.as_ref())?;
+            ensure!(
+                rows > 0 && data.len() == rows + 3,
+                "invalid delta input size"
+            );
+            Ok((Source::Bytes(data), rows))
+        }
     }
 }
 
@@ -164,18 +214,51 @@ fn cell(v: i64, boolean: bool) -> Cell {
         Cell::Int(v)
     }
 }
-pub(super) fn run(q: &Query, limits: &Limits) -> Result<Execution> {
-    if matches!(q.decoder, Some(crate::distribution::Decoder::Record(_))) {
-        return Err(Unsupported.into());
-    }
+
+pub(crate) struct Kernel {
+    layout: Layout,
+    ir: String,
+    width: usize,
+    booleans: Vec<bool>,
+    aggregate: bool,
+    averages: Vec<usize>,
+}
+
+fn pipeline<'a>(
+    q: &'a Query,
+    mut stage: impl FnMut(&'a R),
+) -> Result<(Option<&'a AggregateRel>, &'a Rel)> {
     let mut rel = q
         .checked
         .root()
         .input
         .as_ref()
         .context("missing relation")?;
+    let aggregate = if let Some(R::Aggregate(a)) = &rel.rel_type {
+        rel = a.input.as_deref().context("missing aggregate input")?;
+        Some(a.as_ref())
+    } else {
+        None
+    };
+    loop {
+        let node = rel.rel_type.as_ref().context("missing node")?;
+        rel = match node {
+            R::Read(_) => return Ok((aggregate, rel)),
+            R::Filter(f) => f.input.as_deref(),
+            R::Project(p) => p.input.as_deref(),
+            _ => return Err(Unsupported.into()),
+        }
+        .context("missing pipeline input")?;
+        stage(node);
+    }
+}
+
+/// Run the emitter once, without binding a buffer or entering LLVM.
+pub(crate) fn preflight(q: &Query) -> Result<Kernel> {
+    let mut stages = vec![];
+    let (aggregate, rel) = pipeline(q, |stage| stages.push(stage))?;
     let mut measures = vec![];
-    if let Some(R::Aggregate(a)) = &rel.rel_type {
+    if let Some(a) = aggregate {
         // Native output slots are in measure order. A foreign Emit can
         // reorder, omit or repeat measures even at the same result width.
         if !a.grouping_expressions.is_empty()
@@ -208,31 +291,13 @@ pub(super) fn run(q: &Query, limits: &Limits) -> Result<Execution> {
             }
             measures.push((q.op(f.function_reference)?, arg))
         }
-        rel = a.input.as_deref().context("missing aggregate input")?;
-    }
-    let mut stages = vec![];
-    loop {
-        let node = rel.rel_type.as_ref().context("missing node")?;
-        rel = match node {
-            R::Read(_) => break,
-            R::Filter(f) => f.input.as_deref(),
-            R::Project(p) => p.input.as_deref(),
-            _ => return Err(Unsupported.into()),
-        }
-        .context("missing pipeline input")?;
-        stages.push(node);
     }
 
     let mut e = Emitter::default();
-    let Scan {
-        source,
-        rows,
-        mut fields,
-    } = scan(q, rel, &mut e, limits)?;
-    ensure!(rows > 0 && rows <= limits.max_steps, "step budget exceeded");
+    let (layout, mut fields) = scan(q, rel, &mut e)?;
     let mut start = String::new();
     let mut phis = String::new();
-    if matches!(source, Source::Bytes(_)) {
+    if matches!(layout, Layout::Delta(_)) {
         start.push_str("  %head = load i32, ptr %data, align 1\n  %seed = sext i32 %head to i64\n");
         phis.push_str(&format!(
             "  %prev = phi i64 [ %seed, %entry ], [ {}, %latch ]\n",
@@ -266,7 +331,7 @@ pub(super) fn run(q: &Query, limits: &Limits) -> Result<Execution> {
     let mut end = String::new();
     let aggregate = !measures.is_empty();
     let mut averages = Vec::new();
-    let size = if aggregate {
+    if aggregate {
         ensure!(measures.len() == width, "aggregate width mismatch");
         for (i, (op, arg)) in measures.into_iter().enumerate() {
             let init = if op == "count" { "0" } else { NULL };
@@ -313,7 +378,6 @@ pub(super) fn run(q: &Query, limits: &Limits) -> Result<Execution> {
             ));
             end.push_str(&format!("  %out{i} = getelementptr i64, ptr %out, i64 {i}\n  store i64 {result}, ptr %out{i}, align 8\n"));
         }
-        width + averages.len()
     } else {
         ensure!(fields.len() == width, "output width mismatch");
         // One live bit (stored as a word) followed by the projected fields.
@@ -329,17 +393,7 @@ pub(super) fn run(q: &Query, limits: &Limits) -> Result<Execution> {
             e.body
                 .push_str(&format!("  store i64 {v}, ptr {p}, align 8\n"));
         }
-        rows.checked_mul(stride).context("output size overflow")?
-    };
-    let scratch = size * 8
-        + match &source {
-            Source::Values(v) => v.len() * 8,
-            _ => 0,
-        };
-    ensure!(
-        scratch <= limits.max_bytes,
-        "materialization byte budget exceeded"
-    );
+    }
     let body = e.body;
     let ir = format!(
         r#"define i32 @loom_sql_loop(ptr %data, i64 %n, ptr %out) {{
@@ -359,8 +413,46 @@ overflow:
 }}
 "#
     );
+    Ok(Kernel {
+        layout,
+        ir,
+        width,
+        booleans: fields.into_iter().map(|f| f.boolean).collect(),
+        aggregate,
+        averages,
+    })
+}
+
+pub(super) fn run(q: &Query, limits: &Limits) -> Result<Execution> {
+    let local;
+    let kernel = match q.kernel {
+        Some(kernel) => kernel,
+        None => {
+            local = preflight(q)?;
+            &local
+        }
+    };
+    let (source, rows) = bind(q, &kernel.layout, limits)?;
+    ensure!(rows > 0 && rows <= limits.max_steps, "step budget exceeded");
+    let width = kernel.width;
+    let aggregate = kernel.aggregate;
+    let size = if aggregate {
+        width + kernel.averages.len()
+    } else {
+        rows.checked_mul(width + 1)
+            .context("output size overflow")?
+    };
+    let scratch = size * 8
+        + match &source {
+            Source::Values(v) => v.len() * 8,
+            _ => 0,
+        };
+    ensure!(
+        scratch <= limits.max_bytes,
+        "materialization byte budget exceeded"
+    );
     let mut out = vec![0_i64; size];
-    let hit = engine::invoke(ir, &source, rows, &mut out)?;
+    let hit = engine::invoke(&kernel.ir, &source, rows, &mut out)?;
     let accepted = if aggregate {
         1
     } else {
@@ -372,7 +464,7 @@ overflow:
             .iter()
             .map(|&v| cell(v, false))
             .collect::<Vec<_>>();
-        for (j, i) in averages.into_iter().enumerate() {
+        for (j, &i) in kernel.averages.iter().enumerate() {
             let count = out[width + j];
             row[i] = if count == 0 {
                 Cell::Null
@@ -387,8 +479,8 @@ overflow:
             .map(|r| {
                 r[1..]
                     .iter()
-                    .zip(&fields)
-                    .map(|(&v, f)| cell(v, f.boolean))
+                    .zip(&kernel.booleans)
+                    .map(|(&v, &boolean)| cell(v, boolean))
                     .collect()
             })
             .collect()
@@ -398,4 +490,61 @@ overflow:
         backend: Backend::Jit,
         cache_hit: Some(hit),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::distribution::Program;
+    use prost::Message;
+    use substrait_prost::Plan;
+
+    #[test]
+    fn unsupported_fold_steps_are_rejected_even_for_seed_only_input() -> Result<()> {
+        use Op::*;
+        let template = Plan::decode(&include_bytes!("../../tests/fixtures/analyze.substrait")[..])?;
+        for next in [
+            [ReadI8, ReadI8, Add],
+            [Previous, ReadI8, Xor],
+            [Previous, ReadI16Le, Add],
+        ] {
+            let bytes = program::encode_input(&[ReadI32Le], &next).map_err(anyhow::Error::msg)?;
+            let mut plan = Plan::decode(&*bytes)?;
+            plan.version = template.version.clone();
+            plan.execution_behavior = template.execution_behavior;
+            let program = Program::load(&plan.encode_to_vec())?;
+            assert!(program.prepare(Backend::Jit).is_err());
+            let auto = program.prepare(Backend::Auto)?;
+            assert_eq!(auto.backend(), Backend::Interpreter);
+            assert_eq!(
+                auto.run(Some(&7i32.to_le_bytes()), &Limits::default())?
+                    .rows,
+                [[Cell::Int(7)]]
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "frontend")]
+    #[test]
+    fn preflight_neither_warms_llvm_nor_authorizes_a_pinned_input() -> Result<()> {
+        let data = 7i32.to_le_bytes();
+        let other = 8i32.to_le_bytes();
+        let mut q = crate::compile("SELECT value + 123 FROM input_i32le", Some(&data))?;
+        q.input = None;
+        let kernel = preflight(&q)?;
+        q.kernel = Some(&kernel);
+        let limits = Limits::default();
+        q.input = Some(&other);
+        assert_eq!(
+            q.run(Backend::Jit, &limits).unwrap_err().to_string(),
+            "DecodeScan input digest mismatch"
+        );
+        q.input = Some(&data);
+        let run = q.run(Backend::Jit, &limits)?;
+        assert_eq!(run.cache_hit, Some(false));
+        assert_eq!(run.rows, [[Cell::Int(130)]]);
+        assert_eq!(q.run(Backend::Jit, &limits)?.cache_hit, Some(true));
+        Ok(())
+    }
 }
