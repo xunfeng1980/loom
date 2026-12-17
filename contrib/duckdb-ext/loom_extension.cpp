@@ -1,7 +1,7 @@
 // loom_extension.cpp — Loom DuckDB extension
 //
 // Exports: loom_duckdb_cpp_init (via DUCKDB_CPP_EXTENSION_ENTRY macro)
-// Registers loom_plan, loom_scan, loom_apply, the SQL service controls and optionally loom_apply_jit.
+// Registers loom_plan, loom_compile, loom_query, loom_scan, loom_apply, the SQL service controls and optionally loom_apply_jit.
 //
 // A verified physical plan streams projected windows into DuckDB vectors.
 // Nonphysical Kernel plans use the Arrow interpreter at bind time.
@@ -13,7 +13,7 @@
 
 #define DUCKDB_EXTENSION_MAIN
 #include "vendor/duckdb-src/duckdb.hpp"  // DuckDB v1.5.3 amalgamated header
-#include "vendor/duckdb-src/table_function_catalog_entry.hpp"
+#include "loom_sql.hpp"
 #ifdef LOOM_UDF_JIT
 #include "loom_decode_jit.hpp"
 #endif
@@ -91,18 +91,7 @@ static unique_ptr<TableRef> PlanBindReplace(ClientContext &context, TableFunctio
         throw BinderException("loom_plan rejected the plan (code %d): %s", rc, CStringOrEmpty(text));
     }
 
-    auto &catalog = Catalog::GetSystemCatalog(context);
-    auto &query = catalog.GetEntry<TableFunctionCatalogEntry>(context, DEFAULT_SCHEMA, "query");
-    for (auto &fn : query.functions.functions) {
-        if (fn.bind_replace && fn.arguments.size() == 1 && fn.arguments[0] == LogicalType::VARCHAR) {
-            vector<Value> values {Value(text)};
-            named_parameter_map_t named;
-            TableFunctionBindInput replacement(values, named, input.input_table_types, input.input_table_names,
-                                               fn.function_info, input.binder, fn, input.ref);
-            return fn.bind_replace(context, replacement);
-        }
-    }
-    throw BinderException("loom_plan requires DuckDB's built-in query(VARCHAR) binder");
+    return BindLoomSelect(context, input, text);
 }
 
 // Read an entire file into a byte buffer. Returns false on failure.
@@ -618,6 +607,7 @@ void RegisterLoomService(ExtensionLoader &loader);
 static void LoadInternal(ExtensionLoader &loader) {
     RegisterLoomUdf(loader);
     RegisterLoomService(loader);
+    RegisterLoomSql(loader);
     TableFunction plan("loom_plan", {LogicalType::VARCHAR}, nullptr);
     plan.named_parameters["tables"] = LogicalType::LIST(LogicalType::VARCHAR);
     plan.named_parameters["input"] = LogicalType::VARCHAR;

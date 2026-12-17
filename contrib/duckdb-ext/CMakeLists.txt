@@ -38,6 +38,7 @@ add_custom_target(loom_ffi_build ALL
 # ---------------------------------------------------------------------------
 add_library(loom_loadable_extension SHARED
     "${CMAKE_SOURCE_DIR}/loom_extension.cpp"
+    "${CMAKE_SOURCE_DIR}/loom_sql.cpp"
     "${CMAKE_SOURCE_DIR}/loom_udf.cpp"
     "${CMAKE_SOURCE_DIR}/loom_service.cpp"
 )
