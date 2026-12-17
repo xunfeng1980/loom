@@ -44,3 +44,103 @@ message DecodeInput {
   repeated DecodeScan.Op first = 1;
   repeated DecodeScan.Op next = 2;
 }
+
+// Portable record reader. Field references are zero-based indexes in
+// prefix followed by row, including fields not projected to the result.
+message RecordInput {
+  repeated RecordField prefix = 1;
+  repeated RecordField row = 2;
+  enum Repeat { INVALID = 0; ONCE = 1; EOS = 2; COUNT = 3; UNTIL = 4; }
+  Repeat repeat = 3;
+  RecordExpr count = 4;
+  RecordExpr until = 5;
+}
+
+message RecordField {
+  string name = 1;
+  enum Kind {
+    INVALID = 0;
+    U1 = 1;
+    S1 = 2;
+    U2LE = 3;
+    U2BE = 4;
+    S2LE = 5;
+    S2BE = 6;
+    U4LE = 7;
+    U4BE = 8;
+    S4LE = 9;
+    S4BE = 10;
+    U8LE = 11;
+    U8BE = 12;
+    S8LE = 13;
+    S8BE = 14;
+    F4LE = 15;
+    F4BE = 16;
+    F8LE = 17;
+    F8BE = 18;
+    BYTES = 19;
+    UTF8 = 20;
+    ASCII = 21;
+    BITS_BE = 22;
+    BITS_LE = 23;
+    VALUE = 24;
+    GROUP = 25;
+  }
+  Kind kind = 2;
+  RecordExpr when = 3;
+  RecordExpr size = 4;
+  bool size_eos = 5;
+  optional uint32 terminator = 6;
+  bytes contents = 7;
+  uint32 bits = 8;
+  RecordExpr valid = 9;
+  RecordExpr value = 10;
+  bool hidden = 11;
+  bool align = 12;
+  optional uint32 pad_right = 13;
+  // GROUP only. Span of subsequent fields, including all nested descendants.
+  // An optional size opens a bounded substream with its own position.
+  uint32 children = 14;
+}
+
+// Bounded, typed postfix expression. No dynamic calls or branch targets.
+message RecordExpr { repeated RecordTerm terms = 1; }
+message RecordTerm {
+  oneof kind {
+    sint64 integer = 1;
+    uint32 field = 2;
+    RecordOp op = 3;
+  }
+}
+enum RecordOp {
+  INVALID = 0;
+  CURRENT = 1;
+  INDEX = 2;
+  POSITION = 3;
+  LENGTH = 4;
+  ADD = 5;
+  SUB = 6;
+  MUL = 7;
+  DIV = 8;
+  MOD = 9;
+  SHL = 10;
+  SHR = 11;
+  BIT_AND = 12;
+  BIT_OR = 13;
+  BIT_XOR = 14;
+  NEGATE = 15;
+  BIT_NOT = 16;
+  EQ = 17;
+  NE = 18;
+  LT = 19;
+  LE = 20;
+  GT = 21;
+  GE = 22;
+  AND = 23;
+  OR = 24;
+  NOT = 25;
+  TRUE = 26;
+  FALSE = 27;
+  CHOOSE = 28;
+  TO_INT = 29;
+}

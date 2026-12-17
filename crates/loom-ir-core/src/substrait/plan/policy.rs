@@ -16,6 +16,7 @@ pub(super) enum Need {
     FileSlice,
     FileEncoding,
     Buffer,
+    RecordBuffer,
     PinnedDecode,
 }
 
@@ -56,6 +57,7 @@ impl Requirement {
                     }
                 }
             }
+            Need::RecordBuffer => return Err(denial("record input requires a byte buffer")),
             Need::FolderOrGlob => return Err(denial("folder or glob")),
             Need::Iceberg => return Err(denial("no Iceberg dataset grant")),
             Need::Mutation(_) => return Err(denial("read-only policy forbids mutations")),
@@ -109,11 +111,11 @@ impl ValidatedPlan {
             [] if !supplied => Ok(()),
             [] => Err("unused --input".into()),
             [Requirement {
-                need: Need::Buffer | Need::PinnedDecode,
+                need: Need::Buffer | Need::RecordBuffer | Need::PinnedDecode,
                 ..
             }] if supplied => Ok(()),
             [Requirement {
-                need: Need::Buffer | Need::PinnedDecode,
+                need: Need::Buffer | Need::RecordBuffer | Need::PinnedDecode,
                 ..
             }] => Err("program requires --input".into()),
             _ => Err("denied: a byte buffer cannot grant these resources".into()),

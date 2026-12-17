@@ -11,6 +11,7 @@ mod wire {
 }
 use wire::{fixed_width_scan::Column, FixedWidthScan};
 pub mod program;
+pub mod record;
 
 pub const MAX_BYTES: usize = 64 * 1024;
 const TYPE_URL: &str = "type.googleapis.com/loom.scan.v1.FixedWidthScan";
@@ -190,6 +191,8 @@ fn verify_leaf(bytes: &[u8]) -> Result<(), String> {
             decode(bytes)?;
         } else if detail(read, program::INPUT_URL).is_ok() {
             program::verify_input(bytes)?;
+        } else if detail(read, record::URL).is_ok() {
+            record::verify_input(bytes)?;
         } else {
             program::verify(bytes)?;
         }

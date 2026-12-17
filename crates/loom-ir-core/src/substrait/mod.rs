@@ -109,7 +109,8 @@ pub fn envelope(fields: &[Field], payload: Vec<u8>, producer: String, url: &str)
         url,
     )
 }
-fn read_plan(
+/// Build a physical read from an extension-specific, validated flat schema.
+pub fn read_plan(
     fields: impl Iterator<Item = (String, Type)>,
     payload: Vec<u8>,
     producer: String,

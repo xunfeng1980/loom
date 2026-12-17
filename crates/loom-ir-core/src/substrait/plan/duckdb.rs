@@ -24,6 +24,7 @@ impl Requirement {
             Need::MultipleFiles => "multiple file inputs",
             Need::FileSlice => "file slice or partition",
             Need::FileEncoding => "LocalFiles encoding",
+            Need::RecordBuffer => "RecordInput requires the portable interpreter",
             Need::Buffer => "DecodeInput requires the standalone runtime",
         };
         Err(format!(

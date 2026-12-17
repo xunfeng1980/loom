@@ -301,6 +301,7 @@ impl Planner<'_> {
                 | "type.googleapis.com/loom.scan.v1.FixedWidthScan"
                 | "type.googleapis.com/loom.scan.v1.DecodeScan"
                 | super::super::DECODE_INPUT
+                | super::super::RECORD_INPUT
         ) {
             self.require(Need::Extension(url.to_owned()));
             return Ok(String::new());
@@ -338,6 +339,8 @@ impl Planner<'_> {
         }
         if url == super::super::DECODE_INPUT {
             self.require(Need::Buffer);
+        } else if url == super::super::RECORD_INPUT {
+            self.require(Need::RecordBuffer);
         } else if url == "type.googleapis.com/loom.scan.v1.DecodeScan" {
             self.require(Need::PinnedDecode);
         } else {
@@ -354,6 +357,9 @@ impl Planner<'_> {
                     .buffer
                     .take()
                     .ok_or_else(|| "missing decoded input".into());
+            }
+            Pass::Render(_) if url == super::super::RECORD_INPUT => {
+                return Err("record input requires the portable interpreter".into());
             }
             Pass::Render(renderer) => renderer.path()?,
         };
