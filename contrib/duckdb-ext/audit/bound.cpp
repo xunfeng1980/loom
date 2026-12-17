@@ -8,6 +8,8 @@
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/common/types/date.hpp"
 #include "duckdb/parser/constraints/not_null_constraint.hpp"
+#include "duckdb/parser/sql_statement.hpp"
+#include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/planner/expression/bound_between_expression.hpp"
 #include "duckdb/planner/expression/bound_case_expression.hpp"
@@ -57,6 +59,33 @@ static void Require(bool value, const char *reason) {
 
 static vector<string> Identity(const TableCatalogEntry &table) {
     return {table.ParentCatalog().GetName(), table.ParentSchema().name, table.name};
+}
+
+// Only shorten names reviewed by the SQL preflight. Derive the grant and
+// wire representation together so that the verifier sees the exported names.
+static Tables ExportGrants(const Tables &tables, const ExportNames &exports, ExportNames &wire_names) {
+    Tables granted;
+    for (const auto &name : tables) {
+        auto entry = exports.find(name);
+        if (entry == exports.end()) {
+            granted.insert(name);
+            continue;
+        }
+        const auto &parts = entry->second;
+        Require(!parts.empty() && parts.size() <= 3, "invalid export identifier");
+        for (const auto &part : parts) {
+            Require(!part.empty() && part.size() <= 256 && part.find('.') == string::npos &&
+                        part.find('\0') == string::npos,
+                    "invalid export identifier");
+        }
+        granted.insert(StringUtil::Join(parts, "."));
+        // Rust strips the empty prefix from this fixed-width JSON array.
+        auto &wire = wire_names[name];
+        wire.resize(3 - parts.size());
+        wire.insert(wire.end(), parts.begin(), parts.end());
+    }
+    Require(granted.size() == tables.size(), "ambiguous export identifiers");
+    return granted;
 }
 
 // Inventory all scans independently of the mapping. An unsupported expression
@@ -119,12 +148,13 @@ static void CheckType(const LogicalType &type) {
     case LogicalTypeId::DOUBLE: return;
     case LogicalTypeId::VARCHAR: Require(StringType::GetCollation(type).empty(), "column collation"); return;
     case LogicalTypeId::HUGEINT: return;
-    default: throw Unsupported{"column or expression type"};
+    default: throw Unsupported{"unsupported DuckDB column type or expression type"};
     }
 }
 
 class Writer {
     ClientContext &context;
+    const ExportNames &wire_names;
     string json;
     vector<Bindings> outers;
     idx_t nodes = 0;
@@ -402,7 +432,12 @@ class Writer {
                     !get.ordinality_idx.IsValid() && get.projected_input.empty(),
                 "special scan options");
         Put(R"({"op":"read","table":)");
-        Strings(Identity(*table));
+        auto names = Identity(*table);
+        if (!wire_names.empty()) {
+            auto entry = wire_names.find(StringUtil::Join(names, "."));
+            if (entry != wire_names.end()) names = entry->second;
+        }
+        Strings(names);
         Put(R"(,"columns":)");
         Bindings output;
         std::set<idx_t> required;
@@ -675,7 +710,7 @@ class Writer {
     }
 
   public:
-    explicit Writer(ClientContext &context) : context(context) {}
+    Writer(ClientContext &context, const ExportNames &wire_names) : context(context), wire_names(wire_names) {}
 
     const char *Write(const BoundStatement &stmt, const Tables &grants) {
         Put(R"({"names":)");
@@ -694,12 +729,65 @@ class Writer {
 
 struct Result {
     LoomSqlResult value{};
+    Result() = default;
+    Result(const Result &) = delete;
+    Result &operator=(const Result &) = delete;
     ~Result() {
         if (value.bytes) loom_free_bytes(value.bytes, value.len);
         if (value.text) loom_free_cstr(value.text);
     }
+
+    int Verify(ClientContext &context, const BoundStatement &statement, const Tables &grants,
+               const ExportNames &wire_names = {}) {
+        Writer writer(context, wire_names);
+        return loom_duckdb_audit(writer.Write(statement, grants), &value);
+    }
 };
 } // namespace
+
+Compiled CompileBound(ClientContext &context, unique_ptr<SQLStatement> statement, const Tables &grants,
+                      bool export_plan, const ExportNames &exports) {
+    if (!statement || statement->type != StatementType::SELECT_STATEMENT || !statement->named_param_map.empty()) {
+        throw BinderException("Loom rejected SELECT: expected one SELECT without parameters");
+    }
+    // Stop at the same tree seen by the post-bind audit hook. Calling the
+    // planner would also run hooks and decorrelate subqueries before inspection.
+    auto binder = Binder::CreateBinder(context);
+    auto bound = binder->Bind(*statement);
+    auto &properties = binder->GetStatementProperties();
+    if (!bound.plan || !properties.IsReadOnly() || properties.return_type != StatementReturnType::QUERY_RESULT) {
+        throw BinderException("Loom rejected SELECT: expected a read-only query");
+    }
+    try {
+        Inventory reads;
+        reads.Walk(*bound.plan);
+        Require(!reads.control, "audit control scan");
+        Result result;
+        int status;
+        if (export_plan) {
+            ExportNames wire_names;
+            auto granted = ExportGrants(reads.tables, exports, wire_names);
+            status = result.Verify(context, bound, granted, wire_names);
+        } else {
+            for (const auto &name : reads.tables) {
+                if (!grants.count(name)) {
+                    throw BinderException("Loom rejected SELECT: denied ungranted base table");
+                }
+            }
+            status = result.Verify(context, bound, grants);
+        }
+        const auto &plan = result.value;
+        // Audit can return verified bytes for denied queries too. Never let
+        // those bytes reach either the execution or the export path.
+        if (status != 0 || !plan.bytes || !plan.len || plan.len > LOOM_PLAN_MAX_BYTES) {
+            throw BinderException("Loom rejected SELECT: %s%s", status == 2 ? "denied " : "",
+                                  plan.text ? plan.text : "bound plan verification failed");
+        }
+        return {vector<uint8_t>(plan.bytes, plan.bytes + plan.len), std::move(reads.tables)};
+    } catch (const Unsupported &e) {
+        throw BinderException("Loom rejected SELECT: %s", e.reason);
+    }
+}
 
 bool Inspect(ClientContext &context, const BoundStatement &statement, const Tables &grants, Report &report) {
     bool missing = false;
@@ -712,9 +800,8 @@ bool Inspect(ClientContext &context, const BoundStatement &statement, const Tabl
             report.tables += name;
             if (!grants.count(name)) missing = true;
         }
-        Writer writer(context);
         Result result;
-        auto status = loom_duckdb_audit(writer.Write(statement, grants), &result.value);
+        auto status = result.Verify(context, statement, grants);
         report.bytes = result.value.len;
         switch (status) {
         case 0: report.status = result.value.bytes && report.bytes ? "verified" : "error"; break;
