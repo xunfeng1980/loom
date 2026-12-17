@@ -1,5 +1,6 @@
 //! DuckDB extension ABI. The static library also includes the shared loom-ffi ABI.
 
+mod audit;
 mod sql;
 
 use loom_ffi::plan::{validate_plan, LOOM_PLAN_MAX_BYTES};

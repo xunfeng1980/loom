@@ -57,4 +57,16 @@ int32_t loom_sql_prepare(const char *sql,
                          uintptr_t table_count,
                          struct LoomSqlResult *out);
 
+/**
+ * Inspect the bound tree supplied by the extension. Returns 0 for verified
+ * and authorized, 1 for unsupported, 2 for denied, 3 for rejected, 4 on error.
+ * Only 0 and 2 return verified plan bytes. Free non-null buffers with
+ * loom_free_bytes and loom_free_cstr. The plan may contain sensitive values.
+ *
+ * # Safety
+ * json must be a NUL-terminated string. out must be writable, exclusively
+ * accessible and disjoint from the input.
+ */
+int32_t loom_duckdb_audit(const char *json, struct LoomSqlResult *out);
+
 #endif  /* LOOM_DUCKDB_H */

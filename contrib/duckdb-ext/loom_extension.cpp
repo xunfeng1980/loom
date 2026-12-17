@@ -14,6 +14,7 @@
 #define DUCKDB_EXTENSION_MAIN
 #include "duckdb.hpp"
 #include "loom_sql.hpp"
+#include "audit/bound.hpp"
 #ifdef LOOM_UDF_JIT
 #include "loom_decode_jit.hpp"
 #endif
@@ -608,6 +609,7 @@ static void LoadInternal(ExtensionLoader &loader) {
     RegisterLoomUdf(loader);
     RegisterLoomService(loader);
     RegisterLoomSql(loader);
+    RegisterLoomAudit(loader);
     TableFunction plan("loom_plan", {LogicalType::VARCHAR}, nullptr);
     plan.named_parameters["tables"] = LogicalType::LIST(LogicalType::VARCHAR);
     plan.named_parameters["input"] = LogicalType::VARCHAR;
