@@ -46,8 +46,11 @@ pub fn encode(layout: &RecordInput) -> Result<Vec<u8>, String> {
 }
 
 pub fn verify_input(bytes: &[u8]) -> Result<Input, String> {
-    let plan = super::parse(bytes)?;
-    let read = read_table(&plan).ok_or("expected a single root read")?;
+    verify_input_plan(&super::parse(bytes)?)
+}
+
+pub(super) fn verify_input_plan(plan: &substrait_prost::Plan) -> Result<Input, String> {
+    let read = read_table(plan).ok_or("expected a single root read")?;
     let payload = &detail(read, URL)?.value;
     let layout = RecordInput::decode(payload.as_slice()).map_err(|e| e.to_string())?;
     if layout.encode_to_vec() != *payload {
@@ -66,7 +69,7 @@ pub fn verify_input(bytes: &[u8]) -> Result<Input, String> {
         producer,
         URL,
     );
-    if plan != expected {
+    if *plan != expected {
         return Err("record input schema differs from its verified layout".into());
     }
     Ok(Input { layout, checked })
@@ -85,34 +88,10 @@ impl Input {
     /// Conservative costs for the header and each row. Count every field and
     /// term, including skipped branches, so bounds do not depend on predicates.
     pub fn step_cost(&self) -> (usize, usize) {
-        fn cost(fields: &[RecordField], extra: &Option<RecordExpr>) -> usize {
-            fields.len()
-                + fields
-                    .iter()
-                    .flat_map(|f| [&f.when, &f.size, &f.valid, &f.value])
-                    .chain([extra])
-                    .flatten()
-                    .map(|e| e.terms.len())
-                    .sum::<usize>()
-        }
-        (
-            cost(&self.layout.prefix, &self.layout.count),
-            cost(&self.layout.row, &self.layout.until),
-        )
+        self.checked.step_cost
     }
     pub fn operations(&self) -> impl Iterator<Item = RecordOp> + '_ {
-        let r = &self.layout;
-        r.prefix
-            .iter()
-            .chain(&r.row)
-            .flat_map(|f| [&f.when, &f.size, &f.valid, &f.value])
-            .chain([&r.count, &r.until])
-            .filter_map(Option::as_ref)
-            .flat_map(|e| &e.terms)
-            .filter_map(|t| match t.kind {
-                Some(record_term::Kind::Op(op)) => RecordOp::try_from(op).ok(),
-                _ => None,
-            })
+        self.checked.operations()
     }
     /// Stream checked rows. Callers must discard partial output on any error.
     pub fn visit(
@@ -126,7 +105,7 @@ impl Input {
             return Err("record input exceeds byte budget".into());
         }
         decode::visit(
-            self,
+            &self.checked,
             data,
             max_rows.min(super::program::MAX_ROWS as usize),
             max_text_bytes.min(MAX_BYTES),

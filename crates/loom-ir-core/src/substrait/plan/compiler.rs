@@ -176,7 +176,7 @@ struct Planner<'a> {
 // The type walk shares scalar validation with lowering, but only a
 // backend request may assemble a query or supply a quoted path.
 enum Pass<'a> {
-    Check(fn(&[u8]) -> Result<()>),
+    Check(&'a mut dyn FnMut(&[u8]) -> Result<()>),
     Render(&'a mut Renderer),
 }
 
@@ -188,9 +188,9 @@ pub(super) enum Analysis {
 pub(super) fn analyze(
     plan: &Plan,
     root: usize,
-    verify_leaf: fn(&[u8]) -> Result<()>,
+    mut verify_leaf: impl FnMut(&[u8]) -> Result<()>,
 ) -> Result<Analysis> {
-    walk(plan, root, Pass::Check(verify_leaf))
+    walk(plan, root, Pass::Check(&mut verify_leaf))
 }
 
 pub(super) fn lower(checked: &ValidatedPlan, renderer: &mut Renderer) -> Result<()> {

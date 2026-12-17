@@ -42,8 +42,8 @@ pub(crate) fn schema(source: &str) -> Result<(String, Plan)> {
     defs.define(id.to_owned(), &doc, Default::default())?;
     let root = defs.class("", id)?;
     let layout = Lower::new(&defs).layout(root)?;
-    let legacy = legacy_read(&layout);
-    let bytes = match legacy {
+    let simple = simple_read(&layout);
+    let bytes = match simple {
         Some(op) => encode_input(&[op], &[op]),
         None => encode(&layout),
     }
@@ -52,7 +52,7 @@ pub(crate) fn schema(source: &str) -> Result<(String, Plan)> {
     plan.execution_behavior = Some(ExecutionBehavior {
         variable_eval_mode: VariableEvaluationMode::PerPlan as i32,
     });
-    if legacy.is_some() {
+    if simple.is_some() {
         let Some(plan_rel::RelType::Root(root)) =
             plan.relations.first_mut().and_then(|r| r.rel_type.as_mut())
         else {
@@ -63,9 +63,18 @@ pub(crate) fn schema(source: &str) -> Result<(String, Plan)> {
     Ok((id.to_owned(), plan))
 }
 
-// Preserve the original one-column wire format and non-empty input contract.
-// Checking the entire field prevents accidentally erasing a validation/guard.
-fn legacy_read(layout: &RecordInput) -> Option<Op> {
+// Elide only a parsed literal. Even an always-true compound expression can
+// require grants or fail while evaluating its operands.
+fn literal_true(expr: &RecordExpr) -> bool {
+    expr.terms
+        == [RecordTerm {
+            kind: Some(Term::Op(RecordOp::True.into())),
+        }]
+}
+
+// Canonicalize equivalent one-column EOS reads before choosing a wire type.
+// Match the entire field so no other option can disappear in the fold.
+fn simple_read(layout: &RecordInput) -> Option<Op> {
     let [field] = layout.row.as_slice() else {
         return None;
     };
@@ -75,6 +84,7 @@ fn legacy_read(layout: &RecordInput) -> Option<Op> {
             != (RecordField {
                 name: field.name.clone(),
                 kind: field.kind,
+                valid: field.valid.as_ref().filter(|e| literal_true(e)).cloned(),
                 ..Default::default()
             })
     {
@@ -170,7 +180,7 @@ impl<'a> Lower<'a> {
                 }
                 "eos" | "until" => {
                     ensure!(
-                        !row["if"].present(),
+                        self.guard(&scope, row)?.as_ref().is_none_or(literal_true),
                         "conditional repeat requires repeat: expr"
                     );
                     if mode == "eos" {

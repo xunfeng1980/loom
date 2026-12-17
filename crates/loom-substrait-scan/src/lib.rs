@@ -171,6 +171,57 @@ pub fn validate_plan(bytes: &[u8], root: usize) -> Result<ValidatedPlan, String>
     loom_ir_core::substrait::plan::validate(bytes, root, verify_leaf)
 }
 
+/// A single anonymous input. The plan and the typed decoder are validated
+/// together, so loading a portable program never has to reassemble its leaf.
+pub enum PortableInput {
+    Fold(program::Input),
+    Record(record::Input),
+}
+
+impl PortableInput {
+    pub fn max_bytes(&self) -> usize {
+        match self {
+            Self::Fold(d) => d.max_bytes(),
+            Self::Record(d) => d.max_bytes(),
+        }
+    }
+
+    pub fn max_rows(&self) -> usize {
+        match self {
+            Self::Fold(d) => d.max_rows(),
+            Self::Record(d) if d.layout().repeat() == record::record_input::Repeat::Once => 1,
+            Self::Record(_) => program::MAX_ROWS as usize,
+        }
+    }
+
+    fn verify(plan: &Plan) -> Result<Self, String> {
+        let read = read_table(plan).ok_or("missing physical read")?;
+        if detail(read, program::INPUT_URL).is_ok() {
+            program::verify_input_plan(plan).map(Self::Fold)
+        } else if detail(read, record::URL).is_ok() {
+            record::verify_input_plan(plan).map(Self::Record)
+        } else {
+            Err("portable input must be an anonymous decoder".into())
+        }
+    }
+}
+
+/// Check the relational plan and capture the only permitted physical leaf.
+/// Callers must still check the portable operator profile and host grants.
+pub fn validate_portable_plan(
+    bytes: &[u8],
+) -> Result<(ValidatedPlan, Option<PortableInput>), String> {
+    let mut input = None;
+    let checked = loom_ir_core::substrait::plan::validate(bytes, 0, |leaf| {
+        if input.is_some() {
+            return Err("multiple portable inputs".into());
+        }
+        input = Some(PortableInput::verify(&parse(leaf)?)?);
+        Ok(())
+    })?;
+    Ok((checked, input))
+}
+
 /// Check all relational branches, including physical programs in unselected
 /// roots. The binder still checks live files and their digests when opened.
 pub fn compile_plan(
@@ -189,10 +240,8 @@ fn verify_leaf(bytes: &[u8]) -> Result<(), String> {
         let read = read_table(&plan).ok_or("missing physical read")?;
         if detail(read, TYPE_URL).is_ok() {
             decode(bytes)?;
-        } else if detail(read, program::INPUT_URL).is_ok() {
-            program::verify_input(bytes)?;
-        } else if detail(read, record::URL).is_ok() {
-            record::verify_input(bytes)?;
+        } else if detail(read, program::INPUT_URL).is_ok() || detail(read, record::URL).is_ok() {
+            PortableInput::verify(&plan)?;
         } else {
             program::verify(bytes)?;
         }

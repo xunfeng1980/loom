@@ -1,7 +1,7 @@
 //! Type-check the portable record program independently of the schema compiler.
 //! Input bytes, the cursor, row iteration and output budgets belong to the host.
 use super::*;
-use expression::{eval, verify, ExprType};
+use expression::{prepare, Context, ExprType, Prepared};
 use record_field::Kind;
 use record_input::Repeat;
 use std::collections::HashSet;
@@ -62,11 +62,30 @@ impl Scalar {
     }
 }
 
+// Execution only sees checked field kinds, byte options and expressions.
+// Group children occupy the next 'children' slots in the same flat block.
+struct PreparedField {
+    name: Box<str>,
+    kind: Kind,
+    align: bool,
+    hidden: bool,
+    children: usize,
+    bits: u32,
+    size_eos: bool,
+    contents: Box<[u8]>,
+    terminator: Option<u8>,
+    pad_right: Option<u8>,
+    when: Option<Prepared>,
+    size: Option<Prepared>,
+    valid: Option<Prepared>,
+    value: Option<Prepared>,
+}
+
 fn check_field(
     f: &RecordField,
     slots: &[Option<ExprType>],
     repeated: bool,
-) -> Result<Option<Scalar>, String> {
+) -> Result<(PreparedField, Option<Scalar>), String> {
     let kind = f.kind();
     let bytes = matches!(kind, Kind::Bytes | Kind::Utf8 | Kind::Ascii);
     let bits = matches!(kind, Kind::BitsBe | Kind::BitsLe);
@@ -99,19 +118,23 @@ fn check_field(
     } else if sized || magic || f.terminator.is_some() || f.pad_right.is_some() {
         return Err("unexpected byte options on a scalar field".into());
     }
-    if let Some(expr) = &f.when {
-        if verify(expr, slots, None, repeated)? != ExprType::Bool {
-            return Err("field condition must be boolean".into());
-        }
+    let optional = |expr: &Option<RecordExpr>, current| {
+        expr.as_ref()
+            .map(|e| prepare(e, slots, current, repeated))
+            .transpose()
+    };
+    let when = optional(&f.when, None)?;
+    if when.as_ref().is_some_and(|e| e.ty() != ExprType::Bool) {
+        return Err("field condition must be boolean".into());
     }
-    if let Some(expr) = &f.size {
-        if verify(expr, slots, None, repeated)? != ExprType::Int {
-            return Err("field size must be an integer".into());
-        }
+    let size = optional(&f.size, None)?;
+    if size.as_ref().is_some_and(|e| e.ty() != ExprType::Int) {
+        return Err("field size must be an integer".into());
     }
+    let value = optional(&f.value, None)?;
     let scalar = match kind {
         Kind::Invalid => return Err("invalid record field kind".into()),
-        Kind::Group => return Ok(None),
+        Kind::Group => None,
         Kind::U1
         | Kind::S1
         | Kind::U2le
@@ -119,45 +142,90 @@ fn check_field(
         | Kind::S2le
         | Kind::S2be
         | Kind::S4le
-        | Kind::S4be => Scalar::I32,
-        Kind::U4le | Kind::U4be | Kind::U8le | Kind::U8be | Kind::S8le | Kind::S8be => Scalar::I64,
-        Kind::F4le | Kind::F4be | Kind::F8le | Kind::F8be => Scalar::F64,
-        Kind::Bytes | Kind::Ascii | Kind::Utf8 => Scalar::Text,
-        Kind::BitsBe | Kind::BitsLe => match f.bits {
+        | Kind::S4be => Some(Scalar::I32),
+        Kind::U4le | Kind::U4be | Kind::U8le | Kind::U8be | Kind::S8le | Kind::S8be => {
+            Some(Scalar::I64)
+        }
+        Kind::F4le | Kind::F4be | Kind::F8le | Kind::F8be => Some(Scalar::F64),
+        Kind::Bytes | Kind::Ascii | Kind::Utf8 => Some(Scalar::Text),
+        Kind::BitsBe | Kind::BitsLe => Some(match f.bits {
             1 => Scalar::Bool,
             2..=31 => Scalar::I32,
             _ => Scalar::I64,
-        },
-        Kind::Value => match verify(
-            f.value.as_ref().ok_or("missing value")?,
-            slots,
-            None,
-            repeated,
-        )? {
+        }),
+        Kind::Value => Some(match value.as_ref().ok_or("missing value")?.ty() {
             ExprType::Int => Scalar::I64,
             ExprType::Bool => Scalar::Bool,
-        },
+        }),
     };
-    if let Some(expr) = &f.valid {
-        if verify(expr, slots, scalar.slot(), repeated)? != ExprType::Bool {
-            return Err("validation must be boolean".into());
-        }
+    let valid = optional(&f.valid, scalar.and_then(Scalar::slot))?;
+    if valid.as_ref().is_some_and(|e| e.ty() != ExprType::Bool) {
+        return Err("validation must be boolean".into());
     }
-    Ok(Some(scalar))
+    Ok((
+        PreparedField {
+            name: f.name.as_str().into(),
+            kind,
+            align: f.align,
+            hidden: f.hidden,
+            children: f.children as usize,
+            bits: f.bits,
+            size_eos: f.size_eos,
+            contents: f.contents.as_slice().into(),
+            terminator: f.terminator.map(|b| b as u8),
+            pad_right: f.pad_right.map(|b| b as u8),
+            when,
+            size,
+            valid,
+            value,
+        },
+        scalar,
+    ))
 }
 
-#[derive(Default)]
+enum Repetition {
+    Once,
+    Eos { aligned: bool },
+    Count(Prepared),
+    Until(Prepared),
+}
+
 pub(super) struct Checked {
-    slots: Vec<Option<ExprType>>,
+    prefix: Vec<PreparedField>,
+    row: Vec<PreparedField>,
+    repeat: Repetition,
     pub(super) columns: Vec<(String, Type)>,
+    pub(super) step_cost: (usize, usize),
 }
 
 impl Checked {
+    pub(super) fn operations(&self) -> impl Iterator<Item = RecordOp> + '_ {
+        self.prefix
+            .iter()
+            .chain(&self.row)
+            .flat_map(|f| [&f.when, &f.size, &f.valid, &f.value])
+            .flatten()
+            .chain(match &self.repeat {
+                Repetition::Count(e) | Repetition::Until(e) => Some(e),
+                _ => None,
+            })
+            .flat_map(Prepared::operations)
+    }
+}
+
+#[derive(Default)]
+struct Verifier {
+    slots: Vec<Option<ExprType>>,
+    columns: Vec<(String, Type)>,
+}
+
+impl Verifier {
     // Each group consumes an exact span inside its own parent. Validate the
     // prefix and row separately so no substream can straddle a repeat boundary.
     fn block(
         &mut self,
         mut fields: &[RecordField],
+        out: &mut Vec<PreparedField>,
         repeated: bool,
         nullable: bool,
         depth: usize,
@@ -167,8 +235,9 @@ impl Checked {
         }
         while let Some((f, rest)) = fields.split_first() {
             let optional = nullable || f.when.is_some();
-            let scalar = check_field(f, &self.slots, repeated)
+            let (field, scalar) = check_field(f, &self.slots, repeated)
                 .map_err(|e| format!("record field {}: {e}", f.name))?;
+            out.push(field);
             self.slots.push(scalar.and_then(Scalar::slot));
             if let Some(scalar) = scalar {
                 if !f.hidden {
@@ -179,7 +248,7 @@ impl Checked {
                 let (children, next) = rest
                     .split_at_checked(f.children as usize)
                     .ok_or("record group extends beyond its parent")?;
-                self.block(children, repeated, optional, depth + 1)?;
+                self.block(children, out, repeated, optional, depth + 1)?;
                 fields = next;
             }
         }
@@ -197,13 +266,18 @@ pub(super) fn validate(layout: &RecordInput) -> Result<Checked, String> {
     {
         return Err("invalid record field count or no consuming row fields".into());
     }
-    let terms = fields()
-        .flat_map(|f| [&f.when, &f.size, &f.value, &f.valid])
-        .chain([&layout.count, &layout.until])
-        .flatten()
-        .map(|expr| expr.terms.len())
-        .sum::<usize>();
-    if terms > MAX_TERMS {
+    let terms = |fields: &[RecordField], extra: &Option<RecordExpr>| {
+        fields
+            .iter()
+            .flat_map(|f| [&f.when, &f.size, &f.value, &f.valid])
+            .chain([extra])
+            .flatten()
+            .map(|expr| expr.terms.len())
+            .sum::<usize>()
+    };
+    let header_terms = terms(&layout.prefix, &layout.count);
+    let row_terms = terms(&layout.row, &layout.until);
+    if header_terms + row_terms > MAX_TERMS {
         return Err("record expression budget exceeded".into());
     }
     let mut names = HashSet::new();
@@ -220,32 +294,55 @@ pub(super) fn validate(layout: &RecordInput) -> Result<Checked, String> {
             return Err("invalid or duplicate record field name".into());
         }
     }
-    let mut checked = Checked::default();
-    checked.block(&layout.prefix, false, false, 0)?;
-    checked.block(&layout.row, layout.repeat() != Repeat::Once, false, 0)?;
-    let slots = &checked.slots;
-    match (layout.repeat(), &layout.count, &layout.until) {
-        (Repeat::Once | Repeat::Eos, None, None) => (),
+    let mut verifier = Verifier::default();
+    let mut prefix = Vec::with_capacity(layout.prefix.len());
+    let mut row = Vec::with_capacity(layout.row.len());
+    verifier.block(&layout.prefix, &mut prefix, false, false, 0)?;
+    verifier.block(
+        &layout.row,
+        &mut row,
+        layout.repeat() != Repeat::Once,
+        false,
+        0,
+    )?;
+    let slots = &verifier.slots;
+    let repeat = match (layout.repeat(), &layout.count, &layout.until) {
+        (Repeat::Once, None, None) => Repetition::Once,
+        (Repeat::Eos, None, None) => Repetition::Eos {
+            aligned: row
+                .iter()
+                .find(|f| f.align || f.kind != Kind::Value)
+                .is_some_and(|f| f.align || !matches!(f.kind, Kind::BitsBe | Kind::BitsLe)),
+        },
         (Repeat::Count, Some(count), None) => {
-            if verify(count, &slots[..layout.prefix.len()], None, false)? != ExprType::Int {
+            let count = prepare(count, &slots[..prefix.len()], None, false)?;
+            if count.ty() != ExprType::Int {
                 return Err("repeat count must be an integer".into());
             }
+            Repetition::Count(count)
         }
         (Repeat::Until, None, Some(until)) => {
-            if verify(until, slots, None, true)? != ExprType::Bool {
+            let until = prepare(until, slots, None, true)?;
+            if until.ty() != ExprType::Bool {
                 return Err("repeat-until must be boolean".into());
             }
+            Repetition::Until(until)
         }
         _ => return Err("invalid record repetition".into()),
-    }
-    Ok(checked)
+    };
+    Ok(Checked {
+        step_cost: (prefix.len() + header_terms, row.len() + row_terms),
+        prefix,
+        row,
+        repeat,
+        columns: verifier.columns,
+    })
 }
 
 // pos is the byte position reported to expressions. Up to seven residual
 // bits from data[pos - 1] are available for the next unaligned bit read.
 struct Reader<'a> {
     data: &'a [u8],
-    types: &'a [Option<ExprType>],
     pos: usize,
     bits_left: u32,
     little: bool,
@@ -257,15 +354,14 @@ struct Reader<'a> {
 }
 
 impl<'a> Reader<'a> {
-    fn expr(&self, expr: &RecordExpr, current: Option<i64>) -> Result<i64, String> {
-        eval(
-            expr,
-            &self.slots,
+    fn expr(&self, expr: &Prepared, current: Option<i64>) -> Result<i64, String> {
+        expr.eval(Context {
+            fields: &self.slots,
             current,
-            self.index,
-            self.data.len(),
-            self.pos,
-        )
+            index: self.index,
+            size: self.data.len(),
+            pos: self.pos,
+        })
     }
 
     fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
@@ -318,7 +414,7 @@ impl<'a> Reader<'a> {
         }
     }
 
-    fn size(&self, f: &RecordField) -> Result<Option<usize>, String> {
+    fn size(&self, f: &PreparedField) -> Result<Option<usize>, String> {
         if let Some(size) = &f.size {
             Ok(Some(
                 usize::try_from(self.expr(size, None)?).map_err(|_| "invalid field size")?,
@@ -330,17 +426,17 @@ impl<'a> Reader<'a> {
         }
     }
 
-    fn bytes(&mut self, f: &RecordField) -> Result<Value, String> {
+    fn bytes(&mut self, f: &PreparedField) -> Result<Value, String> {
         let mut bytes = if !f.contents.is_empty() {
             let bytes = self.take(f.contents.len())?;
-            if bytes != f.contents {
+            if bytes != f.contents.as_ref() {
                 return Err("record contents mismatch".into());
             }
             bytes
         } else if let Some(n) = self.size(f)? {
             self.take(n)?
         } else {
-            let end = f.terminator.ok_or("missing byte length")? as u8;
+            let end = f.terminator.ok_or("missing byte length")?;
             let n = self.data[self.pos..]
                 .iter()
                 .position(|&b| b == end)
@@ -348,18 +444,18 @@ impl<'a> Reader<'a> {
             &self.take(n + 1)?[..n]
         };
         if let Some(pad) = f.pad_right {
-            while let Some(rest) = bytes.strip_suffix(&[pad as u8]) {
+            while let Some(rest) = bytes.strip_suffix(&[pad]) {
                 bytes = rest;
             }
         }
         if let Some(term) = f.terminator {
-            if let Some(end) = bytes.iter().position(|&b| b == term as u8) {
+            if let Some(end) = bytes.iter().position(|&b| b == term) {
                 bytes = &bytes[..end];
             }
         }
         // Charge before allocating. A hidden text field still needs encoding
         // validation, but no copy or hex expansion is necessary.
-        let text = if f.kind() == Kind::Bytes {
+        let text = if f.kind == Kind::Bytes {
             if f.hidden {
                 return Ok(Value::Null);
             }
@@ -373,7 +469,7 @@ impl<'a> Reader<'a> {
             }
             text
         } else {
-            if f.kind() == Kind::Ascii && !bytes.is_ascii() {
+            if f.kind == Kind::Ascii && !bytes.is_ascii() {
                 return Err("non-ASCII record text".into());
             }
             let s = std::str::from_utf8(bytes).map_err(|_| "invalid UTF-8 record text")?;
@@ -394,8 +490,8 @@ impl<'a> Reader<'a> {
         Ok(())
     }
 
-    fn read(&mut self, f: &RecordField) -> Result<Value, String> {
-        let value = match f.kind() {
+    fn read(&mut self, f: &PreparedField) -> Result<Value, String> {
+        let value = match f.kind {
             Kind::Invalid | Kind::Group => return Err("invalid scalar kind".into()),
             Kind::U1 => u8::from_le_bytes(self.fixed()?) as i64,
             Kind::S1 => i8::from_le_bytes(self.fixed()?) as i64,
@@ -416,10 +512,11 @@ impl<'a> Reader<'a> {
             Kind::F8le => return float(f64::from_le_bytes(self.fixed()?)),
             Kind::F8be => return float(f64::from_be_bytes(self.fixed()?)),
             Kind::Bytes | Kind::Ascii | Kind::Utf8 => return self.bytes(f),
-            Kind::BitsLe | Kind::BitsBe => return self.bits(f.bits, f.kind() == Kind::BitsLe),
+            Kind::BitsLe | Kind::BitsBe => return self.bits(f.bits, f.kind == Kind::BitsLe),
             Kind::Value => {
-                let n = self.expr(f.value.as_ref().ok_or("missing computed value")?, None)?;
-                if self.types[self.slots.len()] == Some(ExprType::Bool) {
+                let expr = f.value.as_ref().ok_or("missing computed value")?;
+                let n = self.expr(expr, None)?;
+                if expr.ty() == ExprType::Bool {
                     return Ok(Value::Bool(n != 0));
                 }
                 n
@@ -428,15 +525,15 @@ impl<'a> Reader<'a> {
         Ok(Value::Int(value))
     }
 
-    fn field(&mut self, f: &RecordField, children: &[RecordField]) -> Result<(), String> {
-        if f.align || f.kind() == Kind::Group {
+    fn field(&mut self, f: &PreparedField, children: &[PreparedField]) -> Result<(), String> {
+        if f.align || f.kind == Kind::Group {
             self.bits_left = 0;
         }
         let skipped = match &f.when {
             Some(expr) => self.expr(expr, None)? == 0,
             None => false,
         };
-        if f.kind() == Kind::Group {
+        if f.kind == Kind::Group {
             self.slots.push(None);
             if skipped {
                 self.slots.resize(self.slots.len() + children.len(), None);
@@ -475,10 +572,10 @@ impl<'a> Reader<'a> {
         Ok(())
     }
 
-    fn fields(&mut self, mut fields: &[RecordField]) -> Result<(), String> {
+    fn fields(&mut self, mut fields: &[PreparedField]) -> Result<(), String> {
         while let Some((f, rest)) = fields.split_first() {
             // validate() has proved both the extent and the nesting depth.
-            let (children, next) = rest.split_at(f.children as usize);
+            let (children, next) = rest.split_at(f.children);
             self.field(f, children)
                 .map_err(|e| format!("record {} field {}: {e}", self.index, f.name))?;
             fields = next;
@@ -501,33 +598,29 @@ fn float(n: f64) -> Result<Value, String> {
 }
 
 pub(super) fn visit(
-    input: &Input,
+    layout: &Checked,
     data: &[u8],
     max_rows: usize,
     max_bytes: usize,
     emit: &mut impl FnMut(&[Value]) -> Result<(), String>,
 ) -> Result<(), String> {
-    let layout = &input.layout;
-    let types = &input.checked.slots;
     let mut reader = Reader {
         data,
-        types,
         pos: 0,
         bits_left: 0,
         little: false,
         progressed: false,
         index: 0,
-        slots: Vec::with_capacity(types.len()),
-        values: Vec::new(),
+        slots: Vec::with_capacity(layout.prefix.len() + layout.row.len()),
+        values: Vec::with_capacity(layout.columns.len()),
         text_left: max_bytes,
     };
     reader.fields(&layout.prefix)?;
     let prefix_values = reader.values.len();
     let prefix_text = max_bytes - reader.text_left;
-    let rows = match layout.repeat() {
-        Repeat::Once => Some(1),
-        Repeat::Count => {
-            let count = layout.count.as_ref().ok_or("missing record count")?;
+    let rows = match &layout.repeat {
+        Repetition::Once => Some(1),
+        Repetition::Count(count) => {
             Some(usize::try_from(reader.expr(count, None)?).map_err(|_| "invalid record count")?)
         }
         _ => None,
@@ -535,18 +628,19 @@ pub(super) fn visit(
     if rows.is_some_and(|n| n > max_rows) {
         return Err("record row budget exceeded".into());
     }
-    let aligned = layout
-        .row
-        .iter()
-        .find(|f| f.align || f.kind() != Kind::Value)
-        .is_some_and(|f| f.align || !matches!(f.kind(), Kind::BitsBe | Kind::BitsLe));
     loop {
-        if rows == Some(reader.index)
-            || (layout.repeat() == Repeat::Eos
-                && reader.pos == data.len()
-                && (reader.bits_left == 0 || aligned))
-        {
+        if rows == Some(reader.index) {
             break;
+        }
+        if let Repetition::Eos { aligned } = layout.repeat {
+            if reader.pos == data.len() && (reader.bits_left == 0 || aligned) {
+                // Like DecodeInput, an EOF-terminated stream needs a first row.
+                // Reading the header alone does not satisfy that contract.
+                if reader.index == 0 {
+                    return Err("incomplete input row".into());
+                }
+                break;
+            }
         }
         if reader.index >= max_rows {
             return Err("record row budget exceeded".into());
@@ -564,9 +658,9 @@ pub(super) fn visit(
         // KSC 0.11 increments the counter before testing repeat-until.
         // Inside the field itself it is still the zero-based element index.
         reader.index += 1;
-        let done = match &layout.until {
-            Some(expr) => reader.expr(expr, None)? != 0,
-            None => false,
+        let done = match &layout.repeat {
+            Repetition::Until(expr) => reader.expr(expr, None)? != 0,
+            _ => false,
         };
         emit(&reader.values)?;
         if done {
@@ -1149,10 +1243,97 @@ mod tests {
     }
 
     #[test]
+    fn eos_requires_a_complete_first_row_even_after_a_prefix() {
+        let mut layout = RecordInput {
+            row: vec![field("x", Kind::U2le)],
+            repeat: Repeat::Eos as i32,
+            ..Default::default()
+        };
+        assert_eq!(rows(&layout, &[]).unwrap_err(), "incomplete input row");
+        assert!(rows(&layout, &[1]).is_err());
+        assert!(rows(&layout, &[1, 2, 3]).is_err());
+        assert_eq!(rows(&layout, &[1, 2]).unwrap(), [[Int(513)]]);
+
+        layout.prefix = vec![field("header", Kind::U1)];
+        assert_eq!(rows(&layout, &[9]).unwrap_err(), "incomplete input row");
+        assert!(rows(&layout, &[9, 1]).is_err());
+        assert_eq!(rows(&layout, &[9, 1, 2]).unwrap(), [[Int(9), Int(513)]]);
+
+        // A prefix can leave enough bits for a complete unaligned first row.
+        for f in [&mut layout.prefix[0], &mut layout.row[0]] {
+            f.kind = Kind::BitsBe as i32;
+            f.bits = 4;
+        }
+        assert_eq!(rows(&layout, &[0xab]).unwrap(), [[Int(10), Int(11)]]);
+        layout.row[0].align = true;
+        assert_eq!(rows(&layout, &[0xab]).unwrap_err(), "incomplete input row");
+    }
+
+    #[test]
+    fn prepared_input_reuses_lazy_expressions_and_resets_after_errors() {
+        use RecordOp::*;
+        let layout = RecordInput {
+            prefix: vec![RecordField {
+                hidden: true,
+                valid: expr(&[Op(Current as i32), Integer(3), Op(Le as i32)]),
+                ..field("n", Kind::U1)
+            }],
+            row: vec![
+                field("x", Kind::U1),
+                RecordField {
+                    // x == 0 ? _index : 12 / (x - 1)
+                    value: expr(&[
+                        Field(1),
+                        Integer(0),
+                        Op(Eq as i32),
+                        Op(Index as i32),
+                        Integer(12),
+                        Field(1),
+                        Integer(1),
+                        Op(Sub as i32),
+                        Op(Div as i32),
+                        Op(Choose as i32),
+                    ]),
+                    valid: expr(&[Op(Current as i32), Integer(0), Op(Ge as i32)]),
+                    ..field("y", Kind::Value)
+                },
+            ],
+            repeat: Repeat::Count as i32,
+            count: expr(&[Field(0), Integer(0), Op(Add as i32)]),
+            ..Default::default()
+        };
+        let bytes = encode(&layout).unwrap();
+        let input = verify_input(&bytes).unwrap();
+        // Both arms contribute to the static step and capability checks.
+        assert_eq!(input.step_cost(), (7, 15));
+        assert_eq!(
+            input.operations().collect::<Vec<_>>(),
+            [Current, Le, Current, Ge, Eq, Index, Sub, Div, Choose, Add]
+        );
+        let run = |data: &[u8]| {
+            let mut out = Vec::new();
+            input.visit(data, 3, 0, |row| {
+                out.push(row.to_vec());
+                Ok(())
+            })?;
+            Ok::<_, String>(out)
+        };
+        assert!(run(&[2, 0, 1]).unwrap_err().contains("division by zero"));
+        assert_eq!(
+            run(&[3, 3, 0, 4]).unwrap(),
+            [[Int(3), Int(6)], [Int(0), Int(1)], [Int(4), Int(4)],]
+        );
+        assert!(run(&[0]).unwrap().is_empty());
+        assert!(run(&[0, 7]).is_err());
+        assert!(run(&[4]).unwrap_err().contains("validation failed"));
+        assert_eq!(run(&[1, 0]).unwrap(), [[Int(0), Int(0)]]);
+        assert_eq!(encode(input.layout()).unwrap(), bytes);
+    }
+
+    #[test]
     fn zero_progress_and_output_failures_stop_iteration() {
         let mut layout = once(vec![field("x", Kind::U1)]);
         layout.repeat = Repeat::Eos as i32;
-        assert!(rows(&layout, &[]).unwrap().is_empty());
         assert_eq!(
             visit(&layout, &[1, 2], 5, 8, &mut |_| Err("stop".into())).unwrap_err(),
             "stop"

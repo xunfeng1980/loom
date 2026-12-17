@@ -83,6 +83,11 @@ impl Input {
         (self.head + (MAX_ROWS - 1) * self.stride).min(MAX_INPUT) as usize
     }
 
+    /// Account for the byte ceiling even when the stride does not divide it.
+    pub fn max_rows(&self) -> usize {
+        (1 + (self.max_bytes() as u64 - self.head) / self.stride) as usize
+    }
+
     /// Exact logical scan cost, available before hashing or executing any code.
     pub fn rows_for_len(&self, len: usize) -> Result<usize, String> {
         let size = len as u64;
@@ -126,10 +131,13 @@ pub fn encode_input(first: &[Op], next: &[Op]) -> Result<Vec<u8>, String> {
 }
 
 pub fn verify_input(bytes: &[u8]) -> Result<Input, String> {
-    let plan = parse(bytes)?;
-    let read = read_table(&plan).ok_or("missing root read")?;
+    verify_input_plan(&parse(bytes)?)
+}
+
+pub(super) fn verify_input_plan(plan: &substrait_prost::Plan) -> Result<Input, String> {
+    let read = read_table(plan).ok_or("missing root read")?;
     let any = detail(read, INPUT_URL)?;
-    check_envelope(&plan, &[field()], any)?;
+    check_envelope(plan, &[field()], any)?;
     let input = DecodeInput::decode(&any.value[..]).map_err(|e| e.to_string())?;
     if input.encode_to_vec() != any.value {
         return Err("noncanonical DecodeInput".into());

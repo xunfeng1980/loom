@@ -13,26 +13,35 @@ pub enum ExprType {
 }
 
 #[derive(Clone, Copy)]
-enum Node<T> {
+enum Instruction {
     Integer(i64),
     Field(u32),
     Builtin(RecordOp),
-    Unary(RecordOp, T),
-    Binary(RecordOp, T, T),
-    Conditional(T, T, T),
+    Unary(RecordOp, u8),
+    Binary(RecordOp, u8, u8),
+    Conditional(u8, u8, u8),
 }
 
-// Share the wire format checks and arities between type inference and
-// evaluation. Operands always come from strictly earlier terms.
-fn fold<T: Copy>(
+// Record layouts retain the inferred type of every instruction. The standalone
+// eval API takes an already verified expression and has no field type context.
+struct Node<T> {
+    op: Instruction,
+    ty: T,
+}
+
+// The final node is the root. Every edge points to an earlier node, and
+// popping each operand exactly once rules out shared subexpressions and cycles.
+const _: () = assert!(MAX_TERMS <= u8::MAX as usize + 1);
+
+fn lower<T>(
     expr: &RecordExpr,
-    initial: T,
-    mut visit: impl FnMut(usize, Node<T>) -> Result<T, String>,
-) -> Result<T, String> {
+    infer: impl Fn(Instruction, &[Node<T>]) -> Result<T, String>,
+) -> Result<Box<[Node<T>]>, String> {
     if !(1..=MAX_TERMS).contains(&expr.terms.len()) {
         return Err("invalid record expression length".into());
     }
-    let mut stack = [initial; MAX_STACK];
+    let mut nodes = Vec::with_capacity(expr.terms.len());
+    let mut stack = [0u8; MAX_STACK];
     let mut depth = 0usize;
     for (i, term) in expr.terms.iter().enumerate() {
         let mut pop = || {
@@ -41,24 +50,24 @@ fn fold<T: Copy>(
                 .ok_or("record expression stack underflow")?;
             Ok::<_, String>(stack[depth])
         };
-        let node = match term.kind.as_ref().ok_or("empty record expression term")? {
-            Kind::Integer(n) => Node::Integer(*n),
-            Kind::Field(index) => Node::Field(*index),
+        let op = match term.kind.as_ref().ok_or("empty record expression term")? {
+            Kind::Integer(n) => Instruction::Integer(*n),
+            Kind::Field(index) => Instruction::Field(*index),
             Kind::Op(code) => {
                 let op = RecordOp::try_from(*code).map_err(|_| "unknown record operation")?;
                 match op {
                     Invalid => return Err("invalid record operation".into()),
-                    Current | Index | Length | Position | True | False => Node::Builtin(op),
-                    Negate | BitNot | Not | ToInt => Node::Unary(op, pop()?),
+                    Current | Index | Length | Position | True | False => Instruction::Builtin(op),
+                    Negate | BitNot | Not | ToInt => Instruction::Unary(op, pop()?),
                     Choose => {
                         let no = pop()?;
                         let yes = pop()?;
-                        Node::Conditional(pop()?, yes, no)
+                        Instruction::Conditional(pop()?, yes, no)
                     }
                     Add | Sub | Mul | Div | Mod | Shl | Shr | BitAnd | BitOr | BitXor | Eq | Ne
                     | Lt | Le | Gt | Ge | And | Or => {
                         let rhs = pop()?;
-                        Node::Binary(op, pop()?, rhs)
+                        Instruction::Binary(op, pop()?, rhs)
                     }
                 }
             }
@@ -66,13 +75,79 @@ fn fold<T: Copy>(
         if depth == MAX_STACK {
             return Err("record expression stack limit exceeded".into());
         }
-        stack[depth] = visit(i, node)?;
+        let ty = infer(op, &nodes)?;
+        nodes.push(Node { op, ty });
+        stack[depth] = i as u8;
         depth += 1;
     }
     if depth != 1 {
         return Err("expected one record expression result".into());
     }
-    Ok(stack[0])
+    Ok(nodes.into_boxed_slice())
+}
+
+/// Only the verifier constructs a prepared expression. The checked result type
+/// also determines the output representation of computed fields.
+pub(super) struct Prepared {
+    nodes: Box<[Node<ExprType>]>,
+}
+
+impl Prepared {
+    pub(super) fn ty(&self) -> ExprType {
+        self.nodes[self.nodes.len() - 1].ty
+    }
+
+    pub(super) fn operations(&self) -> impl Iterator<Item = RecordOp> + '_ {
+        self.nodes.iter().filter_map(|node| match node.op {
+            Instruction::Builtin(op)
+            | Instruction::Unary(op, _)
+            | Instruction::Binary(op, _, _) => Some(op),
+            Instruction::Conditional(..) => Some(Choose),
+            Instruction::Integer(_) | Instruction::Field(_) => None,
+        })
+    }
+
+    pub(super) fn eval(&self, context: Context<'_>) -> Result<i64, String> {
+        context.eval(&self.nodes)
+    }
+}
+
+pub(super) fn prepare(
+    expr: &RecordExpr,
+    fields: &[Option<ExprType>],
+    current: Option<ExprType>,
+    allow_index: bool,
+) -> Result<Prepared, String> {
+    use ExprType::*;
+    let nodes = lower(expr, |op, nodes: &[Node<ExprType>]| {
+        let ty = |id: u8| nodes[id as usize].ty;
+        Ok(match op {
+            Instruction::Integer(_) | Instruction::Builtin(Length | Position) => Int,
+            Instruction::Field(i) => fields
+                .get(i as usize)
+                .copied()
+                .flatten()
+                .ok_or_else(|| format!("unavailable or non-scalar record field {i}"))?,
+            Instruction::Builtin(Current) => current.ok_or("unavailable current value (_)")?,
+            Instruction::Builtin(Index) if allow_index => Int,
+            Instruction::Builtin(Index) => return Err("unavailable repeat index (_index)".into()),
+            Instruction::Builtin(True | False) => Bool,
+            Instruction::Unary(Not, a) if ty(a) == Bool => Bool,
+            Instruction::Unary(Negate | BitNot, a) if ty(a) == Int => Int,
+            Instruction::Unary(ToInt, _) => Int,
+            Instruction::Binary(
+                Add | Sub | Mul | Div | Mod | Shl | Shr | BitAnd | BitOr | BitXor,
+                a,
+                b,
+            ) if ty(a) == Int && ty(b) == Int => Int,
+            Instruction::Binary(Lt | Le | Gt | Ge, a, b) if ty(a) == Int && ty(b) == Int => Bool,
+            Instruction::Binary(And | Or, a, b) if ty(a) == Bool && ty(b) == Bool => Bool,
+            Instruction::Binary(Eq | Ne, a, b) if ty(a) == ty(b) => Bool,
+            Instruction::Conditional(c, a, b) if ty(c) == Bool && ty(a) == ty(b) => ty(a),
+            _ => return Err("incompatible record expression operand types".into()),
+        })
+    })?;
+    Ok(Prepared { nodes })
 }
 
 /// A missing field type means this slot is unavailable to expressions.
@@ -82,29 +157,7 @@ pub fn verify(
     current: Option<ExprType>,
     allow_index: bool,
 ) -> Result<ExprType, String> {
-    use ExprType::*;
-    fold(expr, Int, |_, node| match node {
-        Node::Integer(_) | Node::Builtin(Length | Position) => Ok(Int),
-        Node::Field(i) => fields
-            .get(i as usize)
-            .copied()
-            .flatten()
-            .ok_or_else(|| format!("unavailable or non-scalar record field {i}")),
-        Node::Builtin(Current) => current.ok_or_else(|| "unavailable current value (_)".into()),
-        Node::Builtin(Index) if allow_index => Ok(Int),
-        Node::Builtin(Index) => Err("unavailable repeat index (_index)".into()),
-        Node::Builtin(True | False) | Node::Unary(Not, Bool) => Ok(Bool),
-        Node::Unary(Negate | BitNot, Int) | Node::Unary(ToInt, Int | Bool) => Ok(Int),
-        Node::Binary(
-            Add | Sub | Mul | Div | Mod | Shl | Shr | BitAnd | BitOr | BitXor,
-            Int,
-            Int,
-        ) => Ok(Int),
-        Node::Binary(Lt | Le | Gt | Ge, Int, Int) | Node::Binary(And | Or, Bool, Bool) => Ok(Bool),
-        Node::Binary(Eq | Ne, a, b) if a == b => Ok(Bool),
-        Node::Conditional(Bool, a, b) if a == b => Ok(a),
-        _ => Err("incompatible record expression operand types".into()),
-    })
+    Ok(prepare(expr, fields, current, allow_index)?.ty())
 }
 
 fn binary(op: RecordOp, a: i64, b: i64) -> Result<i64, String> {
@@ -135,58 +188,62 @@ fn binary(op: RecordOp, a: i64, b: i64) -> Result<i64, String> {
     result.ok_or_else(|| "record arithmetic overflow".into())
 }
 
-struct Context<'a> {
-    fields: &'a [Option<i64>],
-    current: Option<i64>,
-    index: usize,
-    size: usize,
-    pos: usize,
+pub(super) struct Context<'a> {
+    pub(super) fields: &'a [Option<i64>],
+    pub(super) current: Option<i64>,
+    pub(super) index: usize,
+    pub(super) size: usize,
+    pub(super) pos: usize,
 }
 
 impl Context<'_> {
-    fn value(&self, nodes: &[Node<usize>], i: usize) -> Result<i64, String> {
-        let value = |i| self.value(nodes, i);
+    // Lazy, allocation-free evaluation visits at most MAX_TERMS nodes.
+    fn eval<T>(&self, nodes: &[Node<T>]) -> Result<i64, String> {
+        self.value(nodes, nodes.len() - 1)
+    }
+
+    fn value<T>(&self, nodes: &[Node<T>], i: usize) -> Result<i64, String> {
+        let value = |id: u8| self.value(nodes, id as usize);
         let boolean = |i| match value(i)? {
             0 => Ok(false),
             1 => Ok(true),
             _ => Err(String::from("invalid record boolean")),
         };
         let int = |n| i64::try_from(n).map_err(|_| "record index or size overflow".into());
-        match nodes[i] {
-            Node::Integer(n) => Ok(n),
-            Node::Field(i) => self
+        match nodes[i].op {
+            Instruction::Integer(n) => Ok(n),
+            Instruction::Field(i) => self
                 .fields
                 .get(i as usize)
                 .copied()
                 .flatten()
                 .ok_or_else(|| format!("missing value for record field {i}")),
-            Node::Builtin(Current) => self
+            Instruction::Builtin(Current) => self
                 .current
                 .ok_or_else(|| "missing current record value".into()),
-            Node::Builtin(Index) => int(self.index),
-            Node::Builtin(Length) => int(self.size),
-            Node::Builtin(Position) => int(self.pos),
-            Node::Builtin(True) => Ok(1),
-            Node::Builtin(False) => Ok(0),
+            Instruction::Builtin(Index) => int(self.index),
+            Instruction::Builtin(Length) => int(self.size),
+            Instruction::Builtin(Position) => int(self.pos),
+            Instruction::Builtin(True) => Ok(1),
+            Instruction::Builtin(False) => Ok(0),
             // Enum slots contain the wire integer and booleans already use 0/1.
-            Node::Unary(ToInt, a) => value(a),
-            Node::Unary(Negate, a) => value(a)?
+            Instruction::Unary(ToInt, a) => value(a),
+            Instruction::Unary(Negate, a) => value(a)?
                 .checked_neg()
                 .ok_or_else(|| "record arithmetic overflow".into()),
-            Node::Unary(BitNot, a) => Ok(!value(a)?),
-            Node::Unary(Not, a) => Ok((!boolean(a)?).into()),
-            Node::Binary(And, a, b) => Ok((boolean(a)? && boolean(b)?).into()),
-            Node::Binary(Or, a, b) => Ok((boolean(a)? || boolean(b)?).into()),
-            Node::Binary(op, a, b) => binary(op, value(a)?, value(b)?),
-            Node::Conditional(cond, yes, no) => value(if boolean(cond)? { yes } else { no }),
+            Instruction::Unary(BitNot, a) => Ok(!value(a)?),
+            Instruction::Unary(Not, a) => Ok((!boolean(a)?).into()),
+            Instruction::Binary(And, a, b) => Ok((boolean(a)? && boolean(b)?).into()),
+            Instruction::Binary(Or, a, b) => Ok((boolean(a)? || boolean(b)?).into()),
+            Instruction::Binary(op, a, b) => binary(op, value(a)?, value(b)?),
+            Instruction::Conditional(cond, yes, no) => value(if boolean(cond)? { yes } else { no }),
             _ => Err("invalid record operation".into()),
         }
     }
 }
 
-/// Evaluate a verified expression. Only the selected branches read fields or
-/// perform arithmetic. Every child has one parent, so this takes at most
-/// MAX_TERMS visits without heap allocation on the success path.
+/// Evaluate a standalone verified expression. Record readers retain the
+/// lowered form across rows and use the same lazy evaluator.
 pub fn eval(
     expr: &RecordExpr,
     fields: &[Option<i64>],
@@ -195,11 +252,7 @@ pub fn eval(
     size: usize,
     pos: usize,
 ) -> Result<i64, String> {
-    let mut nodes = [Node::Integer(0); MAX_TERMS];
-    let root = fold(expr, 0, |i, node| {
-        nodes[i] = node;
-        Ok(i)
-    })?;
+    let nodes = lower(expr, |_, _| Ok(()))?;
     Context {
         fields,
         current,
@@ -207,7 +260,7 @@ pub fn eval(
         size,
         pos,
     }
-    .value(&nodes, root)
+    .eval(&nodes)
 }
 
 #[cfg(test)]

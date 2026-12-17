@@ -44,7 +44,7 @@ pub const NUMERIC_URN: &str = "extension:io.loom:numeric";
 pub fn validate(
     bytes: &[u8],
     root: usize,
-    verify_leaf: fn(&[u8]) -> Result<()>,
+    verify_leaf: impl FnMut(&[u8]) -> Result<()>,
 ) -> Result<ValidatedPlan> {
     let invalid = |e| format!("invalid plan: {e}");
     let plan = wire::decode(bytes).map_err(invalid)?;
