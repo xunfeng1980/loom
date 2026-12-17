@@ -5,7 +5,11 @@ physical reads and scalar expressions.
 Physical plans use typed read extensions. The verified internal Kernel model,
 interpreter, LLVM paths and scoped Lean and K checks remain in place.
 
-Last activity on 2026-12-17 included quick task 261217-1lc. It separated
+Last activity on 2026-12-17 included quick task 261217-b0w. It added
+[SQL export and inline queries](../docs/duckdb-sql.md) for a restricted
+DuckDB SELECT profile. Whole-query interception remains a design proposal.
+
+Quick task 261217-1lc separated
 [validation, DuckDB capabilities and authorization](../docs/substrait.md#check-each-stage-separately).
 Tests cover all 26 relation forms at validation time, including three opaque
 extension envelopes. The read-only backend executes examples of 19 forms.
@@ -65,3 +69,4 @@ scalar wire format. Regenerate old artifacts using the [producer guide](../docs/
 | 261217-0e2 | Remove obsolete code and docs, simplify Rust package and fixture layout | 2026-12-17 | 1704cc7, 6266369, aefe3b0, 07665d4, 7c4b7ae, 13e442f | [Summary](quick/261217-0e2-clean-obsolete-loom-docs-and-code-and-re/261217-0e2-SUMMARY.md) |
 | 261217-10h | Remove Docker isolation tests and execute read-only Substrait query plans | 2026-12-17 | 5d2d6ee, 16d66bb, ddae976, 4906567 | [Summary](quick/261217-10h-remove-docker-isolation-tests-and-suppor/261217-10h-SUMMARY.md) |
 | 261217-1lc | Validate all 26 relation forms and separate capabilities from grants | 2026-12-17 | bd385d6, e598df1, e76021b | [Summary](quick/261217-1lc-validate-all-substrait-relation-forms-an/261217-1lc-SUMMARY.md) |
+| 261217-b0w | Compile restricted DuckDB SELECTs to Substrait and run inline | 2026-12-17 | 9f3585d, 98118c0, 7c9aaf0, 4b665f0, e5d8a4d | [Summary](quick/261217-b0w-compile-duckdb-select-statements-into-su/261217-b0w-SUMMARY.md) |
