@@ -1,0 +1,1 @@
+l2s1(8388608,1048576,filter(field(0),read[row[bool(true)],row[bool(false)],row[null(bool)]]))

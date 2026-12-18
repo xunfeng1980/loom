@@ -4,11 +4,12 @@
 verification claims. It records the exact evidence layer for each component and
 keeps model theorems, implementation checks, finite comparisons, external
 oracles, and unverified components separate. `execution_paths` additionally
-assigns every entry to exactly one of `production` or `reference`. The legacy
-L2Core Lean model, Rust verifier, K differential corpus and pure-append
-refinement are reference-only evidence. They do not prove the new
-`substrait-l2core` production path. Evidence paths identify the artifacts
-supporting an entry; their presence does not raise its evidence level.
+assigns every entry to exactly one of `production` or `reference`. A scoped L2S1
+Lean model and its K/Rust differential corpus have the new production subject,
+but their entries are separate from the still-unverified Rust end-to-end path.
+The legacy L2Core Lean model, Rust verifier, K differential corpus and
+pure-append refinement are reference-only evidence. Evidence paths identify the
+artifacts supporting an entry; their presence does not raise its evidence level.
 
 | Category | Meaning |
 | --- | --- |
@@ -19,13 +20,15 @@ supporting an entry; their presence does not raise its evidence level.
 | `unverified` | The named component lacks the stated model-level or end-to-end proof, regardless of supporting tests. |
 
 The [execution and verification scope](../../docs/runtime.md#what-the-host-must-check)
-and [formal semantics guide](../../contrib/kloom/docs/SEMANTICS.md#proof-boundary)
+and [formal semantics guide](../../contrib/kloom/docs/SEMANTICS.md#l2s1-production-subject-model)
 describe the model boundaries. **substrait-l2core, RecordInput, Streaming, SQL,
-and LLVM have no end-to-end correctness proof.** The matrix also makes DuckDB,
-the Arrow ABI, and format readers explicit exclusions. Existing conformance and
-differential results remain useful implementation evidence for those components.
-Indexed model theorems and Record layout runtime checks retain their separate,
-explicitly limited entries.
+and LLVM have no end-to-end correctness proof.** The L2S1 model proves general
+properties only for its normalized VirtualTable/Filter/Project integer/Boolean
+fragment; it does not prove Protobuf parsing or refine the Rust implementation.
+The matrix also makes DuckDB, the Arrow ABI, and format readers explicit
+exclusions. Existing conformance and differential results remain useful
+implementation evidence for those components. Indexed model theorems and Record
+layout runtime checks retain their separate, explicitly limited entries.
 
 ## Validate locally
 
@@ -35,6 +38,7 @@ From the repository root, run:
 python3 conformance/formal/check_coverage.py
 python3 conformance/formal/check-production-residue.py
 bash scripts/full-verifier-test.sh
+bash contrib/kloom/scripts/l2s1-diff.sh
 bash conformance/formal/run-reference-tests.sh
 ```
 
@@ -44,6 +48,12 @@ evidence paths, incomplete production/reference assignments, missing end-to-end
 exclusions, forbidden unqualified claims, and broken local Markdown links in the
 public documents covered by this baseline. The five components above must each
 retain an explicit `unverified` entry.
+
+The full verifier also compiles the L2S1 general theorems with warnings as
+errors, emits `#print axioms` for their public roots, and uses
+`check_lean_axioms.py` to reject `sorryAx`, `Lean.ofReduceBool` and every
+non-standard axiom. This audits Lean's logical dependencies; it does not audit
+whether the model faithfully represents Rust.
 
 The production residue script scans non-test Rust, C/C++, Protobuf and CMake
 sources under `crates`, `contrib/sql-ext` and `contrib/duckdb-ext`. It rejects

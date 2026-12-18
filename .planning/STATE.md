@@ -5,6 +5,12 @@ physical reads and scalar expressions.
 Physical plans use typed read extensions. The verified internal Kernel model,
 interpreter, LLVM paths and scoped Lean and K checks remain in place.
 
+Quick task 261219-l2s1-formal-oracle added a production-subject L2S1 Lean model,
+independent K semantics and 20 shared real-Plan K/Rust/Lean vectors. General
+theorems cover schema/nullability, resource bounds and successful bounded-to-
+reference execution; the Rust end-to-end path remains explicitly unverified.
+See [Summary](quick/261219-l2s1-formal-oracle/SUMMARY.md).
+
 Quick task 261217-ilf on 2026-12-17 added [bounded streaming and variable
 record JIT](../docs/program-distribution.md#stream-files-and-pipes).
 The [20-format corpus](../conformance/kaitai/results.md) matched four

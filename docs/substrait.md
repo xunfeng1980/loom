@@ -297,7 +297,12 @@ bindings from the original data. Old Kernel, L2IR, LIX1, RON and
 length-prefixed sidecars require regeneration from the source layout as
 standard Substrait; there is no production compatibility fallback.
 
-The [formal checks](../contrib/kloom/docs/SEMANTICS.md) retain scoped legacy
-reference models, the pure-append refinement, Indexed theorems and Record
-implementation checks. The new L2S1 Protobuf parser, relation lowering,
-evaluator, host binding and LLVM compiler remain outside those model proofs.
+The [formal checks](../contrib/kloom/docs/SEMANTICS.md) include a scoped L2S1
+Lean model for normalized VirtualTable/Filter/Project programs over nullable
+integer and Boolean expressions, an independent K semantics and finite Rust
+differential vectors. General theorems cover the successful bounded-to-reference
+implication, schema/nullability and modeled resource properties. NamedTable, RecordInput,
+DecodeInput, floats, text, the Protobuf parser, Rust implementation refinement,
+host binding, LLVM, Arrow and FFI remain outside those model proofs. Scoped
+legacy reference models, the pure-append refinement, Indexed theorems and Record
+implementation checks retain their separate boundaries.

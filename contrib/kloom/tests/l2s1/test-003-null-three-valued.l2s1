@@ -1,0 +1,1 @@
+l2s1(8388608,1048576,project[not(field(0)),and(field(0),field(2)),or(field(0),field(1)),and(field(1),field(0)),or(field(2),field(0)),eq(field(3),field(4)),isNull(field(3)),isNotNull(field(3)),ne(field(4),i32(4))](read[row[null(bool),bool(false),bool(true),null(i32),i32(5)]]))

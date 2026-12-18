@@ -1,7 +1,16 @@
-# kloom — K Framework Semantics for L2Core
+# kloom — K Framework semantics for L2S1 and legacy L2Core
 
-Independent executable semantics for Loom's L2Core language, serving as a
-**spec-oracle** in the differential validation architecture.
+Independent executable semantics serve as offline/CI **spec-oracles**, outside
+the production dependency graph. `src/l2s1.k` models the normalized production
+L2S1 VirtualTable/Filter/Project fragment over nullable integer and Boolean
+expressions. `scripts/l2s1-diff.sh` compares finite value, status and step traces
+with `substrait-l2core::Program`; the Lean model and its general theorems live in
+`formal/SubstraitL2Core*.lean`. Neither artifact proves the Rust implementation
+or Protobuf parser end to end.
+
+## Legacy L2Core reference
+
+The older `src/kloom.k` models Loom's retired L2Core language only.
 
 ## Position in Loom Architecture
 

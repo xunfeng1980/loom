@@ -56,15 +56,23 @@ changes relative to the supplied plan. Anyone able to replace both artifacts
 can recompute the digest. Authenticate the producer, authorize access to the
 inputs and keep them immutable throughout the query.
 
+A production-subject L2S1 Lean model covers normalized VirtualTable, Filter and
+explicit-emit Project programs over nullable integer and Boolean expressions.
+Its general theorems relate successful bounded execution to a separate
+unbudgeted relation executor that shares the modeled scalar primitives, and
+establish schema, nullability and resource properties inside that model. A separate K definition compares finite value, status and
+step traces with the production Rust entry point. These results do not establish
+a refinement from Substrait parsing or the Rust implementation, and do not cover
+NamedTable, physical inputs, floating point, text, Arrow, FFI, JIT or DuckDB.
+
 Reference-only Lean proofs cover modeled legacy L2Core reads, loop effects,
 typed append events and budgets. A separate pure-append theorem relates accepted
 Lean executions to a K-style chronological reference trace under its stated
 assumptions. Indexed proofs cover modeled ranges and FSST output bounds; Record
-layout checks remain executable Rust evidence. K compares acceptance and ordered
-read and append traces with the explicitly selected legacy reference crate.
-These results do not prove the new L2S1 relation/evaluator path. The parser,
-Rust implementations, generated native code, Arrow ABI and format readers are
-outside the model proofs.
+layout checks remain executable Rust evidence. Legacy K compares acceptance and
+ordered read and append traces with the explicitly selected reference crate.
+The parser, Rust implementations, generated native code, Arrow ABI and format
+readers remain outside all of these model proofs.
 
 ## Embed Loom
 
@@ -125,6 +133,7 @@ Run from the repository root. Choose the checks for the components you changed.
 | `bash scripts/e2e-full.sh` | C ABI, workspace tests, Rust JIT with LLVM/MLIR 22, and K when installed. |
 | `bash scripts/duckdb-smoke-test.sh` | [DuckDB build](duckdb.md#build-and-test), SQL, UDF, HTTP and interpreter checks. Requires Python with Substrait bindings or `uv`. |
 | `bash scripts/full-verifier-test.sh` | Production L2S1, scoped Lean/Indexed/Record checks, CLI and sensor tests. |
+| `bash contrib/kloom/scripts/l2s1-diff.sh` | Standalone L2S1 K corpus and strict K/Rust/Lean shared differential vectors. Requires K Framework and Lean. |
 
 The [formal verification guide](../contrib/kloom/docs/SEMANTICS.md) covers the
 required tools and the standalone K check.

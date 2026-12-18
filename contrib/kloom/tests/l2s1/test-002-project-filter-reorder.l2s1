@@ -1,0 +1,1 @@
+l2s1(8388608,1048576,project[field(1),field(0),add32(field(0),i32(10)),ite(gt(field(0),i32(1)),cast64(add32(field(0),i32(10))),i64(0))](filter(gt(field(0),i32(1)),read[row[i32(1),i32(30)],row[i32(2),i32(20)],row[i32(3),i32(10)]])))

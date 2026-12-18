@@ -121,7 +121,7 @@ points; see the rationale in `Cargo.toml` and `crates/loom-ffi`.
 | `crates/loom-cli` | Plan generation, validation, inspection and DuckDB-facing CLI |
 | `contrib/sql-ext` | Optional SQL/Kaitai compilers, portable `Program`, policy, interpreter, JIT, streaming/window events and DuckDB adapters |
 | `contrib/duckdb-ext` | C++ DuckDB extension and its thin Rust boundary |
-| `contrib/kloom` | Scoped reference K and Lean semantics, pure-append refinement and differential checks; no production dependency |
+| `contrib/kloom` | Scoped production-subject L2S1 and legacy reference K/Lean semantics, refinements and differential checks; no production dependency |
 | `contrib/l2core-reference` | Independent legacy L2Core verifier/interpreter/JIT test oracle, outside the default workspace |
 | `conformance` | Versioned portable fixtures, backend parity, real-producer Kaitai and MCAP samples, production/reference evidence coverage and single-path guards |
 | `fuzz` | Independent cargo-fuzz workspace for interpreter/JIT differential checks; never a production dependency |

@@ -279,8 +279,8 @@ jobs:
   # ---------------------------------------------------------------------------
   # Job 3: kloom — K Framework spec-oracle differential gate.
   #
-  # Installs K Framework via Nix, kompiles kloom.k, and runs krun on the
-  # semantics test corpus.  This is the spec-oracle baseline for Phase A.
+  # Installs K Framework via Nix, then runs both the legacy L2Core reference
+  # corpus and the production-subject L2S1 K/Rust differential corpus.
   # ---------------------------------------------------------------------------
   kloom:
     name: kloom Spec-Oracle (K Framework)
@@ -310,5 +310,8 @@ jobs:
           kompile --version
           krun --version
 
-      - name: Run kloom semantics and compare K with the Rust interpreter
+      - name: Run legacy kloom semantics and reference differential
         run: bash contrib/kloom/scripts/kloom-diff.sh
+
+      - name: Run L2S1 K semantics and production differential
+        run: bash contrib/kloom/scripts/l2s1-diff.sh

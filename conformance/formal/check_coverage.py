@@ -19,6 +19,8 @@ CATEGORIES = {
 REQUIRED_UNVERIFIED = {"substrait-l2core", "RecordInput", "Streaming", "SQL", "LLVM"}
 REQUIRED_PATHS = {
     "substrait-l2core-production": "production",
+    "substrait-l2core-lean-model": "production",
+    "l2s1-k-rust-differential": "production",
     "indexed-model": "production",
     "record-layout-rust-checks": "production",
     "l2core-model": "reference",
