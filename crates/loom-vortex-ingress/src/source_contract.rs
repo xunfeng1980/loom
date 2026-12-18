@@ -184,7 +184,7 @@ pub fn source_report_from_vortex_ingress_report(
     }
 }
 
-/// Convert coverage dispositions without changing their stable vocabulary.
+/// Convert coverage dispositions into the source-neutral typed vocabulary.
 pub fn source_coverage_from_vortex_coverage(coverage: &VortexEncodingCoverage) -> SourceCoverage {
     SourceCoverage {
         schema_family: coverage.dtype_kind.clone(),
@@ -343,8 +343,7 @@ fn source_status_from_vortex_reader_support(support: VortexReaderSupport) -> Sou
 fn source_emission_kind_from_vortex(kind: VortexReaderEmissionKind) -> SourceEmissionKind {
     match kind {
         VortexReaderEmissionKind::None => SourceEmissionKind::None,
-        VortexReaderEmissionKind::Lmp1 => SourceEmissionKind::Lmp1,
-        VortexReaderEmissionKind::Lmt1 => SourceEmissionKind::Lmt1,
+        VortexReaderEmissionKind::Indexed => SourceEmissionKind::Indexed,
     }
 }
 

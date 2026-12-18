@@ -1,42 +1,63 @@
-use arrow_schema::DataType;
+use std::sync::Arc;
+
+use arrow_array::{ArrayRef, Float64Array, Int64Array, RecordBatch};
+use arrow_schema::{DataType, Field, Schema};
 use loom_ffi::arrow_buffer_lowering::{
     lower_arrow_buffers_to_standard_mlir, plan_arrow_buffers_from_decode_dialect,
+    ArrowBufferLoweringDiagnosticCode,
 };
 use loom_ffi::artifact_types::{
-    ArtifactOutputSchemaFact, ArtifactVerificationFacts, ArtifactVerificationReport,
+    verify_record_batch, ArtifactOutputSchemaFact, ArtifactVerificationFacts,
+    ArtifactVerificationReport,
 };
 use loom_ffi::pipeline::{
     validate_production_standard_mlir, MlirValidationOptions, ProductionMlirArtifact,
 };
-use loom_ffi::production_native_lowering::check_production_lowering_support;
+use loom_ffi::production_native_lowering::{
+    check_production_lowering_support, ProductionColumnShape, ProductionLoweringBackend,
+    ProductionLoweringFacts, ProductionLoweringShape,
+};
 use loom_ffi::report::MeliorBackendDiagnosticCode;
 
-fn output(builder_id: &str, data_type: DataType) -> ArtifactOutputSchemaFact {
-    ArtifactOutputSchemaFact {
-        builder_id: builder_id.to_string(),
-        arrow_type: data_type,
-        nullable: false,
+fn input_batch() -> RecordBatch {
+    RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("score", DataType::Float64, false),
+        ])),
+        vec![
+            Arc::new(Int64Array::from(vec![1, 2, 3, 4])) as ArrayRef,
+            Arc::new(Float64Array::from(vec![0.5, 1.5, 2.5, 3.5])) as ArrayRef,
+        ],
+    )
+    .expect("input batch")
+}
+
+fn lowering_facts(batch: &RecordBatch) -> ProductionLoweringFacts {
+    ProductionLoweringFacts {
+        backend: ProductionLoweringBackend::LoomDecodeDialect,
+        artifact_kind: "RecordBatch".to_string(),
+        payload_kind: "Arrow RecordBatch".to_string(),
+        constraints_discharged: false,
+        shape: ProductionLoweringShape::PrimitiveTable {
+            row_count: batch.num_rows() as u64,
+            columns: batch
+                .schema()
+                .fields()
+                .iter()
+                .map(|field| ProductionColumnShape {
+                    builder_id: field.name().clone(),
+                    arrow_type: field.data_type().clone(),
+                    nullable: field.is_nullable(),
+                })
+                .collect(),
+        },
     }
 }
 
-fn accepted_table() -> ArtifactVerificationReport {
-    let mut facts = ArtifactVerificationFacts::new("LMC1");
-    facts.payload_kind = Some("LMT1 table".to_string());
-    facts.row_count_bound = Some(4);
-    facts.constraints_discharged = false;
-    facts.output_schema = vec![
-        output("id", DataType::Int64),
-        output("score", DataType::Float64),
-    ];
-    facts.constraint_ids = vec!["c0".to_string()];
-    facts.proof_obligation_ids = vec!["p0".to_string()];
-    ArtifactVerificationReport::accepted(facts)
-}
-
 fn production_artifact() -> ProductionMlirArtifact {
-    let report = accepted_table();
-    let support = check_production_lowering_support(&report);
-    let buffers = plan_arrow_buffers_from_decode_dialect(support.facts().expect("facts"));
+    let facts = lowering_facts(&input_batch());
+    let buffers = plan_arrow_buffers_from_decode_dialect(&facts);
     let table = buffers.table().expect("table");
     let mlir_text = lower_arrow_buffers_to_standard_mlir(table).expect("standard MLIR should emit");
     ProductionMlirArtifact {
@@ -49,26 +70,76 @@ fn production_artifact() -> ProductionMlirArtifact {
 }
 
 #[test]
-fn production_lowering_consumes_arrow_output_schema_facts() {
-    let report = accepted_table();
-    let support = check_production_lowering_support(&report);
-    assert!(support.is_supported(), "{support:?}");
-    let facts = support.facts().expect("production facts");
+fn production_lowering_consumes_record_batch_schema() {
+    let batch = input_batch();
+    let facts = lowering_facts(&batch);
     assert_eq!(facts.shape.row_count(), 4);
     assert_eq!(facts.shape.columns()[0].arrow_type, DataType::Int64);
     assert_eq!(facts.shape.columns()[1].arrow_type, DataType::Float64);
+
+    let buffers = plan_arrow_buffers_from_decode_dialect(&facts);
+    assert!(buffers.is_supported(), "{:?}", buffers.diagnostics());
+    let table = buffers.table().expect("table");
+    assert_eq!(table.row_count, batch.num_rows() as u64);
+    assert_eq!(table.columns.len(), batch.num_columns());
+}
+
+#[test]
+fn production_support_uses_typed_payloads_and_schema_driven_shapes() {
+    for payload_kind in [
+        "RecordInput",
+        "FixedWidthScan",
+        "Indexed",
+        "Substrait",
+        "Arrow RecordBatch",
+    ] {
+        let mut facts = ArtifactVerificationFacts::new("Substrait");
+        facts.payload_kind = Some(payload_kind.to_string());
+        facts.row_count_bound = Some(4);
+        facts.output_schema = vec![
+            ArtifactOutputSchemaFact {
+                builder_id: "id".to_string(),
+                arrow_type: DataType::Int64,
+                nullable: false,
+            },
+            ArtifactOutputSchemaFact {
+                builder_id: "score".to_string(),
+                arrow_type: DataType::Float64,
+                nullable: false,
+            },
+        ];
+        let support =
+            check_production_lowering_support(&ArtifactVerificationReport::accepted(facts));
+        assert!(
+            support.is_supported(),
+            "{payload_kind}: {:?}",
+            support.diagnostics()
+        );
+        assert_eq!(support.facts().expect("facts").payload_kind, payload_kind);
+        assert!(matches!(
+            support.facts().expect("facts").shape,
+            ProductionLoweringShape::PrimitiveTable { .. }
+        ));
+    }
+
+    let batch = input_batch().project(&[0]).expect("single-column batch");
+    let support = check_production_lowering_support(&verify_record_batch(&batch));
+    assert!(support.is_supported(), "{:?}", support.diagnostics());
+    assert!(matches!(
+        support.facts().expect("facts").shape,
+        ProductionLoweringShape::SingleColumnPrimitive { .. }
+    ));
 }
 
 #[test]
 fn production_lowering_rejects_missing_arrow_output_schema() {
-    let mut facts = ArtifactVerificationFacts::new("LMC1");
-    facts.payload_kind = Some("LMT1 table".to_string());
-    facts.row_count_bound = Some(4);
-    let support = check_production_lowering_support(&ArtifactVerificationReport::accepted(facts));
-    assert!(!support.is_supported());
+    let batch = RecordBatch::new_empty(Arc::new(Schema::empty()));
+    let buffers = plan_arrow_buffers_from_decode_dialect(&lowering_facts(&batch));
+    assert!(!buffers.is_supported());
+    assert!(buffers.table().is_none());
     assert_eq!(
-        support.first_error().expect("diagnostic").code,
-        loom_ffi::production_native_lowering::ProductionLoweringDiagnosticCode::MissingOutputSchema
+        buffers.first_error().expect("diagnostic").code,
+        ArrowBufferLoweringDiagnosticCode::UnsupportedShape
     );
 }
 

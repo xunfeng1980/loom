@@ -23,10 +23,6 @@ REQUIRED_PATHS = {
     "l2s1-k-rust-differential": "production",
     "indexed-model": "production",
     "record-layout-rust-checks": "production",
-    "l2core-model": "reference",
-    "k-lean-pure-append-refinement": "reference",
-    "l2core-rust-verifier": "reference",
-    "k-l2core-differential": "reference",
 }
 MARKDOWN_FILES = [
     "README.md",
@@ -183,14 +179,11 @@ def validate_matrix(data):
         )
 
     execution_paths = data.get("execution_paths")
-    if not isinstance(execution_paths, dict) or set(execution_paths) != {
-        "production",
-        "reference",
-    }:
-        errors.append("execution_paths must exactly contain production and reference")
+    if not isinstance(execution_paths, dict) or set(execution_paths) != {"production"}:
+        errors.append("execution_paths must exactly contain production")
         execution_paths = {}
     assigned = {}
-    for execution_path in ("production", "reference"):
+    for execution_path in ("production",):
         entry_ids = execution_paths.get(execution_path, [])
         if (
             not isinstance(entry_ids, list)
@@ -354,10 +347,8 @@ def main():
         return 1
     entries = data["entries"]
     exclusions = data["end_to_end_proof"]["excluded_components"]
-    paths = data["execution_paths"]
     print(
-        f"coverage: {len(entries)} entries ({len(paths['production'])} production, "
-        f"{len(paths['reference'])} reference), {len(CATEGORIES)} categories, "
+        f"coverage: {len(entries)} production entries, {len(CATEGORIES)} categories, "
         f"{len(exclusions)} explicit end-to-end exclusions"
     )
     print(f"claims: scoped wording validated in {len(CLAIM_FILES) + 1} inputs")

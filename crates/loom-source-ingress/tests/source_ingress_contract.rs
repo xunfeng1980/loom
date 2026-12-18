@@ -1,9 +1,9 @@
 use loom_source_ingress::{
     SourceArtifactVerificationSummary, SourceCoverage, SourceDiagnostic, SourceDiagnosticCode,
     SourceDiagnosticFamily, SourceEmissionDisposition, SourceEmissionKind, SourceFacts,
-    SourceIdentity, SourceIngressAcceptedArtifact, SourceIngressReport, SourceIngressStatus,
-    SourceLayoutFact, SourceLoweringDisposition, SourceOracleEvidence, SourceOracleStrategy,
-    SourceSchemaFact, SourceSegmentFact, SourceSplitFact,
+    SourceIdentity, SourceIngressReport, SourceIngressStatus, SourceLayoutFact,
+    SourceLoweringDisposition, SourceOracleEvidence, SourceOracleStrategy, SourceSchemaFact,
+    SourceSegmentFact, SourceSplitFact,
 };
 
 fn manifest_text() -> String {
@@ -75,13 +75,6 @@ fn source_ingress_contract_public_types_exist() {
     let _ = SourceOracleStrategy::Unsupported;
     let _ = SourceOracleEvidence::unsupported("not supported by mock adapter");
     let _ = SourceArtifactVerificationSummary::not_applicable();
-    let _ = SourceIngressAcceptedArtifact {
-        bytes: vec![0, 1, 2],
-        report: SourceIngressReport::rejected(
-            SourceIdentity::new("mock", "mock-format"),
-            SourceDiagnostic::new(SourceDiagnosticCode::OpenFailed, "$", "open failed"),
-        ),
-    };
     let _ = SourceIngressReport::rejected(
         SourceIdentity::new("mock", "mock-format"),
         SourceDiagnostic::new(SourceDiagnosticCode::OpenFailed, "$", "open failed"),
@@ -152,8 +145,10 @@ fn source_ingress_contract_stable_strings() {
     assert_eq!(SourceIngressStatus::Rejected.as_str(), "rejected");
 
     assert_eq!(SourceEmissionKind::None.as_str(), "none");
-    assert_eq!(SourceEmissionKind::Lmp1.as_str(), "LMP1");
-    assert_eq!(SourceEmissionKind::Lmt1.as_str(), "LMT1");
+    assert_eq!(SourceEmissionKind::Substrait.as_str(), "Substrait");
+    assert_eq!(SourceEmissionKind::Indexed.as_str(), "Indexed");
+    assert_eq!(SourceEmissionKind::RecordInput.as_str(), "RecordInput");
+    assert_eq!(SourceEmissionKind::FixedWidth.as_str(), "FixedWidth");
 
     assert_eq!(SourceEmissionDisposition::None.as_str(), "none");
     assert_eq!(
@@ -194,7 +189,7 @@ fn accepted_report_requires_facts_verifier_acceptance_and_oracle_evidence() {
     let oracle = SourceOracleEvidence::accepted(SourceOracleStrategy::DecodedRowFixture, 3);
     let report = SourceIngressReport::accepted(
         mock_facts(3),
-        SourceEmissionKind::Lmp1,
+        SourceEmissionKind::Indexed,
         SourceEmissionDisposition::CanonicalRaw,
         SourceLoweringDisposition::ProductionLoweringSupported,
         artifact,
@@ -220,40 +215,13 @@ fn accepted_report_requires_facts_verifier_acceptance_and_oracle_evidence() {
 
     let no_oracle = SourceIngressReport::accepted(
         mock_facts(3),
-        SourceEmissionKind::Lmt1,
+        SourceEmissionKind::Substrait,
         SourceEmissionDisposition::CanonicalTable,
         SourceLoweringDisposition::ProductionLoweringSupported,
         SourceArtifactVerificationSummary::accepted(256, "artifact accepted"),
         SourceOracleEvidence::unsupported("oracle not checked"),
     );
     assert!(no_oracle.is_err());
-}
-
-#[test]
-fn accepted_artifact_handoff_carries_only_bytes_and_report() {
-    let artifact = SourceArtifactVerificationSummary::accepted(4, "artifact accepted");
-    let oracle = SourceOracleEvidence::accepted(SourceOracleStrategy::DecodedRowFixture, 3);
-    let report = SourceIngressReport::accepted(
-        mock_facts(3),
-        SourceEmissionKind::Lmp1,
-        SourceEmissionDisposition::CanonicalRaw,
-        SourceLoweringDisposition::ProductionLoweringSupported,
-        artifact,
-        oracle,
-    )
-    .expect("accepted report");
-
-    let handoff = SourceIngressAcceptedArtifact {
-        bytes: vec![b'L', b'M', b'C', b'1'],
-        report,
-    };
-
-    assert_eq!(handoff.bytes, b"LMC1");
-    assert_eq!(handoff.report.status, SourceIngressStatus::Accepted);
-    assert_eq!(
-        handoff.report.artifact_verification.artifact_byte_len,
-        Some(handoff.bytes.len())
-    );
 }
 
 #[test]

@@ -1,4 +1,4 @@
-//! Typed sidecar extraction and fail-closed legacy Kernel rejection.
+//! Typed sidecar extraction and fail-closed unsupported physical rejection.
 
 use std::ffi::{c_void, CString};
 

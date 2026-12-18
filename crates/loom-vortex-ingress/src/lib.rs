@@ -5,6 +5,7 @@
 //! diagnostics so the core verifier and interpreter stay independent of Vortex.
 
 pub mod corpus;
+pub mod fixture;
 pub mod oracle;
 pub mod source_contract;
 pub mod vortex_reader;
@@ -166,23 +167,20 @@ impl VortexReaderSupport {
     }
 }
 
-/// Loom artifact kind the reader may emit after verification.
+/// Typed payload kind the reader may emit after verification.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VortexReaderEmissionKind {
-    /// No `.loom` bytes may be emitted for this input.
+    /// No typed payload may be emitted for this input.
     None,
-    /// A single-column layout payload wrapped in `LMC1`.
-    Lmp1,
-    /// A table payload wrapped in `LMC1`.
-    Lmt1,
+    /// A standard typed Indexed physical plan.
+    Indexed,
 }
 
 impl VortexReaderEmissionKind {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::None => "none",
-            Self::Lmp1 => "LMP1",
-            Self::Lmt1 => "LMT1",
+            Self::Indexed => "Indexed",
         }
     }
 }
@@ -441,55 +439,6 @@ where
 /// artifact shape, not to the original Vortex encoding unless the row says so.
 pub fn phase42_vortex_verified_native_coverage_report() -> VortexSemanticCompatibilityReport {
     let mut rows = vec![
-        phase42_vortex_row(
-            "vortex-lmc2-fixed-width-primitive",
-            "primitive:non-null:primitive-or-leaf:primitive",
-            "LMC2(LMA1)/arrow-semantic/fixed-width-primitive",
-            VortexSemanticSupport::AcceptedNative,
-            VortexSemanticOracleClass::VortexValueRows,
-            VortexSemanticRuntimeClass::NativeCandidate,
-            VortexSemanticNativeClass::ExecutionEngineValidated,
-            "",
-            &[
-                "vortex-arrow-oracle-batches",
-                "artifact-verifier-accepted",
-                "verified-lineage-record",
-                "native-arrow-semantic-codegen-output",
-                "native-model-validation",
-            ],
-        ),
-        phase42_vortex_row(
-            "vortex-lmc2-utf8",
-            "utf8:nullable:primitive-or-leaf:varbin",
-            "LMC2(LMA1)/arrow-semantic/utf8",
-            VortexSemanticSupport::AcceptedInterpreter,
-            VortexSemanticOracleClass::VortexValueRows,
-            VortexSemanticRuntimeClass::DuckDbVisible,
-            VortexSemanticNativeClass::InterpreterOnly,
-            "utf8-native-deferred",
-            &[
-                "vortex-arrow-oracle-batches",
-                "artifact-verifier-accepted",
-                "verified-lineage-record",
-                "native-unsupported-shape-fail-closed",
-            ],
-        ),
-        phase42_vortex_row(
-            "vortex-lmc2-struct-table",
-            "struct:non-null:struct:struct",
-            "LMC2(LMA1)/arrow-semantic/struct-table",
-            VortexSemanticSupport::AcceptedInterpreter,
-            VortexSemanticOracleClass::VortexValueAndShape,
-            VortexSemanticRuntimeClass::DuckDbVisible,
-            VortexSemanticNativeClass::InterpreterOnly,
-            "nested-native-deferred",
-            &[
-                "vortex-arrow-oracle-batches",
-                "artifact-verifier-accepted",
-                "verified-lineage-record",
-                "native-unsupported-shape-fail-closed",
-            ],
-        ),
         semantic_row_from_vortex_coverage(
             "vortex-canonical-dictionary-i32",
             &phase42_canonical_vortex_coverage("dictionary"),
@@ -541,35 +490,6 @@ pub fn phase42_vortex_verified_native_coverage_report() -> VortexSemanticCompati
     VortexSemanticCompatibilityReport { rows, diagnostics }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "one argument per compatibility matrix column"
-)]
-fn phase42_vortex_row(
-    shape_id: &str,
-    original_vortex_shape: &str,
-    emitted_loom_shape: &str,
-    support: VortexSemanticSupport,
-    oracle_class: VortexSemanticOracleClass,
-    runtime_class: VortexSemanticRuntimeClass,
-    native_class: VortexSemanticNativeClass,
-    deferral_reason: &str,
-    evidence_notes: &[&str],
-) -> VortexSemanticCompatibilityRow {
-    VortexSemanticCompatibilityRow {
-        shape_id: shape_id.to_string(),
-        original_vortex_shape: original_vortex_shape.to_string(),
-        emitted_loom_shape: emitted_loom_shape.to_string(),
-        support,
-        oracle_class,
-        verifier_class: VortexSemanticVerifierClass::ArtifactVerifierAccepted,
-        runtime_class,
-        native_class,
-        deferral_reason: deferral_reason.to_string(),
-        evidence_notes: evidence_notes.iter().map(|note| note.to_string()).collect(),
-    }
-}
-
 fn phase42_canonical_vortex_coverage(array_encoding: &str) -> VortexEncodingCoverage {
     VortexEncodingCoverage {
         dtype_kind: "primitive".to_string(),
@@ -580,7 +500,7 @@ fn phase42_canonical_vortex_coverage(array_encoding: &str) -> VortexEncodingCove
         has_splits: false,
         has_statistics: false,
         reader_support: VortexReaderSupport::Accepted,
-        emission_kind: VortexReaderEmissionKind::Lmp1,
+        emission_kind: VortexReaderEmissionKind::Indexed,
         emission_disposition: VortexEmissionDisposition::CanonicalRaw,
         lowering_disposition: VortexLoweringDisposition::InterpreterOnly,
         notes: vec![
@@ -646,7 +566,7 @@ pub fn validate_semantic_compatibility_row(row: &VortexSemanticCompatibilityRow)
         && !row
             .evidence_notes
             .iter()
-            .any(|note| note.contains("native-arrow-semantic-codegen-output"))
+            .any(|note| note.contains("native-execution-validated"))
     {
         diagnostics.push(format!("{}:native-evidence-missing", row.shape_id));
     }
@@ -706,8 +626,7 @@ fn semantic_verifier_from_coverage(
     coverage: &VortexEncodingCoverage,
 ) -> VortexSemanticVerifierClass {
     match (coverage.reader_support, coverage.emission_kind) {
-        (VortexReaderSupport::Accepted, VortexReaderEmissionKind::Lmp1)
-        | (VortexReaderSupport::Accepted, VortexReaderEmissionKind::Lmt1) => {
+        (VortexReaderSupport::Accepted, VortexReaderEmissionKind::Indexed) => {
             VortexSemanticVerifierClass::ArtifactVerifierAccepted
         }
         (VortexReaderSupport::Unsupported, _) => VortexSemanticVerifierClass::UnsupportedNoEmission,
@@ -726,14 +645,12 @@ fn semantic_runtime_from_coverage(coverage: &VortexEncodingCoverage) -> VortexSe
     ) {
         (
             VortexReaderSupport::Accepted,
-            VortexReaderEmissionKind::Lmp1 | VortexReaderEmissionKind::Lmt1,
+            VortexReaderEmissionKind::Indexed,
             VortexLoweringDisposition::ProductionLoweringSupported,
         ) => VortexSemanticRuntimeClass::NativeCandidate,
-        (
-            VortexReaderSupport::Accepted,
-            VortexReaderEmissionKind::Lmp1 | VortexReaderEmissionKind::Lmt1,
-            _,
-        ) => VortexSemanticRuntimeClass::DuckDbVisible,
+        (VortexReaderSupport::Accepted, VortexReaderEmissionKind::Indexed, _) => {
+            VortexSemanticRuntimeClass::DuckDbVisible
+        }
         (VortexReaderSupport::Accepted, VortexReaderEmissionKind::None, _) => {
             VortexSemanticRuntimeClass::InterpreterOnly
         }
@@ -768,14 +685,9 @@ fn semantic_emitted_shape(coverage: &VortexEncodingCoverage) -> String {
         (VortexReaderEmissionKind::None, _) | (_, VortexEmissionDisposition::None) => {
             "none".to_string()
         }
-        (VortexReaderEmissionKind::Lmp1, VortexEmissionDisposition::CanonicalRaw) => {
-            "LMC1(LMP1)/canonical-raw".to_string()
+        (VortexReaderEmissionKind::Indexed, disposition) => {
+            format!("Indexed/typed/{}", disposition.as_str())
         }
-        (VortexReaderEmissionKind::Lmt1, VortexEmissionDisposition::CanonicalTable) => {
-            "LMC1(LMT1)/canonical-table".to_string()
-        }
-        (_, VortexEmissionDisposition::StructuredLayout) => "LMC1/structured-layout".to_string(),
-        (kind, disposition) => format!("{}({})", kind.as_str(), disposition.as_str()),
     }
 }
 
@@ -1478,7 +1390,7 @@ pub fn reader_facts_from_vortex_path(
 /// Scan the supported real Vortex slice through Vortex and return Loom-owned rows.
 ///
 /// This is oracle evidence for tests and diagnostics; it does not expose Vortex
-/// types or bypass the emitted `LMC1` verifier/decode path.
+/// types or bypass the typed Indexed verifier/decode path.
 #[expect(
     clippy::result_large_err,
     reason = "preserve the shared ingress report API"
@@ -1693,8 +1605,6 @@ mod tests {
     fn real_buffer_reports_vortex_facts_and_supported_slice() {
         let bytes = simple_vortex_file_bytes();
         let report = inspect_vortex_buffer(&bytes);
-        // Phase 101: sidecar-only — LMC1 emission no longer supported; file still opens
-        // Phase 101: sidecar-only — LMC1 emission no longer supported; file still opens
         assert_eq!(report.status, VortexIngressStatus::Unsupported);
 
         let facts = report.facts.expect("facts for opened Vortex file");
@@ -1704,7 +1614,6 @@ mod tests {
         assert!(facts.dtype_summary.contains("I32"));
         assert!(!facts.layout_summary.is_empty());
         assert_eq!(facts.segment_count, facts.segment_ranges.len());
-        // Phase 101: sidecar-only — LMC1 emission no longer supported
         assert!(!facts.supported_loom_payload);
     }
 }

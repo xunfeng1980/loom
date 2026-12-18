@@ -1,10 +1,9 @@
-//! Engine-neutral native execution for Arrow semantic artifacts.
+//! Engine-neutral native execution for materialized Arrow record batches.
 //!
-//! Phase 35 deliberately keeps this backend out of host adapter and FFI code. The
-//! executor verifies `LMC2(LMA1)` or explicit direct `LMA1` bytes, decodes the
-//! Arrow semantic payload, copies supported fixed-width primitive columns
-//! through typed Arrow builders, and can compare the result with the decoded
-//! reference batch.
+//! Standard Substrait artifacts are verified separately and materialized by
+//! their typed readers. This module copies supported fixed-width primitive
+//! columns through typed Arrow builders and compares native output with the
+//! reader-owned reference batch.
 
 use std::sync::Arc;
 
@@ -17,15 +16,10 @@ use arrow_data::ArrayData;
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 
 use super::arrow_builder_output::OutputBuilder;
-use super::arrow_semantic_codec::{
-    decode_arrow_semantic_container_payload, decode_arrow_semantic_payload,
-    is_arrow_semantic_container, is_arrow_semantic_payload,
-};
 use super::artifact_types::{
-    verify_artifact, ArtifactVerificationOptions, ArtifactVerificationReport,
+    verify_record_batch, ArtifactVerificationFacts, ArtifactVerificationReport,
     ArtifactVerificationStatus,
 };
-use super::l2_kernel_registry::L2KernelRegistry;
 use super::runtime_abi::{
     decide_runtime_execution, PredicateEnvelope, ProjectionSet, RuntimeAbiVersion,
     RuntimeBackendIdentity, RuntimeCacheKey, RuntimeCacheKeyInput, RuntimeDiagnosticCode,
@@ -349,87 +343,22 @@ impl NativeArrowSemanticValidationReport {
     pub fn first_error(&self) -> Option<&NativeArrowSemanticDiagnostic> {
         self.diagnostics.first()
     }
-
-    fn rejected(
-        artifact_kind: String,
-        output: &RecordBatch,
-        diagnostic: NativeArrowSemanticDiagnostic,
-    ) -> Self {
-        Self {
-            backend: NATIVE_ARROW_SEMANTIC_BACKEND.to_string(),
-            artifact_kind,
-            row_count: output.num_rows() as u64,
-            column_count: output.num_columns(),
-            schema_equivalent: false,
-            value_equivalent: false,
-            reference_batch_fingerprint: String::new(),
-            native_batch_fingerprint: String::new(),
-            diagnostics: vec![diagnostic],
-        }
-    }
 }
 
-/// Execute the Arrow-semantic reference path and rematerialize supported columns.
-///
-/// The embedded Arrow batch is the reference for subsequent native output
-/// validation. This entry point does not decode physical input bytes.
-pub fn execute_native_arrow_semantic(bytes: &[u8]) -> NativeArrowSemanticExecutionReport {
-    execute_native_arrow_semantic_with_options(bytes, &ArtifactVerificationOptions::default())
-}
-
-pub fn execute_native_arrow_semantic_with_options(
-    bytes: &[u8],
-    options: &ArtifactVerificationOptions,
+/// Rematerialize supported columns from a reader-owned reference batch.
+pub fn execute_native_arrow_semantic(
+    reference: &RecordBatch,
 ) -> NativeArrowSemanticExecutionReport {
-    let registry = L2KernelRegistry::default_for_mvp0();
-    let verification = verify_artifact(bytes, &registry, options);
-    execute_verified_native_arrow_semantic(bytes, &verification)
+    let verification = verify_record_batch(reference);
+    execute_verified_native_arrow_semantic(reference, &verification)
 }
 
 pub fn execute_verified_native_arrow_semantic(
-    bytes: &[u8],
+    reference: &RecordBatch,
     verification: &ArtifactVerificationReport,
 ) -> NativeArrowSemanticExecutionReport {
-    if verification.status() != ArtifactVerificationStatus::Accepted || !verification.is_ok() {
-        return NativeArrowSemanticExecutionReport::rejected(NativeArrowSemanticDiagnostic::new(
-            NativeArrowSemanticDiagnosticCode::VerifierRejected,
-            "$.verification",
-            "native Arrow semantic execution requires an accepted artifact verifier report",
-        ));
-    }
-
-    let Some(facts) = verification.facts() else {
-        return NativeArrowSemanticExecutionReport::rejected(NativeArrowSemanticDiagnostic::new(
-            NativeArrowSemanticDiagnosticCode::VerifierRejected,
-            "$.facts",
-            "accepted artifact verifier report did not expose facts",
-        ));
-    };
-
-    // Phase 50.1: LMC2/LMA1 kept for backward compat with existing test fixtures.
-    // Phase 50 will re-anchor native execution to sidecar overlay.
-    // DO NOT remove LMC2/LMA1 acceptance until sidecar-native track is production-ready.
-    if !matches!(facts.artifact_kind.as_str(), "LMC2" | "LMA1") {
-        return NativeArrowSemanticExecutionReport::rejected(NativeArrowSemanticDiagnostic::new(
-            NativeArrowSemanticDiagnosticCode::UnsupportedArtifact,
-            "$.facts.artifact_kind",
-            format!(
-                "unsupported artifact kind '{}'; expected LMC2 or LMA1",
-                facts.artifact_kind
-            ),
-        ));
-    }
-
-    if facts.payload_kind.as_deref() != Some("Arrow semantic payload") {
-        return NativeArrowSemanticExecutionReport::rejected(NativeArrowSemanticDiagnostic::new(
-            NativeArrowSemanticDiagnosticCode::UnsupportedPayload,
-            "$.facts.payload_kind",
-            "native Arrow semantic execution requires an Arrow semantic payload",
-        ));
-    }
-
-    let reference = match decode_reference_batch(bytes) {
-        Ok(batch) => batch,
+    let facts = match verified_native_facts(reference, verification) {
+        Ok(facts) => facts,
         Err(diagnostic) => return NativeArrowSemanticExecutionReport::rejected(diagnostic),
     };
 
@@ -468,75 +397,18 @@ pub fn execute_verified_native_arrow_semantic(
 }
 
 pub fn prepare_native_arrow_semantic_codegen_support(
-    bytes: &[u8],
+    reference: &RecordBatch,
 ) -> NativeArrowSemanticCodegenSupportReport {
-    prepare_native_arrow_semantic_codegen_support_with_options(
-        bytes,
-        &ArtifactVerificationOptions::default(),
-    )
-}
-
-pub fn prepare_native_arrow_semantic_codegen_support_with_options(
-    bytes: &[u8],
-    options: &ArtifactVerificationOptions,
-) -> NativeArrowSemanticCodegenSupportReport {
-    let registry = L2KernelRegistry::default_for_mvp0();
-    let verification = verify_artifact(bytes, &registry, options);
-    prepare_verified_native_arrow_semantic_codegen_support(bytes, &verification)
+    let verification = verify_record_batch(reference);
+    prepare_verified_native_arrow_semantic_codegen_support(reference, &verification)
 }
 
 pub fn prepare_verified_native_arrow_semantic_codegen_support(
-    bytes: &[u8],
+    reference: &RecordBatch,
     verification: &ArtifactVerificationReport,
 ) -> NativeArrowSemanticCodegenSupportReport {
-    if verification.status() != ArtifactVerificationStatus::Accepted || !verification.is_ok() {
-        return NativeArrowSemanticCodegenSupportReport::rejected(
-            NativeArrowSemanticDiagnostic::new(
-                NativeArrowSemanticDiagnosticCode::VerifierRejected,
-                "$.verification",
-                "production native Arrow semantic codegen requires an accepted artifact verifier report",
-            ),
-        );
-    }
-
-    let Some(facts) = verification.facts() else {
-        return NativeArrowSemanticCodegenSupportReport::rejected(
-            NativeArrowSemanticDiagnostic::new(
-                NativeArrowSemanticDiagnosticCode::VerifierRejected,
-                "$.facts",
-                "accepted artifact verifier report did not expose facts",
-            ),
-        );
-    };
-
-    // Phase 50.1: LMC2/LMA1 kept for backward compat with existing test fixtures.
-    // Phase 50 will re-anchor native execution to sidecar overlay.
-    // DO NOT remove LMC2/LMA1 acceptance until sidecar-native track is production-ready.
-    if !matches!(facts.artifact_kind.as_str(), "LMC2" | "LMA1") {
-        return NativeArrowSemanticCodegenSupportReport::rejected(
-            NativeArrowSemanticDiagnostic::new(
-                NativeArrowSemanticDiagnosticCode::UnsupportedArtifact,
-                "$.facts.artifact_kind",
-                format!(
-                    "unsupported artifact kind '{}'; expected LMC2 or LMA1",
-                    facts.artifact_kind
-                ),
-            ),
-        );
-    }
-
-    if facts.payload_kind.as_deref() != Some("Arrow semantic payload") {
-        return NativeArrowSemanticCodegenSupportReport::rejected(
-            NativeArrowSemanticDiagnostic::new(
-                NativeArrowSemanticDiagnosticCode::UnsupportedPayload,
-                "$.facts.payload_kind",
-                "production native Arrow semantic codegen requires an Arrow semantic payload",
-            ),
-        );
-    }
-
-    let reference = match decode_reference_batch(bytes) {
-        Ok(batch) => batch,
+    let facts = match verified_native_facts(reference, verification) {
+        Ok(facts) => facts,
         Err(diagnostic) => return NativeArrowSemanticCodegenSupportReport::rejected(diagnostic),
     };
 
@@ -566,21 +438,87 @@ pub fn prepare_verified_native_arrow_semantic_codegen_support(
         payload_kind: facts.payload_kind.clone().unwrap_or_default(),
         row_count: reference.num_rows() as u64,
         column_count: reference.num_columns(),
-        schema_fingerprint: schema_fingerprint(&reference),
+        schema_fingerprint: schema_fingerprint(reference),
         schema: reference.schema(),
         columns,
         diagnostics: Vec::new(),
     }
 }
 
+fn verified_native_facts<'a>(
+    reference: &RecordBatch,
+    verification: &'a ArtifactVerificationReport,
+) -> Result<&'a ArtifactVerificationFacts, NativeArrowSemanticDiagnostic> {
+    if verification.status() != ArtifactVerificationStatus::Accepted || !verification.is_ok() {
+        return Err(NativeArrowSemanticDiagnostic::new(
+            NativeArrowSemanticDiagnosticCode::VerifierRejected,
+            "$.verification",
+            "native Arrow semantic execution requires an accepted artifact verifier report",
+        ));
+    }
+
+    let Some(facts) = verification.facts() else {
+        return Err(NativeArrowSemanticDiagnostic::new(
+            NativeArrowSemanticDiagnosticCode::VerifierRejected,
+            "$.facts",
+            "accepted artifact verifier report did not expose facts",
+        ));
+    };
+    if !matches!(
+        facts.artifact_kind.as_str(),
+        "Substrait" | "Indexed" | "RecordInput" | "RecordBatch"
+    ) {
+        return Err(NativeArrowSemanticDiagnostic::new(
+            NativeArrowSemanticDiagnosticCode::UnsupportedArtifact,
+            "$.facts.artifact_kind",
+            format!("unsupported artifact kind '{}'", facts.artifact_kind),
+        ));
+    }
+    if facts
+        .row_count_bound
+        .is_some_and(|bound| reference.num_rows() as u64 > bound)
+    {
+        return Err(NativeArrowSemanticDiagnostic::new(
+            NativeArrowSemanticDiagnosticCode::UnsupportedBatchShape,
+            "$.record_batch.rows",
+            "record batch row count exceeds the verified artifact bound",
+        ));
+    }
+    if facts.output_schema.len() != reference.num_columns() {
+        return Err(NativeArrowSemanticDiagnostic::new(
+            NativeArrowSemanticDiagnosticCode::NativeSchemaMismatch,
+            "$.facts.output_schema",
+            "verified output schema does not match the record batch column count",
+        ));
+    }
+    for (index, (fact, field)) in facts
+        .output_schema
+        .iter()
+        .zip(reference.schema().fields())
+        .enumerate()
+    {
+        if fact.builder_id != field.name().as_str()
+            || &fact.arrow_type != field.data_type()
+            || fact.nullable != field.is_nullable()
+        {
+            return Err(NativeArrowSemanticDiagnostic::new(
+                NativeArrowSemanticDiagnosticCode::NativeSchemaMismatch,
+                format!("$.facts.output_schema[{index}]"),
+                "verified output schema fact does not match the record batch field",
+            ));
+        }
+    }
+    Ok(facts)
+}
+
 pub fn validate_native_arrow_semantic_codegen_output(
-    bytes: &[u8],
+    reference: &RecordBatch,
     support: &NativeArrowSemanticCodegenSupportReport,
     backend_identity: impl Into<String>,
     output_columns: Vec<NativeArrowSemanticCodegenOutputColumn>,
 ) -> NativeArrowSemanticCodegenExecutionReport {
     validate_native_arrow_semantic_codegen_output_inner(
-        bytes,
+        reference,
         support,
         backend_identity.into(),
         output_columns,
@@ -588,7 +526,7 @@ pub fn validate_native_arrow_semantic_codegen_output(
 }
 
 fn validate_native_arrow_semantic_codegen_output_inner(
-    bytes: &[u8],
+    reference: &RecordBatch,
     support: &NativeArrowSemanticCodegenSupportReport,
     backend_identity: String,
     output_columns: Vec<NativeArrowSemanticCodegenOutputColumn>,
@@ -619,8 +557,11 @@ fn validate_native_arrow_semantic_codegen_output_inner(
         }
     };
 
-    let validation =
-        validate_native_arrow_semantic_output_inner(bytes, support.artifact_kind.clone(), &batch);
+    let validation = validate_native_arrow_semantic_output_inner(
+        reference,
+        support.artifact_kind.clone(),
+        &batch,
+    );
     let diagnostics = validation.diagnostics().to_vec();
     NativeArrowSemanticCodegenExecutionReport {
         backend: PRODUCTION_NATIVE_ARROW_SEMANTIC_CODEGEN_BACKEND.to_string(),
@@ -671,13 +612,13 @@ pub fn decide_validated_native_arrow_semantic_codegen_runtime(
 }
 
 pub fn validated_native_arrow_semantic_codegen_runtime_cache_key(
-    bytes: &[u8],
+    reference: &RecordBatch,
     execution: &NativeArrowSemanticCodegenExecutionReport,
     projection: ProjectionSet,
     policy: RuntimeSafetyPolicy,
 ) -> Result<RuntimeCacheKey, NativeArrowSemanticDiagnostic> {
     validated_native_arrow_semantic_codegen_runtime_cache_key_with_shape(
-        bytes,
+        reference,
         execution,
         projection,
         PredicateEnvelope::None,
@@ -689,7 +630,7 @@ pub fn validated_native_arrow_semantic_codegen_runtime_cache_key(
 }
 
 pub fn validated_native_arrow_semantic_codegen_runtime_cache_key_with_shape(
-    bytes: &[u8],
+    reference: &RecordBatch,
     execution: &NativeArrowSemanticCodegenExecutionReport,
     projection: ProjectionSet,
     predicate: PredicateEnvelope,
@@ -724,7 +665,7 @@ pub fn validated_native_arrow_semantic_codegen_runtime_cache_key_with_shape(
         .expect("supported codegen execution must expose validation");
     Ok(RuntimeCacheKey::build(&RuntimeCacheKeyInput {
         abi_version: RuntimeAbiVersion::CURRENT,
-        artifact_digest: stable_digest("artifact", bytes),
+        artifact_digest: record_batch_artifact_digest(reference),
         facts_fingerprint: format!(
             "artifact_kind={};payload_kind={};schema={};schema_equivalent={};reference={};native={}",
             execution.artifact_kind,
@@ -760,7 +701,7 @@ pub fn validated_native_arrow_semantic_codegen_runtime_cache_key_with_shape(
 }
 
 pub fn native_arrow_semantic_codegen_replay_evidence(
-    bytes: &[u8],
+    reference: &RecordBatch,
     support: &NativeArrowSemanticCodegenSupportReport,
     execution: &NativeArrowSemanticCodegenExecutionReport,
     projection: ProjectionSet,
@@ -793,9 +734,9 @@ pub fn native_arrow_semantic_codegen_replay_evidence(
         .validation()
         .expect("supported codegen execution must expose validation");
     let cache_key = validated_native_arrow_semantic_codegen_runtime_cache_key_with_shape(
-        bytes, execution, projection, predicate, split, policy,
+        reference, execution, projection, predicate, split, policy,
     )?;
-    let artifact_digest = stable_digest("artifact", bytes);
+    let artifact_digest = record_batch_artifact_digest(reference);
     let support_fingerprint = support_fingerprint(support);
     let output_buffer_fingerprint = output_buffer_fingerprint_for_execution(execution)?;
     let reference_batch_fingerprint = validation.reference_batch_fingerprint.clone();
@@ -875,14 +816,14 @@ fn validate_supported_codegen_query_shape(
 }
 
 pub fn verify_native_arrow_semantic_equivalence(
-    bytes: &[u8],
+    reference: &RecordBatch,
 ) -> NativeArrowSemanticEquivalenceReport {
-    let execution = execute_native_arrow_semantic(bytes);
-    verify_native_arrow_semantic_equivalence_from_execution(bytes, &execution)
+    let execution = execute_native_arrow_semantic(reference);
+    verify_native_arrow_semantic_equivalence_from_execution(reference, &execution)
 }
 
 pub fn verify_native_arrow_semantic_equivalence_from_execution(
-    bytes: &[u8],
+    reference: &RecordBatch,
     execution: &NativeArrowSemanticExecutionReport,
 ) -> NativeArrowSemanticEquivalenceReport {
     if !execution.is_supported() {
@@ -896,31 +837,17 @@ pub fn verify_native_arrow_semantic_equivalence_from_execution(
         };
     }
 
-    let reference = match decode_reference_batch(bytes) {
-        Ok(batch) => batch,
-        Err(diagnostic) => {
-            return NativeArrowSemanticEquivalenceReport {
-                backend: NATIVE_ARROW_SEMANTIC_BACKEND.to_string(),
-                artifact_kind: execution.artifact_kind.clone(),
-                row_count: execution.row_count,
-                column_count: execution.column_count,
-                equivalent: false,
-                diagnostics: vec![diagnostic],
-            };
-        }
-    };
-
     let output = execution
         .output()
         .expect("supported execution report must expose output");
-    let equivalent = output == &reference;
+    let equivalent = output == reference;
     let diagnostics = if equivalent {
         Vec::new()
     } else {
         vec![NativeArrowSemanticDiagnostic::new(
             NativeArrowSemanticDiagnosticCode::NativeOutputMismatch,
             "$.native.output",
-            "native Arrow semantic output does not match decoded reference batch",
+            "native Arrow semantic output does not match reader-owned reference batch",
         )]
     };
 
@@ -935,15 +862,17 @@ pub fn verify_native_arrow_semantic_equivalence_from_execution(
 }
 
 pub fn verify_native_arrow_semantic_output_equivalence(
-    bytes: &[u8],
+    reference: &RecordBatch,
     artifact_kind: impl Into<String>,
     output: &RecordBatch,
 ) -> NativeArrowSemanticEquivalenceReport {
-    verify_native_arrow_semantic_equivalence_for_output(bytes, artifact_kind.into(), output)
+    verify_native_arrow_semantic_equivalence_for_output(reference, artifact_kind.into(), output)
 }
 
-pub fn validate_native_arrow_semantic(bytes: &[u8]) -> NativeArrowSemanticValidationReport {
-    let execution = execute_native_arrow_semantic(bytes);
+pub fn validate_native_arrow_semantic(
+    reference: &RecordBatch,
+) -> NativeArrowSemanticValidationReport {
+    let execution = execute_native_arrow_semantic(reference);
     if !execution.is_supported() {
         return NativeArrowSemanticValidationReport {
             backend: NATIVE_ARROW_SEMANTIC_BACKEND.to_string(),
@@ -960,44 +889,30 @@ pub fn validate_native_arrow_semantic(bytes: &[u8]) -> NativeArrowSemanticValida
     let output = execution
         .output()
         .expect("supported execution report must expose output");
-    validate_native_arrow_semantic_output(bytes, execution.artifact_kind.clone(), output)
+    validate_native_arrow_semantic_output(reference, execution.artifact_kind.clone(), output)
 }
 
 pub fn validate_native_arrow_semantic_output(
-    bytes: &[u8],
+    reference: &RecordBatch,
     artifact_kind: impl Into<String>,
     output: &RecordBatch,
 ) -> NativeArrowSemanticValidationReport {
-    validate_native_arrow_semantic_output_inner(bytes, artifact_kind.into(), output)
+    validate_native_arrow_semantic_output_inner(reference, artifact_kind.into(), output)
 }
 
 fn verify_native_arrow_semantic_equivalence_for_output(
-    bytes: &[u8],
+    reference: &RecordBatch,
     artifact_kind: String,
     output: &RecordBatch,
 ) -> NativeArrowSemanticEquivalenceReport {
-    let reference = match decode_reference_batch(bytes) {
-        Ok(batch) => batch,
-        Err(diagnostic) => {
-            return NativeArrowSemanticEquivalenceReport {
-                backend: NATIVE_ARROW_SEMANTIC_BACKEND.to_string(),
-                artifact_kind,
-                row_count: output.num_rows() as u64,
-                column_count: output.num_columns(),
-                equivalent: false,
-                diagnostics: vec![diagnostic],
-            };
-        }
-    };
-
-    let equivalent = output == &reference;
+    let equivalent = output == reference;
     let diagnostics = if equivalent {
         Vec::new()
     } else {
         vec![NativeArrowSemanticDiagnostic::new(
             NativeArrowSemanticDiagnosticCode::NativeOutputMismatch,
             "$.native.output",
-            "native Arrow semantic output does not match decoded reference batch",
+            "native Arrow semantic output does not match reader-owned reference batch",
         )]
     };
 
@@ -1012,21 +927,14 @@ fn verify_native_arrow_semantic_equivalence_for_output(
 }
 
 fn validate_native_arrow_semantic_output_inner(
-    bytes: &[u8],
+    reference: &RecordBatch,
     artifact_kind: String,
     output: &RecordBatch,
 ) -> NativeArrowSemanticValidationReport {
-    let reference = match decode_reference_batch(bytes) {
-        Ok(batch) => batch,
-        Err(diagnostic) => {
-            return NativeArrowSemanticValidationReport::rejected(artifact_kind, output, diagnostic)
-        }
-    };
-
     let schema_equivalent = output.schema() == reference.schema();
     let value_equivalent =
         output.num_rows() == reference.num_rows() && output.columns() == reference.columns();
-    let reference_batch_fingerprint = output_buffer_fingerprint_for_batch(&reference)
+    let reference_batch_fingerprint = output_buffer_fingerprint_for_batch(reference)
         .unwrap_or_else(|_| "reference-batch=unavailable".to_string());
     let native_batch_fingerprint = output_buffer_fingerprint_for_batch(output)
         .unwrap_or_else(|_| "native-batch=unavailable".to_string());
@@ -1035,14 +943,14 @@ fn validate_native_arrow_semantic_output_inner(
         diagnostics.push(NativeArrowSemanticDiagnostic::new(
             NativeArrowSemanticDiagnosticCode::NativeSchemaMismatch,
             "$.native.output.schema",
-            "native Arrow semantic output schema does not match the decoded reference schema",
+            "native Arrow semantic output schema does not match the reader-owned reference schema",
         ));
     }
     if !value_equivalent {
         diagnostics.push(NativeArrowSemanticDiagnostic::new(
             NativeArrowSemanticDiagnosticCode::NativeOutputMismatch,
             "$.native.output.values",
-            "native Arrow semantic output values do not match the decoded reference batch",
+            "native Arrow semantic output values do not match the reader-owned reference batch",
         ));
     }
 
@@ -1138,7 +1046,7 @@ pub fn decide_validated_native_arrow_semantic_runtime(
 }
 
 pub fn native_arrow_semantic_runtime_cache_key(
-    bytes: &[u8],
+    reference: &RecordBatch,
     execution: &NativeArrowSemanticExecutionReport,
     projection: ProjectionSet,
     policy: RuntimeSafetyPolicy,
@@ -1167,7 +1075,7 @@ pub fn native_arrow_semantic_runtime_cache_key(
 
     Ok(RuntimeCacheKey::build(&RuntimeCacheKeyInput {
         abi_version: RuntimeAbiVersion::CURRENT,
-        artifact_digest: stable_digest("artifact", bytes),
+        artifact_digest: record_batch_artifact_digest(reference),
         facts_fingerprint: format!(
             "artifact_kind={};payload_kind={};rows={};columns={}",
             execution.artifact_kind,
@@ -1191,7 +1099,7 @@ pub fn native_arrow_semantic_runtime_cache_key(
 }
 
 pub fn validated_native_arrow_semantic_runtime_cache_key(
-    bytes: &[u8],
+    reference: &RecordBatch,
     validation: &NativeArrowSemanticValidationReport,
     projection: ProjectionSet,
     policy: RuntimeSafetyPolicy,
@@ -1221,7 +1129,7 @@ pub fn validated_native_arrow_semantic_runtime_cache_key(
 
     Ok(RuntimeCacheKey::build(&RuntimeCacheKeyInput {
         abi_version: RuntimeAbiVersion::CURRENT,
-        artifact_digest: stable_digest("artifact", bytes),
+        artifact_digest: record_batch_artifact_digest(reference),
         facts_fingerprint: format!(
             "artifact_kind={};rows={};columns={};schema_equivalent={};reference={};native={}",
             validation.artifact_kind,
@@ -1632,44 +1540,14 @@ fn output_buffer_fingerprint_for_batch(
     Ok(stable_digest("codegen-output", text.as_bytes()))
 }
 
-fn decode_reference_batch(bytes: &[u8]) -> Result<RecordBatch, NativeArrowSemanticDiagnostic> {
-    let payload = if is_arrow_semantic_container(bytes) {
-        decode_arrow_semantic_container_payload(bytes)
-    } else if is_arrow_semantic_payload(bytes) {
-        decode_arrow_semantic_payload(bytes)
-    } else {
-        return Err(NativeArrowSemanticDiagnostic::new(
-            NativeArrowSemanticDiagnosticCode::UnsupportedArtifact,
-            "$.artifact",
-            "native Arrow semantic execution requires LMC2(LMA1) or direct LMA1 bytes",
-        ));
-    }
-    .map_err(|err| {
-        NativeArrowSemanticDiagnostic::new(
-            NativeArrowSemanticDiagnosticCode::VerifierRejected,
-            "$.payload",
-            err.to_string(),
-        )
-    })?;
-
-    let batches = payload.to_record_batches().map_err(|err| {
-        NativeArrowSemanticDiagnostic::new(
-            NativeArrowSemanticDiagnosticCode::UnsupportedBatchShape,
-            "$.payload.batches",
-            err.to_string(),
-        )
-    })?;
-    if batches.len() != 1 {
-        return Err(NativeArrowSemanticDiagnostic::new(
-            NativeArrowSemanticDiagnosticCode::UnsupportedBatchShape,
-            "$.payload.batches",
-            format!(
-                "native Arrow semantic execution requires exactly one record batch, got {}",
-                batches.len()
-            ),
-        ));
-    }
-    Ok(batches.into_iter().next().expect("one batch checked"))
+fn record_batch_artifact_digest(reference: &RecordBatch) -> String {
+    let identity = format!(
+        "schema={};buffers={}",
+        schema_fingerprint(reference),
+        output_buffer_fingerprint_for_batch(reference)
+            .unwrap_or_else(|_| "reference-batch=unavailable".to_string())
+    );
+    stable_digest("record-batch", identity.as_bytes())
 }
 
 fn copy_supported_column(
@@ -1691,10 +1569,6 @@ fn copy_supported_column(
         )),
     }
 }
-
-// ---------------------------------------------------------------------------
-// Traced copy variants — Phase 1: internal trace instrumentation
-// ---------------------------------------------------------------------------
 
 fn copy_boolean_column(
     column: &dyn Array,

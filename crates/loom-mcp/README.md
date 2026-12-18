@@ -284,7 +284,7 @@ native readers. A test-only wrapper counts actual DuckDB launches.
 
 The order IR is a closed application policy with two plans. Client values
 never become SQL fragments. The existing `loom_scan` extension checks the
-sidecar and file bindings at query time. The L2Core decoder verification
+sidecar and file bindings at query time. Physical decoder verification
 does not prove the application policy or the database correct.
 
 * Supply non-null `customer_id BIGINT`, `amount_cents BIGINT` and public

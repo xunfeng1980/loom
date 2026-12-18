@@ -5,8 +5,6 @@ use arrow_array::{
     ArrayRef, BooleanArray, Float32Array, Float64Array, Int32Array, Int64Array, RecordBatch,
 };
 use arrow_schema::{DataType, Field, Schema};
-use loom_ffi::arrow_semantic::ArrowSemanticPayload;
-use loom_ffi::arrow_semantic_codec::encode_arrow_semantic_container_payload;
 use loom_ffi::backend::NativeBackendDiagnosticCode;
 use loom_ffi::jit::{
     execute_arrow_semantic_codegen_production_route,
@@ -20,7 +18,7 @@ use loom_ffi::runtime_abi::{
 
 #[test]
 fn replay_soak_repeated_execution_has_stable_evidence_and_drift_misses() {
-    let bytes = encode_lmc2(&full_primitive_nullable_batch(7));
+    let batch = full_primitive_nullable_batch(7);
     let mut cached_stable_id = None;
     let mut cached_canonical_input = None;
     let mut cached_replay_fingerprint = None;
@@ -31,7 +29,7 @@ fn replay_soak_repeated_execution_has_stable_evidence_and_drift_misses() {
     for iteration in 0..5 {
         let started = Instant::now();
         let route = execute_arrow_semantic_codegen_production_route(
-            &bytes,
+            &batch,
             &Default::default(),
             ProjectionSet::All,
             PredicateEnvelope::None,
@@ -85,9 +83,9 @@ fn replay_soak_repeated_execution_has_stable_evidence_and_drift_misses() {
     assert_eq!(cache_misses, 1);
     assert_eq!(cache_hits, 4);
 
-    let drifted = encode_lmc2(&full_primitive_nullable_batch(701));
+    let drifted_batch = full_primitive_nullable_batch(701);
     let drifted_route = execute_arrow_semantic_codegen_production_route(
-        &drifted,
+        &drifted_batch,
         &Default::default(),
         ProjectionSet::All,
         PredicateEnvelope::None,
@@ -113,7 +111,7 @@ fn replay_soak_repeated_execution_has_stable_evidence_and_drift_misses() {
     );
 
     let reference_started = Instant::now();
-    let reference = execute_native_arrow_semantic(&bytes);
+    let reference = execute_native_arrow_semantic(&batch);
     let reference_elapsed = reference_started.elapsed();
     assert!(reference.is_supported());
     eprintln!(
@@ -124,7 +122,7 @@ fn replay_soak_repeated_execution_has_stable_evidence_and_drift_misses() {
 
 #[test]
 fn cancellation_checkpoints_are_distinct_and_non_cacheable() {
-    let bytes = encode_lmc2(&full_primitive_nullable_batch(7));
+    let batch = full_primitive_nullable_batch(7);
     for (checkpoint, expected_path, expected_steps) in [
         (
             ArrowSemanticCodegenCancellationCheckpoint::BeforeSupport,
@@ -143,7 +141,7 @@ fn cancellation_checkpoints_are_distinct_and_non_cacheable() {
         ),
     ] {
         let route = execute_arrow_semantic_codegen_production_route_with_cancellation_checkpoint(
-            &bytes,
+            &batch,
             checkpoint,
             ProjectionSet::All,
             PredicateEnvelope::None,
@@ -241,9 +239,4 @@ fn full_primitive_nullable_batch(first_id: i32) -> RecordBatch {
         ],
     )
     .expect("full primitive nullable batch")
-}
-
-fn encode_lmc2(batch: &RecordBatch) -> Vec<u8> {
-    let payload = ArrowSemanticPayload::from_record_batches(&[batch.clone()]).expect("payload");
-    encode_arrow_semantic_container_payload(&payload).expect("encode LMC2")
 }

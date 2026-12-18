@@ -492,7 +492,7 @@ pub fn rust_trace(program: &Program, limits: &RunLimits) -> Trace {
     }
 }
 
-fn output_cell<'a>(output: &'a str, name: &str) -> String {
+fn output_cell(output: &str, name: &str) -> String {
     let open = format!("<{name}>");
     let close = format!("</{name}>");
     let mut matches = output.match_indices(&open);

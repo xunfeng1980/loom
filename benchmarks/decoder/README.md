@@ -17,7 +17,7 @@ One deterministic input per encoding goes to four implementations. The benchmark
 
 The [paper artifact](https://github.com/AnyBlox/vldb-2025/tree/3cf5008b4af5165761021b9f6f24d326d83d2a56) pins AnyBlox at `02447f8b`. The script extracts the three guest crates, their dependencies and lockfile, and preserves the release profile. It leaves decoder source unchanged. The minimal host instantiates the exported `anyblox_decode` function, stages bytes once and checks the returned ArrowArray tree. This omits the full libanyblox runtime, file container and database integration. The Wasm timing includes the call boundary, guest buffer management and Arrow metadata writes. The other paths write the equivalent logical buffers directly.
 
-The two Loom paths share a closed instruction set and an input validator. The verifier checks lengths, run ends, packed headers, FSST table references, row boundaries and escapes. Only the built-in templates can create a program. The resulting machine code borrows that same immutable input and requires a sufficiently large output buffer. This experiment adds no L2Core wire opcodes, persisted sidecar format or DuckDB routing.
+The two Loom paths share a closed instruction set and an input validator. The verifier checks lengths, run ends, packed headers, FSST table references, row boundaries and escapes. Only the built-in templates can create a program. The resulting machine code borrows that same immutable input and requires a sufficiently large output buffer. These instructions are benchmark-local and are not serialized or routed by DuckDB.
 
 ## Workloads
 

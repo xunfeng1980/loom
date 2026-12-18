@@ -1,8 +1,7 @@
-//! E2E decode pipeline tests — sidecar → verify → interp decode → Arrow output.
+//! E2E native RecordBatch copy tests.
 //!
-//! Exercises the complete execution loop from L2Core IR bytes through semantic
-//! verification, interpreter decode, and Arrow RecordBatch reconstruction.
-//! Verifies: output row counts, column schema, nullability, and value correctness.
+//! Exercises native execution and Arrow RecordBatch reconstruction directly.
+//! Verifies output row counts, column schema, nullability, and value correctness.
 
 use std::sync::Arc;
 
@@ -11,13 +10,9 @@ use arrow_array::{
     StringArray,
 };
 use arrow_schema::{DataType, Field, Schema};
-use loom_ffi::arrow_semantic::ArrowSemanticPayload as Payload;
-use loom_ffi::arrow_semantic_codec::encode_arrow_semantic_container_payload as encode;
-use loom_ffi::artifact_types::{verify_artifact, ArtifactVerificationOptions};
-use loom_ffi::l2_kernel_registry::L2KernelRegistry;
 use loom_ffi::native_arrow_semantic::execute_native_arrow_semantic as decode;
 
-// ── Full roundtrip: RecordBatch → LMC2 → interp decode → RecordBatch ───────
+// ── Full roundtrip: RecordBatch → native copy → RecordBatch ────────────────
 
 #[test]
 fn e2e_roundtrip_primitive_non_nullable() {
@@ -134,27 +129,14 @@ fn e2e_roundtrip_int32_int64_mixed() {
 // ── Helpers ─────────────────────────────────────────────────────────────────
 
 fn roundtrip(input: &RecordBatch) -> RecordBatch {
-    let payload = Payload::from_record_batches(&[input.clone()]).expect("payload");
-    let bytes = encode(&payload).expect("encode LMC2");
-    let report = decode(&bytes);
+    let report = decode(input);
 
     assert!(
         report.is_supported(),
         "decode unsupported: {:?}",
         report.diagnostics()
     );
-    let output = report.output().expect("decode output").clone();
-
-    // Also verify the container format is valid.
-    let registry = L2KernelRegistry::default_for_mvp0();
-    let verification = verify_artifact(&bytes, &registry, &ArtifactVerificationOptions::default());
-    assert!(
-        verification.is_ok(),
-        "artifact verification failed: {:?}",
-        verification.diagnostics()
-    );
-
-    output
+    report.output().expect("decode output").clone()
 }
 
 fn assert_batch_eq(expected: &RecordBatch, actual: &RecordBatch, label: &str) {

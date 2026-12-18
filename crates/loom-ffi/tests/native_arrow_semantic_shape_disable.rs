@@ -6,8 +6,6 @@ use arrow_array::{
     ArrayRef, BooleanArray, Float32Array, Float64Array, Int32Array, Int64Array, RecordBatch,
 };
 use arrow_schema::{DataType, Field, Schema};
-use loom_ffi::arrow_semantic::ArrowSemanticPayload;
-use loom_ffi::arrow_semantic_codec::encode_arrow_semantic_container_payload;
 use loom_ffi::backend::NativeBackendCancellation;
 use loom_ffi::native_arrow_semantic::prepare_native_arrow_semantic_codegen_support;
 
@@ -46,8 +44,7 @@ mod melior_tests {
         reset_disabled_shapes();
 
         let batch = full_primitive_nullable_batch();
-        let bytes = encode_lmc2(&batch);
-        let support = prepare_native_arrow_semantic_codegen_support(&bytes);
+        let support = prepare_native_arrow_semantic_codegen_support(&batch);
         assert!(support.is_supported(), "{support:?}");
 
         let jit =
@@ -73,7 +70,7 @@ mod melior_tests {
         }
 
         let report = validate_arrow_semantic_codegen_production_route_output_with_cancellation(
-            &bytes,
+            &batch,
             support.clone(),
             ArrowSemanticCodegenJitOutput {
                 entry_symbol: jit.entry_symbol,
@@ -139,8 +136,7 @@ mod melior_tests {
 
         // Use a distinct schema fingerprint from the divergence test.
         let batch = full_primitive_nullable_batch_v3();
-        let bytes = encode_lmc2_v3(&batch);
-        let support = prepare_native_arrow_semantic_codegen_support(&bytes);
+        let support = prepare_native_arrow_semantic_codegen_support(&batch);
         assert!(support.is_supported());
 
         // Artificially disable the shape before running the route.
@@ -148,7 +144,7 @@ mod melior_tests {
 
         // Use the full production route entry point so the pre-check fires.
         let report = execute_arrow_semantic_codegen_production_route(
-            &bytes,
+            &batch,
             &NativeBackendCancellation::default(),
             ProjectionSet::All,
             PredicateEnvelope::None,
@@ -186,13 +182,12 @@ mod melior_tests {
         // Use different column names for a distinct schema fingerprint.
         let batch = full_primitive_nullable_batch_v2();
 
-        let bytes = encode_lmc2(&batch);
-        let support = prepare_native_arrow_semantic_codegen_support(&bytes);
+        let support = prepare_native_arrow_semantic_codegen_support(&batch);
         assert!(support.is_supported());
 
         // Run the full production route (JIT + RecordBatch validation).
         let report = execute_arrow_semantic_codegen_production_route(
-            &bytes,
+            &batch,
             &NativeBackendCancellation::default(),
             ProjectionSet::All,
             PredicateEnvelope::None,
@@ -285,11 +280,6 @@ mod melior_tests {
             ],
         )
         .expect("full primitive nullable batch")
-    }
-
-    fn encode_lmc2(batch: &RecordBatch) -> Vec<u8> {
-        let payload = ArrowSemanticPayload::from_record_batches(&[batch.clone()]).expect("payload");
-        encode_arrow_semantic_container_payload(&payload).expect("encode LMC2")
     }
 }
 
@@ -438,9 +428,4 @@ fn full_primitive_nullable_batch_v3() -> RecordBatch {
         ],
     )
     .expect("full primitive nullable batch v3")
-}
-
-fn encode_lmc2_v3(batch: &RecordBatch) -> Vec<u8> {
-    let payload = ArrowSemanticPayload::from_record_batches(&[batch.clone()]).expect("payload");
-    encode_arrow_semantic_container_payload(&payload).expect("encode LMC2 v3")
 }

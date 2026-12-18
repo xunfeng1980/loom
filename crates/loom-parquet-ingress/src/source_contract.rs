@@ -337,13 +337,12 @@ fn coverage_from_schema(schema: &Schema, metadata: &ParquetMetaData) -> SourceCo
 
     if field_count > 0 {
         coverage.support = SourceIngressStatus::Accepted;
-        coverage.emission_kind = SourceEmissionKind::ArrowSemantic;
-        coverage.emission_disposition = SourceEmissionDisposition::SemanticArrow;
+        coverage.emission_kind = SourceEmissionKind::Indexed;
+        coverage.emission_disposition = SourceEmissionDisposition::StructuredLayout;
         coverage.lowering_disposition = SourceLoweringDisposition::InterpreterOnly;
-        coverage.notes.push(
-            "Parquet Arrow reader materializes this schema for LMC2-wrapped LMA1 semantic emission"
-                .to_string(),
-        );
+        coverage
+            .notes
+            .push("Parquet physical pages are indexed into a typed Indexed sidecar".to_string());
     } else {
         coverage.support = SourceIngressStatus::Unsupported;
         coverage.notes.push(unsupported_note(schema));

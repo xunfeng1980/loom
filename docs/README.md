@@ -8,7 +8,7 @@ or [build the DuckDB extension](duckdb.md) to query files with SQL.
 | Goal | Guide |
 | --- | --- |
 | Read a model checkpoint directly | [MiniLM embeddings in SafeTensors](duckdb-safetensors.md) |
-| Check compatibility across file versions | [Parquet and Lance](duckdb-file-versions.md) |
+| Check Parquet and Lance file versions | [Version fixtures](duckdb-file-versions.md) |
 | Query a dataset at a specific version | [Lance snapshots, embeddings and FSST](duckdb-ai.md) |
 | Validate an MCAP container and uncompressed chunks | [MCAP ingress and real rosbag2 checks](mcap.md) |
 | Change a decoder in a running DuckDB process | [FooZip with LLVM](duckdb-foozip.md) |
@@ -30,7 +30,7 @@ or [build the DuckDB extension](duckdb.md) to query files with SQL.
 
 ## Build and verify
 
-- [Produce Substrait plans and migrate earlier artifacts](substrait.md)
+- [Produce Substrait plans and typed physical reads](substrait.md)
 - [Understand the runtime, C API and trust boundaries](runtime.md)
 - [Reproduce the Lean and K checks](../contrib/kloom/docs/SEMANTICS.md)
 - [Run decoder benchmarks](../benchmarks/decoder/README.md)

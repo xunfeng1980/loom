@@ -243,9 +243,9 @@ def physical_types():
     )
 
 
-def external_kernel(work):
-    # Construct legacy plans outside Loom. Both the bare extension and its
-    # bound form must be bind errors, even when all digest fields are valid.
+def external_physical(work):
+    # Construct unregistered physical plans outside Loom. Both the bare
+    # extension and its bound form must be bind errors, even with valid digests.
     path = work / "external.bin"
     path.write_bytes(b"XX" + (42).to_bytes(4, "little"))
     _, bindings_type = physical_types()
@@ -259,8 +259,8 @@ def external_kernel(work):
     read.base_schema.struct.nullability = Type.NULLABILITY_REQUIRED
     read.base_schema.struct.types.add().i32.nullability = Type.NULLABILITY_REQUIRED
     detail = read.extension_table.detail
-    detail.type_url = "type.googleapis.com/loom.physical.v1.Kernel"
-    detail.value = b"\x08\x01"  # legacy Kernel.artifact_version = 1
+    detail.type_url = "type.googleapis.com/loom.physical.v1.UnregisteredScan"
+    detail.value = b"\x08\x01"
     plan.expected_type_urls.append(detail.type_url)
     out = Path(f"{path}.substrait")
     bare = plan.SerializeToString(deterministic=True)
@@ -279,7 +279,7 @@ def external_kernel(work):
     plan.advanced_extensions.enhancement.Pack(bindings)
     out.write_bytes(plan.SerializeToString(deterministic=True))
     sql(f"SELECT count(*) FROM {scan(path)}", "failed")
-    print("PASS bare and bound external legacy Kernel plans fail closed")
+    print("PASS bare and bound unsupported physical plans fail closed")
 
 
 def indexed_columns(path):
@@ -454,7 +454,7 @@ def snapshots(work):
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="loom-ai-") as directory:
-        external_kernel(Path(directory))
+        external_physical(Path(directory))
         data_files(Path(directory))
         snapshots(Path(directory))
         fsst_files(Path(directory))

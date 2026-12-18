@@ -42,12 +42,6 @@
       "duckdb-end-to-end",
       "arrow-abi-end-to-end",
       "format-readers-end-to-end"
-    ],
-    "reference": [
-      "l2core-model",
-      "k-lean-pure-append-refinement",
-      "l2core-rust-verifier",
-      "k-l2core-differential"
     ]
   },
   "entries": [
@@ -64,8 +58,7 @@
         "scripts/full-verifier-test.sh"
       ],
       "limits": [
-        "L2S1 structural checks, host authorization and finite execution tests are implementation evidence; no theorem spans parsing, host binding, Rust evaluation, output memory safety and their external interfaces.",
-        "The scoped L2S1 Lean model does not refine the Rust implementation. The legacy L2Core model and pure-append refinement are reference-only evidence and do not prove the new production Substrait path."
+        "L2S1 structural checks, host authorization and finite execution tests are implementation evidence; no theorem spans parsing, host binding, Rust evaluation, output memory safety and their external interfaces."
       ],
       "end_to_end_proof": false
     },
@@ -106,37 +99,6 @@
       "end_to_end_proof": false
     },
     {
-      "id": "l2core-model",
-      "component": "Reference L2Core Lean model",
-      "category": "model-proved",
-      "scope": "For accepted modeled programs: slice-contained reads, fixed-cost loop effects, typed append events, step and event budgets, and schema matching under the stated schema-equality premise.",
-      "evidence": [
-        "contrib/kloom/formal/LoomCore.lean",
-        "contrib/kloom/docs/SEMANTICS.md"
-      ],
-      "limits": [
-        "The theorems concern the Lean model; Substrait parsing and lowering, Rust execution, Arrow payloads, native pointers, and filesystem behavior are outside their scope."
-      ],
-      "end_to_end_proof": false
-    },
-    {
-      "id": "k-lean-pure-append-refinement",
-      "component": "Lean and K-style reference pure-append refinement",
-      "category": "model-proved",
-      "scope": "Successful Verified pure-append programs only: accepted Lean executions are proved equal to the independent K-style chronological append executor's trace, transferring Lean safety to that reference trace.",
-      "evidence": [
-        "contrib/kloom/formal/KRefinement.lean",
-        "contrib/kloom/formal/LoomCore.lean",
-        "contrib/kloom/src/kloom.k",
-        "contrib/kloom/docs/SEMANTICS.md"
-      ],
-      "limits": [
-        "The independent reference models K's chronological append rules; their correspondence is manually represented and audited, not mechanically extracted.",
-        "Rejected programs, reads, loops, full failure parity, Rust/JIT, parsers, Arrow, and FFI are outside this theorem; existing K/Lean/Rust differential tests remain separate finite evidence."
-      ],
-      "end_to_end_proof": false
-    },
-    {
       "id": "indexed-model",
       "component": "Indexed Lean model",
       "category": "model-proved",
@@ -151,22 +113,6 @@
       "end_to_end_proof": false
     },
     {
-      "id": "l2core-rust-verifier",
-      "component": "Reference L2Core Rust verifier",
-      "category": "rust-checked",
-      "scope": "Reference-only executable structural, type, loop, conservative interval-address, capability, and resource checks with diagnostics and artifact facts.",
-      "evidence": [
-        "contrib/l2core-reference/src/full_verifier.rs",
-        "contrib/l2core-reference/tests/semantic_parity.rs",
-        "conformance/formal/run-reference-tests.sh",
-        "contrib/kloom/docs/SEMANTICS.md"
-      ],
-      "limits": [
-        "The verifier and its ProofObligationTrace are not independent proof certificates; SMT-style constraints are emitted as comments or obligations and are not discharged by a solver."
-      ],
-      "end_to_end_proof": false
-    },
-    {
       "id": "record-layout-rust-checks",
       "component": "Record layout Rust checks",
       "category": "rust-checked",
@@ -177,23 +123,6 @@
       ],
       "limits": [
         "These implementation checks do not establish model-level correctness or compatibility with arbitrary record schemas and inputs."
-      ],
-      "end_to_end_proof": false
-    },
-    {
-      "id": "k-l2core-differential",
-      "component": "K and reference Rust L2Core traces",
-      "category": "differential",
-      "scope": "Finite shared reference-only cases compare acceptance plus ordered read, append, and terminal traces, including fail-closed behavior in the modeled subset.",
-      "evidence": [
-        "contrib/kloom/src/kloom.k",
-        "contrib/l2core-reference/src/interp/kloom_harness.rs",
-        "contrib/l2core-reference/tests/semantic_parity.rs",
-        "contrib/kloom/scripts/kloom-diff.sh",
-        "conformance/formal/run-reference-tests.sh"
-      ],
-      "limits": [
-        "If and Bitcast are outside the K oracle vocabulary; finite traces do not establish value-level, floating-point, complete error-class, or universal semantic equivalence."
       ],
       "end_to_end_proof": false
     },

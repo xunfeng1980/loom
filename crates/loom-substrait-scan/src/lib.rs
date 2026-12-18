@@ -250,7 +250,7 @@ fn verify_leaf(bytes: &[u8]) -> Result<(), String> {
     let overlay =
         sidecar::SidecarOverlay::decode(bytes).map_err(|e| format!("invalid binding: {e:?}"))?;
     if !substrait::is_indexed(&overlay.ir_bytes) {
-        return Err("legacy Kernel physical read is unsupported".into());
+        return Err("unsupported physical read".into());
     }
     indexed::Plan::verified(&overlay)?;
     Ok(())
@@ -286,25 +286,25 @@ mod tests {
     }
 
     #[test]
-    fn bound_legacy_kernel_is_rejected_without_execution() {
-        let mut legacy = envelope(
+    fn bound_unsupported_scan_is_rejected_without_execution() {
+        let mut unsupported = envelope(
             &[],
             vec![],
             "external".into(),
-            "type.googleapis.com/loom.physical.v1.Kernel",
+            "type.googleapis.com/example.UnsupportedScan",
         );
-        legacy.advanced_extensions = Some(substrait_prost::extensions::AdvancedExtension {
+        unsupported.advanced_extensions = Some(substrait_prost::extensions::AdvancedExtension {
             enhancement: Some(Any {
                 type_url: "type.googleapis.com/loom.physical.v1.Bindings".into(),
                 value: vec![],
             }),
             ..Default::default()
         });
-        legacy
+        unsupported
             .expected_type_urls
             .push("type.googleapis.com/loom.physical.v1.Bindings".into());
-        let error = verify_leaf(&legacy.encode_to_vec()).unwrap_err();
-        assert!(error.contains("legacy"), "{error}");
+        let error = verify_leaf(&unsupported.encode_to_vec()).unwrap_err();
+        assert!(error.contains("unsupported physical scan"), "{error}");
     }
 
     #[test]

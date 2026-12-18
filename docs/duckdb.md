@@ -81,5 +81,4 @@ SELECT * FROM loom_scan('target/example.parquet') LIMIT 5;"
 ```
 
 The bundled Parquet file may use compression or dictionary encoding outside
-the generator's supported subset; in that case generation fails closed. Legacy
-RON and Kernel sidecars are not alternative inputs to this path.
+the generator's supported subset; in that case generation fails closed.

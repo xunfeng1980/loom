@@ -1,4 +1,7 @@
-use arrow_schema::DataType;
+use std::sync::Arc;
+
+use arrow_array::RecordBatch;
+use arrow_schema::{DataType, Schema};
 
 use super::backend::{
     NativeBackendCancellation, NativeBackendDiagnostic, NativeBackendDiagnosticCode,
@@ -250,7 +253,7 @@ pub fn execute_arrow_semantic_codegen_jit(
 }
 
 pub fn execute_arrow_semantic_codegen_production_route(
-    bytes: &[u8],
+    reference: &RecordBatch,
     cancellation: &NativeBackendCancellation,
     projection: ProjectionSet,
     predicate: PredicateEnvelope,
@@ -258,7 +261,7 @@ pub fn execute_arrow_semantic_codegen_production_route(
     policy: RuntimeSafetyPolicy,
 ) -> ArrowSemanticCodegenProductionRouteReport {
     execute_arrow_semantic_codegen_production_route_inner(
-        bytes,
+        reference,
         cancellation,
         None,
         projection,
@@ -269,7 +272,7 @@ pub fn execute_arrow_semantic_codegen_production_route(
 }
 
 pub fn execute_arrow_semantic_codegen_production_route_with_cancellation_checkpoint(
-    bytes: &[u8],
+    reference: &RecordBatch,
     checkpoint: ArrowSemanticCodegenCancellationCheckpoint,
     projection: ProjectionSet,
     predicate: PredicateEnvelope,
@@ -277,7 +280,7 @@ pub fn execute_arrow_semantic_codegen_production_route_with_cancellation_checkpo
     policy: RuntimeSafetyPolicy,
 ) -> ArrowSemanticCodegenProductionRouteReport {
     execute_arrow_semantic_codegen_production_route_inner(
-        bytes,
+        reference,
         &NativeBackendCancellation::default(),
         Some(checkpoint),
         projection,
@@ -288,7 +291,7 @@ pub fn execute_arrow_semantic_codegen_production_route_with_cancellation_checkpo
 }
 
 fn execute_arrow_semantic_codegen_production_route_inner(
-    bytes: &[u8],
+    reference: &RecordBatch,
     cancellation: &NativeBackendCancellation,
     checkpoint: Option<ArrowSemanticCodegenCancellationCheckpoint>,
     projection: ProjectionSet,
@@ -342,7 +345,7 @@ fn execute_arrow_semantic_codegen_production_route_inner(
         };
     }
 
-    let support = prepare_native_arrow_semantic_codegen_support(bytes);
+    let support = prepare_native_arrow_semantic_codegen_support(reference);
     if !support.is_supported() {
         let status = fallback_or_fail_closed(policy);
         let message = support
@@ -448,7 +451,7 @@ fn execute_arrow_semantic_codegen_production_route_inner(
             cancellation
         };
     validate_arrow_semantic_codegen_production_route_output_with_cancellation(
-        bytes,
+        reference,
         support,
         jit,
         validation_cancellation,
@@ -460,7 +463,7 @@ fn execute_arrow_semantic_codegen_production_route_inner(
 }
 
 pub fn validate_arrow_semantic_codegen_production_route_output(
-    bytes: &[u8],
+    reference: &RecordBatch,
     support: NativeArrowSemanticCodegenSupportReport,
     jit_output: ArrowSemanticCodegenJitOutput,
     projection: ProjectionSet,
@@ -469,7 +472,7 @@ pub fn validate_arrow_semantic_codegen_production_route_output(
     policy: RuntimeSafetyPolicy,
 ) -> ArrowSemanticCodegenProductionRouteReport {
     validate_arrow_semantic_codegen_production_route_output_with_cancellation(
-        bytes,
+        reference,
         support,
         jit_output,
         &NativeBackendCancellation::default(),
@@ -481,7 +484,7 @@ pub fn validate_arrow_semantic_codegen_production_route_output(
 }
 
 pub fn validate_arrow_semantic_codegen_production_route_output_with_cancellation(
-    bytes: &[u8],
+    reference: &RecordBatch,
     support: NativeArrowSemanticCodegenSupportReport,
     jit_output: ArrowSemanticCodegenJitOutput,
     cancellation: &NativeBackendCancellation,
@@ -523,7 +526,7 @@ pub fn validate_arrow_semantic_codegen_production_route_output_with_cancellation
     }
 
     let execution = validate_native_arrow_semantic_codegen_output(
-        bytes,
+        reference,
         &support,
         jit_output.backend_identity.clone(),
         jit_output.columns.clone(),
@@ -543,7 +546,7 @@ pub fn validate_arrow_semantic_codegen_production_route_output_with_cancellation
         decide_validated_native_arrow_semantic_codegen_runtime(&execution, policy);
 
     let replay_result = native_arrow_semantic_codegen_replay_evidence(
-        bytes, &support, &execution, projection, predicate, split, policy,
+        reference, &support, &execution, projection, predicate, split, policy,
     );
     let replay_diagnostic = replay_result.as_ref().err().cloned();
     let replay_evidence = replay_result.ok();
@@ -738,7 +741,9 @@ fn fallback_or_fail_closed(policy: RuntimeSafetyPolicy) -> ArrowSemanticCodegenR
 }
 
 fn unsupported_route_support() -> NativeArrowSemanticCodegenSupportReport {
-    prepare_native_arrow_semantic_codegen_support(b"")
+    prepare_native_arrow_semantic_codegen_support(&RecordBatch::new_empty(
+        Arc::new(Schema::empty()),
+    ))
 }
 
 fn execute_arrow_semantic_codegen_jit_backend(

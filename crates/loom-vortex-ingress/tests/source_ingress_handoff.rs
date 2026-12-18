@@ -1,25 +1,19 @@
+use std::ffi::{c_void, CString};
 use std::sync::Arc;
 use std::sync::LazyLock;
 
-use arrow_array::RecordBatch;
-use arrow_schema::Schema;
-use loom_ffi::arrow_semantic::{ArrowSemanticBatch, ArrowSemanticPayload};
-use loom_ffi::arrow_semantic_codec::{
-    decode_arrow_semantic_container_payload, decode_arrow_semantic_payload,
-    encode_arrow_semantic_container_payload, is_arrow_semantic_container,
+use arrow_array::{
+    make_array, ArrayRef as ArrowArrayRef, BinaryArray, Float32Array, Float64Array, Int32Array,
+    Int64Array, RecordBatch, StringArray,
 };
-use loom_ffi::artifact_types::{verify_artifact, ArtifactVerificationStatus};
-use loom_ffi::l2_kernel_registry::L2KernelRegistry;
-use loom_source_ingress::{
-    SourceArtifactVerificationSummary, SourceDiagnostic, SourceDiagnosticCode,
-    SourceEmissionDisposition, SourceEmissionKind, SourceIngressAcceptedArtifact,
-    SourceIngressReport, SourceIngressStatus, SourceLoweringDisposition, SourceOracleEvidence,
-    SourceOracleStrategy,
+use arrow_schema::{DataType, Field as ArrowField, Schema};
+use loom_ffi::arrow::ffi::{from_ffi, FFI_ArrowArray, FFI_ArrowSchema};
+use loom_ffi::indexed_scan::{loom_index_close, loom_index_open, loom_index_read};
+use loom_ir_core::{
+    indexed::{Extra, Field, Group, Kind, Plan, Span, FSST_TABLE_SIZE},
+    sidecar::compute_chunk_hash,
 };
-use loom_vortex_ingress::{
-    reader_facts_from_vortex_buffer, source_facts_from_vortex_reader_facts,
-    source_report_from_vortex_ingress_report,
-};
+use loom_vortex_ingress::fixture::generate_indexed_typed_fixture;
 use vortex_array::arrays::{StructArray, VarBinArray};
 use vortex_array::arrow::ArrowSessionExt;
 use vortex_array::dtype::{DType, FieldNames, Nullability};
@@ -28,21 +22,39 @@ use vortex_array::scalar_fn::session::ScalarFnSession;
 use vortex_array::session::ArraySession;
 use vortex_array::stream::ArrayStreamExt;
 use vortex_array::validity::Validity;
-use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
+use vortex_array::{ArrayRef, IntoArray};
 use vortex_buffer::buffer;
-use vortex_buffer::ByteBuffer;
-use vortex_buffer::ByteBufferMut;
-use vortex_file::OpenOptionsSessionExt;
-use vortex_file::WriteOptionsSessionExt;
+use vortex_buffer::{ByteBuffer, ByteBufferMut};
+use vortex_file::{OpenOptionsSessionExt, WriteOptionsSessionExt};
 use vortex_io::runtime::current::CurrentThreadRuntime;
 use vortex_io::runtime::BlockingRuntime;
-use vortex_io::session::RuntimeSession;
-use vortex_io::session::RuntimeSessionExt;
+use vortex_io::session::{RuntimeSession, RuntimeSessionExt};
 use vortex_layout::session::LayoutSession;
 use vortex_session::VortexSession;
 
 static RUNTIME: LazyLock<CurrentThreadRuntime> = LazyLock::new(CurrentThreadRuntime::new);
+
+struct TempInput(std::path::PathBuf);
+
+impl TempInput {
+    fn new(name: &str, bytes: &[u8]) -> Self {
+        let path =
+            std::env::temp_dir().join(format!("loom-vortex-{name}-{}.bin", std::process::id()));
+        std::fs::write(&path, bytes).expect("write typed input");
+        Self(path)
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for TempInput {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
 
 fn session() -> VortexSession {
     let session = VortexSession::empty()
@@ -56,414 +68,253 @@ fn session() -> VortexSession {
     session
 }
 
-fn vortex_file_bytes<T: IntoArray>(array: T) -> Vec<u8> {
+fn decode_indexed(path: &std::path::Path, sidecar: &[u8]) -> RecordBatch {
+    let path = CString::new(path.to_str().expect("UTF-8 path")).expect("path without NUL");
+    let mut index = std::ptr::null_mut();
+    let mut rows = 0;
+    let mut ffi_schema = FFI_ArrowSchema::empty();
+    let rc = unsafe {
+        loom_index_open(
+            path.as_ptr(),
+            0,
+            sidecar.as_ptr(),
+            sidecar.len(),
+            &mut index,
+            &mut rows,
+            std::ptr::from_mut(&mut ffi_schema).cast::<c_void>(),
+        )
+    };
+    assert_eq!(rc, 0, "Indexed open failed with status {rc}");
+    let schema = Schema::try_from(&ffi_schema).expect("Indexed Arrow schema");
+    let mut columns = Vec::<ArrowArrayRef>::new();
+    for (column, field) in schema.fields().iter().enumerate() {
+        let mut array = FFI_ArrowArray::empty();
+        let rc = unsafe {
+            loom_index_read(
+                index,
+                column,
+                0,
+                rows,
+                std::ptr::from_mut(&mut array).cast::<c_void>(),
+            )
+        };
+        if rc != 0 {
+            unsafe { loom_index_close(index) };
+            panic!("Indexed read failed with status {rc}");
+        }
+        let column_schema = FFI_ArrowSchema::try_from(field.as_ref()).expect("column schema");
+        let data = unsafe { from_ffi(array, &column_schema) }.expect("Arrow array");
+        columns.push(make_array(data));
+    }
+    unsafe { loom_index_close(index) };
+    RecordBatch::try_new(Arc::new(schema), columns).expect("Indexed RecordBatch")
+}
+
+#[test]
+fn typed_indexed_fixture_matches_direct_record_batch() {
+    let fixture = generate_indexed_typed_fixture().expect("typed fixture");
+    let input = TempInput::new("typed-fixture", &fixture.input);
+    let decoded = decode_indexed(input.path(), &fixture.sidecar);
+
+    let expected = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            ArrowField::new("id", DataType::Int32, false),
+            ArrowField::new("label", DataType::Utf8, true),
+            ArrowField::new("amount", DataType::Int64, false),
+            ArrowField::new("ratio", DataType::Float64, false),
+            ArrowField::new("score", DataType::Float32, false),
+            ArrowField::new("payload", DataType::Binary, true),
+        ])),
+        vec![
+            Arc::new(Int32Array::from(vec![1, 2, 3, 4, 5])),
+            Arc::new(StringArray::from(vec![
+                Some("alpha"),
+                None,
+                Some("gamma"),
+                Some("delta"),
+                None,
+            ])),
+            Arc::new(Int64Array::from(vec![10, 20, 30, 40, 50])),
+            Arc::new(Float64Array::from(vec![1.5, 2.5, 3.5, 4.5, 5.5])),
+            Arc::new(Float32Array::from(vec![0.5, 1.5, 2.5, 3.5, 4.5])),
+            Arc::new(BinaryArray::from(vec![
+                Some(&[0, 1][..]),
+                None,
+                Some(&[2, 3, 4][..]),
+                Some(&[5][..]),
+                None,
+            ])),
+        ],
+    )
+    .expect("expected RecordBatch");
+    assert_eq!(decoded, expected);
+    assert_eq!(fixture.rows, 5);
+}
+
+#[test]
+fn typed_fsst_and_multiple_groups_match_direct_record_batch() {
+    let id_offset = FSST_TABLE_SIZE;
+    let codes_offset = id_offset + 12;
+    let mut input = vec![0; (codes_offset + 2) as usize];
+    input[0] = 1;
+    input[3] = 1;
+    input[4..8].copy_from_slice(b"TSSF");
+    input[8..10].copy_from_slice(b"ab");
+    input[16] = 2;
+    input[id_offset as usize..id_offset as usize + 4].copy_from_slice(&7i32.to_le_bytes());
+    input[id_offset as usize + 8..id_offset as usize + 12].copy_from_slice(&42i32.to_le_bytes());
+    input[codes_offset as usize] = 0;
+    input[codes_offset as usize + 1] = 0;
+
+    let plan = Plan {
+        version: None,
+        sources: vec![String::new()],
+        fields: vec![
+            Field {
+                name: "id".into(),
+                kind: Kind::I32,
+                dimension: 0,
+                nullable: true,
+            },
+            Field {
+                name: "name".into(),
+                kind: Kind::Utf8,
+                dimension: 0,
+                nullable: false,
+            },
+        ],
+        groups: vec![
+            Group {
+                file: 0,
+                rows: 2,
+                columns: vec![
+                    vec![Span(Some(id_offset), 4, 1, None), Span(None, 0, 1, None)],
+                    vec![Span(
+                        Some(codes_offset),
+                        1,
+                        2,
+                        Some(Extra::Fsst {
+                            table: 0,
+                            ends: vec![1, 1],
+                        }),
+                    )],
+                ],
+            },
+            Group {
+                file: 0,
+                rows: 1,
+                columns: vec![
+                    vec![Span(Some(id_offset + 8), 4, 1, None)],
+                    vec![Span(
+                        Some(codes_offset + 1),
+                        1,
+                        1,
+                        Some(Extra::Fsst {
+                            table: 0,
+                            ends: vec![1],
+                        }),
+                    )],
+                ],
+            },
+        ],
+    };
+    let overlay = plan
+        .overlay(vec![(input.len() as u64, compute_chunk_hash(&input))])
+        .expect("typed FSST overlay");
+    let sidecar = overlay.encode().expect("typed FSST sidecar");
+    let host = TempInput::new("typed-fsst", &input);
+    let decoded = decode_indexed(host.path(), &sidecar);
+
+    let expected = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            ArrowField::new("id", DataType::Int32, true),
+            ArrowField::new("name", DataType::Utf8, false),
+        ])),
+        vec![
+            Arc::new(Int32Array::from(vec![Some(7), None, Some(42)])),
+            Arc::new(StringArray::from(vec!["ab", "", "ab"])),
+        ],
+    )
+    .expect("expected FSST RecordBatch");
+    assert_eq!(decoded, expected);
+}
+
+fn arrow_batch(session: &VortexSession, array: ArrayRef) -> RecordBatch {
+    let mut ctx = session.create_execution_ctx();
+    let field = session
+        .arrow()
+        .to_arrow_field("value", array.dtype())
+        .expect("Arrow field");
+    let array = session
+        .arrow()
+        .execute_arrow(array, Some(&field), &mut ctx)
+        .expect("Arrow array");
+    RecordBatch::try_new(Arc::new(Schema::new(vec![field])), vec![array])
+        .expect("Arrow RecordBatch")
+}
+
+fn vortex_file_bytes(array: ArrayRef) -> Vec<u8> {
     let session = session();
     let mut buf = ByteBufferMut::empty();
     RUNTIME
         .block_on(
             session
                 .write_options()
-                .write(&mut buf, array.into_array().to_array_stream()),
+                .write(&mut buf, array.to_array_stream()),
         )
         .expect("write Vortex file");
     buf.as_slice().to_vec()
 }
 
-fn supported_table_bytes() -> Vec<u8> {
-    let ids = buffer![1i32, 2, 3].into_array();
-    let scores = buffer![10i64, 20, 30].into_array();
-    let array = StructArray::try_new(
-        FieldNames::from(["id", "score"]),
-        vec![ids, scores],
-        3,
-        Validity::NonNullable,
-    )
-    .expect("struct array");
-    vortex_file_bytes(array)
+fn vortex_oracle_batch(bytes: &[u8]) -> RecordBatch {
+    let session = session();
+    let file = session
+        .open_options()
+        .open_buffer(ByteBuffer::copy_from(bytes))
+        .expect("open Vortex oracle");
+    let array = RUNTIME.block_on(async {
+        file.scan()
+            .expect("Vortex scan")
+            .into_array_stream()
+            .expect("Vortex array stream")
+            .read_all()
+            .await
+            .expect("Vortex read_all")
+    });
+    arrow_batch(&session, array)
 }
 
-fn unsupported_utf8_bytes() -> Vec<u8> {
-    vortex_file_bytes(VarBinArray::from_iter(
-        [Some("a"), Some("b"), Some("c")],
-        DType::Utf8(Nullability::Nullable),
-    ))
-}
+#[test]
+fn native_vortex_scans_match_direct_arrow_batches() {
+    let primitive = buffer![7i32, -1, 42].into_array();
+    let primitive_bytes = vortex_file_bytes(primitive.clone());
+    assert_eq!(
+        vortex_oracle_batch(&primitive_bytes),
+        arrow_batch(&session(), primitive)
+    );
 
-fn unsupported_table_bytes() -> Vec<u8> {
-    let ids = buffer![1i32, 2, 3].into_array();
-    let names = VarBinArray::from_iter(
-        [Some("a"), Some("b"), Some("c")],
+    let nullable_text = VarBinArray::from_iter(
+        [Some("alpha"), None, Some("")],
         DType::Utf8(Nullability::Nullable),
     )
     .into_array();
-    let array = StructArray::try_new(
+    let text_bytes = vortex_file_bytes(nullable_text.clone());
+    assert_eq!(
+        vortex_oracle_batch(&text_bytes),
+        arrow_batch(&session(), nullable_text.clone())
+    );
+
+    let table = StructArray::try_new(
         FieldNames::from(["id", "name"]),
-        vec![ids, names],
+        vec![buffer![1i32, 2, 3].into_array(), nullable_text],
         3,
         Validity::NonNullable,
     )
-    .expect("struct array");
-    vortex_file_bytes(array)
-}
-
-/// Dev-time oracle: materialize a Vortex buffer into Arrow RecordBatches.
-fn dev_time_vortex_oracle_batches(bytes: &[u8]) -> Result<Vec<RecordBatch>, String> {
-    let s = session();
-    let file = s
-        .open_options()
-        .open_buffer(ByteBuffer::copy_from(bytes))
-        .map_err(|e| format!("failed to open Vortex buffer: {e}"))?;
-    let array = RUNTIME.block_on(async {
-        let stream = file
-            .scan()
-            .map_err(|e| format!("Vortex scan failed: {e}"))?
-            .into_array_stream()
-            .map_err(|e| format!("Vortex array stream failed: {e}"))?;
-        stream
-            .read_all()
-            .await
-            .map_err(|e| format!("Vortex read_all failed: {e}"))
-    })?;
-    let mut ctx = file.session().create_execution_ctx();
-    let field = file
-        .session()
-        .arrow()
-        .to_arrow_field("value", file.dtype())
-        .map_err(|e| format!("Arrow field conversion failed: {e}"))?;
-    let arrow_array = file
-        .session()
-        .arrow()
-        .execute_arrow(array, Some(&field), &mut ctx)
-        .map_err(|e| format!("Arrow execution failed: {e}"))?;
-    let batch = RecordBatch::try_new(Arc::new(Schema::new(vec![field])), vec![arrow_array])
-        .map_err(|e| format!("RecordBatch build failed: {e}"))?;
-    Ok(vec![batch])
-}
-
-/// Dev-time packaging helper — replicates the old dev_time_emit_lmc2_from_vortex_buffer.
-fn dev_time_emit_lmc2_from_vortex_buffer(
-    bytes: &[u8],
-) -> Result<SourceIngressAcceptedArtifact, SourceIngressReport> {
-    let reader_facts =
-        reader_facts_from_vortex_buffer(bytes).map_err(source_report_from_vortex_ingress_report)?;
-    let batches = dev_time_vortex_oracle_batches(bytes).map_err(|msg| {
-        let facts = source_facts_from_vortex_reader_facts(&reader_facts);
-        SourceIngressReport::unsupported(
-            Some(facts),
-            SourceDiagnostic::new(SourceDiagnosticCode::UnsupportedConversion, "$.oracle", msg),
-        )
-    })?;
-    let schema = batches.first().map(RecordBatch::schema).ok_or_else(|| {
-        let facts = source_facts_from_vortex_reader_facts(&reader_facts);
-        SourceIngressReport::unsupported(
-            Some(facts),
-            SourceDiagnostic::new(
-                SourceDiagnosticCode::UnsupportedConversion,
-                "$.oracle",
-                "oracle produced no batches",
-            ),
-        )
-    })?;
-    let semantic_batches = batches
-        .iter()
-        .map(ArrowSemanticBatch::from_record_batch)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|err| {
-            let facts = source_facts_from_vortex_reader_facts(&reader_facts);
-            SourceIngressReport::unsupported(
-                Some(facts),
-                SourceDiagnostic::new(
-                    SourceDiagnosticCode::UnsupportedConversion,
-                    "$.oracle",
-                    format!("ArrowSemanticBatch build failed: {err}"),
-                ),
-            )
-        })?;
-    let payload = ArrowSemanticPayload::try_new(schema, semantic_batches).map_err(|err| {
-        let facts = source_facts_from_vortex_reader_facts(&reader_facts);
-        SourceIngressReport::unsupported(
-            Some(facts),
-            SourceDiagnostic::new(
-                SourceDiagnosticCode::UnsupportedConversion,
-                "$.oracle",
-                format!("ArrowSemanticPayload build failed: {err}"),
-            ),
-        )
-    })?;
-    let artifact_bytes = encode_arrow_semantic_container_payload(&payload).map_err(|err| {
-        let facts = source_facts_from_vortex_reader_facts(&reader_facts);
-        SourceIngressReport::unsupported(
-            Some(facts),
-            SourceDiagnostic::new(
-                SourceDiagnosticCode::UnsupportedConversion,
-                "$.oracle",
-                format!("LMC2 encoding failed: {err}"),
-            ),
-        )
-    })?;
-
-    let registry = L2KernelRegistry::default_for_mvp0();
-    let verification = verify_artifact(&artifact_bytes, &registry, &Default::default());
-    if verification.status() != ArtifactVerificationStatus::Accepted {
-        let facts = source_facts_from_vortex_reader_facts(&reader_facts);
-        return Err(SourceIngressReport::unsupported(
-            Some(facts),
-            SourceDiagnostic::new(
-                SourceDiagnosticCode::UnsupportedConversion,
-                "$.artifact",
-                format!("verification failed: {}", verification.status().as_str()),
-            ),
-        ));
-    }
-    let artifact_facts = verification
-        .facts()
-        .expect("accepted artifact verification exposes facts");
-    let artifact_summary = SourceArtifactVerificationSummary::accepted(
-        artifact_bytes.len(),
-        format!(
-            "{} verifier accepted {}",
-            artifact_facts.artifact_kind,
-            artifact_facts
-                .payload_kind
-                .as_deref()
-                .unwrap_or("unknown payload")
-        ),
-    );
-    let row_count = batches.iter().map(|b| b.num_rows() as u64).sum();
-    let mut oracle =
-        SourceOracleEvidence::accepted(SourceOracleStrategy::SourceNativeScan, row_count);
-    oracle.nulls_checked = true;
-    oracle
-        .notes
-        .push("source-native oracle evidence via dev-time Vortex read".to_string());
-
-    let mut source_facts = source_facts_from_vortex_reader_facts(&reader_facts);
-    if let Some(coverage) = source_facts.coverage.as_mut() {
-        coverage.support = SourceIngressStatus::Accepted;
-        coverage.emission_kind = SourceEmissionKind::ArrowSemantic;
-        coverage.emission_disposition = SourceEmissionDisposition::SemanticArrow;
-        coverage.lowering_disposition = SourceLoweringDisposition::InterpreterOnly;
-        coverage.notes.push(
-            "Vortex source materialized as Arrow for LMC2-wrapped LMA1 semantic emission"
-                .to_string(),
-        );
-    }
-
-    let report = SourceIngressReport::accepted(
-        source_facts,
-        SourceEmissionKind::ArrowSemantic,
-        SourceEmissionDisposition::SemanticArrow,
-        SourceLoweringDisposition::InterpreterOnly,
-        artifact_summary,
-        oracle,
-    )
-    .expect("accepted Vortex semantic facts map to an accepted source report");
-
-    Ok(SourceIngressAcceptedArtifact {
-        bytes: artifact_bytes,
-        report,
-    })
-}
-
-fn assert_emitted_artifact_is_verifier_accepted(bytes: &[u8]) {
-    assert!(is_arrow_semantic_container(bytes));
-    let registry = L2KernelRegistry::default_for_mvp0();
-    let report = verify_artifact(bytes, &registry, &Default::default());
-    assert_eq!(report.status(), ArtifactVerificationStatus::Accepted);
-    let facts = report.facts().expect("accepted LMC2 facts");
-    assert_eq!(facts.artifact_kind, "LMC2");
+    .expect("struct array")
+    .into_array();
+    let table_bytes = vortex_file_bytes(table.clone());
     assert_eq!(
-        facts.payload_kind.as_deref(),
-        Some("Arrow semantic payload")
+        vortex_oracle_batch(&table_bytes),
+        arrow_batch(&session(), table)
     );
-}
-
-fn assert_lmc2_matches_vortex_oracle(source_bytes: &[u8], artifact_bytes: &[u8]) {
-    let source = dev_time_vortex_oracle_batches(source_bytes).expect("Vortex Arrow oracle");
-    let decoded = decode_arrow_semantic_container_payload(artifact_bytes)
-        .expect("decode LMC2")
-        .to_record_batches()
-        .expect("LMC2 record batches");
-    assert_eq!(decoded, source);
-}
-
-#[allow(dead_code)]
-fn assert_direct_lma1_matches_vortex_oracle(source_bytes: &[u8], artifact_bytes: &[u8]) {
-    let source = dev_time_vortex_oracle_batches(source_bytes).expect("Vortex Arrow oracle");
-    let decoded = decode_arrow_semantic_payload(artifact_bytes)
-        .expect("decode direct LMA1")
-        .to_record_batches()
-        .expect("direct LMA1 record batches");
-    assert_eq!(decoded, source);
-}
-
-#[test]
-fn accepted_single_column_handoff_is_verifier_routed_lmc2() {
-    let vortex = vortex_file_bytes(buffer![7i32, -1, 42]);
-    let accepted = dev_time_emit_lmc2_from_vortex_buffer(&vortex).expect("accepted source handoff");
-
-    assert!(!accepted.bytes.is_empty());
-    assert!(accepted.bytes.starts_with(b"LMC2"));
-    assert_emitted_artifact_is_verifier_accepted(&accepted.bytes);
-    assert_eq!(accepted.report.status, SourceIngressStatus::Accepted);
-    assert_eq!(
-        accepted.report.emission_kind,
-        SourceEmissionKind::ArrowSemantic
-    );
-    assert_eq!(
-        accepted.report.emission_disposition,
-        SourceEmissionDisposition::SemanticArrow
-    );
-    assert_eq!(
-        accepted.report.lowering_disposition,
-        SourceLoweringDisposition::InterpreterOnly
-    );
-    assert!(accepted.report.artifact_verification.required);
-    assert!(accepted.report.artifact_verification.accepted);
-    assert_eq!(
-        accepted.report.artifact_verification.artifact_byte_len,
-        Some(accepted.bytes.len())
-    );
-    assert!(accepted
-        .report
-        .artifact_verification
-        .summary
-        .contains("LMC2"));
-    assert!(accepted
-        .report
-        .artifact_verification
-        .summary
-        .contains("Arrow semantic payload"));
-    assert_lmc2_matches_vortex_oracle(&vortex, &accepted.bytes);
-}
-
-#[test]
-fn accepted_table_handoff_is_verifier_routed_lmc2() {
-    let vortex = supported_table_bytes();
-    let accepted = dev_time_emit_lmc2_from_vortex_buffer(&vortex).expect("accepted source handoff");
-
-    assert!(!accepted.bytes.is_empty());
-    assert!(accepted.bytes.starts_with(b"LMC2"));
-    assert_emitted_artifact_is_verifier_accepted(&accepted.bytes);
-    assert_eq!(accepted.report.status, SourceIngressStatus::Accepted);
-    assert_eq!(
-        accepted.report.emission_kind,
-        SourceEmissionKind::ArrowSemantic
-    );
-    assert_eq!(
-        accepted.report.emission_disposition,
-        SourceEmissionDisposition::SemanticArrow
-    );
-    assert_eq!(
-        accepted.report.lowering_disposition,
-        SourceLoweringDisposition::InterpreterOnly
-    );
-    assert!(accepted.report.artifact_verification.required);
-    assert!(accepted.report.artifact_verification.accepted);
-    assert_eq!(
-        accepted.report.artifact_verification.artifact_byte_len,
-        Some(accepted.bytes.len())
-    );
-    assert!(accepted
-        .report
-        .artifact_verification
-        .summary
-        .contains("LMC2"));
-    assert!(accepted
-        .report
-        .artifact_verification
-        .summary
-        .contains("Arrow semantic payload"));
-    assert_lmc2_matches_vortex_oracle(&vortex, &accepted.bytes);
-}
-
-#[test]
-fn accepted_single_column_records_source_native_oracle_evidence() {
-    let vortex = vortex_file_bytes(buffer![7i32, -1, 42]);
-    let accepted = dev_time_emit_lmc2_from_vortex_buffer(&vortex).expect("accepted source handoff");
-
-    let oracle = accepted
-        .report
-        .oracle_evidence
-        .as_ref()
-        .expect("source oracle evidence");
-    assert_eq!(oracle.strategy, SourceOracleStrategy::SourceNativeScan);
-    assert!(oracle.accepted);
-    assert_eq!(oracle.row_count_checked, Some(3));
-    assert!(oracle.nulls_checked);
-    assert!(oracle.source_native_scan_used);
-    assert!(oracle
-        .notes
-        .iter()
-        .any(|note| note.contains("source-native oracle evidence")));
-    assert_lmc2_matches_vortex_oracle(&vortex, &accepted.bytes);
-}
-
-#[test]
-fn accepted_table_records_source_native_oracle_evidence() {
-    let vortex = supported_table_bytes();
-    let accepted = dev_time_emit_lmc2_from_vortex_buffer(&vortex).expect("accepted source handoff");
-
-    let oracle = accepted
-        .report
-        .oracle_evidence
-        .as_ref()
-        .expect("source oracle evidence");
-    assert_eq!(oracle.strategy, SourceOracleStrategy::SourceNativeScan);
-    assert!(oracle.accepted);
-    assert_eq!(oracle.row_count_checked, Some(3));
-    assert!(oracle.nulls_checked);
-    assert!(oracle.source_native_scan_used);
-    assert!(oracle
-        .notes
-        .iter()
-        .any(|note| note.contains("source-native oracle evidence")));
-    assert_lmc2_matches_vortex_oracle(&vortex, &accepted.bytes);
-}
-
-#[test]
-fn valid_utf8_handoff_is_verifier_routed_lmc2() {
-    let vortex = unsupported_utf8_bytes();
-    let accepted = dev_time_emit_lmc2_from_vortex_buffer(&vortex).expect("accepted source handoff");
-
-    assert_emitted_artifact_is_verifier_accepted(&accepted.bytes);
-    assert_eq!(accepted.report.status, SourceIngressStatus::Accepted);
-    assert_eq!(
-        accepted.report.emission_kind,
-        SourceEmissionKind::ArrowSemantic
-    );
-    assert_lmc2_matches_vortex_oracle(&vortex, &accepted.bytes);
-}
-
-#[test]
-fn valid_table_with_utf8_handoff_is_verifier_routed_lmc2() {
-    let vortex = unsupported_table_bytes();
-    let accepted = dev_time_emit_lmc2_from_vortex_buffer(&vortex).expect("accepted source handoff");
-
-    assert_emitted_artifact_is_verifier_accepted(&accepted.bytes);
-    assert_eq!(accepted.report.status, SourceIngressStatus::Accepted);
-    assert_eq!(
-        accepted.report.emission_kind,
-        SourceEmissionKind::ArrowSemantic
-    );
-    assert_lmc2_matches_vortex_oracle(&vortex, &accepted.bytes);
-}
-
-#[test]
-fn malformed_source_fails_closed_without_facts_or_oracle() {
-    let report = dev_time_emit_lmc2_from_vortex_buffer(b"not a vortex file")
-        .expect_err("malformed source report");
-
-    assert_eq!(report.status, SourceIngressStatus::Rejected);
-    assert!(report.facts.is_none());
-    assert_eq!(report.emission_kind, SourceEmissionKind::None);
-    assert_eq!(report.emission_disposition, SourceEmissionDisposition::None);
-    assert_eq!(
-        report.artifact_verification,
-        SourceArtifactVerificationSummary::not_applicable()
-    );
-    assert!(report.oracle_evidence.is_none());
-    assert!(report.diagnostics.iter().any(|diagnostic| diagnostic.code
-        == SourceDiagnosticCode::OpenFailed
-        && diagnostic.path == "$"));
 }

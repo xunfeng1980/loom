@@ -5,10 +5,9 @@ use arrow_array::{
     StringArray,
 };
 use arrow_schema::{DataType, Field, Schema};
-use loom_ffi::arrow_semantic::ArrowSemanticPayload;
-use loom_ffi::arrow_semantic_codec::encode_arrow_semantic_container_payload;
-
-use loom_ffi::native_arrow_semantic::prepare_native_arrow_semantic_codegen_support;
+use loom_ffi::native_arrow_semantic::{
+    prepare_native_arrow_semantic_codegen_support, NATIVE_ARROW_SEMANTIC_VALIDATION_VERSION,
+};
 use loom_ffi::runtime_abi::{
     PredicateEnvelope, ProjectionSet, RuntimeFallbackPolicy, RuntimeSafetyPolicy, SplitDescriptor,
 };
@@ -28,9 +27,8 @@ use loom_ffi::jit::{
 fn positive_route_uses_real_jit_validation_replay_and_cache_admission() {
     reset_disabled_shapes();
     let batch = full_primitive_nullable_batch();
-    let bytes = encode_lmc2(&batch);
     let route = execute_arrow_semantic_codegen_production_route(
-        &bytes,
+        &batch,
         &NativeBackendCancellation::default(),
         ProjectionSet::All,
         PredicateEnvelope::None,
@@ -48,10 +46,10 @@ fn positive_route_uses_real_jit_validation_replay_and_cache_admission() {
     assert!(route.jit_output.is_some());
     assert!(route.execution.as_ref().expect("execution").is_supported());
     let replay = route.replay_evidence.expect("replay evidence");
-    assert_eq!(replay.artifact_kind, "LMC2");
-    assert!(replay
-        .runtime_cache_canonical_input
-        .contains("validation=record-batch-equivalence-v1"));
+    assert_eq!(replay.artifact_kind, "RecordBatch");
+    assert!(replay.runtime_cache_canonical_input.contains(&format!(
+        "validation={NATIVE_ARROW_SEMANTIC_VALIDATION_VERSION}"
+    )));
     assert_eq!(
         replay.reference_batch_fingerprint,
         replay.native_batch_fingerprint
@@ -62,15 +60,14 @@ fn positive_route_uses_real_jit_validation_replay_and_cache_admission() {
 fn route_output_divergence_fails_closed_or_falls_back_without_cache_admission() {
     reset_disabled_shapes();
     let batch = renamed_batch(full_primitive_nullable_batch(), "divergence");
-    let bytes = encode_lmc2(&batch);
-    let support = prepare_native_arrow_semantic_codegen_support(&bytes);
+    let support = prepare_native_arrow_semantic_codegen_support(&batch);
     let mut jit =
         execute_arrow_semantic_codegen_jit(&support, &NativeBackendCancellation::default())
             .expect("real JIT output");
     jit.columns[1].value_buffer[0] ^= 0x7f;
 
     let strict = validate_arrow_semantic_codegen_production_route_output(
-        &bytes,
+        &batch,
         support.clone(),
         jit.clone(),
         ProjectionSet::All,
@@ -89,7 +86,7 @@ fn route_output_divergence_fails_closed_or_falls_back_without_cache_admission() 
     let mut fallback_policy = RuntimeSafetyPolicy::default();
     fallback_policy.fallback = RuntimeFallbackPolicy::AllowInterpreter;
     let fallback = validate_arrow_semantic_codegen_production_route_output(
-        &bytes,
+        &batch,
         support,
         jit,
         ProjectionSet::All,
@@ -109,7 +106,6 @@ fn route_output_divergence_fails_closed_or_falls_back_without_cache_admission() 
 fn non_full_query_shapes_fail_closed_or_fallback_without_cache_admission() {
     reset_disabled_shapes();
     let batch = full_primitive_nullable_batch();
-    let bytes = encode_lmc2(&batch);
 
     for (name, projection, predicate, split, expected_path) in [
         (
@@ -149,7 +145,7 @@ fn non_full_query_shapes_fail_closed_or_fallback_without_cache_admission() {
         ),
     ] {
         let strict = execute_arrow_semantic_codegen_production_route(
-            &bytes,
+            &batch,
             &NativeBackendCancellation::default(),
             projection.clone(),
             predicate.clone(),
@@ -175,7 +171,7 @@ fn non_full_query_shapes_fail_closed_or_fallback_without_cache_admission() {
         let mut fallback_policy = RuntimeSafetyPolicy::default();
         fallback_policy.fallback = RuntimeFallbackPolicy::AllowInterpreter;
         let fallback = execute_arrow_semantic_codegen_production_route(
-            &bytes,
+            &batch,
             &NativeBackendCancellation::default(),
             projection,
             predicate,
@@ -196,15 +192,14 @@ fn non_full_query_shapes_fail_closed_or_fallback_without_cache_admission() {
 fn route_jit_metadata_drift_fails_closed_before_cache_admission() {
     reset_disabled_shapes();
     let batch = full_primitive_nullable_batch();
-    let bytes = encode_lmc2(&batch);
-    let support = prepare_native_arrow_semantic_codegen_support(&bytes);
+    let support = prepare_native_arrow_semantic_codegen_support(&batch);
     let jit = execute_arrow_semantic_codegen_jit(&support, &NativeBackendCancellation::default())
         .expect("real JIT output");
 
     let mut wrong_symbol = jit.clone();
     wrong_symbol.entry_symbol = "wrong_entry".to_string();
     assert_metadata_drift_fails_closed(
-        &bytes,
+        &batch,
         support.clone(),
         wrong_symbol,
         NativeBackendDiagnosticCode::JitSymbolMissing,
@@ -214,7 +209,7 @@ fn route_jit_metadata_drift_fails_closed_before_cache_admission() {
     let mut wrong_rows = jit.clone();
     wrong_rows.row_count += 1;
     assert_metadata_drift_fails_closed(
-        &bytes,
+        &batch,
         support.clone(),
         wrong_rows,
         NativeBackendDiagnosticCode::InvalidBackendArtifact,
@@ -224,7 +219,7 @@ fn route_jit_metadata_drift_fails_closed_before_cache_admission() {
     let mut wrong_columns = jit;
     wrong_columns.column_count += 1;
     assert_metadata_drift_fails_closed(
-        &bytes,
+        &batch,
         support,
         wrong_columns,
         NativeBackendDiagnosticCode::InvalidBackendArtifact,
@@ -235,9 +230,9 @@ fn route_jit_metadata_drift_fails_closed_before_cache_admission() {
 #[test]
 fn unsupported_route_fails_closed_or_falls_back_without_jit_or_cache() {
     reset_disabled_shapes();
-    let bytes = encode_lmc2(&utf8_batch());
+    let batch = utf8_batch();
     let strict = execute_arrow_semantic_codegen_production_route(
-        &bytes,
+        &batch,
         &NativeBackendCancellation::default(),
         ProjectionSet::All,
         PredicateEnvelope::None,
@@ -256,7 +251,7 @@ fn unsupported_route_fails_closed_or_falls_back_without_jit_or_cache() {
     let mut fallback_policy = RuntimeSafetyPolicy::default();
     fallback_policy.fallback = RuntimeFallbackPolicy::AllowInterpreter;
     let fallback = execute_arrow_semantic_codegen_production_route(
-        &bytes,
+        &batch,
         &NativeBackendCancellation::default(),
         ProjectionSet::All,
         PredicateEnvelope::None,
@@ -274,9 +269,8 @@ fn unsupported_route_fails_closed_or_falls_back_without_jit_or_cache() {
 fn route_cancellation_is_distinct_and_non_cacheable() {
     reset_disabled_shapes();
     let batch = full_primitive_nullable_batch();
-    let bytes = encode_lmc2(&batch);
     let route = execute_arrow_semantic_codegen_production_route(
-        &bytes,
+        &batch,
         &NativeBackendCancellation::cancelled("phase43.2 route cancellation"),
         ProjectionSet::All,
         PredicateEnvelope::None,
@@ -293,14 +287,14 @@ fn route_cancellation_is_distinct_and_non_cacheable() {
 }
 
 fn assert_metadata_drift_fails_closed(
-    bytes: &[u8],
+    batch: &RecordBatch,
     support: loom_ffi::native_arrow_semantic::NativeArrowSemanticCodegenSupportReport,
     jit: loom_ffi::jit::ArrowSemanticCodegenJitOutput,
     expected_code: NativeBackendDiagnosticCode,
     expected_path: &str,
 ) {
     let route = validate_arrow_semantic_codegen_production_route_output(
-        bytes,
+        batch,
         support,
         jit,
         ProjectionSet::All,
@@ -322,9 +316,8 @@ fn assert_metadata_drift_fails_closed(
 fn default_route_succeeds_melior_always_available() {
     reset_disabled_shapes();
     let batch = full_primitive_nullable_batch();
-    let bytes = encode_lmc2(&batch);
     let route = execute_arrow_semantic_codegen_production_route(
-        &bytes,
+        &batch,
         &NativeBackendCancellation::default(),
         ProjectionSet::All,
         PredicateEnvelope::None,
@@ -437,9 +430,4 @@ fn utf8_batch() -> RecordBatch {
         vec![Arc::new(StringArray::from(vec![Some("alpha"), None, Some("beta")])) as ArrayRef],
     )
     .expect("utf8 batch")
-}
-
-fn encode_lmc2(batch: &RecordBatch) -> Vec<u8> {
-    let payload = ArrowSemanticPayload::from_record_batches(&[batch.clone()]).expect("payload");
-    encode_arrow_semantic_container_payload(&payload).expect("encode LMC2")
 }

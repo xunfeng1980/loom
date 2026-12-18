@@ -216,7 +216,10 @@ pub fn check_production_lowering_support(
         return support;
     };
 
-    if !matches!(payload_kind, "LMP1 layout" | "LMT1 table") {
+    if !matches!(
+        payload_kind,
+        "RecordInput" | "FixedWidthScan" | "Indexed" | "Substrait" | "Arrow RecordBatch"
+    ) {
         support.push(
             ProductionLoweringDiagnosticCode::UnsupportedPayload,
             "$.facts.payload_kind",
@@ -241,21 +244,13 @@ pub fn check_production_lowering_support(
         return support;
     }
 
-    let shape = match payload_kind {
-        "LMP1 layout" if columns.len() == 1 => ProductionLoweringShape::SingleColumnPrimitive {
+    let shape = if columns.len() == 1 {
+        ProductionLoweringShape::SingleColumnPrimitive {
             row_count,
             column: columns[0].clone(),
-        },
-        "LMP1 layout" => {
-            support.push(
-                ProductionLoweringDiagnosticCode::UnsupportedMultiColumnShape,
-                "$.facts.output_schema",
-                "single-column layout payload must expose exactly one output column",
-            );
-            return support;
         }
-        "LMT1 table" => ProductionLoweringShape::PrimitiveTable { row_count, columns },
-        _ => return support,
+    } else {
+        ProductionLoweringShape::PrimitiveTable { row_count, columns }
     };
 
     if support.diagnostics.is_empty() {

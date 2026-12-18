@@ -293,22 +293,24 @@ impl SourceFacts {
     }
 }
 
-/// Loom artifact payload kind described by an ingress report.
+/// Typed Loom payload kind described by an ingress report.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SourceEmissionKind {
     None,
-    Lmp1,
-    Lmt1,
-    ArrowSemantic,
+    Substrait,
+    Indexed,
+    RecordInput,
+    FixedWidth,
 }
 
 impl SourceEmissionKind {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::None => "none",
-            Self::Lmp1 => "LMP1",
-            Self::Lmt1 => "LMT1",
-            Self::ArrowSemantic => "LMC2(LMA1)",
+            Self::Substrait => "Substrait",
+            Self::Indexed => "Indexed",
+            Self::RecordInput => "RecordInput",
+            Self::FixedWidth => "FixedWidth",
         }
     }
 }
@@ -456,7 +458,17 @@ pub fn validate_source_verified_native_coverage_row(
         diagnostics.push(format!("{}:unsupported-row-emits-artifact", row.shape_id));
     }
     if row.native_disposition == SourceVerifiedNativeDisposition::NativeSupported
-        && !row.emitted_loom_shape.starts_with("LMC2(LMA1)")
+        && ![
+            SourceEmissionKind::Substrait,
+            SourceEmissionKind::Indexed,
+            SourceEmissionKind::RecordInput,
+            SourceEmissionKind::FixedWidth,
+        ]
+        .iter()
+        .any(|kind| {
+            row.emitted_loom_shape
+                .starts_with(&format!("{}/", kind.as_str()))
+        })
     {
         diagnostics.push(format!("{}:native-artifact-shape-mismatch", row.shape_id));
     }
@@ -467,9 +479,6 @@ pub fn validate_source_verified_native_coverage_row(
 fn source_emitted_loom_shape(coverage: &SourceCoverage) -> String {
     match (coverage.emission_kind, coverage.emission_disposition) {
         (SourceEmissionKind::None, _) | (_, SourceEmissionDisposition::None) => "none".to_string(),
-        (SourceEmissionKind::ArrowSemantic, SourceEmissionDisposition::SemanticArrow) => {
-            "LMC2(LMA1)/semantic-arrow".to_string()
-        }
         (kind, disposition) => format!("{}/{}", kind.as_str(), disposition.as_str()),
     }
 }
@@ -549,20 +558,6 @@ pub struct SourceIngressReport {
     pub oracle_evidence: Option<SourceOracleEvidence>,
 }
 
-/// Verifier-accepted source artifact handoff.
-///
-/// This wrapper is intentionally source-neutral: adapters may return bytes only
-/// together with the accepted source-ingress report that justifies them.
-#[deprecated(
-    since = "0.1.0",
-    note = "LMC2/LMA1 demoted to dev-time packaging in Phase 50.1; production paths use sidecar overlay"
-)]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SourceIngressAcceptedArtifact {
-    pub bytes: Vec<u8>,
-    pub report: SourceIngressReport,
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SourceIngressReportError {
     MissingArtifactEmission,
@@ -579,10 +574,7 @@ impl SourceIngressReport {
         artifact_verification: SourceArtifactVerificationSummary,
         oracle_evidence: SourceOracleEvidence,
     ) -> Result<Self, SourceIngressReportError> {
-        if !matches!(
-            emission_kind,
-            SourceEmissionKind::Lmp1 | SourceEmissionKind::Lmt1 | SourceEmissionKind::ArrowSemantic
-        ) {
+        if emission_kind == SourceEmissionKind::None {
             return Err(SourceIngressReportError::MissingArtifactEmission);
         }
 

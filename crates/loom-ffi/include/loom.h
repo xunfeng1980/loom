@@ -9,8 +9,6 @@
 #include <stdint.h>
 #include <stdlib.h>
 
-#define LMC2_VERSION 1
-
 #define EXPECTED_MLIR_MAJOR 22
 
 #define LOOM_DECODE_MAX_OPS 16

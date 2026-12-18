@@ -382,7 +382,7 @@ fn unsupported_relations_and_sources_are_rejected() {
         }));
     assert_eq!(
         error(Program::load(&encoded(&legacy))).code(),
-        "legacy_kernel"
+        "unsupported_read"
     );
 
     let mut path = simple_values();

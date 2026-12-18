@@ -37,7 +37,7 @@ functions, grants, possible errors and nullable fields. The host can restrict
 ## Choose an L2S1 input
 
 L2S1 keeps logical relations and typed physical inputs in one standard
-Substrait `Plan`; it does not lower them to a private Kernel AST.
+Substrait `Plan`.
 
 | `ReadRel` form | Production contract |
 | --- | --- |
@@ -51,20 +51,15 @@ sources, `loom verify-plan --table NAME` demonstrates explicit table grants.
 Embedding hosts use their own catalog and policy to bind `NamedTable`; a grant
 is never read from the plan.
 
-The legacy `--ir`, `--op` and `--allow-bytes` interface, RON input, `gen-ir`,
-`convert` and `verify-l2core` commands belong to the retired production path.
-The old implementation is available only through the independent reference
-test manifest. A bare or file-bound `loom.physical.v1.Kernel` ExtensionTable is
-rejected as `legacy_kernel`; there is no production interpreter, JIT, FFI,
-DuckDB or host-native fallback for it.
+Use canonical Substrait plans and the registered typed physical producers.
+Unregistered payloads are rejected before execution.
 
 ## Validate a program
 
 `loom run` and `loom inspect` check the L2S1 profile before opening an input.
 Producers should serialize one canonical Substrait 0.110.0 `Plan` with producer
 `substrait-l2core/1`; see the [L2S1 profile](substrait.md#l2s1-production-profile).
-Use the Rust builder and typed physical producers rather than recreating the
-retired RON or Kernel wire format.
+Use the Rust builder and registered typed physical producers.
 
 For the separate DuckDB relational-plan adapter, offline stages remain
 available:

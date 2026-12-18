@@ -33,11 +33,8 @@ fall back to another backend.
 - Lean and K cover scoped models and differential traces. Parsers, Rust code,
   generated native code, Arrow ABI, and format readers remain outside those proofs.
 - BLAKE3 digests detect accidental changes; they do not authenticate a producer.
-- L2IR, LIX1, the custom scalar wire format, the old `.loom` container path and
-  the production Kernel/L2Core route are retired. Bare and bound legacy Kernel
-  plans must fail closed with no interpreter, JIT, FFI, DuckDB or host-native
-  fallback. The old implementation and scoped Lean/K models are reference-only;
-  regenerate old artifacts as standard Substrait instead of recreating codecs.
+- Unsupported physical routes and artifacts are rejected without execution or
+  fallback. Producers use standard Substrait and the registered typed reads.
 
 ### Constraints
 
@@ -54,10 +51,8 @@ fall back to another backend.
   pointer and buffer invariant, and differential-test generated code against the
   interpreter. Do not claim formal correctness for generated native code.
 - **Single production path:** `substrait-l2core` owns L2S1 execution.
-  `contrib/l2core-reference` is excluded from the default workspace and may only
-  be run through its explicit manifest. Production source and normal/build
-  dependencies must not reference the legacy Kernel decoder, interpreter or
-  full verifier. Keep legacy rejection fixtures in test directories.
+  Production source and normal/build dependencies must not contain alternate
+  decoders, interpreters or full verifiers.
 - **Scope discipline:** Prefer narrow, verified vertical slices over broad format
   coverage or unverified execution paths.
 
@@ -114,16 +109,15 @@ points; see the rationale in `Cargo.toml` and `crates/loom-ffi`.
 | Path | Responsibility |
 | --- | --- |
 | `crates/substrait-l2core` | Production `substrait-l2core/1` L2S1 profile, canonical Substrait validation, NamedTable/VirtualTable/ExtensionTable requirements and bounded evaluator |
-| `crates/loom-ir-core` | Shared Substrait relational validation, Indexed types and checks, execution control types and host-neutral runtime ABI; no legacy Kernel execution |
+| `crates/loom-ir-core` | Shared Substrait relational validation, Indexed types and checks, execution control types and host-neutral runtime ABI; no alternate physical execution |
 | `crates/loom-substrait-scan` | Typed physical scan extensions, checked Record layouts, buffered and resumable decoding |
 | `crates/loom-mcap-ingress` | Host-owned, bounded MCAP container and uncompressed-chunk validation; compressed payloads remain outside M1 |
-| `crates/loom-ffi` | Supported Indexed/Arrow readers, scalar lowering and C ABI without legacy Kernel fallback |
+| `crates/loom-ffi` | Supported Indexed/Arrow readers, scalar lowering and C ABI without alternate physical fallback |
 | `crates/loom-cli` | Plan generation, validation, inspection and DuckDB-facing CLI |
 | `contrib/sql-ext` | Optional SQL/Kaitai compilers, portable `Program`, policy, interpreter, JIT, streaming/window events and DuckDB adapters |
 | `contrib/duckdb-ext` | C++ DuckDB extension and its thin Rust boundary |
-| `contrib/kloom` | Scoped production-subject L2S1 and legacy reference K/Lean semantics, refinements and differential checks; no production dependency |
-| `contrib/l2core-reference` | Independent legacy L2Core verifier/interpreter/JIT test oracle, outside the default workspace |
-| `conformance` | Versioned portable fixtures, backend parity, real-producer Kaitai and MCAP samples, production/reference evidence coverage and single-path guards |
+| `contrib/kloom` | Scoped production-subject L2S1 and Indexed K/Lean semantics, refinements and differential checks |
+| `conformance` | Versioned portable fixtures, backend parity, real-producer Kaitai and MCAP samples, and production evidence coverage |
 | `fuzz` | Independent cargo-fuzz workspace for interpreter/JIT differential checks; never a production dependency |
 | `assets` | Runnable plans, example inputs and shared version fixtures |
 | `scripts` | Build, integration, distribution and large-stream checks |
@@ -144,8 +138,6 @@ node conformance/kaitai/check.cjs --offline --jit
 node conformance/kaitai/real-check.cjs --offline --suite core
 python3 conformance/mcap/check.py
 python3 conformance/formal/check_coverage.py
-python3 conformance/formal/check-production-residue.py
-bash conformance/formal/run-reference-tests.sh
 python3 scripts/stream-input.py
 ```
 

@@ -20,8 +20,8 @@ vortex-layout    = "=0.74.0"
 vortex-session   = "=0.74.0"
 
 [[bin]]
-name = "emit_arrow_semantic_lmc2_sql_fixture"
-path = "src/bin/emit_arrow_semantic_lmc2_sql_fixture.rs"
+name = "emit_indexed_typed_fixture"
+path = "src/bin/emit_indexed_typed_fixture.rs"
 
 [[bin]]
 name = "loom_fixture_timing"

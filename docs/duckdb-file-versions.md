@@ -10,50 +10,22 @@ The [frozen reader check](../scripts/duckdb-frozen.sh) builds a consumer in
 a separate directory and runs this matrix with `<file>.substrait` plans
 from the current CLI. Its baseline is the first revision containing the
 [physical extension schema](../crates/loom-ir-core/physical.proto).
-Use `LOOM_FROZEN_REF` to specify another compatible revision. Current plans
-use IndexedScan for these typed spans. The [snapshot, embedding and FSST tests](duckdb-ai.md)
-exercise additional IndexedScan layouts with the current consumer. Legacy
-Kernel plans are rejected rather than routed to the old fixed-width decoder.
+Use `LOOM_FROZEN_REF` to specify another revision. Current plans use
+IndexedScan for these typed spans. The [snapshot, embedding and FSST tests](duckdb-ai.md)
+exercise additional IndexedScan layouts with the current consumer.
 
-## Substrait results
+## Version fixtures
 
-The historical measurements below included typed Kernel programs and file
-bindings from the initial Substrait physical baseline at `17a726d`. Those
-artifacts are compatibility evidence for that old profile, not inputs accepted
-by the current production consumer. Regenerate current Indexed plans from the
-original files; no L2IR or legacy Kernel compatibility follows from this run.
+The nine original inputs cover Parquet 1.0 and 2.6, V1 and V2 data pages, and
+Lance 2.0, 2.1 and 2.2. The seven larger files contain the same seeded signed
+integers and floating-point values at 32 and 64 bits. Parquet uses eight row
+groups and page checksums. Lance uses multiple pages, including full and
+partial mini-blocks. The two small fixtures contain the same three rows.
 
-On macOS ARM64, all nine files matched the reference readers at both one
-and four DuckDB threads. The reference readers were PyArrow 22.0.0 and
-PyLance 7.0.0. The control used PyArrow 15.0.2 and PyLance 0.22.0 in an
-isolated Python process.
-
-| Files | Rows per file | Older native reader | DuckDB loom_scan | Plan bytes per file |
-| --- | ---: | --- | --- | ---: |
-| Parquet 1.0 from PyArrow 15.0.2 | 3 | Match | Match | 2,388 |
-| Lance 2.1 from Rust Lance 6.0.0 | 3 | Page layout mismatch | Match | 2,386 |
-| Parquet 1.0, pages V1 and V2 | 131,101 | Match | Both match | 183,960 |
-| Parquet 2.6, pages V1 and V2 | 131,101 | Match | Both match | 183,960 |
-| Lance 2.0 | 131,101 | Match | Match | 11,463 |
-| Lance 2.1 | 131,101 | Page layout mismatch | Match | 355,320 |
-| Lance 2.2 | 131,101 | Unknown storage version | Match | 355,336 |
-
-PyLance 0.22.0 expects `/lance.encodings.PageLayout` where the 2.1 files
-use `/lance.encodings21.PageLayout`. It rejects the 2.2 trailer. Loom handles
-both with the same query binary. New layouts still require a compatible
-producer to generate the sidecar. The Parquet control already reads all
-five Parquet inputs. These results establish compatibility for these layouts
-and make no throughput claim.
-
-The seven larger files contain the same seeded signed integers and floating
-point values at 32 and 64 bits. Parquet varies both the file version and
-the data page version, with eight row groups and page checksums. Lance
-uses multiple pages, including full and partial mini-blocks. Its 2.0 footer
-stores version (0, 3). The two small fixtures have the same three rows.
-The [fixture manifest](../assets/versions/README.md)
-records their schema and values. The matching Parquet fixture was written
-from the same Arrow table with PyArrow 15.0.2 using
-`pq.write_table(table, path, version="1.0", data_page_version="1.0", compression=None, use_dictionary=False)`.
+The [fixture manifest](../assets/versions/README.md) records their schema,
+values and provenance. The reproduction check below regenerates current
+Indexed plans from the original bytes, then compares SQL types, every value
+and row position with PyArrow and PyLance.
 
 ## Reproduce
 
@@ -91,9 +63,7 @@ change must also fail. An unknown Lance version must produce no sidecar.
   32,768-row ranges to workers.
 - Each mini-block needs its own typed span group and hash binding. Blocks with
   headers also introduce gaps with separate layout hashes. This accounts
-  for the larger sidecars on Lance 2.1 and 2.2. The current wire
-  format allows at most 65,535 bindings including gaps. In the earlier run on these larger
-  samples the sidecar cost about 6.2% for Parquet, 0.39% for Lance 2.0
-  and 12.1% for Lance 2.1/2.2. Tiny sidecars can exceed the host file size.
-  Hashes detect mismatches. Authenticating the producer requires an external
-  trust mechanism.
+  for the larger sidecars on Lance 2.1 and 2.2. The current wire format allows
+  at most 65,535 bindings including gaps. Sidecar size depends on the layout
+  and can exceed the host file size for tiny inputs. Hashes detect mismatches.
+  Authenticating the producer requires an external trust mechanism.

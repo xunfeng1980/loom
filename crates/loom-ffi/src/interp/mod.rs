@@ -2,7 +2,6 @@ pub mod alp_params;
 pub mod arrow_buffer_lowering;
 pub mod arrow_builder_output;
 pub mod arrow_semantic;
-pub mod arrow_semantic_codec;
 pub mod arrow_semantic_verifier;
 pub mod artifact_types;
 pub mod decode_dialect;

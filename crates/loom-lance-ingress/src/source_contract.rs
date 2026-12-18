@@ -8,9 +8,9 @@ use std::path::Path;
 use arrow_schema::{DataType, Field, Schema};
 use lance::Dataset;
 use loom_source_ingress::{
-    SourceCoverage, SourceDiagnostic, SourceDiagnosticCode, SourceEmissionDisposition,
-    SourceEmissionKind, SourceFacts, SourceIdentity, SourceIngressReport, SourceIngressStatus,
-    SourceLayoutFact, SourceLoweringDisposition, SourceSchemaFact, SourceSplitFact,
+    SourceCoverage, SourceDiagnostic, SourceDiagnosticCode, SourceFacts, SourceIdentity,
+    SourceIngressReport, SourceIngressStatus, SourceLayoutFact, SourceLoweringDisposition,
+    SourceSchemaFact, SourceSplitFact,
 };
 
 /// Extract source-neutral facts from a local Lance dataset path.
@@ -196,7 +196,7 @@ fn coverage_from_schema(schema: &Schema, fragment_count: usize) -> SourceCoverag
             "struct".to_string()
         },
         "lance-fragments",
-        "arrow-record-batch",
+        "indexed-typed-spans",
     );
     coverage.nullability = Some(has_nullable);
     coverage.has_splits = fragment_count > 0;
@@ -204,12 +204,9 @@ fn coverage_from_schema(schema: &Schema, fragment_count: usize) -> SourceCoverag
 
     if field_count > 0 {
         coverage.support = SourceIngressStatus::Accepted;
-        coverage.emission_kind = SourceEmissionKind::ArrowSemantic;
-        coverage.emission_disposition = SourceEmissionDisposition::SemanticArrow;
-        coverage.lowering_disposition = SourceLoweringDisposition::InterpreterOnly;
+        coverage.lowering_disposition = SourceLoweringDisposition::ProductionLoweringSupported;
         coverage.notes.push(
-            "Lance scanner materializes this schema for LMC2-wrapped LMA1 semantic emission"
-                .to_string(),
+            "Lance layout generation produces typed Indexed spans for physical reads".to_string(),
         );
     } else {
         coverage.support = SourceIngressStatus::Unsupported;
@@ -221,27 +218,27 @@ fn coverage_from_schema(schema: &Schema, fragment_count: usize) -> SourceCoverag
 
 fn unsupported_note(schema: &Schema) -> String {
     if schema.fields().iter().any(|field| field.is_nullable()) {
-        "nullable Lance fields are unsupported for Phase 27 emission".to_string()
+        "nullable Lance fields are unsupported for Indexed/typed physical reads".to_string()
     } else if schema
         .fields()
         .iter()
         .any(|field| field_has_extension_metadata(field))
     {
-        "extension Lance fields are unsupported for Phase 27 emission".to_string()
+        "extension Lance fields are unsupported for Indexed/typed physical reads".to_string()
     } else if schema
         .fields()
         .iter()
         .any(|field| matches!(field.data_type(), DataType::Utf8 | DataType::LargeUtf8))
     {
-        "string Lance fields are unsupported for Phase 27 emission".to_string()
+        "string Lance fields are unsupported for Indexed/typed physical reads".to_string()
     } else if schema
         .fields()
         .iter()
         .any(|field| matches!(field.data_type(), DataType::Struct(_) | DataType::List(_)))
     {
-        "nested Lance fields are unsupported for Phase 27 emission".to_string()
+        "nested Lance fields are unsupported for Indexed/typed physical reads".to_string()
     } else {
-        "Lance schema is outside the non-null Int32/Int64/Float32/Float64 slice".to_string()
+        "Lance schema is outside the supported Indexed/typed physical read slice".to_string()
     }
 }
 

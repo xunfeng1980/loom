@@ -11,7 +11,7 @@
   <a href="README.md">English</a>
 </p>
 
-**随数据一起分发解码程序。** 一份 `.substrait` 计划描述如何将原始字节读成表格。Loom 校验计划和输入文件后，DuckDB 就能查询这张表。文件布局变了，只要 Loom 支持所需的操作，更新计划即可，无需重新编译扩展。生产环境使用标准 Substrait 的 [L2S1 子集](docs/substrait.md#l2s1-production-profile)，支持 `NamedTable`、`VirtualTable` 和类型化 `ExtensionTable`；旧 Kernel 计划没有生产回退路径，旧实现仅作为独立 reference 测试 oracle。
+**随数据一起分发解码程序。** 一份 `.substrait` 计划描述如何将原始字节读成表格。Loom 校验计划和输入文件后，DuckDB 就能查询这张表。文件布局变了，只要 Loom 支持所需的操作，更新计划即可，无需重新编译扩展。生产环境使用标准 Substrait 的 [L2S1 子集](docs/substrait.md#l2s1-production-profile)，支持 `NamedTable`、`VirtualTable` 和类型化 `ExtensionTable`。
 
 ## 在 DuckDB 里查询模型文件
 

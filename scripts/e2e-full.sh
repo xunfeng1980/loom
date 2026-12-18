@@ -8,7 +8,6 @@ cargo test --release --locked --workspace --no-default-features
 cargo test --release --locked -p loom-ffi --features jit
 
 if command -v kompile >/dev/null && command -v krun >/dev/null; then
-    bash contrib/kloom/scripts/kloom-diff.sh
     bash contrib/kloom/scripts/l2s1-diff.sh
 else
     echo "SKIP K differential tests (kompile and krun required)" >&2

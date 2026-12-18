@@ -12,10 +12,7 @@ if [[ ! -f crates/substrait-l2core/Cargo.toml ]]; then
 fi
 
 python3 conformance/formal/check_coverage.py
-python3 conformance/formal/check-production-residue.py
-lean -DwarningAsError=true -R contrib/kloom/formal -o "$work/LoomCore.olean" contrib/kloom/formal/LoomCore.lean
 lean -DwarningAsError=true contrib/kloom/formal/Indexed.lean
-LEAN_PATH="$work${LEAN_PATH:+:$LEAN_PATH}" lean -DwarningAsError=true contrib/kloom/formal/KRefinement.lean
 lean -DwarningAsError=true -R contrib/kloom/formal -o "$work/SubstraitL2Core.olean" contrib/kloom/formal/SubstraitL2Core.lean
 LEAN_PATH="$work${LEAN_PATH:+:$LEAN_PATH}" lean -DwarningAsError=true -R contrib/kloom/formal -o "$work/SubstraitL2CoreRefinement.olean" contrib/kloom/formal/SubstraitL2CoreRefinement.lean
 LEAN_PATH="$work${LEAN_PATH:+:$LEAN_PATH}" lean -DwarningAsError=true contrib/kloom/formal/SubstraitL2CoreAxioms.lean > "$work/SubstraitL2Core.axioms" 2>&1

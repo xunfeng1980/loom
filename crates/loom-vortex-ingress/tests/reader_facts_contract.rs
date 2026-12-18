@@ -54,8 +54,6 @@ fn reader_facts_contract_stable_strings() {
     assert_eq!(VortexReaderSupport::Unsupported.as_str(), "unsupported");
     assert_eq!(VortexReaderSupport::Rejected.as_str(), "rejected");
     assert_eq!(VortexReaderEmissionKind::None.as_str(), "none");
-    assert_eq!(VortexReaderEmissionKind::Lmp1.as_str(), "LMP1");
-    assert_eq!(VortexReaderEmissionKind::Lmt1.as_str(), "LMT1");
     assert_eq!(VortexEmissionDisposition::None.as_str(), "none");
     assert_eq!(
         VortexEmissionDisposition::CanonicalRaw.as_str(),

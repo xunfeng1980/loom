@@ -30,7 +30,7 @@ done
 for name in loom_verify loom_verify_json loom_route loom_decode loom_decode_carray \
             loom_scan_open loom_scan_read loom_scan_close; do
     if grep -Eq "[[:space:]]T[[:space:]]_?$name$" "$work/symbols"; then
-        echo "Retired Kernel ABI is still exported: $name" >&2
+        echo "Retired physical ABI is still exported: $name" >&2
         exit 1
     fi
 done

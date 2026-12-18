@@ -18,7 +18,7 @@ members = [
     "contrib/duckdb-ext/rust",
     "contrib/sql-ext",
 ]
-exclude = ["fuzz", "contrib/l2core-reference"]
+exclude = ["fuzz"]
 
 # Shared dependency versions — all downstream crates reference these via `.workspace = true`.
 # Pinned to exact versions from STACK.md to prevent version skew (PITFALLS P9).

@@ -19,12 +19,12 @@ fn sample(width: u64) -> Ranges {
     }
 }
 
-fn legacy_plan() -> Plan {
+fn unsupported_plan() -> Plan {
     read_plan(
         std::iter::empty::<(String, Type)>(),
         vec![0],
-        "legacy".into(),
-        LEGACY_KERNEL,
+        "test".into(),
+        "type.googleapis.com/example.UnsupportedScan",
     )
 }
 
@@ -63,10 +63,13 @@ fn rejects_old_wire_and_partial_plans() {
 }
 
 #[test]
-fn bare_and_bound_kernel_are_legacy_kernel() {
-    let bare = legacy_plan().encode_to_vec();
-    assert_eq!(decode_indexed(&bare).unwrap_err(), "legacy_kernel");
-    assert_eq!(bind(&bare, &[]).unwrap_err(), "legacy_kernel");
+fn bare_and_bound_unsupported_scans_are_rejected() {
+    let bare = unsupported_plan().encode_to_vec();
+    assert_eq!(
+        decode_indexed(&bare).unwrap_err(),
+        "unsupported physical scan"
+    );
+    assert_eq!(bind(&bare, &[]).unwrap_err(), "unsupported physical scan");
     assert_eq!(
         crate::sidecar::SidecarOverlay {
             ir_bytes: bare.clone(),
@@ -74,24 +77,18 @@ fn bare_and_bound_kernel_are_legacy_kernel() {
         }
         .encode()
         .unwrap_err(),
-        crate::sidecar::SidecarCodecError::Malformed("legacy_kernel".into())
+        crate::sidecar::SidecarCodecError::Malformed("unsupported physical scan".into())
     );
-    assert!(plan::validate(&bare, 0, |_| Ok(()))
-        .unwrap_err()
-        .contains("legacy_kernel"));
 
-    let mut bound = legacy_plan();
+    let mut bound = unsupported_plan();
     add_empty_bindings(&mut bound);
     let bound = bound.encode_to_vec();
     assert!(is_bound(&bound));
-    assert_eq!(unbind(&bound).unwrap_err(), "legacy_kernel");
+    assert_eq!(unbind(&bound).unwrap_err(), "unsupported physical scan");
     assert_eq!(
         crate::sidecar::SidecarOverlay::decode(&bound).unwrap_err(),
-        crate::sidecar::SidecarCodecError::Malformed("legacy_kernel".into())
+        crate::sidecar::SidecarCodecError::Malformed("unsupported physical scan".into())
     );
-    assert!(plan::validate(&bound, 0, |_| Ok(()))
-        .unwrap_err()
-        .contains("legacy_kernel"));
 }
 
 #[test]

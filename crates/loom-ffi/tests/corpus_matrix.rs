@@ -1,7 +1,7 @@
 //! P2-2: kloom / Lean / Rust interp / native JIT corpus matrix.
 //!
-//! Runs a fixed corpus of L2Core IR programs through every available
-//! execution backend and asserts cross-backend equivalence.
+//! Runs a fixed RecordBatch corpus through every available execution backend
+//! and asserts cross-backend equivalence.
 //!
 //! Backend availability is auto-detected:
 //!   - Rust interp: always available (ground truth)
@@ -16,8 +16,6 @@ use arrow_array::{
     ArrayRef, BooleanArray, Float32Array, Float64Array, Int32Array, Int64Array, RecordBatch,
 };
 use arrow_schema::{DataType, Field, Schema};
-use loom_ffi::arrow_semantic::ArrowSemanticPayload;
-use loom_ffi::arrow_semantic_codec::encode_arrow_semantic_container_payload;
 use loom_ffi::native_arrow_semantic::execute_native_arrow_semantic;
 
 // ── Corpus definitions ────────────────────────────────────────────────────
@@ -64,8 +62,8 @@ enum BackendResult {
     Error(String),
 }
 
-fn run_interp(bytes: &[u8]) -> BackendResult {
-    let report = execute_native_arrow_semantic(bytes);
+fn run_interp(batch: &RecordBatch) -> BackendResult {
+    let report = execute_native_arrow_semantic(batch);
     if !report.is_supported() {
         return BackendResult::Unsupported(format!("{:?}", report.diagnostics()));
     }
@@ -75,12 +73,41 @@ fn run_interp(bytes: &[u8]) -> BackendResult {
     }
 }
 
-fn run_jit(bytes: &[u8]) -> BackendResult {
-    // JIT backend requires the full production route (execute_arrow_semantic_codegen_production_route).
-    // For the corpus matrix, we mark JIT as "planned" — the production route
-    // tests in production_arrow_semantic_route.rs cover JIT equivalence.
-    let _ = bytes;
-    BackendResult::Unsupported("JIT corpus: use production_arrow_semantic_route tests".to_string())
+#[cfg(feature = "jit")]
+fn run_jit(batch: &RecordBatch) -> BackendResult {
+    use loom_ffi::jit::{
+        execute_arrow_semantic_codegen_production_route, ArrowSemanticCodegenRouteStatus,
+    };
+    use loom_ffi::runtime_abi::{
+        PredicateEnvelope, ProjectionSet, RuntimeSafetyPolicy, SplitDescriptor,
+    };
+
+    let route = execute_arrow_semantic_codegen_production_route(
+        batch,
+        &Default::default(),
+        ProjectionSet::All,
+        PredicateEnvelope::None,
+        SplitDescriptor::FullScan {
+            row_count: batch.num_rows() as u64,
+        },
+        RuntimeSafetyPolicy::default(),
+    );
+    if route.status != ArrowSemanticCodegenRouteStatus::NativeCandidate {
+        return BackendResult::Unsupported(format!("{:?}", route.diagnostics));
+    }
+    match route
+        .execution
+        .as_ref()
+        .and_then(|execution| execution.output())
+    {
+        Some(batch) => BackendResult::Ok(batch.clone()),
+        None => BackendResult::Error("JIT produced no output".to_string()),
+    }
+}
+
+#[cfg(not(feature = "jit"))]
+fn run_jit(_batch: &RecordBatch) -> BackendResult {
+    BackendResult::Unsupported("JIT feature is disabled".to_string())
 }
 
 // ── Matrix report ──────────────────────────────────────────────────────────
@@ -99,14 +126,10 @@ fn corpus_matrix_all_backends() {
     let mut report = HashMap::new();
 
     for case in &cases {
-        let payload =
-            ArrowSemanticPayload::from_record_batches(&[case.batch.clone()]).expect("payload");
-        let bytes = encode_arrow_semantic_container_payload(&payload).expect("encode LMC2");
-
         let mut row = MatrixRow::default();
 
         // Rust interp (always available, ground truth).
-        match run_interp(&bytes) {
+        match run_interp(&case.batch) {
             BackendResult::Ok(_batch) => {
                 row.interp = Some("ok".to_string());
             }
@@ -119,10 +142,10 @@ fn corpus_matrix_all_backends() {
         }
 
         // JIT (melior/LLVM).
-        let jit_result = run_jit(&bytes);
+        let jit_result = run_jit(&case.batch);
         match &jit_result {
             BackendResult::Ok(jit_batch) => {
-                if let BackendResult::Ok(interp_batch) = run_interp(&bytes) {
+                if let BackendResult::Ok(interp_batch) = run_interp(&case.batch) {
                     if jit_batch == &interp_batch {
                         row.jit = Some("ok (= interp)".to_string());
                     } else {
@@ -171,13 +194,19 @@ fn corpus_matrix_all_backends() {
         );
     }
 
-    // Assert all interp results are ok.
     for case in &cases {
         let row = report.get(case.name).unwrap();
         assert_eq!(
             row.interp.as_deref(),
             Some("ok"),
             "interp must pass for {}",
+            case.name
+        );
+        #[cfg(feature = "jit")]
+        assert_eq!(
+            row.jit.as_deref(),
+            Some("ok (= interp)"),
+            "JIT must match interp for {}",
             case.name
         );
     }

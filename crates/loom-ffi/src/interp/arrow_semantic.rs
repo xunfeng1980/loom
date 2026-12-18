@@ -1,11 +1,7 @@
-//! Arrow semantic artifact model for Phase 31.
+//! In-memory Arrow record batch model used by semantic validation.
 //!
-//! This module is the source-compatibility substrate for `LMA1`/`LMC2`.
-//! It intentionally models Arrow `ArrayData` trees instead of adding one
-//! Loom-specific layout node per Arrow type.
-//!
-//! **Phase 50.1: LMA1/LMC2 magic constants are out-of-TCB — retained for
-//! backward-compatible decode of existing test fixtures only.**
+//! The model intentionally represents Arrow `ArrayData` trees instead of
+//! adding one Loom-specific layout node per Arrow type.
 
 use std::sync::Arc;
 
@@ -14,12 +10,6 @@ use arrow_data::ArrayData;
 use arrow_schema::{Schema, SchemaRef};
 
 use loom_ir_core::error::LoomDecodeError;
-
-/// Loom container magic for Arrow semantic artifacts.
-pub const LMC2_MAGIC: &[u8; 4] = b"LMC2";
-
-/// Loom Arrow semantic payload magic.
-pub const LMA1_MAGIC: &[u8; 4] = b"LMA1";
 
 /// A verifier-visible Arrow record batch payload.
 #[derive(Debug, Clone)]

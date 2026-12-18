@@ -17,7 +17,6 @@ pub use interp::alp_params;
 pub use interp::arrow_buffer_lowering;
 pub use interp::arrow_builder_output;
 pub use interp::arrow_semantic;
-pub use interp::arrow_semantic_codec;
 pub use interp::arrow_semantic_verifier;
 pub use interp::artifact_types;
 pub use interp::decode_dialect;

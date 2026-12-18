@@ -74,8 +74,12 @@ def fixture_checks(db, jit, work):
         generated = Plan.FromString(raw)
         reference = FIXTURES / (filename + ".substrait")
         hand = Plan.FromString(reference.read_bytes())
+        decode_url = "type.googleapis.com/loom.scan.v1.DecodeScan"
+        for plan in (generated, hand):
+            read = plan.relations[0].root.input.read
+            assert read.extension_table.detail.type_url == decode_url
+            assert plan.expected_type_urls == [decode_url]
         assert generated.relations == hand.relations
-        assert generated.expected_type_urls == hand.expected_type_urls
         assert SOURCE.encode() not in raw
         queries = [sql, optimized(sql)]
         if jit:

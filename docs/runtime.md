@@ -40,8 +40,8 @@ without opening input; binding and execution apply fresh input and limits.
 `loom_ir_core::execution` defines the host-neutral `BackendSupport` and
 `StageError` types plus minimal `StaticBounds` and `RunLimits`. Portable uses
 these shared types through its existing `distribution::BackendCapability`
-compatibility export. Its JSON wire representation and displayed preflight
-errors remain unchanged. The other paths retain their current execution APIs.
+export. Its JSON wire representation and displayed preflight errors remain
+unchanged. The other paths retain their current execution APIs.
 
 A `HostNativeReader` sidecar routing result is a recommendation to the host,
 not authorization to open or read the input. The host policy decides whether
@@ -65,14 +65,12 @@ step traces with the production Rust entry point. These results do not establish
 a refinement from Substrait parsing or the Rust implementation, and do not cover
 NamedTable, physical inputs, floating point, text, Arrow, FFI, JIT or DuckDB.
 
-Reference-only Lean proofs cover modeled legacy L2Core reads, loop effects,
-typed append events and budgets. A separate pure-append theorem relates accepted
-Lean executions to a K-style chronological reference trace under its stated
-assumptions. Indexed proofs cover modeled ranges and FSST output bounds; Record
-layout checks remain executable Rust evidence. Legacy K compares acceptance and
-ordered read and append traces with the explicitly selected reference crate.
-The parser, Rust implementations, generated native code, Arrow ABI and format
-readers remain outside all of these model proofs.
+The L2S1 Lean model proves scoped relation, expression, schema and budget
+properties for its normalized VirtualTable/Filter/Project integer and Boolean
+fragment. Indexed proofs cover modeled ranges and FSST output bounds; Record
+layout checks remain executable Rust evidence. K compares finite L2S1 value,
+status and step traces with production execution. Parsers, Rust implementations,
+generated native code, Arrow ABI and format readers remain outside these proofs.
 
 ## Embed Loom
 
@@ -87,16 +85,15 @@ the [DuckDB extension](../contrib/duckdb-ext).
 | Validate and lower a scalar expression | `loom_udf_compile` |
 | Release returned strings or buffers | `loom_free_cstr`, `loom_free_bytes` |
 
-The retired Kernel extraction, verification, routing and decode ABI is not a
-fallback for L2S1 or Indexed readers. Bare and bound legacy Kernel plans fail
-closed.
+Only typed physical readers are exposed. Unregistered physical plans fail
+closed; there is no alternate extraction, verification, routing or decode ABI.
 
 ## Where the code lives
 
 | Directory | Responsibility |
 | --- | --- |
 | [crates](../crates) | Rust workspace. `substrait-l2core` owns the production L2S1 profile and evaluator. [IR core](../crates/loom-ir-core) and [scan extensions](../crates/loom-substrait-scan) define shared typed reads. [loom-ffi](../crates/loom-ffi) implements vector readers, scalar lowering and the supported C ABI. |
-| [contrib](../contrib) | [DuckDB extension](../contrib/duckdb-ext), [portable relational runtime](../contrib/sql-ext) and [K and Lean models](../contrib/kloom). `l2core-reference` is a separate, explicitly selected test workspace outside the default production workspace. |
+| [contrib](../contrib) | [DuckDB extension](../contrib/duckdb-ext), [portable relational runtime](../contrib/sql-ext) and [K and Lean models](../contrib/kloom). |
 | [assets](../assets) | Runnable plans, example inputs and [shared version fixtures](../assets/versions/README.md). |
 | [scripts](../scripts) | Build and integration checks. Crate-specific tests live with each crate. |
 | [benchmarks](../benchmarks/decoder) and [sandbox](../sandbox) | Standalone benchmark and isolation experiments. |
@@ -112,9 +109,6 @@ its metadata with `Unsupported` for payload emission. Malformed input is
 rejected. DuckDB's `loom_scan` has no Vortex producer.
 
 For file bindings, use the [producer guide](substrait.md#bind-an-indexedscan-to-files).
-Production crates must not depend on `contrib/l2core-reference`; the legacy
-interpreter, decoder and full verifier are test-oracle code only. The production
-residue and dependency scan enforces this single-path boundary.
 
 ## Test changes
 
@@ -122,10 +116,8 @@ Run from the repository root. Choose the checks for the components you changed.
 
 | Command | Coverage |
 | --- | --- |
-| `cargo test --release --locked --workspace --no-default-features` | Default production workspace, including `substrait-l2core` and the Lance and Vortex SDK adapters. Requires `protoc` and `rg`; the legacy reference is excluded. |
-| `cargo test --release --locked -p substrait-l2core --no-default-features` | L2S1 profile, NamedTable/VirtualTable/ExtensionTable behavior, evaluator, limits and legacy rejection tests. |
-| `bash conformance/formal/run-reference-tests.sh` | Independent legacy Rust and Lean differential tests through `contrib/l2core-reference/Cargo.toml` only. A missing manifest is a TODO failure. |
-| `python3 conformance/formal/check-production-residue.py` | Production source and reachable normal/build dependency scan for legacy L2Core execution APIs and reference packages. |
+| `cargo test --release --locked --workspace --no-default-features` | Default production workspace, including `substrait-l2core` and the Lance and Vortex SDK adapters. Requires `protoc` and `rg`. |
+| `cargo test --release --locked -p substrait-l2core --no-default-features` | L2S1 profile, NamedTable/VirtualTable/ExtensionTable behavior, evaluator and limits. |
 | `cargo test --manifest-path fuzz/Cargo.toml --locked` | Deterministic interpreter/JIT differential seeds and oracle checks. Coverage-guided runs additionally need nightly and cargo-fuzz; see [fuzz README](../fuzz/README.md). |
 | `cargo test --release --locked -p loom-mcap-ingress && python3 conformance/mcap/check.py` | Bounded MCAP M1 container checks and the real rosbag2 sample. |
 | `node conformance/kaitai/real-check.cjs --offline --suite core` | Four original Kaitai layouts against independently sourced real-producer samples. |

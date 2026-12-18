@@ -35,8 +35,8 @@
     <article class="card"><span class="tag">完成</span><h3>JIT 差分 fuzz</h3><p>独立 workspace 和两个 libFuzzer target，覆盖合法计划、定向损坏、任意分片、预算和 poison。</p><ul><li>13 项确定性测试通过</li><li>修复预算豁免漏报</li><li>CI 每个 target 60 秒短跑</li></ul></article>
     <article class="card"><span class="tag">完成</span><h3>真实格式样本</h3><p>四个原始布局都有真实生产者、完整 provenance、许可证、冻结 expected 和独立 native reader。</p><ul><li>19 个结构截断全部拒绝</li><li>buffered / native / 1-byte stream</li><li>原 20 KSY 结果无回归</li></ul></article>
     <article class="card"><span class="tag">完成</span><h3>MCAP M0/M1</h3><p>新增独立 ingress crate，固定官方 rosbag2 样本及官方 SDK oracle。</p><ul><li>17 项测试通过</li><li>容器 / summary / CRC / uncompressed chunk</li><li>默认 gate 核对全部 7 条消息及 SHA</li></ul></article>
-    <article class="card"><span class="tag">完成</span><h3>窗口 windows-v1</h3><p>新增 Rust 事件 API 和 opt-in NDJSON 协议，legacy 默认输出保持兼容。</p><ul><li>window / end / error</li><li>源行范围、实际 backend、稳定错误码</li><li>20 项 JIT streaming 测试通过</li></ul></article>
-    <article class="card"><span class="tag">完成</span><h3>Portable 控制面</h3><p>共享 BackendSupport、StageError、StaticBounds 和 RunLimits，原公共路径保持兼容。</p><ul><li>82 项 ir-core 测试通过</li><li>显式与 Auto 阶段码一致</li><li>prepared/cache 不携带权限</li></ul></article>
+    <article class="card"><span class="tag">完成</span><h3>窗口 windows-v1</h3><p>新增 Rust 事件 API 和 opt-in NDJSON 协议，默认 JSON lines 输出保持不变。</p><ul><li>window / end / error</li><li>源行范围、实际 backend、稳定错误码</li><li>20 项 JIT streaming 测试通过</li></ul></article>
+    <article class="card"><span class="tag">完成</span><h3>Portable 控制面</h3><p>共享 BackendSupport、StageError、StaticBounds 和 RunLimits，统一公共控制面。</p><ul><li>82 项 ir-core 测试通过</li><li>显式与 Auto 阶段码一致</li><li>prepared/cache 不携带权限</li></ul></article>
     <article class="card"><span class="tag">完成</span><h3>形式化证据基线</h3><p>机器可读地区分模型定理、Rust 检查、差分和外部 oracle，不再混用“已验证”表述。</p><ul><li>18 个 coverage 条目</li><li>52 个本地文档链接通过</li><li>未新增或虚报证明</li></ul></article>
   </div>
 </section>
@@ -64,8 +64,8 @@
     <div class="node"><b>证据与协议</b><small>window event / oracle / coverage</small></div>
   </div>
   <div class="grid two">
-    <div class="box"><h3>已具备</h3><ul><li>host-owned 输入、授权、backend 和累计预算</li><li>可恢复 RecordInput 与有界单 session streaming</li><li>旧 Execution API 和 legacy CLI 兼容</li><li>真实 Kaitai 与 MCAP 的可重复离线证据</li><li>独立 JIT 差分 fuzz 和公开形式化覆盖边界</li></ul></div>
-    <div class="box"><h3>仍未宣称</h3><ul><li>完整 Kaitai、SQL、ROS 2 或 MCAP 兼容</li><li>zstd、Twist/CDR、ChunkIndex 查询</li><li>持久 checkpoint、跨进程恢复、exactly-once</li><li>DuckDB streaming 或 JIT row windows</li><li>RecordInput/SQL/LLVM 端到端形式化证明</li></ul></div>
+    <div class="box"><h3>已具备</h3><ul><li>host-owned 输入、授权、backend 和累计预算</li><li>可恢复 RecordInput 与有界单 session streaming</li><li>统一的 Execution API 和 CLI 事件输出</li><li>真实 Kaitai 与 MCAP 的可重复离线证据</li><li>独立 JIT 差分 fuzz 和公开形式化覆盖边界</li></ul></div>
+    <div class="box"><h3>仍未宣称</h3><ul><li>完整 Kaitai、SQL、ROS 2 或 MCAP 支持</li><li>zstd、Twist/CDR、ChunkIndex 查询</li><li>持久 checkpoint、跨进程恢复、exactly-once</li><li>DuckDB streaming 或 JIT row windows</li><li>RecordInput/SQL/LLVM 端到端形式化证明</li></ul></div>
   </div>
 </section>
 <section id="next">
@@ -76,11 +76,11 @@
     <tr><td><span class="next">P1 · 一致性</span></td><td>guard-page fuzz、nightly 长跑、更多真实变体和 cache/错误矩阵</td><td>无未解释 mismatch，artifact 可重放并结构化缩减</td></tr>
     <tr><td><span class="next">P1 · 恢复</span></td><td>不可变输入 replay、确定性窗口 ID、payload hash、幂等发布账本</td><td>sink/checkpoint 前后崩溃测试不丢失，同 ID 不同 hash fail closed</td></tr>
     <tr><td><span class="next">P1+ · 证明</span></td><td>RecordInput → Streaming → SQL core → JIT 抽象 IR</td><td>模型定理、规范 trace 和 Rust 差分各自标明，不宣称机器码端到端证明</td></tr>
-    <tr><td><span class="next">P1+ · 控制面</span></td><td>FunctionFacts、RunLimits、输入句柄绑定，逐 adapter 迁移</td><td>legacy 兼容，权限不进入 cache，MCP 不被迫改成 Substrait</td></tr>
+    <tr><td><span class="next">P1+ · 控制面</span></td><td>FunctionFacts、RunLimits、输入句柄绑定，逐 adapter 迁移</td><td>权限不进入 cache，MCP 不被迫改成 Substrait</td></tr>
   </tbody></table></div>
   <div class="callout"><strong>当前结论：</strong>P0 已形成可继续迭代的工程基线。下一阶段最重要的不是再增加孤立功能，而是完成真实 MCAP 消息闭环，并让 fuzz、恢复和形式化模型复用本轮统一的窗口与控制面契约。</div>
 </section>
 </main>
-<footer><span>Loom · 整体状态与 P0 进展 · 2026-12-17</span><span><a href="2026-12-17-jit-fuzz-formats-streaming.html">查看七专题完整技术分析</a></span></footer>
+<footer><span>Loom · 整体状态与 P0 进展 · 2026-12-17</span><span><a href="../runtime.md">查看当前执行与验证边界</a></span></footer>
 </body>
 </html>

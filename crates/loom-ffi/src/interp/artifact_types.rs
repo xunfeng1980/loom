@@ -150,10 +150,7 @@ pub struct ArtifactVerificationFacts {
 
     pub tcb_status: Option<String>,
 
-    /// Production role of the artifact kind.
-    /// "dev-time-reference-packaging" for LMC2/LMA1;
-    /// "distribution-container" for LMC1 (backward compat);
-    /// None when unspecified.
+    /// Production role of the artifact kind, when specified.
     pub artifact_role: Option<String>,
 }
 
@@ -257,152 +254,222 @@ impl ArtifactVerificationReport {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Arrow-semantic artifact verification (plan 52-01: paths 1+2 live here)
-// ---------------------------------------------------------------------------
-// The full `verify_artifact` has three code paths:
-//   1. Arrow semantic payload (LMA1)     — all deps in loom-common
-//   2. Arrow semantic container (LMC2)   — all deps in loom-common
-//   3. LMC1 container                    — needs legacy container packaging (stays in loom-container)
-//
-// In plan 52-01, paths 1+2 are available here. Path 3 is handled by
-// loom-container which re-exports this function plus its own LMC1 path.
-
-use super::arrow_semantic_codec::{
-    arrow_semantic_container_feature_names, decode_arrow_semantic_container,
-    decode_arrow_semantic_payload, is_arrow_semantic_container, is_arrow_semantic_payload,
-};
+use arrow_array::RecordBatch;
+use loom_ir_core::indexed::{Kind, Plan as IndexedPlan};
+use loom_ir_core::sidecar::SidecarOverlay;
+use loom_ir_core::substrait;
+use loom_substrait_scan::record;
+use substrait_prost::{r#type as ty, Type};
 
 pub fn verify_artifact(
     bytes: &[u8],
     _registry: &crate::l2_kernel_registry::L2KernelRegistry,
-    options: &ArtifactVerificationOptions,
+    _options: &ArtifactVerificationOptions,
 ) -> ArtifactVerificationReport {
-    if is_arrow_semantic_payload(bytes) {
-        return verify_arrow_semantic_artifact(bytes, options);
+    if let Ok(input) = record::verify_input(bytes) {
+        let output_schema = match substrait_output_schema(
+            input.columns().iter().map(|(name, _)| name.as_str()),
+            input.columns().iter().map(|(_, data_type)| data_type),
+        ) {
+            Ok(schema) => schema,
+            Err(diagnostic) => return ArtifactVerificationReport::rejected(vec![diagnostic]),
+        };
+        return accepted_physical_facts("RecordInput", "RecordInput", output_schema, None);
     }
 
-    if is_arrow_semantic_container(bytes) {
-        return verify_arrow_semantic_container_artifact(bytes, options);
+    if let Ok(projection) = loom_substrait_scan::decode(bytes) {
+        let output_schema = indexed_output_schema(&projection.ranges.fields);
+        return accepted_physical_facts(
+            "Substrait",
+            "FixedWidthScan",
+            output_schema,
+            Some(projection.rows),
+        );
     }
 
-    // LMC1 path: not available in loom-common (needs legacy container packaging).
-    // Callers of this function (native_arrow_semantic, etc.) only pass
-    // Arrow-semantic artifacts through here.
-    ArtifactVerificationReport::unsupported(vec![ArtifactVerificationDiagnostic::new(
-        ArtifactVerificationStage::Container,
-        "unsupported-container",
-        "$.container",
-        "LMC1 container verification requires loom-container",
+    if let Ok(overlay) = SidecarOverlay::decode(bytes) {
+        if substrait::is_indexed(&overlay.ir_bytes) {
+            return match IndexedPlan::verified(&overlay) {
+                Ok((plan, rows)) => accepted_physical_facts(
+                    "Indexed",
+                    "Indexed",
+                    indexed_output_schema(&plan.fields),
+                    Some(rows),
+                ),
+                Err(error) => rejected_artifact("invalid-indexed", "$.indexed", error),
+            };
+        }
+    }
+
+    match loom_substrait_scan::validate_plan(bytes, 0) {
+        Ok(plan) => {
+            let root = plan.root();
+            let output_schema = match substrait_output_schema(
+                root.names.iter().map(String::as_str),
+                plan.output_types().iter(),
+            ) {
+                Ok(schema) => schema,
+                Err(diagnostic) => return ArtifactVerificationReport::rejected(vec![diagnostic]),
+            };
+            accepted_physical_facts("Substrait", "Substrait", output_schema, None)
+        }
+        Err(error) => {
+            ArtifactVerificationReport::unsupported(vec![ArtifactVerificationDiagnostic::new(
+                ArtifactVerificationStage::Container,
+                "unsupported-artifact",
+                "$.artifact",
+                format!(
+                    "expected a supported Substrait, Indexed, or RecordInput artifact: {error}"
+                ),
+            )])
+        }
+    }
+}
+
+pub fn verify_record_batch(batch: &RecordBatch) -> ArtifactVerificationReport {
+    let semantic = match super::arrow_semantic::ArrowSemanticBatch::from_record_batch(batch) {
+        Ok(batch) => batch,
+        Err(error) => {
+            return rejected_artifact("invalid-record-batch", "$.record_batch", error.to_string())
+        }
+    };
+    let verification = super::arrow_semantic_verifier::verify_arrow_semantic_batch(&semantic);
+    if !verification.is_ok() {
+        return ArtifactVerificationReport::rejected(
+            verification
+                .diagnostics()
+                .iter()
+                .map(|diagnostic| {
+                    ArtifactVerificationDiagnostic::new(
+                        ArtifactVerificationStage::L1Structural,
+                        "invalid-record-batch",
+                        &diagnostic.path,
+                        &diagnostic.message,
+                    )
+                })
+                .collect(),
+        );
+    }
+
+    let output_schema = batch
+        .schema()
+        .fields()
+        .iter()
+        .map(|field| ArtifactOutputSchemaFact {
+            builder_id: field.name().clone(),
+            arrow_type: field.data_type().clone(),
+            nullable: field.is_nullable(),
+        })
+        .collect();
+    accepted_physical_facts(
+        "RecordBatch",
+        "Arrow RecordBatch",
+        output_schema,
+        Some(batch.num_rows() as u64),
+    )
+}
+
+fn accepted_physical_facts(
+    artifact_kind: &str,
+    payload_kind: &str,
+    output_schema: Vec<ArtifactOutputSchemaFact>,
+    row_count_bound: Option<u64>,
+) -> ArtifactVerificationReport {
+    let mut facts = ArtifactVerificationFacts::new(artifact_kind);
+    facts.payload_kind = Some(payload_kind.to_string());
+    facts.schema_section_present = true;
+    facts.row_count_bound = row_count_bound;
+    facts.output_schema = output_schema;
+    ArtifactVerificationReport::accepted(facts)
+}
+
+fn rejected_artifact(code: &str, path: &str, message: String) -> ArtifactVerificationReport {
+    ArtifactVerificationReport::rejected(vec![ArtifactVerificationDiagnostic::new(
+        ArtifactVerificationStage::L1Structural,
+        code,
+        path,
+        message,
     )])
 }
 
-fn verify_arrow_semantic_container_artifact(
-    bytes: &[u8],
-    options: &ArtifactVerificationOptions,
-) -> ArtifactVerificationReport {
-    let container = match decode_arrow_semantic_container(bytes) {
-        Ok(container) => container,
-        Err(err) => {
-            return ArtifactVerificationReport::rejected(vec![
-                ArtifactVerificationDiagnostic::new(
-                    ArtifactVerificationStage::Container,
-                    "arrow-semantic-container",
-                    "$.lmc2",
-                    err.to_string(),
-                ),
-            ]);
-        }
-    };
-    let payload = match decode_arrow_semantic_payload(&container.payload) {
-        Ok(payload) => payload,
-        Err(err) => {
-            return ArtifactVerificationReport::rejected(vec![
-                ArtifactVerificationDiagnostic::new(
-                    ArtifactVerificationStage::L1Structural,
-                    "arrow-semantic-payload",
-                    "$.lmc2.payload",
-                    err.to_string(),
-                ),
-            ]);
-        }
-    };
-
-    let mut facts = ArtifactVerificationFacts::new("LMC2");
-    facts.container_version = Some(container.version);
-    facts.required_features = arrow_semantic_container_feature_names(container.required_features)
-        .into_iter()
-        .map(str::to_string)
-        .collect();
-    facts.optional_features = arrow_semantic_container_feature_names(container.optional_features)
-        .into_iter()
-        .map(str::to_string)
-        .collect();
-    facts.payload_kind = Some("Arrow semantic payload".to_string());
-    facts.schema_section_present = true;
-    facts.row_count_bound = Some(payload.row_count() as u64);
-    if options.compute_lowering_readiness {
-        facts.lowering_ready = ArtifactLoweringReadiness::with_diagnostic(
-            Some(
-                options
-                    .lowering_backend
-                    .clone()
-                    .unwrap_or_else(|| "textual-mlir".to_string()),
-            ),
-            ArtifactLoweringDiagnostic::new(
-                "arrow-semantic-lowering-deferred",
-                "$.facts.lowering_ready",
-                "Arrow semantic artifacts are verifier-accepted but not native-lowering ready",
-            ),
-        );
-    }
-
-    facts.tcb_status = Some("out-of-tcb".to_string());
-    facts.artifact_role = Some("dev-time-reference-packaging".to_string());
-
-    ArtifactVerificationReport::accepted(facts)
+fn indexed_output_schema(fields: &[loom_ir_core::indexed::Field]) -> Vec<ArtifactOutputSchemaFact> {
+    fields
+        .iter()
+        .map(|field| {
+            let mut arrow_type = match field.kind {
+                Kind::I32 => DataType::Int32,
+                Kind::I64 => DataType::Int64,
+                Kind::F32 => DataType::Float32,
+                Kind::F64 => DataType::Float64,
+                Kind::Utf8 => DataType::Utf8,
+                Kind::Binary => DataType::Binary,
+            };
+            if field.dimension != 0 {
+                arrow_type = DataType::FixedSizeList(
+                    arrow_schema::Field::new("item", arrow_type, false).into(),
+                    field.dimension as i32,
+                );
+            }
+            ArtifactOutputSchemaFact {
+                builder_id: field.name.clone(),
+                arrow_type,
+                nullable: field.nullable,
+            }
+        })
+        .collect()
 }
 
-fn verify_arrow_semantic_artifact(
-    bytes: &[u8],
-    options: &ArtifactVerificationOptions,
-) -> ArtifactVerificationReport {
-    let payload = match decode_arrow_semantic_payload(bytes) {
-        Ok(payload) => payload,
-        Err(err) => {
-            return ArtifactVerificationReport::rejected(vec![
-                ArtifactVerificationDiagnostic::new(
-                    ArtifactVerificationStage::L1Structural,
-                    "arrow-semantic-payload",
-                    "$.payload",
-                    err.to_string(),
-                ),
-            ]);
-        }
-    };
-
-    let mut facts = ArtifactVerificationFacts::new("LMA1");
-    facts.payload_kind = Some("Arrow semantic payload".to_string());
-    facts.schema_section_present = true;
-    facts.row_count_bound = Some(payload.row_count() as u64);
-    if options.compute_lowering_readiness || options.lowering_backend.is_some() {
-        facts.lowering_ready = ArtifactLoweringReadiness::with_diagnostic(
-            Some(
-                options
-                    .lowering_backend
-                    .clone()
-                    .unwrap_or_else(|| "textual-mlir".to_string()),
-            ),
-            ArtifactLoweringDiagnostic::new(
-                "arrow-semantic-lowering-deferred",
-                "$.facts.lowering_ready",
-                "Arrow semantic artifacts are verifier-accepted but not native-lowering ready",
-            ),
-        );
+fn substrait_output_schema<'a>(
+    names: impl IntoIterator<Item = &'a str>,
+    types: impl IntoIterator<Item = &'a Type>,
+) -> Result<Vec<ArtifactOutputSchemaFact>, ArtifactVerificationDiagnostic> {
+    let names = names.into_iter().collect::<Vec<_>>();
+    let types = types.into_iter().collect::<Vec<_>>();
+    if names.len() != types.len() {
+        return Err(ArtifactVerificationDiagnostic::new(
+            ArtifactVerificationStage::Facts,
+            "invalid-output-schema",
+            "$.facts.output_schema",
+            "output field names and types have different lengths",
+        ));
     }
+    names
+        .into_iter()
+        .zip(types)
+        .map(|(name, data_type)| {
+            let (arrow_type, nullable) = substrait_arrow_type(data_type).ok_or_else(|| {
+                ArtifactVerificationDiagnostic::new(
+                    ArtifactVerificationStage::Facts,
+                    "unsupported-output-type",
+                    "$.facts.output_schema",
+                    format!("output field '{name}' has no supported Arrow equivalent"),
+                )
+            })?;
+            Ok(ArtifactOutputSchemaFact {
+                builder_id: name.to_string(),
+                arrow_type,
+                nullable,
+            })
+        })
+        .collect()
+}
 
-    facts.tcb_status = Some("out-of-tcb".to_string());
-    facts.artifact_role = Some("dev-time-reference-packaging".to_string());
-
-    ArtifactVerificationReport::accepted(facts)
+fn substrait_arrow_type(data_type: &Type) -> Option<(DataType, bool)> {
+    let kind = data_type.kind.as_ref()?;
+    macro_rules! scalar {
+        ($value:expr, $arrow:expr) => {{
+            let nullable = $value.nullability() == ty::Nullability::Nullable;
+            Some(($arrow, nullable))
+        }};
+    }
+    match kind {
+        ty::Kind::Bool(value) => scalar!(value, DataType::Boolean),
+        ty::Kind::I32(value) => scalar!(value, DataType::Int32),
+        ty::Kind::I64(value) => scalar!(value, DataType::Int64),
+        ty::Kind::Fp32(value) => scalar!(value, DataType::Float32),
+        ty::Kind::Fp64(value) => scalar!(value, DataType::Float64),
+        ty::Kind::String(value) => scalar!(value, DataType::Utf8),
+        ty::Kind::Binary(value) => scalar!(value, DataType::Binary),
+        _ => None,
+    }
 }

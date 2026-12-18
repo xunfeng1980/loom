@@ -62,8 +62,8 @@ indexes **all** entries in `Plan.relations`.
   the binary leaf supplied as `substrait_bytes`. This is mutually exclusive
   with the `substrait` path argument. An IndexedScan keeps the original
   leaf's producer, digest and binding. Use one bound leaf per plan and
-  reference it for reuse. A legacy Kernel leaf is rejected even when its
-  binding is otherwise valid.
+  reference it for reuse. An unregistered physical leaf is rejected even when
+  its binding is otherwise valid.
 - [Rust validation](../crates/loom-ir-core/src/substrait/plan) checks every
   PlanRel, resolves reachable detached trees and rejects cycles, unknown
   wire fields, unsupported semantic enhancements and invalid expressions.
@@ -218,13 +218,9 @@ cumulative `RunLimits`; producer-declared scratch, builder-event or constraint
 budgets do not replace them. Buffered output is atomic on failure. Static
 validation, host authorization and execution are separate stages.
 
-The retired `loom.physical.v1.Kernel` message is not an L2S1 input, including
-when the Plan carries `loom.physical.v1.Bindings` for an Indexed-style file.
-Bare and bound legacy Kernel plans return `legacy_kernel` at the production boundary. No old interpreter, JIT, FFI, DuckDB or host-native route
-may accept them. Their copied implementation and RON tooling live only in
-`contrib/l2core-reference`, outside the default workspace, for explicit
-differential tests. The legacy Lean/K theorems do not prove this new production
-relation/evaluator path.
+Unregistered extension payloads are rejected before input access. Producers
+must use the registered physical messages above rather than inventing new
+execution-specific encodings.
 
 ## Build a physical read
 
@@ -292,17 +288,15 @@ target/release/loom sidecar generate orders.parquet
 ```
 
 For an anonymous RecordInput or DecodeInput, the host provides authorized
-input bytes and fresh limits at execution. For a file scan, regenerate Indexed
-bindings from the original data. Old Kernel, L2IR, LIX1, RON and
-length-prefixed sidecars require regeneration from the source layout as
-standard Substrait; there is no production compatibility fallback.
+input bytes and fresh limits at execution. For a file scan, generate Indexed
+bindings from the original data and keep the plan and inputs immutable.
 
 The [formal checks](../contrib/kloom/docs/SEMANTICS.md) include a scoped L2S1
 Lean model for normalized VirtualTable/Filter/Project programs over nullable
 integer and Boolean expressions, an independent K semantics and finite Rust
 differential vectors. General theorems cover the successful bounded-to-reference
-implication, schema/nullability and modeled resource properties. NamedTable, RecordInput,
-DecodeInput, floats, text, the Protobuf parser, Rust implementation refinement,
-host binding, LLVM, Arrow and FFI remain outside those model proofs. Scoped
-legacy reference models, the pure-append refinement, Indexed theorems and Record
-implementation checks retain their separate boundaries.
+implication, schema/nullability and modeled resource properties. NamedTable,
+RecordInput, DecodeInput, floats, text, the Protobuf parser, Rust implementation
+refinement, host binding, LLVM, Arrow and FFI remain outside those model proofs.
+Indexed theorems and Record implementation checks retain their separate
+boundaries.

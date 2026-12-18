@@ -60,8 +60,8 @@ fn runtime_cache_key() -> RuntimeCacheKey {
 fn lowering_facts() -> ProductionLoweringFacts {
     ProductionLoweringFacts {
         backend: ProductionLoweringBackend::LoomDecodeDialect,
-        artifact_kind: "LMC1".to_string(),
-        payload_kind: "LMT1 table".to_string(),
+        artifact_kind: "RecordBatch".to_string(),
+        payload_kind: "Arrow RecordBatch".to_string(),
         constraints_discharged: false,
         shape: ProductionLoweringShape::PrimitiveTable {
             row_count: 4,

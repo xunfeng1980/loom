@@ -2,7 +2,7 @@
 //!
 //! Every public entry point contains panics at the C boundary. Execution is
 //! provided by the typed Indexed/FixedWidth readers and bounded DecodeScan;
-//! legacy Kernel verification, routing and interpreter fallback are retired.
+//! alternate physical verification, routing and interpreter fallback are retired.
 //!
 //! # Error codes
 //!

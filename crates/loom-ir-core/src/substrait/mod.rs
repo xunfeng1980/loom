@@ -18,7 +18,6 @@ pub(crate) use index::{decode_indexed, encode_indexed};
 #[cfg(test)]
 mod tests;
 
-const LEGACY_KERNEL: &str = concat!("type.googleapis.com/loom.physical.v1.", "Kernel");
 const INDEXED: &str = "type.googleapis.com/loom.physical.v1.IndexedScan";
 const BINDINGS: &str = "type.googleapis.com/loom.physical.v1.Bindings";
 const MAX_BYTES: usize = 128 << 20;
@@ -211,9 +210,6 @@ fn physical_type(plan: &Plan) -> Result<&str, String> {
     let [url] = plan.expected_type_urls.as_slice() else {
         return Err("expected one physical scan URL".into());
     };
-    if url == LEGACY_KERNEL {
-        return Err("legacy_kernel".into());
-    }
     if url != INDEXED {
         return Err("unsupported physical scan".into());
     }

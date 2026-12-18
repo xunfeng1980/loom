@@ -6,8 +6,8 @@
 // Verified Indexed plans stream projected windows into DuckDB vectors.
 // Bounded DecodeScan programs use the typed decoder path.
 //
-// Failed binds raise SQL errors. Legacy Kernel plans and execution fallback
-// are rejected before any rows become visible.
+// Failed binds raise SQL errors. Unsupported physical plans and execution
+// fallback are rejected before any rows become visible.
 // The optional scalar JIT links LLVM separately from the Rust scan runtime.
 //
 // Scans own their bind and global state. Scalar UDF plans are immutable.
@@ -283,7 +283,7 @@ static void FillVector(Vector &vec, const LogicalType &type, const ArrowArray *c
 
 // A bound IndexedScan uses the same validation and execution path whether the
 // caller supplied its location or DuckDB discovered it. Every other bound
-// profile, including legacy Kernel, is a bind error.
+// profile, including unregistered physical types, is a bind error.
 static shared_ptr<ScanSource> OpenBoundPlan(const string &path, uint64_t version,
                                             const uint8_t *overlay_bytes, uintptr_t overlay_len,
                                             uint64_t &rows) {

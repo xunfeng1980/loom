@@ -75,13 +75,12 @@ bytes. An unsupported column can prevent generation for the entire file,
 including a numeric column with an unsupported compressed layout or a
 low-cardinality string column with bit-packed dictionary indices.
 
-## Compatibility, validation and cost
+## Validation and cost
 
 Both paths use a single Substrait 0.110.0 `Plan`. The current
 [nine-file matrix](duckdb-file-versions.md), snapshots and richer columns use
 [`loom.physical.v1.IndexedScan`](../crates/loom-ir-core/physical.proto).
-Contiguous layouts may use FixedWidthScan. Legacy Kernel plans are rejected;
-they are not regenerated internally as Indexed plans.
+Contiguous layouts may use FixedWidthScan.
 Each group identifies a file and row count. Its columns contain ordered
 spans and optional page tails or FSST table offsets and row ends.
 `Plan.advanced_extensions.enhancement` carries the input bindings.

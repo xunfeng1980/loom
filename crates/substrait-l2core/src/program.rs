@@ -17,7 +17,6 @@ use substrait_prost::{
 };
 
 pub const MAX_PLAN_BYTES: usize = 64 * 1024;
-const LEGACY_KERNEL: &str = "type.googleapis.com/loom.physical.v1.Kernel";
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Schema {
@@ -497,10 +496,6 @@ fn inspect_relation(rel: Option<&Rel>) -> Result<Source> {
                         let url = table.detail.as_ref().map(|d| d.type_url.as_str());
                         match url {
                             Some(program::INPUT_URL | record::URL) => Ok(Source::Anonymous),
-                            Some(LEGACY_KERNEL) => Err(Error::validate(
-                                "legacy_kernel",
-                                "legacy Kernel reads are not accepted by L2S1",
-                            )),
                             _ => Err(Error::validate(
                                 "unsupported_read",
                                 "ExtensionTable must be RecordInput or DecodeInput",
