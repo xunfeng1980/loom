@@ -1,13 +1,12 @@
-//! Raw Parquet bytes go directly into both public decoders.
-use std::ffi::CStr;
+//! Raw Parquet bytes are read through the typed Indexed C ABI.
+use std::ffi::{c_void, CString};
+use std::io::Write;
 use std::sync::Arc;
 
 use arrow::ffi::{from_ffi, FFI_ArrowArray, FFI_ArrowSchema};
-use arrow_array::{Int32Array, Int64Array, RecordBatch, StructArray};
-use arrow_ipc::reader::StreamReader;
+use arrow_array::{make_array, ArrayRef, Int32Array, Int64Array, RecordBatch};
 use arrow_schema::{DataType, Field, Schema};
-use loom_ffi::ffi::{loom_decode, loom_decode_carray, loom_free_bytes, loom_free_cstr};
-use loom_ir_core::substrait::{decode_l2core_program, encode_l2core_program};
+use loom_ffi::indexed_scan::{loom_index_close, loom_index_open, loom_index_read};
 use loom_ir_core::sidecar::{compute_chunk_hash, SidecarOverlay};
 use loom_parquet_ingress::generate_physical_sidecar;
 use parquet::arrow::ArrowWriter;
@@ -43,57 +42,56 @@ fn parquet(batch: &RecordBatch, props: WriterPropertiesBuilder) -> Vec<u8> {
     buf
 }
 
-fn carray(file: &[u8], sidecar: &SidecarOverlay) -> Result<RecordBatch, i32> {
+fn decode(file: &[u8], sidecar: &SidecarOverlay) -> Result<RecordBatch, i32> {
+    let mut host = tempfile::NamedTempFile::new().unwrap();
+    host.write_all(file).unwrap();
+    let path = CString::new(host.path().to_str().unwrap()).unwrap();
     let bytes = sidecar.encode().unwrap();
-    let mut schema = FFI_ArrowSchema::empty();
-    let mut array = FFI_ArrowArray::empty();
+    let mut index = std::ptr::null_mut();
+    let mut rows = 0;
+    let mut ffi_schema = FFI_ArrowSchema::empty();
     let rc = unsafe {
-        loom_decode_carray(
+        loom_index_open(
+            path.as_ptr(),
+            0,
             bytes.as_ptr(),
             bytes.len(),
-            file.as_ptr(),
-            file.len(),
-            std::ptr::from_mut(&mut schema).cast(),
-            std::ptr::from_mut(&mut array).cast(),
+            &mut index,
+            &mut rows,
+            std::ptr::from_mut(&mut ffi_schema).cast::<c_void>(),
         )
     };
     if rc != 0 {
         return Err(rc);
     }
-    let data = unsafe { from_ffi(array, &schema) }.unwrap();
-    Ok(RecordBatch::from(StructArray::from(data)))
-}
-
-fn ipc(file: &[u8], sidecar: &SidecarOverlay) -> (String, Vec<u8>) {
-    let bytes = sidecar.encode().unwrap();
-    let mut json = std::ptr::null();
-    let mut out = std::ptr::null_mut();
-    let mut len = 0;
-    unsafe {
-        assert_eq!(
-            loom_decode(
-                bytes.as_ptr(),
-                bytes.len(),
-                file.as_ptr(),
-                file.len(),
-                &mut json,
-                &mut out,
-                &mut len
-            ),
-            0
-        );
-        let result = (
-            CStr::from_ptr(json).to_str().unwrap().to_owned(),
-            std::slice::from_raw_parts(out, len).to_vec(),
-        );
-        assert_eq!(loom_free_cstr(json.cast_mut()), 0);
-        assert_eq!(loom_free_bytes(out, len), 0);
-        result
+    assert!(!index.is_null());
+    let schema = Schema::try_from(&ffi_schema).unwrap();
+    let mut columns = Vec::<ArrayRef>::new();
+    for (column, field) in schema.fields().iter().enumerate() {
+        let mut array = FFI_ArrowArray::empty();
+        let rc = unsafe {
+            loom_index_read(
+                index,
+                column,
+                0,
+                rows,
+                std::ptr::from_mut(&mut array).cast::<c_void>(),
+            )
+        };
+        if rc != 0 {
+            unsafe { loom_index_close(index) };
+            return Err(rc);
+        }
+        let column_schema = FFI_ArrowSchema::try_from(field.as_ref()).unwrap();
+        let data = unsafe { from_ffi(array, &column_schema) }.unwrap();
+        columns.push(make_array(data));
     }
+    unsafe { loom_index_close(index) };
+    Ok(RecordBatch::try_new(Arc::new(schema), columns).unwrap())
 }
 
 #[test]
-fn original_file_round_trips_with_absolute_windows_and_relative_reads() {
+fn original_file_round_trips_with_indexed_windows() {
     for original in [
         batch().project(&[0]).unwrap(),
         batch(),
@@ -101,24 +99,12 @@ fn original_file_round_trips_with_absolute_windows_and_relative_reads() {
     ] {
         let file = parquet(&original, plain());
         let sidecar = generate_physical_sidecar(&file).unwrap();
-        assert_eq!(carray(&file, &sidecar).unwrap(), original);
-        let (json, bytes) = ipc(&file, &sidecar);
-        assert!(json.contains("\"route\":\"loom-native\""));
-        let mut reader = StreamReader::try_new(bytes.as_slice(), None).unwrap();
-        assert_eq!(reader.next().unwrap().unwrap(), original);
-        assert!(reader.next().is_none());
-        let mut end = 0;
-        for binding in &sidecar.bindings {
-            let (start, len) = binding.host_data_range;
-            assert_eq!(start, end);
-            end = start + len;
-            assert_eq!(binding.ir_identity, compute_chunk_hash(&sidecar.ir_bytes));
-            assert_eq!(
-                binding.content_hash,
-                compute_chunk_hash(&file[start as usize..end as usize])
-            );
-        }
-        assert_eq!(end as usize, file.len());
+        assert_eq!(decode(&file, &sidecar).unwrap(), original);
+        assert_eq!(sidecar.bindings.len(), 1);
+        let binding = &sidecar.bindings[0];
+        assert_eq!(binding.host_data_range, (0, file.len() as u64));
+        assert_eq!(binding.ir_identity, compute_chunk_hash(&sidecar.ir_bytes));
+        assert_eq!(binding.content_hash, compute_chunk_hash(&file));
     }
 }
 
@@ -139,37 +125,30 @@ fn same_ir_reads_different_values_and_rejects_swapped_sidecars() {
     let overlay_b = generate_physical_sidecar(&b).unwrap();
     assert_eq!(overlay_a.ir_bytes, overlay_b.ir_bytes);
     assert_ne!(overlay_a.bindings, overlay_b.bindings);
-    assert_eq!(carray(&a, &overlay_a).unwrap(), first);
-    assert_eq!(carray(&b, &overlay_b).unwrap(), second);
-    assert_eq!(carray(&b, &overlay_a), Err(6));
+    assert_eq!(decode(&a, &overlay_a).unwrap(), first);
+    assert_eq!(decode(&b, &overlay_b).unwrap(), second);
+    assert_eq!(decode(&b, &overlay_a), Err(6));
 }
 
 #[test]
-fn physical_bindings_are_required_on_both_ffi_paths() {
+fn indexed_bindings_are_required() {
     let file = parquet(&batch(), plain());
     let sidecar = generate_physical_sidecar(&file).unwrap();
     let reject = |file: &[u8], overlay: &SidecarOverlay| {
-        assert_eq!(carray(file, overlay), Err(6));
-        let (json, bytes) = ipc(file, overlay);
-        assert!(json.contains("HashMismatch"), "{json}");
-        assert!(bytes.is_empty());
+        assert_eq!(decode(file, overlay), Err(6));
     };
-    for binding in &sidecar.bindings {
-        let mut changed = file.clone();
-        changed[binding.host_data_range.0 as usize] ^= 1;
-        reject(&changed, &sidecar);
-    }
+    let mut changed = file.clone();
+    changed[0] ^= 1;
+    reject(&changed, &sidecar);
     reject(&file[..file.len() - 1], &sidecar);
     let mut missing = sidecar.clone();
     missing.bindings.clear();
     reject(&file, &missing);
     let mut shifted = sidecar.clone();
-    shifted.bindings[1].host_data_range.0 += 1;
+    shifted.bindings[0].host_data_range.0 += 1;
     reject(&file, &shifted);
     let mut different = sidecar.clone();
-    let mut program = decode_l2core_program(&sidecar.ir_bytes).unwrap();
-    program.resource_budget.max_steps += 1;
-    different.ir_bytes = encode_l2core_program(&program);
+    different.bindings[0].ir_identity = format!("blake3:{}", "0".repeat(64));
     reject(&file, &different);
 }
 
@@ -184,7 +163,7 @@ fn multiple_groups_pages_and_v2_keep_logical_order() {
     ] {
         let file = parquet(&batch(), props);
         let sidecar = generate_physical_sidecar(&file).unwrap();
-        assert_eq!(carray(&file, &sidecar).unwrap(), batch());
+        assert_eq!(decode(&file, &sidecar).unwrap(), batch());
     }
 }
 
@@ -202,65 +181,76 @@ fn generation_rejects_unsupported_or_inconsistent_layouts() {
     }
     let nullable = RecordBatch::try_from_iter(vec![(
         "a",
-        Arc::new(Int32Array::from(vec![Some(1), None])) as arrow_array::ArrayRef,
+        Arc::new(Int32Array::from(vec![Some(1), None])) as ArrayRef,
     )])
     .unwrap();
     assert!(generate_physical_sidecar(&parquet(&nullable, plain())).is_err());
     let mut file = parquet(&batch(), plain());
-    file[4] = 0; // stop the first page header before its mandatory fields
+    file[4] = 0;
     assert!(generate_physical_sidecar(&file).is_err());
     assert!(generate_physical_sidecar(b"PAR1").is_err());
 }
 
 #[test]
-fn streaming_ffi_reads_across_pages_and_rejects_an_invalid_range_or_changed_host() {
-    use loom_ffi::scan::{loom_scan_close, loom_scan_open, loom_scan_read};
-    use std::ffi::CString;
-    use std::io::Write;
-
+fn streaming_ffi_reads_windows_and_rejects_invalid_ranges_or_a_changed_host() {
     let file = parquet(&batch(), plain().set_max_row_group_row_count(Some(2)));
     let bytes = generate_physical_sidecar(&file).unwrap().encode().unwrap();
     let mut host = tempfile::NamedTempFile::new().unwrap();
     host.write_all(&file).unwrap();
     let path = CString::new(host.path().to_str().unwrap()).unwrap();
     let mut schema = FFI_ArrowSchema::empty();
-    let mut plan = std::ptr::null_mut();
+    let mut index = std::ptr::null_mut();
     let mut rows = 0;
     unsafe {
         assert_eq!(
-            loom_scan_open(
+            loom_index_open(
                 path.as_ptr(),
+                0,
                 bytes.as_ptr(),
                 bytes.len(),
-                &mut plan,
+                &mut index,
                 &mut rows,
-                std::ptr::from_mut(&mut schema).cast()
+                std::ptr::from_mut(&mut schema).cast::<c_void>(),
             ),
             0
         );
-        assert!(!plan.is_null());
+        assert!(!index.is_null());
         assert_eq!(rows, 5);
         assert_eq!(Schema::try_from(&schema).unwrap(), *batch().schema());
-        let mut out = [0i64; 3];
-        let mut read = |column, row, count| {
-            let rc = loom_scan_read(
-                plan,
-                column,
-                row,
-                count,
-                out.as_mut_ptr().cast(),
-                std::mem::size_of_val(&out),
-            );
-            (rc, out)
-        };
-        assert_eq!(read(1, 1, 3), (0, [0, -1, 1 << 40]));
-        assert_eq!(read(2, 0, 3).0, 6); // unknown column
-        assert_eq!(read(0, 0, 3).0, 6); // wrong destination width
-        assert_eq!(read(1, u64::MAX, 3).0, 6);
-        assert_eq!(read(1, 3, 3).0, 6);
+
+        let mut array = FFI_ArrowArray::empty();
+        assert_eq!(
+            loom_index_read(index, 1, 1, 3, std::ptr::from_mut(&mut array).cast()),
+            0
+        );
+        let column_schema = FFI_ArrowSchema::try_from(&DataType::Int64).unwrap();
+        let data = from_ffi(array, &column_schema).unwrap();
+        assert_eq!(Int64Array::from(data).values(), &[0, -1, 1 << 40]);
+        let mut invalid = FFI_ArrowArray::empty();
+        assert_eq!(
+            loom_index_read(index, 2, 0, 3, std::ptr::from_mut(&mut invalid).cast()),
+            6
+        );
+        assert_eq!(
+            loom_index_read(
+                index,
+                1,
+                u64::MAX,
+                3,
+                std::ptr::from_mut(&mut invalid).cast()
+            ),
+            6
+        );
+        assert_eq!(
+            loom_index_read(index, 1, 3, 3, std::ptr::from_mut(&mut invalid).cast()),
+            6
+        );
         host.write_all(&[0]).unwrap();
-        assert_eq!(read(1, 1, 3).0, 6);
-        loom_scan_close(plan);
+        assert_eq!(
+            loom_index_read(index, 1, 1, 3, std::ptr::from_mut(&mut invalid).cast()),
+            6
+        );
+        loom_index_close(index);
     }
 }
 
@@ -272,10 +262,10 @@ fn historical_dictionary_pages_are_not_plain_values() {
 }
 
 #[test]
-fn historical_plain_floats_agree_with_the_interpreter() {
+fn historical_plain_floats_agree_with_indexed_execution() {
     let file = include_bytes!("../../../assets/versions/plain-pyarrow-15.parquet");
     let overlay = generate_physical_sidecar(file).unwrap();
-    let decoded = carray(file, &overlay).unwrap();
+    let decoded = decode(file, &overlay).unwrap();
     assert_eq!(decoded.num_rows(), 3);
     assert_eq!(
         decoded.column(2).as_ref(),

@@ -200,6 +200,11 @@ fn hidden_fields_are_validated_and_count_toward_the_exact_step_budget() {
         q.run(Some(&data), &l).unwrap().rows,
         [[Cell::Int(4)], [Cell::Int(8)]]
     );
+    assert!(p.run(Some(&data), &Limits { max_steps: 11, ..l }).is_err());
+    assert_eq!(
+        p.run(Some(&data), &Limits { max_steps: 12, ..l }).unwrap(),
+        [[Cell::Int(4)], [Cell::Int(8)]]
+    );
     for (tag, reason) in [
         (2u64, "record validation failed"),
         (u64::MAX, "unsigned value exceeds i64"),

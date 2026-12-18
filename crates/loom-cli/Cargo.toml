@@ -2,7 +2,7 @@
 name = "loom-cli"
 version = "0.1.0"
 edition = "2021"
-description = "Verify and run Substrait Kernels and generate bound physical plans"
+description = "Run standard Substrait programs and generate bound physical plans"
 
 [[bin]]
 name = "loom"
@@ -14,8 +14,7 @@ jit = ["loom-sql/jit"]
 
 [dependencies]
 loom-sql = { path = "../../contrib/sql-ext", features = ["frontend", "duckdb"] }
-arrow = { workspace = true }
-hex = "0.4.3"
+substrait-l2core = { path = "../substrait-l2core" }
 loom-sensor = { path = "../loom-sensor" }
 loom-ffi = { path = "../loom-ffi", default-features = false }
 loom-ir-core = { path = "../loom-ir-core" }
@@ -23,9 +22,7 @@ loom-parquet-ingress = { path = "../loom-parquet-ingress" }
 loom-lance-layout = { path = "../loom-lance-layout" }
 loom-safetensors-layout = { path = "../loom-safetensors-layout" }
 reqwest = { version = "0.12.28", default-features = false, features = ["blocking", "rustls-tls-native-roots"] }
-ron = { workspace = true }
 serde = { workspace = true }
-
 serde_json = { workspace = true }
 sha2 = "0.10.9"
 tempfile = { workspace = true }

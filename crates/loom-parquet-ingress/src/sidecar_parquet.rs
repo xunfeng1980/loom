@@ -9,8 +9,8 @@
 //!
 //! - File-level: one `KeyValue` with key `"loom.sidecar.v1"` carrying the
 //!   base64-encoded sidecar overlay bytes.
-//! - Per-column: optional `KeyValue` entries with keys `"loom.hash.<granule_id>"`
-//!   for column-level redundancy.
+//! - Per-binding: optional `KeyValue` entries with keys `"loom.hash.<granule_id>"`
+//!   for binding-level redundancy.
 //!
 //! # Why base64?
 //!
@@ -65,7 +65,7 @@ pub fn extract_sidecar_from_parquet_metadata(
 /// Embed a sidecar overlay into a Parquet KeyValue metadata list.
 ///
 /// Encodes the overlay, base64-encodes the binary bytes, and pushes a
-/// `"loom.sidecar.v1"` entry. Also pushes per-column `"loom.hash.*"` entries
+/// `"loom.sidecar.v1"` entry. Also pushes per-binding `"loom.hash.*"` entries
 /// for each [`ChunkBinding`] in the overlay. Any existing `"loom.sidecar.v1"`
 /// entry is removed first (idempotent re-embed). Existing `"loom.hash.*"`
 /// entries are also cleaned up.
@@ -78,19 +78,14 @@ pub fn embed_sidecar_into_key_value_metadata(
 ) -> Result<(), SidecarCodecError> {
     let encoded = overlay.encode()?;
     // Remove any existing loom sidecar entries (idempotent re-embed).
-    kv_metadata.retain(|kv| {
-        kv.key != SIDECAR_KEY && !kv.key.starts_with(HASH_KEY_PREFIX)
-    });
+    kv_metadata.retain(|kv| kv.key != SIDECAR_KEY && !kv.key.starts_with(HASH_KEY_PREFIX));
 
     // Encode and base64-wrap the overlay.
     let b64 = base64::engine::general_purpose::STANDARD.encode(&encoded);
 
-    kv_metadata.push(KeyValue::new(
-        SIDECAR_KEY.to_string(),
-        Some(b64),
-    ));
+    kv_metadata.push(KeyValue::new(SIDECAR_KEY.to_string(), Some(b64)));
 
-    // Per-column hash entries.
+    // Per-binding hash entries.
     for binding in &overlay.bindings {
         kv_metadata.push(KeyValue::new(
             format!("{HASH_KEY_PREFIX}{}", binding.granule_id),
@@ -158,7 +153,10 @@ pub fn embed_sidecar_into_parquet_file(
         })?
         .build()
         .map_err(|e| {
-            SidecarCodecError::Malformed(format!("build Parquet reader for {}: {e}", path.display()))
+            SidecarCodecError::Malformed(format!(
+                "build Parquet reader for {}: {e}",
+                path.display()
+            ))
         })?;
 
     let batches: Vec<_> = reader
@@ -182,19 +180,15 @@ pub fn embed_sidecar_into_parquet_file(
     let props = WriterProperties::builder()
         .set_key_value_metadata(Some(kv_metadata))
         .build();
-    let mut writer = ArrowWriter::try_new(out_file, schema.clone(), Some(props))
-        .map_err(|e| {
-            SidecarCodecError::Malformed(format!(
-                "create Parquet writer for {}: {e}",
-                tmp_path.display()
-            ))
-        })?;
+    let mut writer = ArrowWriter::try_new(out_file, schema.clone(), Some(props)).map_err(|e| {
+        SidecarCodecError::Malformed(format!(
+            "create Parquet writer for {}: {e}",
+            tmp_path.display()
+        ))
+    })?;
     for batch in &batches {
         writer.write(batch).map_err(|e| {
-            SidecarCodecError::Malformed(format!(
-                "write batch to {}: {e}",
-                tmp_path.display()
-            ))
+            SidecarCodecError::Malformed(format!("write batch to {}: {e}", tmp_path.display()))
         })?;
     }
     writer.close().map_err(|e| {
@@ -272,33 +266,57 @@ pub fn chunk_bindings_from_parquet(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use loom_ir_core::sidecar::{ChunkBinding, SidecarOverlay};
+    use loom_ir_core::{
+        indexed::{Extra, Field, Group, Kind, Plan, Span, FSST_TABLE_SIZE},
+        sidecar::{compute_chunk_hash, SidecarOverlay},
+    };
 
     fn make_overlay() -> SidecarOverlay {
-        SidecarOverlay {
-            ir_bytes: include_bytes!("../../../assets/quickstart.substrait").to_vec(),
-            bindings: vec![
-                ChunkBinding {
-                    granule_id: "col_a".to_string(),
-                    host_data_range: (0, 512),
-                    content_hash: "blake3:1111111111111111111111111111111111111111111111111111111111111111".to_string(),
-                    ir_identity: "blake3:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+        let size = FSST_TABLE_SIZE + 17;
+        Plan {
+            version: None,
+            sources: vec![String::new()],
+            fields: vec![
+                Field {
+                    name: "id".into(),
+                    kind: Kind::I32,
+                    dimension: 0,
+                    nullable: false,
                 },
-                ChunkBinding {
-                    granule_id: "col_b".to_string(),
-                    host_data_range: (512, 1024),
-                    content_hash: "blake3:2222222222222222222222222222222222222222222222222222222222222222".to_string(),
-                    ir_identity: "blake3:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
+                Field {
+                    name: "name".into(),
+                    kind: Kind::Utf8,
+                    dimension: 0,
+                    nullable: true,
                 },
             ],
+            groups: vec![Group {
+                file: 0,
+                rows: 3,
+                columns: vec![
+                    vec![Span(Some(FSST_TABLE_SIZE + 5), 4, 3, None)],
+                    vec![
+                        Span(None, 0, 1, None),
+                        Span(
+                            Some(FSST_TABLE_SIZE),
+                            5,
+                            2,
+                            Some(Extra::Fsst {
+                                table: 0,
+                                ends: vec![2, 5],
+                            }),
+                        ),
+                    ],
+                ],
+            }],
         }
+        .overlay(vec![(size, compute_chunk_hash(&vec![0; size as usize]))])
+        .unwrap()
     }
 
     /// Write a minimal Parquet file with the given key_value_metadata and
     /// return its metadata. Uses real ArrowWriter → ParquetRecordBatchReaderBuilder.
-    fn write_parquet_and_read_metadata(
-        kv_metadata: Option<Vec<KeyValue>>,
-    ) -> ParquetMetaData {
+    fn write_parquet_and_read_metadata(kv_metadata: Option<Vec<KeyValue>>) -> ParquetMetaData {
         use arrow_array::{ArrayRef, Int32Array, RecordBatch};
         use arrow_schema::{DataType, Field, Schema};
         use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
@@ -307,11 +325,7 @@ mod tests {
         use std::fs::File;
         use std::sync::Arc;
 
-        let schema = Arc::new(Schema::new(vec![Field::new(
-            "x",
-            DataType::Int32,
-            false,
-        )]));
+        let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int32, false)]));
         let col: ArrayRef = Arc::new(Int32Array::from(vec![1, 2, 3]));
         let batch = RecordBatch::try_new(schema.clone(), vec![col]).unwrap();
 
@@ -335,9 +349,10 @@ mod tests {
 
     #[test]
     fn extract_returns_none_when_no_sidecar_key() {
-        let metadata = write_parquet_and_read_metadata(Some(vec![
-            KeyValue::new("other.key".to_string(), Some("value".to_string())),
-        ]));
+        let metadata = write_parquet_and_read_metadata(Some(vec![KeyValue::new(
+            "other.key".to_string(),
+            Some("value".to_string()),
+        )]));
         let result = extract_sidecar_from_parquet_metadata(&metadata).expect("no error");
         assert!(result.is_none());
     }
@@ -368,6 +383,12 @@ mod tests {
             .expect("sidecar must be present");
 
         assert_eq!(overlay, extracted);
+        let (plan, rows) = Plan::verified(&extracted).expect("verified Indexed plan");
+        assert_eq!(rows, 3);
+        assert!(matches!(
+            plan.groups[0].columns[1][1].3,
+            Some(Extra::Fsst { .. })
+        ));
     }
 
     #[test]
@@ -390,10 +411,7 @@ mod tests {
         assert!(kv_list.iter().any(|kv| kv.key == SIDECAR_KEY));
         assert!(kv_list
             .iter()
-            .any(|kv| kv.key == format!("{HASH_KEY_PREFIX}col_a")));
-        assert!(kv_list
-            .iter()
-            .any(|kv| kv.key == format!("{HASH_KEY_PREFIX}col_b")));
+            .any(|kv| kv.key == format!("{HASH_KEY_PREFIX}input.0")));
     }
 
     #[test]

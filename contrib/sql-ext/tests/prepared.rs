@@ -145,11 +145,11 @@ fn records_have_one_supported_backend_and_grants_precede_capability_checks() {
     let q = p.prepare(Backend::Auto).unwrap();
     assert_eq!(q.backend(), Backend::Interpreter);
     let limits = Limits {
-        max_steps: 106,
+        max_steps: 139,
         ..Limits::default()
     };
     let short = Limits {
-        max_steps: 105,
+        max_steps: 138,
         ..limits
     };
     for _ in 0..2 {

@@ -1,9 +1,8 @@
-//! Lower the original Parquet pages to L2Core windows without a value reader.
+//! Index the original Parquet pages without a value reader.
 use crate::ParquetPhysicalError as Error;
 use loom_ir_core::{
-    fixed_width::{self, Column},
-    l2_core::L2DataType,
-    sidecar::SidecarOverlay,
+    indexed::{Field, Group, Kind, Plan, Span},
+    sidecar::{compute_chunk_hash, SidecarOverlay},
 };
 use parquet::basic::{Compression, ConvertedType, LogicalType, Type};
 use parquet::file::metadata::{ColumnChunkMetaData, FooterTail, ParquetMetaDataReader};
@@ -17,12 +16,12 @@ fn unsupported(reason: &str) -> Error {
     Error(format!("unsupported Parquet: {reason}"))
 }
 
-fn column(col: &ColumnChunkMetaData) -> Result<Column, Error> {
+fn column(col: &ColumnChunkMetaData) -> Result<Field, Error> {
     let d = col.column_descr();
     if d.max_def_level() != 0 || d.max_rep_level() != 0 || d.path().parts().len() != 1 {
         return Err(unsupported("expected flat REQUIRED columns"));
     }
-    let ty = match (col.column_type(), d.logical_type_ref(), d.converted_type()) {
+    let kind = match (col.column_type(), d.logical_type_ref(), d.converted_type()) {
         (Type::INT32, None, ConvertedType::NONE | ConvertedType::INT_32)
         | (
             Type::INT32,
@@ -31,7 +30,7 @@ fn column(col: &ColumnChunkMetaData) -> Result<Column, Error> {
                 is_signed: true,
             }),
             _,
-        ) => L2DataType::Int32,
+        ) => Kind::I32,
         (Type::INT64, None, ConvertedType::NONE | ConvertedType::INT_64)
         | (
             Type::INT64,
@@ -40,15 +39,16 @@ fn column(col: &ColumnChunkMetaData) -> Result<Column, Error> {
                 is_signed: true,
             }),
             _,
-        ) => L2DataType::Int64,
-        (Type::FLOAT, None, ConvertedType::NONE) => L2DataType::Float32,
-        (Type::DOUBLE, None, ConvertedType::NONE) => L2DataType::Float64,
+        ) => Kind::I64,
+        (Type::FLOAT, None, ConvertedType::NONE) => Kind::F32,
+        (Type::DOUBLE, None, ConvertedType::NONE) => Kind::F64,
         _ => return Err(unsupported("expected signed integers or floats")),
     };
-    Ok(Column {
+    Ok(Field {
         name: d.name().to_owned(),
-        ty,
-        spans: Vec::new(),
+        kind,
+        dimension: 0,
+        nullable: false,
     })
 }
 
@@ -57,7 +57,8 @@ fn append_pages(
     file: &[u8],
     col: &ColumnChunkMetaData,
     rows: i64,
-    out: &mut Column,
+    field: &Field,
+    out: &mut Vec<Span>,
 ) -> Result<(), Error> {
     use parquet::format::{Encoding, PageHeader, PageType};
     if col.file_path().is_some()
@@ -78,6 +79,9 @@ fn append_pages(
         .get(start..end)
         .filter(|_| start >= 4)
         .ok_or_else(|| invalid("range outside data"))?;
+    let width = field
+        .width()
+        .ok_or_else(|| unsupported("expected fixed-width values"))?;
     let mut left = rows;
     while !bytes.is_empty() {
         let h = PageHeader::read_from_in_protocol(&mut TCompactInputProtocol::new(&mut bytes))
@@ -98,8 +102,7 @@ fn append_pages(
         if n <= 0
             || i64::from(n) > left
             || h.compressed_page_size != h.uncompressed_page_size
-            || i64::from(h.compressed_page_size)
-                != i64::from(n) * out.width().map_err(invalid)? as i64
+            || i64::from(h.compressed_page_size) != i64::from(n) * width as i64
         {
             return Err(invalid("inconsistent page length"));
         }
@@ -112,7 +115,7 @@ fn append_pages(
         {
             return Err(invalid("page CRC mismatch"));
         }
-        out.push(offset as u64, n as u64).map_err(invalid)?;
+        out.push(Span(Some(offset as u64), width, n as u64, None));
         left -= i64::from(n);
         bytes = rest;
     }
@@ -143,25 +146,47 @@ pub fn generate_physical_sidecar(file: &[u8]) -> Result<SidecarOverlay, Error> {
         .row_groups()
         .first()
         .ok_or_else(|| unsupported("empty file"))?;
-    let mut columns = first
+    let fields = first
         .columns()
         .iter()
         .map(column)
         .collect::<Result<Vec<_>, _>>()?;
+    let mut groups = Vec::with_capacity(meta.row_groups().len());
     let mut rows = 0i64;
     for group in meta.row_groups() {
-        if group.num_rows() <= 0 || group.num_columns() != columns.len() {
+        if group.num_rows() <= 0 || group.num_columns() != fields.len() {
             return Err(invalid("bad row group"));
         }
         rows = rows
             .checked_add(group.num_rows())
             .ok_or_else(|| invalid("row overflow"))?;
-        for (dest, col) in columns.iter_mut().zip(group.columns()) {
-            append_pages(&body[..footer], col, group.num_rows(), dest)?;
+        let mut columns = vec![Vec::new(); fields.len()];
+        for ((field, spans), col) in fields.iter().zip(&mut columns).zip(group.columns()) {
+            let actual = column(col)?;
+            if actual.name != field.name
+                || actual.kind != field.kind
+                || actual.dimension != field.dimension
+                || actual.nullable != field.nullable
+            {
+                return Err(invalid("row group schema mismatch"));
+            }
+            append_pages(&body[..footer], col, group.num_rows(), field, spans)?;
         }
+        groups.push(Group {
+            file: 0,
+            rows: group.num_rows() as u64,
+            columns,
+        });
     }
     if rows != meta.file_metadata().num_rows() {
         return Err(invalid("inconsistent file and row group counts"));
     }
-    fixed_width::generate(file, &columns, rows as u64).map_err(invalid)
+    Plan {
+        version: None,
+        sources: vec![String::new()],
+        fields,
+        groups,
+    }
+    .overlay(vec![(file.len() as u64, compute_chunk_hash(file))])
+    .map_err(invalid)
 }

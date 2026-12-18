@@ -1,5 +1,10 @@
-use loom_ffi::l2_core::L2DataType;
+use arrow_schema::DataType;
 
+use loom_ffi::backend::{
+    validate_backend_request, NativeBackendCancellation, NativeBackendDiagnosticCode,
+    NativeBackendIdentity, NativeBackendRequestInput, NativeBackendStatus, NATIVE_BACKEND_NAME,
+    PRODUCTION_BACKEND_PIPELINE_ID,
+};
 use loom_ffi::production_native_lowering::{
     ProductionColumnShape, ProductionLoweringBackend, ProductionLoweringFacts,
     ProductionLoweringShape,
@@ -8,11 +13,6 @@ use loom_ffi::runtime_abi::{
     PredicateEnvelope, ProjectionSet, RuntimeAbiVersion, RuntimeBackendIdentity, RuntimeCacheKey,
     RuntimeCacheKeyInput, RuntimeDiagnostic, RuntimeDiagnosticCode, RuntimeExecutionDecision,
     RuntimeFallbackPolicy, RuntimePlan, RuntimeSafetyPolicy, SplitDescriptor,
-};
-use loom_ffi::backend::{
-    validate_backend_request, NativeBackendCancellation, NativeBackendDiagnosticCode,
-    NativeBackendIdentity, NativeBackendRequestInput, NativeBackendStatus, NATIVE_BACKEND_NAME,
-    PRODUCTION_BACKEND_PIPELINE_ID,
 };
 
 fn runtime_plan(decision: RuntimeExecutionDecision) -> RuntimePlan {
@@ -60,7 +60,7 @@ fn lowering_facts() -> ProductionLoweringFacts {
             row_count: 4,
             columns: vec![ProductionColumnShape {
                 builder_id: "id".to_string(),
-                arrow_type: L2DataType::Int32,
+                arrow_type: DataType::Int32,
                 nullable: false,
             }],
         },

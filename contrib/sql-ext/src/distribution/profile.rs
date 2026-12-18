@@ -133,6 +133,7 @@ fn ty(t: Option<&pb::Type>) -> Result<Ty> {
     Ok(match t.and_then(|t| t.kind.as_ref()) {
         Some(Kind::I32(_)) => "i32",
         Some(Kind::I64(_)) => "i64",
+        Some(Kind::Fp32(_)) => "fp32",
         Some(Kind::Fp64(_)) => "fp64",
         Some(Kind::String(_)) => "str",
         Some(Kind::Bool(_)) => "bool",
@@ -147,6 +148,7 @@ fn expr(q: &Query, needs: &mut Requirements, x: &Expression, cols: &[Ty]) -> Res
             match &l.literal_type {
                 Some(L::I32(_)) => "i32",
                 Some(L::I64(_)) => "i64",
+                Some(L::Fp32(v)) if v.is_finite() => "fp32",
                 Some(L::Fp64(v)) if v.is_finite() => "fp64",
                 Some(L::String(_)) => "str",
                 Some(L::Boolean(_)) => "bool",
@@ -178,7 +180,12 @@ fn expr(q: &Query, needs: &mut Requirements, x: &Expression, cols: &[Ty]) -> Res
             ensure!(
                 c.failure_behavior == e::cast::FailureBehavior::ThrowException as i32
                     && (from == to
-                        || matches!((from, to), ("i32", "i64" | "fp64") | ("i64", "fp64"))),
+                        || matches!(
+                            (from, to),
+                            ("i32", "i64" | "fp32" | "fp64")
+                                | ("i64", "fp32" | "fp64")
+                                | ("fp32", "fp64")
+                        )),
                 "unsupported cast"
             );
             to
@@ -216,11 +223,11 @@ fn expr(q: &Query, needs: &mut Requirements, x: &Expression, cols: &[Ty]) -> Res
                 ) if a == b => "bool",
                 (_, [a, b])
                     if matches!(op, "add" | "subtract" | "multiply")
-                        && matches!(*a, "i32" | "i64" | "fp64")
+                        && matches!(*a, "i32" | "i64" | "fp32" | "fp64")
                         && a == b
                         && sig == format!("{op}:{a}_{b}") =>
                 {
-                    checked = *a != "fp64";
+                    checked = matches!(*a, "i32" | "i64");
                     *a
                 }
                 _ => bail!("unsupported scalar signature {sig}"),
@@ -374,10 +381,11 @@ fn relation(
                     | ("count:any", [_])
                     | ("sum:i32", ["i32"])
                     | ("sum:i64", ["i64"]) => "i64",
+                    ("sum:fp32" | "avg:fp32", ["fp32"]) => "fp32",
                     ("sum:fp64" | "avg:fp64", ["fp64"]) => "fp64",
                     (_, [a])
                         if matches!(op, "min" | "max")
-                            && matches!(*a, "i32" | "i64" | "fp64")
+                            && matches!(*a, "i32" | "i64" | "fp32" | "fp64")
                             && sig == format!("{op}:{a}") =>
                     {
                         *a

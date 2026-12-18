@@ -86,9 +86,7 @@ fn struct_vortex_bytes() -> Vec<u8> {
 
 /// Dev-time oracle: materialize a Vortex buffer into Arrow RecordBatches using the
 /// Vortex SDK directly (replaces the removed `vortex_arrow_oracle_batches_from_buffer`).
-fn dev_time_vortex_oracle_batches_from_buffer(
-    bytes: &[u8],
-) -> Result<Vec<RecordBatch>, String> {
+fn dev_time_vortex_oracle_batches_from_buffer(bytes: &[u8]) -> Result<Vec<RecordBatch>, String> {
     let s = session();
     let file = s
         .open_options()
@@ -139,20 +137,17 @@ fn dev_time_emit_lmc2_from_vortex_buffer(
             ),
         )
     })?;
-    let schema = batches
-        .first()
-        .map(RecordBatch::schema)
-        .ok_or_else(|| {
-            let facts = source_facts_from_vortex_reader_facts(&reader_facts);
-            SourceIngressReport::unsupported(
-                Some(facts),
-                loom_source_ingress::SourceDiagnostic::new(
-                    loom_source_ingress::SourceDiagnosticCode::UnsupportedConversion,
-                    "$.oracle",
-                    "oracle produced no batches",
-                ),
-            )
-        })?;
+    let schema = batches.first().map(RecordBatch::schema).ok_or_else(|| {
+        let facts = source_facts_from_vortex_reader_facts(&reader_facts);
+        SourceIngressReport::unsupported(
+            Some(facts),
+            loom_source_ingress::SourceDiagnostic::new(
+                loom_source_ingress::SourceDiagnosticCode::UnsupportedConversion,
+                "$.oracle",
+                "oracle produced no batches",
+            ),
+        )
+    })?;
     let semantic_batches = batches
         .iter()
         .map(ArrowSemanticBatch::from_record_batch)
@@ -219,7 +214,8 @@ fn dev_time_emit_lmc2_from_vortex_buffer(
         ),
     );
     let row_count = batches.iter().map(|b| b.num_rows() as u64).sum();
-    let mut oracle = SourceOracleEvidence::accepted(SourceOracleStrategy::SourceNativeScan, row_count);
+    let mut oracle =
+        SourceOracleEvidence::accepted(SourceOracleStrategy::SourceNativeScan, row_count);
     oracle.nulls_checked = true;
     oracle
         .notes
@@ -231,9 +227,10 @@ fn dev_time_emit_lmc2_from_vortex_buffer(
         coverage.emission_kind = SourceEmissionKind::ArrowSemantic;
         coverage.emission_disposition = SourceEmissionDisposition::SemanticArrow;
         coverage.lowering_disposition = SourceLoweringDisposition::InterpreterOnly;
-        coverage
-            .notes
-            .push("Vortex source materialized as Arrow for LMC2-wrapped LMA1 semantic emission".to_string());
+        coverage.notes.push(
+            "Vortex source materialized as Arrow for LMC2-wrapped LMA1 semantic emission"
+                .to_string(),
+        );
     }
 
     let report = SourceIngressReport::accepted(
@@ -253,8 +250,8 @@ fn dev_time_emit_lmc2_from_vortex_buffer(
 }
 
 fn assert_vortex_lmc2_roundtrip(bytes: &[u8]) {
-    let accepted = dev_time_emit_lmc2_from_vortex_buffer(bytes)
-        .expect("accepted Vortex semantic handoff");
+    let accepted =
+        dev_time_emit_lmc2_from_vortex_buffer(bytes).expect("accepted Vortex semantic handoff");
     assert_eq!(accepted.report.status, SourceIngressStatus::Accepted);
     assert_eq!(
         accepted.report.emission_kind,

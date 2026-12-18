@@ -182,7 +182,9 @@ fn validate_offsets_shape(offsets: &[u64]) -> Result<(), LoomDecodeError> {
 
     for pair in offsets.windows(2) {
         if pair[1] < pair[0] {
-            return Err(LoomDecodeError::InvalidFsstOffsets("offsets must be monotonic"));
+            return Err(LoomDecodeError::InvalidFsstOffsets(
+                "offsets must be monotonic",
+            ));
         }
     }
 

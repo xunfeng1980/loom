@@ -1,18 +1,18 @@
+use arrow_schema::DataType;
 use loom_ffi::arrow_buffer_lowering::{
     lower_arrow_buffers_to_standard_mlir, plan_arrow_buffers_from_decode_dialect,
 };
 use loom_ffi::artifact_types::{
-    ArtifactVerificationFacts, ArtifactVerificationReport,
+    ArtifactOutputSchemaFact, ArtifactVerificationFacts, ArtifactVerificationReport,
 };
-use loom_ffi::l2_core::{L2DataType, OutputSchemaFact, ResourceBudget, VerifiedArtifactFacts};
-use loom_ffi::production_native_lowering::check_production_lowering_support;
 use loom_ffi::pipeline::{
     validate_production_standard_mlir, MlirValidationOptions, ProductionMlirArtifact,
 };
+use loom_ffi::production_native_lowering::check_production_lowering_support;
 use loom_ffi::report::MeliorBackendDiagnosticCode;
 
-fn output(builder_id: &str, data_type: L2DataType) -> OutputSchemaFact {
-    OutputSchemaFact {
+fn output(builder_id: &str, data_type: DataType) -> ArtifactOutputSchemaFact {
+    ArtifactOutputSchemaFact {
         builder_id: builder_id.to_string(),
         arrow_type: data_type,
         nullable: false,
@@ -24,25 +24,12 @@ fn accepted_table() -> ArtifactVerificationReport {
     facts.payload_kind = Some("LMT1 table".to_string());
     facts.row_count_bound = Some(4);
     facts.constraints_discharged = false;
-    facts.l2_core = Some(VerifiedArtifactFacts {
-        artifact_version: 1,
-        required_features: vec!["test.production".to_string()],
-        optional_features: vec![],
-        accepted_feature_set: vec!["test.production".to_string()],
-        input_ranges: Vec::new(),
-        output_schema: vec![
-            output("id", L2DataType::Int64),
-            output("score", L2DataType::Float64),
-        ],
-        row_count_bound: Some(4),
-        loop_bounds: Vec::new(),
-        resource_bounds: ResourceBudget::bounded_rows(4),
-        builder_event_types: Vec::new(),
-        capability_summary: Vec::new(),
-        constraint_ids: vec!["c0".to_string()],
-        proof_obligation_ids: vec!["p0".to_string()],
-        kloom_discharged: true,
-    });
+    facts.output_schema = vec![
+        output("id", DataType::Int64),
+        output("score", DataType::Float64),
+    ];
+    facts.constraint_ids = vec!["c0".to_string()];
+    facts.proof_obligation_ids = vec!["p0".to_string()];
     ArtifactVerificationReport::accepted(facts)
 }
 
@@ -59,6 +46,30 @@ fn production_artifact() -> ProductionMlirArtifact {
         column_count: table.columns.len(),
         artifact_summary: "phase=20;backend=standard-mlir;columns=2".to_string(),
     }
+}
+
+#[test]
+fn production_lowering_consumes_arrow_output_schema_facts() {
+    let report = accepted_table();
+    let support = check_production_lowering_support(&report);
+    assert!(support.is_supported(), "{support:?}");
+    let facts = support.facts().expect("production facts");
+    assert_eq!(facts.shape.row_count(), 4);
+    assert_eq!(facts.shape.columns()[0].arrow_type, DataType::Int64);
+    assert_eq!(facts.shape.columns()[1].arrow_type, DataType::Float64);
+}
+
+#[test]
+fn production_lowering_rejects_missing_arrow_output_schema() {
+    let mut facts = ArtifactVerificationFacts::new("LMC1");
+    facts.payload_kind = Some("LMT1 table".to_string());
+    facts.row_count_bound = Some(4);
+    let support = check_production_lowering_support(&ArtifactVerificationReport::accepted(facts));
+    assert!(!support.is_supported());
+    assert_eq!(
+        support.first_error().expect("diagnostic").code,
+        loom_ffi::production_native_lowering::ProductionLoweringDiagnosticCode::MissingOutputSchema
+    );
 }
 
 #[test]

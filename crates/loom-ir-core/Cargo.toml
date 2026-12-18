@@ -2,7 +2,7 @@
 name = "loom-ir-core"
 version = "0.1.0"
 edition = "2021"
-description = "Independent Loom decode IR — Substrait physical extensions, verifier, sidecar overlay, and runtime ABI — zero container or Arrow-builder dependencies"
+description = "Independent Loom decode IR — Indexed Substrait physical extensions, sidecar overlay, and runtime ABI — zero container or Arrow-builder dependencies"
 
 [dependencies]
 fnv = { workspace = true }

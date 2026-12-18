@@ -13,8 +13,8 @@ use loom_ffi::runtime_abi::{
     PredicateEnvelope, ProjectionSet, RuntimeFallbackPolicy, RuntimeSafetyPolicy, SplitDescriptor,
 };
 
-use loom_ffi::runtime_abi::{PredicateOperator, ProjectionColumn};
 use loom_ffi::backend::{NativeBackendCancellation, NativeBackendDiagnosticCode};
+use loom_ffi::runtime_abi::{PredicateOperator, ProjectionColumn};
 
 use loom_ffi::jit::{
     execute_arrow_semantic_codegen_jit, validate_arrow_semantic_codegen_production_route_output,
@@ -23,7 +23,6 @@ use loom_ffi::jit::{
     execute_arrow_semantic_codegen_production_route, reset_disabled_shapes,
     ArrowSemanticCodegenRouteStatus,
 };
-
 
 #[test]
 fn positive_route_uses_real_jit_validation_replay_and_cache_admission() {
@@ -52,14 +51,17 @@ fn positive_route_uses_real_jit_validation_replay_and_cache_admission() {
     assert_eq!(replay.artifact_kind, "LMC2");
     assert!(replay
         .runtime_cache_canonical_input
-        .contains("validation=native-model:phase40"));
+        .contains("validation=record-batch-equivalence-v1"));
+    assert_eq!(
+        replay.reference_batch_fingerprint,
+        replay.native_batch_fingerprint
+    );
 }
-
 
 #[test]
 fn route_output_divergence_fails_closed_or_falls_back_without_cache_admission() {
     reset_disabled_shapes();
-    let batch = full_primitive_nullable_batch();
+    let batch = renamed_batch(full_primitive_nullable_batch(), "divergence");
     let bytes = encode_lmc2(&batch);
     let support = prepare_native_arrow_semantic_codegen_support(&bytes);
     let mut jit =
@@ -102,7 +104,6 @@ fn route_output_divergence_fails_closed_or_falls_back_without_cache_admission() 
     assert!(!fallback.cacheable);
     assert!(fallback.replay_evidence.is_none());
 }
-
 
 #[test]
 fn non_full_query_shapes_fail_closed_or_fallback_without_cache_admission() {
@@ -190,7 +191,6 @@ fn non_full_query_shapes_fail_closed_or_fallback_without_cache_admission() {
         assert!(fallback.replay_evidence.is_none(), "{name}");
     }
 }
-
 
 #[test]
 fn route_jit_metadata_drift_fails_closed_before_cache_admission() {
@@ -292,7 +292,6 @@ fn route_cancellation_is_distinct_and_non_cacheable() {
         .any(|diagnostic| diagnostic.code == NativeBackendDiagnosticCode::Cancelled));
 }
 
-
 fn assert_metadata_drift_fails_closed(
     bytes: &[u8],
     support: loom_ffi::native_arrow_semantic::NativeArrowSemanticCodegenSupportReport,
@@ -319,7 +318,6 @@ fn assert_metadata_drift_fails_closed(
     assert_eq!(diagnostic.path, expected_path);
 }
 
-
 #[test]
 fn default_route_succeeds_melior_always_available() {
     reset_disabled_shapes();
@@ -333,9 +331,32 @@ fn default_route_succeeds_melior_always_available() {
         SplitDescriptor::FullScan { row_count: 9 },
         RuntimeSafetyPolicy::default(),
     );
-    assert_eq!(route.status, ArrowSemanticCodegenRouteStatus::NativeCandidate);
+    assert_eq!(
+        route.status,
+        ArrowSemanticCodegenRouteStatus::NativeCandidate
+    );
     assert!(route.cacheable);
     assert!(route.replay_evidence.is_some());
+}
+
+fn renamed_batch(batch: RecordBatch, prefix: &str) -> RecordBatch {
+    let fields = batch
+        .schema()
+        .fields()
+        .iter()
+        .map(|field| {
+            Field::new(
+                format!("{prefix}_{}", field.name()),
+                field.data_type().clone(),
+                field.is_nullable(),
+            )
+        })
+        .collect::<Vec<_>>();
+    RecordBatch::try_new(
+        Arc::new(Schema::new(fields)),
+        batch.columns().iter().map(Arc::clone).collect(),
+    )
+    .expect("renamed batch")
 }
 
 fn full_primitive_nullable_batch() -> RecordBatch {

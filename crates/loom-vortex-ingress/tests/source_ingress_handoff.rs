@@ -153,20 +153,17 @@ fn dev_time_emit_lmc2_from_vortex_buffer(
             SourceDiagnostic::new(SourceDiagnosticCode::UnsupportedConversion, "$.oracle", msg),
         )
     })?;
-    let schema = batches
-        .first()
-        .map(RecordBatch::schema)
-        .ok_or_else(|| {
-            let facts = source_facts_from_vortex_reader_facts(&reader_facts);
-            SourceIngressReport::unsupported(
-                Some(facts),
-                SourceDiagnostic::new(
-                    SourceDiagnosticCode::UnsupportedConversion,
-                    "$.oracle",
-                    "oracle produced no batches",
-                ),
-            )
-        })?;
+    let schema = batches.first().map(RecordBatch::schema).ok_or_else(|| {
+        let facts = source_facts_from_vortex_reader_facts(&reader_facts);
+        SourceIngressReport::unsupported(
+            Some(facts),
+            SourceDiagnostic::new(
+                SourceDiagnosticCode::UnsupportedConversion,
+                "$.oracle",
+                "oracle produced no batches",
+            ),
+        )
+    })?;
     let semantic_batches = batches
         .iter()
         .map(ArrowSemanticBatch::from_record_batch)
@@ -282,8 +279,7 @@ fn assert_emitted_artifact_is_verifier_accepted(bytes: &[u8]) {
 }
 
 fn assert_lmc2_matches_vortex_oracle(source_bytes: &[u8], artifact_bytes: &[u8]) {
-    let source =
-        dev_time_vortex_oracle_batches(source_bytes).expect("Vortex Arrow oracle");
+    let source = dev_time_vortex_oracle_batches(source_bytes).expect("Vortex Arrow oracle");
     let decoded = decode_arrow_semantic_container_payload(artifact_bytes)
         .expect("decode LMC2")
         .to_record_batches()
@@ -293,8 +289,7 @@ fn assert_lmc2_matches_vortex_oracle(source_bytes: &[u8], artifact_bytes: &[u8])
 
 #[allow(dead_code)]
 fn assert_direct_lma1_matches_vortex_oracle(source_bytes: &[u8], artifact_bytes: &[u8]) {
-    let source =
-        dev_time_vortex_oracle_batches(source_bytes).expect("Vortex Arrow oracle");
+    let source = dev_time_vortex_oracle_batches(source_bytes).expect("Vortex Arrow oracle");
     let decoded = decode_arrow_semantic_payload(artifact_bytes)
         .expect("decode direct LMA1")
         .to_record_batches()
@@ -305,8 +300,7 @@ fn assert_direct_lma1_matches_vortex_oracle(source_bytes: &[u8], artifact_bytes:
 #[test]
 fn accepted_single_column_handoff_is_verifier_routed_lmc2() {
     let vortex = vortex_file_bytes(buffer![7i32, -1, 42]);
-    let accepted =
-        dev_time_emit_lmc2_from_vortex_buffer(&vortex).expect("accepted source handoff");
+    let accepted = dev_time_emit_lmc2_from_vortex_buffer(&vortex).expect("accepted source handoff");
 
     assert!(!accepted.bytes.is_empty());
     assert!(accepted.bytes.starts_with(b"LMC2"));
@@ -346,8 +340,7 @@ fn accepted_single_column_handoff_is_verifier_routed_lmc2() {
 #[test]
 fn accepted_table_handoff_is_verifier_routed_lmc2() {
     let vortex = supported_table_bytes();
-    let accepted =
-        dev_time_emit_lmc2_from_vortex_buffer(&vortex).expect("accepted source handoff");
+    let accepted = dev_time_emit_lmc2_from_vortex_buffer(&vortex).expect("accepted source handoff");
 
     assert!(!accepted.bytes.is_empty());
     assert!(accepted.bytes.starts_with(b"LMC2"));
@@ -387,8 +380,7 @@ fn accepted_table_handoff_is_verifier_routed_lmc2() {
 #[test]
 fn accepted_single_column_records_source_native_oracle_evidence() {
     let vortex = vortex_file_bytes(buffer![7i32, -1, 42]);
-    let accepted =
-        dev_time_emit_lmc2_from_vortex_buffer(&vortex).expect("accepted source handoff");
+    let accepted = dev_time_emit_lmc2_from_vortex_buffer(&vortex).expect("accepted source handoff");
 
     let oracle = accepted
         .report
@@ -410,8 +402,7 @@ fn accepted_single_column_records_source_native_oracle_evidence() {
 #[test]
 fn accepted_table_records_source_native_oracle_evidence() {
     let vortex = supported_table_bytes();
-    let accepted =
-        dev_time_emit_lmc2_from_vortex_buffer(&vortex).expect("accepted source handoff");
+    let accepted = dev_time_emit_lmc2_from_vortex_buffer(&vortex).expect("accepted source handoff");
 
     let oracle = accepted
         .report
@@ -433,8 +424,7 @@ fn accepted_table_records_source_native_oracle_evidence() {
 #[test]
 fn valid_utf8_handoff_is_verifier_routed_lmc2() {
     let vortex = unsupported_utf8_bytes();
-    let accepted =
-        dev_time_emit_lmc2_from_vortex_buffer(&vortex).expect("accepted source handoff");
+    let accepted = dev_time_emit_lmc2_from_vortex_buffer(&vortex).expect("accepted source handoff");
 
     assert_emitted_artifact_is_verifier_accepted(&accepted.bytes);
     assert_eq!(accepted.report.status, SourceIngressStatus::Accepted);
@@ -448,8 +438,7 @@ fn valid_utf8_handoff_is_verifier_routed_lmc2() {
 #[test]
 fn valid_table_with_utf8_handoff_is_verifier_routed_lmc2() {
     let vortex = unsupported_table_bytes();
-    let accepted =
-        dev_time_emit_lmc2_from_vortex_buffer(&vortex).expect("accepted source handoff");
+    let accepted = dev_time_emit_lmc2_from_vortex_buffer(&vortex).expect("accepted source handoff");
 
     assert_emitted_artifact_is_verifier_accepted(&accepted.bytes);
     assert_eq!(accepted.report.status, SourceIngressStatus::Accepted);

@@ -16,8 +16,9 @@ use loom_source_ingress::{
     SourceLoweringDisposition, SourceOracleEvidence, SourceOracleStrategy,
 };
 use loom_vortex_ingress::{
-    extract_sidecar_bytes_from_vortex_buffer, inspect_vortex_buffer, reader_facts_from_vortex_buffer,
-    source_coverage_from_vortex_coverage, source_diagnostic_from_vortex_ingress_diagnostic,
+    extract_sidecar_bytes_from_vortex_buffer, inspect_vortex_buffer,
+    reader_facts_from_vortex_buffer, source_coverage_from_vortex_coverage,
+    source_diagnostic_from_vortex_ingress_diagnostic,
     source_diagnostic_from_vortex_reader_diagnostic, source_facts_from_vortex_buffer,
     source_facts_from_vortex_reader_facts, source_report_from_vortex_ingress_report,
     source_report_from_vortex_reader_facts, VortexIngressDiagnostic, VortexIngressDiagnosticCode,
@@ -135,65 +136,124 @@ fn dev_time_emit_lmc2(bytes: &[u8]) -> Result<SourceIngressAcceptedArtifact, Sou
         let facts = source_facts_from_vortex_reader_facts(&reader_facts);
         SourceIngressReport::unsupported(
             Some(facts),
-            SourceDiagnostic::new(SourceDiagnosticCode::UnsupportedConversion, "$.oracle", "oracle produced no batches"),
+            SourceDiagnostic::new(
+                SourceDiagnosticCode::UnsupportedConversion,
+                "$.oracle",
+                "oracle produced no batches",
+            ),
         )
     })?;
-    let semantic_batches = batches.iter().map(ArrowSemanticBatch::from_record_batch)
-        .collect::<Result<Vec<_>, _>>().map_err(|err| {
+    let semantic_batches = batches
+        .iter()
+        .map(ArrowSemanticBatch::from_record_batch)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|err| {
             let facts = source_facts_from_vortex_reader_facts(&reader_facts);
-            SourceIngressReport::unsupported(Some(facts),
-                SourceDiagnostic::new(SourceDiagnosticCode::UnsupportedConversion, "$.oracle", format!("ArrowSemanticBatch build failed: {err}")))
+            SourceIngressReport::unsupported(
+                Some(facts),
+                SourceDiagnostic::new(
+                    SourceDiagnosticCode::UnsupportedConversion,
+                    "$.oracle",
+                    format!("ArrowSemanticBatch build failed: {err}"),
+                ),
+            )
         })?;
     let payload = ArrowSemanticPayload::try_new(schema, semantic_batches).map_err(|err| {
         let facts = source_facts_from_vortex_reader_facts(&reader_facts);
-        SourceIngressReport::unsupported(Some(facts),
-            SourceDiagnostic::new(SourceDiagnosticCode::UnsupportedConversion, "$.oracle", format!("ArrowSemanticPayload build failed: {err}")))
+        SourceIngressReport::unsupported(
+            Some(facts),
+            SourceDiagnostic::new(
+                SourceDiagnosticCode::UnsupportedConversion,
+                "$.oracle",
+                format!("ArrowSemanticPayload build failed: {err}"),
+            ),
+        )
     })?;
     let artifact_bytes = encode_arrow_semantic_container_payload(&payload).map_err(|err| {
         let facts = source_facts_from_vortex_reader_facts(&reader_facts);
-        SourceIngressReport::unsupported(Some(facts),
-            SourceDiagnostic::new(SourceDiagnosticCode::UnsupportedConversion, "$.oracle", format!("LMC2 encoding failed: {err}")))
+        SourceIngressReport::unsupported(
+            Some(facts),
+            SourceDiagnostic::new(
+                SourceDiagnosticCode::UnsupportedConversion,
+                "$.oracle",
+                format!("LMC2 encoding failed: {err}"),
+            ),
+        )
     })?;
     let registry = L2KernelRegistry::default_for_mvp0();
     let verification = verify_artifact(&artifact_bytes, &registry, &Default::default());
     if verification.status() != ArtifactVerificationStatus::Accepted {
         let facts = source_facts_from_vortex_reader_facts(&reader_facts);
-        return Err(SourceIngressReport::unsupported(Some(facts),
-            SourceDiagnostic::new(SourceDiagnosticCode::UnsupportedConversion, "$.artifact", format!("verification failed: {}", verification.status().as_str()))));
+        return Err(SourceIngressReport::unsupported(
+            Some(facts),
+            SourceDiagnostic::new(
+                SourceDiagnosticCode::UnsupportedConversion,
+                "$.artifact",
+                format!("verification failed: {}", verification.status().as_str()),
+            ),
+        ));
     }
-    let artifact_facts = verification.facts().expect("accepted artifact verification exposes facts");
+    let artifact_facts = verification
+        .facts()
+        .expect("accepted artifact verification exposes facts");
     let artifact_summary = SourceArtifactVerificationSummary::accepted(
         artifact_bytes.len(),
-        format!("{} verifier accepted {}", artifact_facts.artifact_kind, artifact_facts.payload_kind.as_deref().unwrap_or("unknown payload")),
+        format!(
+            "{} verifier accepted {}",
+            artifact_facts.artifact_kind,
+            artifact_facts
+                .payload_kind
+                .as_deref()
+                .unwrap_or("unknown payload")
+        ),
     );
     let row_count = batches.iter().map(|b| b.num_rows() as u64).sum();
-    let mut oracle = SourceOracleEvidence::accepted(SourceOracleStrategy::SourceNativeScan, row_count);
+    let mut oracle =
+        SourceOracleEvidence::accepted(SourceOracleStrategy::SourceNativeScan, row_count);
     oracle.nulls_checked = true;
-    oracle.notes.push("source-native oracle evidence via dev-time Vortex read".to_string());
+    oracle
+        .notes
+        .push("source-native oracle evidence via dev-time Vortex read".to_string());
     let mut source_facts = source_facts_from_vortex_reader_facts(&reader_facts);
     if let Some(coverage) = source_facts.coverage.as_mut() {
         coverage.support = SourceIngressStatus::Accepted;
         coverage.emission_kind = SourceEmissionKind::ArrowSemantic;
         coverage.emission_disposition = SourceEmissionDisposition::SemanticArrow;
         coverage.lowering_disposition = SourceLoweringDisposition::InterpreterOnly;
-        coverage.notes.push("Vortex source materialized as Arrow for LMC2-wrapped LMA1 semantic emission".to_string());
+        coverage.notes.push(
+            "Vortex source materialized as Arrow for LMC2-wrapped LMA1 semantic emission"
+                .to_string(),
+        );
     }
     let report = SourceIngressReport::accepted(
-        source_facts, SourceEmissionKind::ArrowSemantic, SourceEmissionDisposition::SemanticArrow,
-        SourceLoweringDisposition::InterpreterOnly, artifact_summary, oracle,
-    ).expect("accepted Vortex semantic facts map to an accepted source report");
-    Ok(SourceIngressAcceptedArtifact { bytes: artifact_bytes, report })
+        source_facts,
+        SourceEmissionKind::ArrowSemantic,
+        SourceEmissionDisposition::SemanticArrow,
+        SourceLoweringDisposition::InterpreterOnly,
+        artifact_summary,
+        oracle,
+    )
+    .expect("accepted Vortex semantic facts map to an accepted source report");
+    Ok(SourceIngressAcceptedArtifact {
+        bytes: artifact_bytes,
+        report,
+    })
 }
 
 /// Dev-time replacement for the removed dev_time_source_report_from_vortex_buffer.
 fn dev_time_source_report_from_vortex_buffer(bytes: &[u8]) -> SourceIngressReport {
-    dev_time_emit_lmc2(bytes).map(|a| a.report).unwrap_or_else(|r| r)
+    dev_time_emit_lmc2(bytes)
+        .map(|a| a.report)
+        .unwrap_or_else(|r| r)
 }
 
 #[test]
 fn only_valid_buffers_report_no_embedded_plan() {
     let bytes = include_bytes!("fixtures/int32-flat.vortex");
-    assert_eq!(extract_sidecar_bytes_from_vortex_buffer(bytes).unwrap(), None);
+    assert_eq!(
+        extract_sidecar_bytes_from_vortex_buffer(bytes).unwrap(),
+        None
+    );
     assert!(extract_sidecar_bytes_from_vortex_buffer(b"not a vortex file").is_err());
 }
 

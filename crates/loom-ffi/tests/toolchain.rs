@@ -1,7 +1,5 @@
 use loom_ffi::report::MlirToolKind;
-use loom_ffi::toolchain::{
-    parse_llvm_major_version, probe_toolchain, EXPECTED_MLIR_MAJOR,
-};
+use loom_ffi::toolchain::{parse_llvm_major_version, probe_toolchain, EXPECTED_MLIR_MAJOR};
 
 #[test]
 fn parses_known_versions_and_classifies_local_mismatch_shape() {

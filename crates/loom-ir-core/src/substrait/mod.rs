@@ -1,5 +1,5 @@
-//! Typed Substrait 0.110 physical reads. Decoding validates the wire profile,
-//! not the program or input. Call the verifier before admitting a program.
+//! Typed Substrait 0.110 Indexed physical reads. Decoding validates the wire
+//! profile and input ranges before admitting a scan.
 use prost::Message;
 use prost_types::Any;
 use substrait_prost::{
@@ -8,21 +8,17 @@ use substrait_prost::{
     rel, NamedStruct, Plan, PlanRel, ReadRel, Rel, RelRoot, Type, Version,
 };
 
-use crate::{
-    indexed::{Field, Kind},
-    l2_core::*,
-};
+use crate::indexed::{Field, Kind};
 mod wire {
     include!(concat!(env!("OUT_DIR"), "/loom.physical.v1.rs"));
 }
 mod index;
-mod kernel;
 pub mod plan;
 pub(crate) use index::{decode_indexed, encode_indexed};
 #[cfg(test)]
 mod tests;
 
-const KERNEL: &str = "type.googleapis.com/loom.physical.v1.Kernel";
+const LEGACY_KERNEL: &str = concat!("type.googleapis.com/loom.physical.v1.", "Kernel");
 const INDEXED: &str = "type.googleapis.com/loom.physical.v1.IndexedScan";
 const BINDINGS: &str = "type.googleapis.com/loom.physical.v1.Bindings";
 const MAX_BYTES: usize = 128 << 20;
@@ -207,22 +203,6 @@ fn check(plan: &Plan, mut expected: Plan) -> Result<(), String> {
     Ok(())
 }
 
-pub fn encode_l2core_program(program: &L2CoreProgram) -> Vec<u8> {
-    kernel::plan(program).encode_to_vec()
-}
-
-pub fn decode_l2core_program(bytes: &[u8]) -> Result<L2CoreProgram, String> {
-    let plan: Plan = parse(bytes)?;
-    let kernel: wire::Kernel = parse(payload(&plan, KERNEL)?)?;
-    let program = kernel::lower(kernel)?;
-    check(&plan, kernel::plan(&program))?;
-    Ok(program)
-}
-
-pub fn l2core_program_hash(program: &L2CoreProgram) -> String {
-    crate::sidecar::compute_chunk_hash(&encode_l2core_program(program))
-}
-
 pub fn is_indexed(bytes: &[u8]) -> bool {
     parse::<Plan>(bytes).is_ok_and(|p| payload(&p, INDEXED).is_ok())
 }
@@ -231,10 +211,13 @@ fn physical_type(plan: &Plan) -> Result<&str, String> {
     let [url] = plan.expected_type_urls.as_slice() else {
         return Err("expected one physical scan URL".into());
     };
-    if !matches!(url.as_str(), KERNEL | INDEXED) {
+    if url == LEGACY_KERNEL {
+        return Err("legacy_kernel".into());
+    }
+    if url != INDEXED {
         return Err("unsupported physical scan".into());
     }
-    payload(plan, url)?;
+    payload(plan, INDEXED)?;
     Ok(url)
 }
 

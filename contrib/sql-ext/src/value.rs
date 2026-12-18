@@ -34,12 +34,32 @@ impl Real {
     }
 }
 
+/// Finite singles with a single encoding for zero, including hash keys.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub struct Real32(u32);
+impl Ord for Real32 {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.get().total_cmp(&other.get())
+    }
+}
+impl PartialOrd for Real32 {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Real32 {
+    pub fn get(self) -> f32 {
+        f32::from_bits(self.0)
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Hash, PartialOrd, Ord)]
 pub enum Cell {
     Null,
     Int(i64),
     Bool(bool),
     Text(Arc<str>),
+    Float(Real32),
     Double(Real),
 }
 use Cell::*;
@@ -50,6 +70,7 @@ impl Serialize for Cell {
             Int(x) => s.serialize_i64(*x),
             Bool(x) => s.serialize_bool(*x),
             Text(x) => s.serialize_str(x),
+            Float(x) => s.serialize_f32(x.get()),
             Double(x) => s.serialize_f64(x.get()),
         }
     }
@@ -63,6 +84,7 @@ impl Cell {
                 t.nullability,
             ),
             Some(Kind::I64(t)) => (matches!(self, Int(_)), t.nullability),
+            Some(Kind::Fp32(t)) => (matches!(self, Float(_)), t.nullability),
             Some(Kind::Fp64(t)) => (matches!(self, Double(_)), t.nullability),
             Some(Kind::Bool(t)) => (matches!(self, Bool(_)), t.nullability),
             Some(Kind::String(t)) => (matches!(self, Text(_)), t.nullability),
@@ -71,6 +93,10 @@ impl Cell {
         valid || (matches!(self, Null) && nullability == Nullability::Nullable as i32)
     }
 
+    pub(crate) fn float(v: f32) -> Result<Self> {
+        ensure!(v.is_finite(), "REAL overflow");
+        Ok(Float(Real32(if v == 0.0 { 0 } else { v.to_bits() })))
+    }
     pub(crate) fn double(v: f64) -> Result<Self> {
         ensure!(v.is_finite(), "DOUBLE overflow");
         Ok(Double(Real(if v == 0.0 { 0 } else { v.to_bits() })))
@@ -106,6 +132,12 @@ impl Cell {
                     );
                     Ok(Int(n))
                 }
+                (Float(a), Float(b)) => Self::float(match op {
+                    "add" => a.get() + b.get(),
+                    "subtract" => a.get() - b.get(),
+                    "multiply" => a.get() * b.get(),
+                    _ => bail!("unsupported arithmetic"),
+                }),
                 (Double(a), Double(b)) => Self::double(match op {
                     "add" => a.get() + b.get(),
                     "subtract" => a.get() - b.get(),
@@ -135,6 +167,33 @@ pub(crate) fn index(x: &Expression) -> Result<usize> {
     };
     Ok(usize::try_from(f.field)?)
 }
+pub(crate) fn expression_steps(x: &Expression) -> Result<usize> {
+    fn visit(x: &Expression, steps: &mut usize) -> Result<()> {
+        *steps = steps.checked_add(1).context("expression step overflow")?;
+        match x.rex_type.as_ref().context("missing expression")? {
+            RexType::Literal(_) | RexType::Selection(_) => {}
+            RexType::Cast(c) => visit(c.input.as_deref().context("missing cast input")?, steps)?,
+            RexType::IfThen(i) => {
+                for branch in &i.ifs {
+                    visit(branch.r#if.as_ref().context("missing condition")?, steps)?;
+                    visit(branch.then.as_ref().context("missing branch")?, steps)?;
+                }
+                visit(i.r#else.as_deref().context("missing ELSE")?, steps)?;
+            }
+            RexType::ScalarFunction(f) => {
+                for a in &f.arguments {
+                    visit(argument(a)?, steps)?;
+                }
+            }
+            _ => bail!("unsupported expression"),
+        }
+        Ok(())
+    }
+    let mut steps = 0;
+    visit(x, &mut steps)?;
+    Ok(steps)
+}
+
 impl Query<'_> {
     pub(crate) fn signature(&self, anchor: u32) -> Result<&str> {
         let Some(MappingType::ExtensionFunction(f)) = self
@@ -163,6 +222,7 @@ impl Query<'_> {
                 Some(L::Null(_)) => Ok(Null),
                 Some(L::I32(v)) => Ok(Int((*v).into())),
                 Some(L::I64(v)) => Ok(Int(*v)),
+                Some(L::Fp32(v)) => Cell::float(*v),
                 Some(L::Fp64(v)) => Cell::double(*v),
                 Some(L::Boolean(v)) => Ok(Bool(*v)),
                 Some(L::String(v)) => Ok(Text(v.as_str().into())),
@@ -172,8 +232,10 @@ impl Query<'_> {
             RexType::Cast(c) => {
                 let v = self.eval(c.input.as_deref().context("missing cast input")?, row)?;
                 match (v, c.r#type.as_ref().and_then(|t| t.kind.as_ref())) {
+                    (Int(i), Some(Kind::Fp32(_))) => Cell::float(i as f32),
                     (Int(i), Some(Kind::Fp64(_))) => Cell::double(i as f64),
-                    (v, _) => Ok(v), // widening i32 to i64 or changing nullability
+                    (Float(v), Some(Kind::Fp64(_))) => Cell::double(v.get() as f64),
+                    (v, _) => Ok(v), // identity, integer widening or nullability
                 }
             }
             RexType::IfThen(i) => {

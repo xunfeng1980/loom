@@ -1,9 +1,8 @@
 //! Offline layout reader for standalone Lance data files. Only flat, all-valid
 //! fixed-width buffers are lowered. No Lance SDK or protobuf reaches loom_scan.
 use loom_ir_core::{
-    fixed_width::{self, Column},
-    l2_core::L2DataType,
-    sidecar::SidecarOverlay,
+    indexed::{Field as IndexedField, Group, Kind, Plan, Span},
+    sidecar::{compute_chunk_hash, SidecarOverlay},
 };
 use prost::Message;
 
@@ -121,8 +120,30 @@ fn entry(b: &[u8]) -> (u64, u64) {
     (word(b), word(&b[8..]))
 }
 
+struct Column {
+    field: IndexedField,
+    spans: Vec<Span>,
+}
+
+impl Column {
+    fn push(&mut self, offset: u64, rows: u64) -> Result<(), String> {
+        let width = self.field.width().ok_or("unsupported fixed-width type")?;
+        if let Some(Span(Some(previous), span_width, count, None)) = self.spans.last_mut() {
+            let end = width
+                .checked_mul(*count)
+                .and_then(|len| previous.checked_add(len));
+            if *span_width == width && end == Some(offset) {
+                *count = count.checked_add(rows).ok_or("span row overflow")?;
+                return Ok(());
+            }
+        }
+        self.spans.push(Span(Some(offset), width, rows, None));
+        Ok(())
+    }
+}
+
 fn append_page(data: &[u8], col: &mut Column, p: Page, version: (u16, u16)) -> Result<(), String> {
-    let width = col.width()?;
+    let width = col.field.width().ok_or("unsupported fixed-width type")?;
     let bits = (width * 8) as u8;
     let n = p.length;
     if n == 0 || n > data.len() as u64 / width {
@@ -251,16 +272,20 @@ pub fn generate(file: &[u8]) -> Result<SidecarOverlay, String> {
         {
             return Err("unsupported Lance column encoding".into());
         }
-        let ty = match field.logical_type.as_str() {
-            "int32" => L2DataType::Int32,
-            "int64" => L2DataType::Int64,
-            "float" => L2DataType::Float32,
-            "double" => L2DataType::Float64,
+        let kind = match field.logical_type.as_str() {
+            "int32" => Kind::I32,
+            "int64" => Kind::I64,
+            "float" => Kind::F32,
+            "double" => Kind::F64,
             _ => return Err("unsupported Lance field type".into()),
         };
         let mut col = Column {
-            name: field.name,
-            ty,
+            field: IndexedField {
+                name: field.name,
+                kind,
+                dimension: 0,
+                nullable: false,
+            },
             spans: Vec::new(),
         };
         let mut rows = 0u64;
@@ -286,7 +311,20 @@ pub fn generate(file: &[u8]) -> Result<SidecarOverlay, String> {
     {
         return Err("overlapping Lance page buffers".into());
     }
-    fixed_width::generate(file, &columns, descriptor.length)
+    if descriptor.length == 0 {
+        return Err("empty Lance file".into());
+    }
+    Plan {
+        version: None,
+        sources: vec![String::new()],
+        fields: columns.iter().map(|c| c.field.clone()).collect(),
+        groups: vec![Group {
+            file: 0,
+            rows: descriptor.length,
+            columns: columns.into_iter().map(|c| c.spans).collect(),
+        }],
+    }
+    .overlay(vec![(file.len() as u64, compute_chunk_hash(file))])
 }
 
 #[cfg(test)]
@@ -304,11 +342,17 @@ mod tests {
             .unwrap();
         let file = std::fs::read(path).unwrap();
         let overlay = generate(&file).unwrap();
-        let p = loom_ir_core::substrait::decode_l2core_program(&overlay.ir_bytes).unwrap();
-        let columns = fixed_width::recognize(&p).unwrap();
-        assert_eq!(columns.len(), 4);
-        assert_eq!(p.resource_budget.max_rows, 3);
-        assert_eq!(columns[0].spans, [(72, 3)]);
+        let (p, rows) = Plan::verified(&overlay).unwrap();
+        assert_eq!(p.fields.len(), 4);
+        assert_eq!(rows, 3);
+        assert_eq!(p.version, None);
+        assert_eq!(p.sources, [""]);
+        assert_eq!(overlay.bindings.len(), 1);
+        assert_eq!(overlay.bindings[0].host_data_range, (0, file.len() as u64));
+        assert!(matches!(
+            p.groups[0].columns[0].as_slice(),
+            [Span(Some(72), 4, 3, None)]
+        ));
         for end in [0, 39, 40, file.len() - 1] {
             assert!(generate(&file[..end]).is_err());
         }

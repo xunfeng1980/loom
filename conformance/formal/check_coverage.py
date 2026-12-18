@@ -16,16 +16,32 @@ CATEGORIES = {
     "externally-verified",
     "unverified",
 }
-REQUIRED_UNVERIFIED = {"RecordInput", "Streaming", "SQL", "LLVM"}
+REQUIRED_UNVERIFIED = {"substrait-l2core", "RecordInput", "Streaming", "SQL", "LLVM"}
+REQUIRED_PATHS = {
+    "substrait-l2core-production": "production",
+    "indexed-model": "production",
+    "record-layout-rust-checks": "production",
+    "l2core-model": "reference",
+    "k-lean-pure-append-refinement": "reference",
+    "l2core-rust-verifier": "reference",
+    "k-l2core-differential": "reference",
+}
 MARKDOWN_FILES = [
     "README.md",
     "README-zh.md",
     "contrib/kloom/README.md",
+    "contrib/kloom/docs/SEMANTICS.md",
     "conformance/formal/README.md",
     "conformance/kaitai/README.md",
+    "docs/cli.md",
+    "docs/duckdb-ai.md",
+    "docs/duckdb-file-versions.md",
+    "docs/duckdb.md",
     "docs/mcap.md",
+    "docs/runtime.md",
+    "docs/substrait.md",
 ]
-CLAIM_FILES = MARKDOWN_FILES + ["docs/runtime.md"]
+CLAIM_FILES = MARKDOWN_FILES
 FORBIDDEN_CLAIMS = {
     "unqualified end-to-end verification": re.compile(
         r"\bend[- ]to[- ]end\s+(?:formally\s+)?verified\b|端到端已验证|端到端形式化证明完成",
@@ -163,6 +179,33 @@ def validate_matrix(data):
             "categories without entries: "
             + ", ".join(sorted(CATEGORIES - used_categories))
         )
+
+    execution_paths = data.get("execution_paths")
+    if not isinstance(execution_paths, dict) or set(execution_paths) != {
+        "production",
+        "reference",
+    }:
+        errors.append("execution_paths must exactly contain production and reference")
+        execution_paths = {}
+    assigned = {}
+    for execution_path in ("production", "reference"):
+        entry_ids = execution_paths.get(execution_path, [])
+        if (
+            not isinstance(entry_ids, list)
+            or any(not nonempty_string(identifier) for identifier in entry_ids)
+            or len(set(entry_ids)) != len(entry_ids)
+        ):
+            errors.append(f"execution_paths.{execution_path} must contain unique ids")
+            continue
+        for identifier in entry_ids:
+            if identifier in assigned:
+                errors.append(f"entry assigned to both execution paths: {identifier}")
+            assigned[identifier] = execution_path
+    if set(assigned) != identifiers:
+        errors.append("execution_paths must assign every entry exactly once")
+    for identifier, expected in REQUIRED_PATHS.items():
+        if assigned.get(identifier) != expected:
+            errors.append(f"{identifier} must belong to {expected}")
 
     end_to_end = data.get("end_to_end_proof")
     if not isinstance(end_to_end, dict):
@@ -309,8 +352,10 @@ def main():
         return 1
     entries = data["entries"]
     exclusions = data["end_to_end_proof"]["excluded_components"]
+    paths = data["execution_paths"]
     print(
-        f"coverage: {len(entries)} entries, {len(CATEGORIES)} categories, "
+        f"coverage: {len(entries)} entries ({len(paths['production'])} production, "
+        f"{len(paths['reference'])} reference), {len(CATEGORIES)} categories, "
         f"{len(exclusions)} explicit end-to-end exclusions"
     )
     print(f"claims: scoped wording validated in {len(CLAIM_FILES) + 1} inputs")

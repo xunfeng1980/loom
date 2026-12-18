@@ -14,7 +14,11 @@
 **Ship the decoder with the data.** A small `.substrait` file tells Loom how to
 turn bytes into columns. Loom checks the plan and its input before DuckDB
 reads the rows. If a new layout uses operations Loom already supports, you
-can change the plan without rebuilding the DuckDB extension.
+can change the plan without rebuilding the DuckDB extension. The production
+[L2S1 profile](docs/substrait.md#l2s1-production-profile) uses standard
+Substrait `NamedTable`, `VirtualTable` and typed `ExtensionTable` reads. Legacy
+Kernel plans have no production fallback; their old implementation is an
+independent reference test oracle.
 
 ## Query a model file in DuckDB
 

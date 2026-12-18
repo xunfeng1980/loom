@@ -13,8 +13,18 @@
           "id": "variable-length-boundaries",
           "grants": ["decode", "compare", "boolean", "aggregate"],
           "input": [156, 255, 2, 255, 0, 0, 0, 19, 0, 4, 115, 107, 105, 112, 0, 12, 20, 0, 0, 0, 50, 31, 0, 1, 128, 0, 60, 150, 0, 3, 97, 98, 99, 0, 100],
-          "limits": { "max_steps": 80 },
+          "limits": { "max_steps": 113 },
+          "backend_limits": { "jit": { "max_steps": 80 } },
           "expect": { "rows": [[3, 67.0, 150]] },
+          "unsupported": ["duckdb", "duckdb-native"]
+        },
+        {
+          "id": "variable-one-step-short",
+          "grants": ["decode", "compare", "boolean", "aggregate"],
+          "input": [156, 255, 2, 255, 0, 0, 0, 19, 0, 4, 115, 107, 105, 112, 0, 12, 20, 0, 0, 0, 50, 31, 0, 1, 128, 0, 60, 150, 0, 3, 97, 98, 99, 0, 100],
+          "limits": { "max_steps": 112 },
+          "backend_limits": { "jit": { "max_steps": 79 } },
+          "expect": { "error": "step_limit" },
           "unsupported": ["duckdb", "duckdb-native"]
         },
         {
@@ -40,7 +50,11 @@
             3, 241, 83, 101, 0, 0, 0, 0, 240, 0, 0, 3, 24, 0, 97, 171,
             4, 241, 83, 101, 0, 0, 0, 0, 240, 0, 0, 4, 31, 0, 97, 172
           ],
-          "limits": { "max_steps": 60 },
+          "limits": { "max_steps": 93 },
+          "backend_limits": {
+            "jit": { "max_steps": 60 },
+            "duckdb-native": { "max_steps": 5 }
+          },
           "expect": { "rows": [[3, 25.0, 31]] },
           "unsupported": ["duckdb"]
         },
@@ -54,8 +68,18 @@
         {
           "id": "fixed-one-step-short",
           "grants": ["decode", "compare", "boolean", "aggregate"],
-          "input": [2, 241, 83, 101, 0, 0, 0, 0, 240, 0, 0, 2, 20, 0, 97, 170],
-          "limits": { "max_steps": 11 },
+          "input": [
+            0, 241, 83, 101, 0, 0, 0, 0, 240, 0, 0, 0, 251, 255, 97, 168,
+            1, 241, 83, 101, 0, 0, 0, 0, 240, 0, 0, 1, 18, 0, 97, 169,
+            2, 241, 83, 101, 0, 0, 0, 0, 240, 0, 0, 2, 20, 0, 97, 170,
+            3, 241, 83, 101, 0, 0, 0, 0, 240, 0, 0, 3, 24, 0, 97, 171,
+            4, 241, 83, 101, 0, 0, 0, 0, 240, 0, 0, 4, 31, 0, 97, 172
+          ],
+          "limits": { "max_steps": 92 },
+          "backend_limits": {
+            "jit": { "max_steps": 59 },
+            "duckdb-native": { "max_steps": 4 }
+          },
           "expect": { "error": "step_limit" },
           "unsupported": ["duckdb"]
         }
@@ -168,8 +192,25 @@
           "id": "empty-aggregate-at-exact-limits",
           "grants": ["decode", "compare", "aggregate"],
           "input": [19,0,0,0],
-          "limits": { "max_steps": 1, "max_cells": 5 },
+          "limits": { "max_steps": 6, "max_cells": 5 },
+          "backend_limits": {
+            "jit": { "max_steps": 1 },
+            "duckdb": { "max_steps": 1 },
+            "duckdb-native": { "max_steps": 1 }
+          },
           "expect": { "rows": [[0, null, null, null, null]] }
+        },
+        {
+          "id": "empty-aggregate-one-step-short",
+          "grants": ["decode", "compare", "aggregate"],
+          "input": [19,0,0,0],
+          "limits": { "max_steps": 5, "max_cells": 5 },
+          "backend_limits": {
+            "jit": { "max_steps": 0 },
+            "duckdb": { "max_steps": 0 },
+            "duckdb-native": { "max_steps": 0 }
+          },
+          "expect": { "error": "step_limit" }
         },
         {
           "id": "widen-sum-on-rebind",

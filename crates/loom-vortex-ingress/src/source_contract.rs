@@ -10,22 +10,23 @@ use loom_source_ingress::{
     SourceArtifactVerificationSummary, SourceCoverage, SourceDiagnostic, SourceDiagnosticCode,
     SourceEmissionDisposition, SourceEmissionKind, SourceFacts, SourceIdentity,
     SourceIngressReport, SourceIngressStatus, SourceLayoutFact, SourceLoweringDisposition,
-    SourceSchemaFact, SourceSegmentFact,
-    SourceSplitFact,
+    SourceSchemaFact, SourceSegmentFact, SourceSplitFact,
 };
 
 use crate::{
-    opened_buffer_or_report,
-    reader_facts_from_vortex_buffer, reader_facts_from_vortex_path,
+    opened_buffer_or_report, reader_facts_from_vortex_buffer, reader_facts_from_vortex_path,
     VortexEmissionDisposition, VortexEncodingCoverage, VortexFileFacts, VortexIngressDiagnostic,
     VortexIngressDiagnosticCode, VortexIngressReport, VortexIngressSourceKind, VortexIngressStatus,
     VortexLoweringDisposition, VortexReaderDTypeFact, VortexReaderDiagnostic,
-    VortexReaderDiagnosticCode, VortexReaderEmissionKind, VortexReaderFacts, VortexReaderLayoutFact,
-    VortexReaderSegmentFact, VortexReaderSplitFact, VortexReaderSupport,
+    VortexReaderDiagnosticCode, VortexReaderEmissionKind, VortexReaderFacts,
+    VortexReaderLayoutFact, VortexReaderSegmentFact, VortexReaderSplitFact, VortexReaderSupport,
 };
 
 /// Extract generic source facts from an in-memory Vortex buffer.
-#[expect(clippy::result_large_err, reason = "preserve the shared ingress report API")]
+#[expect(
+    clippy::result_large_err,
+    reason = "preserve the shared ingress report API"
+)]
 pub fn source_facts_from_vortex_buffer(bytes: &[u8]) -> Result<SourceFacts, SourceIngressReport> {
     reader_facts_from_vortex_buffer(bytes)
         .map(|facts| source_facts_from_vortex_reader_facts(&facts))
@@ -33,7 +34,10 @@ pub fn source_facts_from_vortex_buffer(bytes: &[u8]) -> Result<SourceFacts, Sour
 }
 
 /// Extract generic source facts from a local Vortex path.
-#[expect(clippy::result_large_err, reason = "preserve the shared ingress report API")]
+#[expect(
+    clippy::result_large_err,
+    reason = "preserve the shared ingress report API"
+)]
 pub fn source_facts_from_vortex_path(path: &Path) -> Result<SourceFacts, SourceIngressReport> {
     reader_facts_from_vortex_path(path)
         .map(|facts| source_facts_from_vortex_reader_facts(&facts))
@@ -41,7 +45,10 @@ pub fn source_facts_from_vortex_path(path: &Path) -> Result<SourceFacts, SourceI
 }
 
 /// Check the Vortex file before reporting that this adapter has no embedded plan.
-#[expect(clippy::result_large_err, reason = "preserve the shared ingress report API")]
+#[expect(
+    clippy::result_large_err,
+    reason = "preserve the shared ingress report API"
+)]
 pub fn extract_sidecar_bytes_from_vortex_buffer(
     bytes: &[u8],
 ) -> Result<Option<Vec<u8>>, SourceIngressReport> {

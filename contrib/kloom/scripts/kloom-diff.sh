@@ -13,6 +13,7 @@ if [ -f /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh ]; then
 fi
 
 KLOOM_DIR="${REPO_ROOT}/contrib/kloom"
+REFERENCE_MANIFEST="${REPO_ROOT}/contrib/l2core-reference/Cargo.toml"
 KLOOM_SRC="${KLOOM_DIR}/src/kloom.k"
 KLOOM_DEF="${KLOOM_DIR}/.build"
 TEST_DIR="${KLOOM_DIR}/tests/semantics"
@@ -95,11 +96,14 @@ diff -u "$TEST_DIR/expected.txt" "$results" || fail "unexpected K status or appe
 ok "K corpus status and append counts"
 
 # ---------------------------------------------------------------------------
-# Step 3: Compare the K trace with the same program run through the decoder.
-# This gate does not require LLVM. The native JIT has its own test targets.
+# Step 3: Compare K with the explicitly selected legacy reference crate.
+# This gate does not require LLVM or make the reference a production dependency.
 # ---------------------------------------------------------------------------
-cargo test --release --locked --no-default-features -p loom-ffi --lib kloom_harness
-cargo test --release --locked --no-default-features -p loom-ffi --test verified_loops -- --include-ignored
-info "Comparing K traces with the Substrait Kernel corpus ..."
-LOOM_PARITY=k cargo test --locked --release --no-default-features -p loom-ffi --test semantic_parity
-ok "kloom differential gate completed"
+if [[ ! -f "${REFERENCE_MANIFEST}" ]]; then
+    fail "TODO: contrib/l2core-reference/Cargo.toml is required; K/Rust differential tests were not run"
+fi
+cargo test --manifest-path "${REFERENCE_MANIFEST}" --release --locked --no-default-features --lib kloom_harness
+cargo test --manifest-path "${REFERENCE_MANIFEST}" --release --locked --no-default-features --test verified_loops -- --include-ignored
+info "Comparing K traces with the reference Substrait Kernel corpus ..."
+LOOM_PARITY=k cargo test --manifest-path "${REFERENCE_MANIFEST}" --locked --release --no-default-features --test semantic_parity
+ok "kloom reference differential gate completed"

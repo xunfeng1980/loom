@@ -11,7 +11,7 @@ network, project mount or Docker socket is required at runtime.
 ```text
 prompt -> [Codex CLI + local model] -> four-field request -> host checks
                                                              |
-                        authorized 8 bytes + Kernel plan -> [Loom worker]
+                 authorized 8 bytes + Substrait L2S1 plan -> [Loom worker]
                                                              |
   host policy's monitor <- host checks candidate status <-----+
 ```
@@ -64,10 +64,11 @@ need neither a model nor a Docker daemon.
   duplicate keys and extra data. The schema allows several unauthorized
   requests deliberately. The agent can select two rules, two resource
   names, two byte counts and two destination names. The host maps these to
-  the existing workflow and a trusted Min/Max template. It compiles the
-  selected template to `detect.substrait` with `loom convert` before
-  verification. The agent cannot provide a program, shell command, file path,
-  URL, credentials or policy.
+  the existing workflow and the fixed `normal` or `both-negative` variant of
+  the trusted `substrait-l2core` generator. The generator writes a canonical
+  `detect.plan` directly using `RecordInput`, `Project` and `IfThen`, without
+  invoking a language frontend. The agent cannot provide a program, shell
+  command, file path, URL, credentials or policy.
 * The separate Loom worker receives data only after host verification.
   The host checks the output against the rule for the current snapshot.
   An incorrect algorithm can agree on a particular input. The broker does

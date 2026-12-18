@@ -1,5 +1,5 @@
 use super::*;
-use crate::substrait::{BINDINGS, INDEXED, KERNEL, REQUIRED};
+use crate::substrait::{BINDINGS, INDEXED, LEGACY_KERNEL, REQUIRED};
 use prost::Message;
 use read_rel::{
     local_files::file_or_files::{FileFormat, PathType},
@@ -294,10 +294,12 @@ impl Planner<'_> {
 
     fn physical(&mut self, schema: &NamedStruct, ext: &read_rel::ExtensionTable) -> Result<String> {
         let url = any_url(ext.detail.as_ref())?;
+        if url == LEGACY_KERNEL {
+            return Err("legacy_kernel".into());
+        }
         if !matches!(
             url,
             INDEXED
-                | KERNEL
                 | "type.googleapis.com/loom.scan.v1.FixedWidthScan"
                 | "type.googleapis.com/loom.scan.v1.DecodeScan"
                 | super::super::DECODE_INPUT
@@ -323,7 +325,7 @@ impl Planner<'_> {
             self.plan.version.as_ref().unwrap().producer.clone(),
             &detail.type_url,
         );
-        if matches!(url, INDEXED | KERNEL) {
+        if url == INDEXED {
             let binding = self
                 .plan
                 .advanced_extensions

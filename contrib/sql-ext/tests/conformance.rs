@@ -7,7 +7,11 @@ use loom_sql::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::{collections::HashSet, fs, path::Path};
+use std::{
+    collections::{BTreeMap, HashSet},
+    fs,
+    path::Path,
+};
 
 const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../conformance/v1");
 
@@ -54,6 +58,8 @@ struct Case {
     input: Option<Vec<u8>>,
     #[serde(default)]
     limits: Overrides,
+    #[serde(default)]
+    backend_limits: BTreeMap<OptionalBackend, Overrides>,
     expect: Expected,
     #[serde(default)]
     unsupported: Vec<OptionalBackend>,
@@ -92,7 +98,7 @@ enum Failure {
     IntegerOverflow,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "lowercase")]
 enum OptionalBackend {
     Jit,
@@ -168,6 +174,10 @@ impl Expected {
                         MissingInput => "program requires --input",
                         UnusedInput => "unused --input",
                         IncompleteRow => "incomplete input row",
+                        StepLimit if backend == Backend::Jit => match message {
+                            "record row or step budget exceeded" => message,
+                            _ => "step budget exceeded",
+                        },
                         StepLimit => "step budget exceeded",
                         CellLimit => "result cell budget exceeded",
                         ByteLimit => "materialization byte budget exceeded",
@@ -199,11 +209,29 @@ impl Case {
         if self.reject_nullable {
             policy = policy.reject_nullable();
         }
+        let backend_key = match backend {
+            Backend::Jit => Some(OptionalBackend::Jit),
+            Backend::DuckDb => Some(OptionalBackend::DuckDb),
+            Backend::DuckDbNative => Some(OptionalBackend::DuckDbNative),
+            Backend::Interpreter | Backend::Auto => None,
+        };
+        let overrides = backend_key
+            .and_then(|key| self.backend_limits.get(&key))
+            .unwrap_or(&self.limits);
         let defaults = Limits::default();
         let limits = Limits {
-            max_steps: self.limits.max_steps.unwrap_or(defaults.max_steps),
-            max_cells: self.limits.max_cells.unwrap_or(defaults.max_cells),
-            max_bytes: self.limits.max_bytes.unwrap_or(defaults.max_bytes),
+            max_steps: overrides
+                .max_steps
+                .or(self.limits.max_steps)
+                .unwrap_or(defaults.max_steps),
+            max_cells: overrides
+                .max_cells
+                .or(self.limits.max_cells)
+                .unwrap_or(defaults.max_cells),
+            max_bytes: overrides
+                .max_bytes
+                .or(self.limits.max_bytes)
+                .unwrap_or(defaults.max_bytes),
             ..defaults
         };
 

@@ -7,8 +7,8 @@ use arrow_array::{
     RecordBatchIterator, StringArray, StructArray,
 };
 use arrow_schema::{DataType, Field, Schema};
-use lance::Dataset;
 use futures::TryStreamExt;
+use lance::Dataset;
 use loom_ffi::arrow_semantic::{ArrowSemanticBatch, ArrowSemanticPayload};
 use loom_ffi::arrow_semantic_codec::encode_arrow_semantic_container_payload;
 use loom_ffi::artifact_types::{verify_artifact, ArtifactVerificationStatus};
@@ -16,9 +16,8 @@ use loom_ffi::l2_kernel_registry::L2KernelRegistry;
 use loom_lance_ingress::{extract_sidecar_bytes_from_lance_path, lance_source_facts_from_path};
 use loom_source_ingress::{
     SourceArtifactVerificationSummary, SourceDiagnostic, SourceDiagnosticCode,
-    SourceEmissionDisposition, SourceEmissionKind,
-    SourceIngressReport, SourceIngressStatus, SourceLoweringDisposition, SourceOracleEvidence,
-    SourceOracleStrategy,
+    SourceEmissionDisposition, SourceEmissionKind, SourceIngressReport, SourceIngressStatus,
+    SourceLoweringDisposition, SourceOracleEvidence, SourceOracleStrategy,
 };
 use tempfile::TempDir;
 
@@ -33,10 +32,17 @@ async fn write_lance_dataset(path: &Path, batch: RecordBatch) {
 /// Dev-time oracle: read Arrow RecordBatches from a Lance dataset.
 async fn dev_time_lance_oracle(path: &Path) -> Result<Vec<RecordBatch>, String> {
     let dataset = Dataset::open(path.to_str().ok_or("non-utf8 path")?)
-        .await.map_err(|e| format!("open: {e}"))?;
+        .await
+        .map_err(|e| format!("open: {e}"))?;
     let scanner = dataset.scan();
-    let stream = scanner.try_into_stream().await.map_err(|e| format!("scan: {e}"))?;
-    stream.try_collect::<Vec<_>>().await.map_err(|e| format!("collect: {e}"))
+    let stream = scanner
+        .try_into_stream()
+        .await
+        .map_err(|e| format!("scan: {e}"))?;
+    stream
+        .try_collect::<Vec<_>>()
+        .await
+        .map_err(|e| format!("collect: {e}"))
 }
 
 /// Dev-time replacement for dev_time_lance_source_report.
@@ -47,42 +53,109 @@ async fn dev_time_lance_source_report(path: &Path) -> SourceIngressReport {
     };
     let batches = match dev_time_lance_oracle(path).await {
         Ok(b) => b,
-        Err(msg) => return SourceIngressReport::unsupported(Some(source_facts.clone()),
-            SourceDiagnostic::new(SourceDiagnosticCode::UnsupportedConversion, "$.oracle", msg)),
+        Err(msg) => {
+            return SourceIngressReport::unsupported(
+                Some(source_facts.clone()),
+                SourceDiagnostic::new(SourceDiagnosticCode::UnsupportedConversion, "$.oracle", msg),
+            )
+        }
     };
     let schema = match batches.first().map(RecordBatch::schema) {
-        Some(s) => s, None => return SourceIngressReport::unsupported(Some(source_facts.clone()),
-            SourceDiagnostic::new(SourceDiagnosticCode::UnsupportedConversion, "$.oracle", "no batches")),
+        Some(s) => s,
+        None => {
+            return SourceIngressReport::unsupported(
+                Some(source_facts.clone()),
+                SourceDiagnostic::new(
+                    SourceDiagnosticCode::UnsupportedConversion,
+                    "$.oracle",
+                    "no batches",
+                ),
+            )
+        }
     };
-    let semantic = match batches.iter().map(ArrowSemanticBatch::from_record_batch)
-        .collect::<Result<Vec<_>, _>>() {
-        Ok(b) => b, Err(err) => return SourceIngressReport::unsupported(Some(source_facts.clone()),
-            SourceDiagnostic::new(SourceDiagnosticCode::UnsupportedConversion, "$.oracle", format!("batch: {err}"))),
+    let semantic = match batches
+        .iter()
+        .map(ArrowSemanticBatch::from_record_batch)
+        .collect::<Result<Vec<_>, _>>()
+    {
+        Ok(b) => b,
+        Err(err) => {
+            return SourceIngressReport::unsupported(
+                Some(source_facts.clone()),
+                SourceDiagnostic::new(
+                    SourceDiagnosticCode::UnsupportedConversion,
+                    "$.oracle",
+                    format!("batch: {err}"),
+                ),
+            )
+        }
     };
     let payload = match ArrowSemanticPayload::try_new(schema, semantic) {
-        Ok(p) => p, Err(err) => return SourceIngressReport::unsupported(Some(source_facts.clone()),
-            SourceDiagnostic::new(SourceDiagnosticCode::UnsupportedConversion, "$.oracle", format!("payload: {err}"))),
+        Ok(p) => p,
+        Err(err) => {
+            return SourceIngressReport::unsupported(
+                Some(source_facts.clone()),
+                SourceDiagnostic::new(
+                    SourceDiagnosticCode::UnsupportedConversion,
+                    "$.oracle",
+                    format!("payload: {err}"),
+                ),
+            )
+        }
     };
     let artifact_bytes = match encode_arrow_semantic_container_payload(&payload) {
-        Ok(b) => b, Err(err) => return SourceIngressReport::unsupported(Some(source_facts.clone()),
-            SourceDiagnostic::new(SourceDiagnosticCode::UnsupportedConversion, "$.oracle", format!("LMC2: {err}"))),
+        Ok(b) => b,
+        Err(err) => {
+            return SourceIngressReport::unsupported(
+                Some(source_facts.clone()),
+                SourceDiagnostic::new(
+                    SourceDiagnosticCode::UnsupportedConversion,
+                    "$.oracle",
+                    format!("LMC2: {err}"),
+                ),
+            )
+        }
     };
     let registry = L2KernelRegistry::default_for_mvp0();
     let verification = verify_artifact(&artifact_bytes, &registry, &Default::default());
     if verification.status() != ArtifactVerificationStatus::Accepted {
-        return SourceIngressReport::unsupported(Some(source_facts.clone()),
-            SourceDiagnostic::new(SourceDiagnosticCode::UnsupportedConversion, "$.artifact", format!("verification: {}", verification.status().as_str())))
+        return SourceIngressReport::unsupported(
+            Some(source_facts.clone()),
+            SourceDiagnostic::new(
+                SourceDiagnosticCode::UnsupportedConversion,
+                "$.artifact",
+                format!("verification: {}", verification.status().as_str()),
+            ),
+        );
     }
     let artifact_facts = verification.facts().expect("accepted");
-    let artifact_summary = SourceArtifactVerificationSummary::accepted(artifact_bytes.len(),
-        format!("{} verifier accepted {}", artifact_facts.artifact_kind, artifact_facts.payload_kind.as_deref().unwrap_or("unknown payload")));
+    let artifact_summary = SourceArtifactVerificationSummary::accepted(
+        artifact_bytes.len(),
+        format!(
+            "{} verifier accepted {}",
+            artifact_facts.artifact_kind,
+            artifact_facts
+                .payload_kind
+                .as_deref()
+                .unwrap_or("unknown payload")
+        ),
+    );
     let row_count = batches.iter().map(|b| b.num_rows() as u64).sum();
-    let mut oracle = SourceOracleEvidence::accepted(SourceOracleStrategy::SourceNativeScan, row_count);
+    let mut oracle =
+        SourceOracleEvidence::accepted(SourceOracleStrategy::SourceNativeScan, row_count);
     oracle.nulls_checked = true;
-    oracle.notes.push("dev-time Lance source-native oracle evidence only".to_string());
-    SourceIngressReport::accepted(source_facts, SourceEmissionKind::ArrowSemantic,
-        SourceEmissionDisposition::SemanticArrow, SourceLoweringDisposition::InterpreterOnly,
-        artifact_summary, oracle).expect("accepted")
+    oracle
+        .notes
+        .push("dev-time Lance source-native oracle evidence only".to_string());
+    SourceIngressReport::accepted(
+        source_facts,
+        SourceEmissionKind::ArrowSemantic,
+        SourceEmissionDisposition::SemanticArrow,
+        SourceLoweringDisposition::InterpreterOnly,
+        artifact_summary,
+        oracle,
+    )
+    .expect("accepted")
 }
 
 async fn supported_int32_dataset(temp: &TempDir) -> std::path::PathBuf {
@@ -129,9 +202,17 @@ async fn supported_table_path(temp: &TempDir) -> std::path::PathBuf {
 async fn only_valid_local_datasets_report_no_embedded_plan() {
     let temp = TempDir::new().unwrap();
     let path = supported_int32_dataset(&temp).await;
-    assert_eq!(extract_sidecar_bytes_from_lance_path(&path).await.unwrap(), None);
-    for invalid in [temp.path().join("missing.lance"), "s3://bucket/remote.lance".into()] {
-        let report = extract_sidecar_bytes_from_lance_path(&invalid).await.unwrap_err();
+    assert_eq!(
+        extract_sidecar_bytes_from_lance_path(&path).await.unwrap(),
+        None
+    );
+    for invalid in [
+        temp.path().join("missing.lance"),
+        "s3://bucket/remote.lance".into(),
+    ] {
+        let report = extract_sidecar_bytes_from_lance_path(&invalid)
+            .await
+            .unwrap_err();
         assert_eq!(report.diagnostics[0].code, SourceDiagnosticCode::OpenFailed);
     }
 }

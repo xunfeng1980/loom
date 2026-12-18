@@ -1,0 +1,14 @@
+test-001-pure-append finished 6
+test-002-nullable-only finished 3
+test-003-undeclared-builder-fail failClosed 1
+test-004-non-nullable-fail failClosed 1
+test-005-readinput finished 1
+test-006-readinput-oob failClosed 0
+test-007-letscalar finished 1
+test-008-forrange finished 4
+test-009-forrange-budget failClosed 0
+test-010-cursorloop finished 4
+test-011-cursorloop-nonmono failClosed 0
+test-012-failclosed failClosed 0
+test-013-min-max finished 3
+test-014-bytes finished 2

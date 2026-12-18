@@ -1,99 +1,92 @@
-# Run a decoder with the Loom CLI
+# Run a Substrait program with the Loom CLI
 
 From the repository root, use the [pinned Rust toolchain](../rust-toolchain.toml).
 The standalone CLI runs without DuckDB or LLVM.
 
 ```sh
 cargo build --release --locked -p loom-cli
-target/release/loom run --ir assets/sensor-report/detect.substrait \
-  --op hex 2a000000f9ffffff --allow-bytes 8
+target/release/loom run assets/quickstart.substrait
 ```
 
-The [decoder](../assets/sensor-report/detect.ron) reads two little-endian
-32-bit integers, `42` and `-7`. A negative reading produces `{"status":"ALERT"}`.
-Try the same command with `--allow-bytes 7`. Loom rejects the eight-byte
-read before running the decoder. This command only prints JSON. The
-[reporting experiment](../assets/sensor-report/README.md) adds a host policy
-and a loopback HTTP receiver.
+The quickstart is an L2S1 `VirtualTable` plan: its rows are values in the
+Substrait relation, so it needs no input grant. `loom run` validates the
+`substrait-l2core/1` profile, applies host limits and emits buffered JSON rows.
+Validation, authorization and execution failures return a nonzero status.
 
-Use [`loom compile` and `loom run`](program-distribution.md) to ship a reusable query to an ARM64 Linux device without a SQL parser. On a development host, [compare the same plan](program-distribution.md#choose-an-executor-on-the-development-machine) with `--backend interp|jit|duckdb`. The [native vector example](program-distribution.md#run-fixed-records-on-native-backends) uses `--backend duckdb-native`.
+Use [`loom compile` and `loom run`](program-distribution.md) to ship a reusable
+query to an ARM64 Linux device without a SQL parser. On a development host,
+[compare the same plan](program-distribution.md#choose-an-executor-on-the-development-machine)
+with `--backend interp|jit|duckdb`. The [native vector example](program-distribution.md#run-fixed-records-on-native-backends)
+uses `--backend duckdb-native`.
 
-Use [`loom compile analyze.sql --schema sensor.ksy -o analyze.substrait`](kaitai.md) to package a Kaitai reader and SQL together.
-Use [`loom run --input -`](program-distribution.md#stream-files-and-pipes)
-for stdin or `--stream` for incremental file reads. The interpreter can
-publish JSON results before EOF with `--window-rows N`. The default
-`--output-format legacy` preserves the original JSON lines. Streaming callers
-can opt into `--output-format windows-v1` for versioned `window`, `end` and
-`error` NDJSON events with source-row ranges and an explicit terminal state.
-See the [window output contract](program-distribution.md#window-event-output).
+Use [`loom compile analyze.sql --schema sensor.ksy -o analyze.substrait`](kaitai.md)
+to package a Kaitai reader and SQL together. Use [`loom run --input -`](program-distribution.md#stream-files-and-pipes)
+for stdin or `--stream` for incremental file reads. The interpreter can publish
+JSON results before EOF with `--window-rows N`. The default `--output-format
+legacy` preserves the original JSON lines. Streaming callers can opt into
+`--output-format windows-v1` for versioned `window`, `end` and `error` NDJSON
+events with source-row ranges and an explicit terminal state. See the
+[window output contract](program-distribution.md#window-event-output).
 
 Use [`loom inspect`](program-distribution.md#check-host-permissions-and-data-errors)
-on the host or device to list supported backends and input limits along
-with functions, grants, possible errors and nullable fields. The host can
-restrict `loom run` with `--allow`,
-`--allow-functions`, `--on-error reject` and `--reject-nullable`.
+on the host or device to list supported backends and input limits along with
+functions, grants, possible errors and nullable fields. The host can restrict
+`loom run` with `--allow`, `--allow-functions`, `--on-error reject`,
+`--reject-nullable` and the documented input, step, cell and byte limits.
 
-## Choose an input
+## Choose an L2S1 input
 
-`--ir` selects an unbound Substrait Kernel. The host chooses an operation
-and grants access to the first N input bytes with `--allow-bytes N`.
+L2S1 keeps logical relations and typed physical inputs in one standard
+Substrait `Plan`; it does not lower them to a private Kernel AST.
 
-| `--op` | Bytes available to the program |
+| `ReadRel` form | Production contract |
 | --- | --- |
-| `stdin` (default) or `file PATH` | Raw bytes from stdin or a file |
-| `text STRING` or `hex HEX` | UTF-8 text or decoded hexadecimal bytes |
-| `http-status URL` | HEAD response version and status normalized to 12 bytes, e.g. `HTTP/1.1 404` |
-| `http-get URL` | GET response body for 2xx responses. Other statuses fail. |
+| `VirtualTable` | Literal or expression rows carried by the plan. No file or catalog grant is inferred. |
+| `NamedTable` | A logical catalog name. The host must explicitly bind and authorize that name; the plan cannot supply a path or SQL. |
+| `ExtensionTable` | A registered anonymous `RecordInput` or `DecodeInput`. The host supplies the input and fresh limits on every run; unknown types are rejected. |
 
-## Write and verify a program
+For an anonymous physical input, pass `--input FILE` or `--input -` and apply
+`--max-input-bytes` and the other host limits. For relational plans with named
+sources, `loom verify-plan --table NAME` demonstrates explicit table grants.
+Embedding hosts use their own catalog and policy to bind `NamedTable`; a grant
+is never read from the plan.
 
-Use RON for local editing and `convert` to produce a [Substrait plan](substrait.md).
-This example reads three bytes starting at offset 9 and prints `{"status_code":"404"}`.
+The legacy `--ir`, `--op` and `--allow-bytes` interface, RON input, `gen-ir`,
+`convert` and `verify-l2core` commands belong to the retired production path.
+The old implementation is available only through the independent reference
+test manifest. A bare or file-bound `loom.physical.v1.Kernel` ExtensionTable is
+rejected as `legacy_kernel`; there is no production interpreter, JIT, FFI,
+DuckDB or host-native fallback for it.
 
-```sh
-target/release/loom convert assets/http-status.ron target/http-status.substrait
-target/release/loom verify-l2core target/http-status.substrait
-target/release/loom run --ir target/http-status.substrait \
-  --op text 'HTTP/1.1 404 Not Found' --allow-bytes 12
-```
+## Validate a program
 
-The CLI also accepts RON directly. The [integer example](../assets/int32-pair.ron)
-emits two JSON lines, `{"value":42}` and `{"value":-7}`.
+`loom run` and `loom inspect` check the L2S1 profile before opening an input.
+Producers should serialize one canonical Substrait 0.110.0 `Plan` with producer
+`substrait-l2core/1`; see the [L2S1 profile](substrait.md#l2s1-production-profile).
+Use the Rust builder and typed physical producers rather than recreating the
+retired RON or Kernel wire format.
 
-```sh
-target/release/loom run --ir assets/int32-pair.ron --op hex 2a000000f9ffffff --allow-bytes 8
-```
-
-Pass `--ir -` to read the plan from stdin while another operation supplies
-data. Add `--dry-run` to check the program, grant and any known input length.
-It reports the hash and required prefix without opening the data file or
-sending a request.
-
-```sh
-target/release/loom run --ir - --op http-status https://example.com/ \
-  --allow-bytes 12 --dry-run < target/http-status.substrait
-```
-
-## Check a relational plan
+For the separate DuckDB relational-plan adapter, offline stages remain
+available:
 
 ```sh
-target/release/loom verify-plan assets/plans/orders.substrait --table orders --table customers
+target/release/loom verify-plan assets/plans/orders.substrait --stage validate
+target/release/loom verify-plan assets/plans/orders.substrait --stage capabilities
+target/release/loom verify-plan assets/plans/orders.substrait \
+  --stage authorize --table orders --table customers
 ```
 
-Add `--input FILE` for a file-backed plan or `--root N` for another result.
 The default checks the graph, backend support and requested grants offline.
-To isolate a decision, use [`--stage validate`, `--stage capabilities` or
-`--stage authorize`](substrait.md#check-each-stage-separately). An opaque
-extension can pass an envelope check. Its semantics remain unchecked and
-execution is blocked. [Execute a supported plan in DuckDB](substrait.md#run-a-complete-query-plan)
-to check live sources.
+Add `--input FILE` for a file-backed plan or `--root N` for another result.
+[Execute a supported relational plan in DuckDB](substrait.md#run-a-complete-query-plan)
+to check live sources. These adapter checks are distinct from the L2S1 runtime
+profile and its host policy.
 
 ## Host responsibilities
 
-Choose the input source and grant independently of the plan. An in-bounds
-read at offset 0 would return `HTT` instead of a status code. Validate the
-meaning of the result separately.
-
-HTTP(S) requests have a ten-second timeout and never follow redirects. The
-grant limits bytes visible to the decoder. Network traffic may exceed that
-limit. The host controls process isolation and resource quotas.
+Choose each input source and grant independently of the plan. A structurally
+valid field reference can still select the wrong meaning; validate the result
+schema and provenance separately. NamedTable authorization, physical input
+identity, function grants, backend selection and cumulative limits remain
+host-owned on every run. Buffered execution publishes no rows on failure;
+explicit streaming windows follow their separate publication contract.

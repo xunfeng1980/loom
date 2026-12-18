@@ -10,8 +10,8 @@ use arrow::array::{Array, Float32Builder, Float64Builder, StringBuilder};
 use arrow_data::ArrayData;
 
 use super::alp_params::{AlpOutputType, AlpParams};
-use loom_ir_core::error::LoomDecodeError;
 use super::fsst_params::FsstParams;
+use loom_ir_core::error::LoomDecodeError;
 
 /// Total-function L2 kernel.
 pub trait L2Kernel {

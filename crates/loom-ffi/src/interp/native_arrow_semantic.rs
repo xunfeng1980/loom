@@ -14,7 +14,7 @@ use arrow_array::{
 };
 use arrow_buffer::{BooleanBuffer, Buffer, NullBuffer};
 use arrow_data::ArrayData;
-use arrow_schema::{DataType, Field};
+use arrow_schema::{DataType, Field, Schema, SchemaRef};
 
 use super::arrow_builder_output::OutputBuilder;
 use super::arrow_semantic_codec::{
@@ -25,11 +25,6 @@ use super::artifact_types::{
     verify_artifact, ArtifactVerificationOptions, ArtifactVerificationReport,
     ArtifactVerificationStatus,
 };
-use loom_ir_core::l2_core::{
-    Capability, L2CoreProgram, L2CoreStmt, OutputBuilderCapability, ResourceBudget, ScalarExpr,
-    ScalarValue,
-};
-use super::kloom_harness::{kloom_trace_for_program, KOracleOutcome};
 use super::l2_kernel_registry::L2KernelRegistry;
 use super::runtime_abi::{
     decide_runtime_execution, PredicateEnvelope, ProjectionSet, RuntimeAbiVersion,
@@ -42,6 +37,7 @@ use super::runtime_abi::{
 pub const NATIVE_ARROW_SEMANTIC_BACKEND: &str = "loom-native-arrow-semantic";
 pub const PRODUCTION_NATIVE_ARROW_SEMANTIC_CODEGEN_BACKEND: &str =
     "loom-production-native-arrow-semantic-codegen";
+pub const NATIVE_ARROW_SEMANTIC_VALIDATION_VERSION: &str = "record-batch-equivalence-v1";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NativeArrowSemanticDiagnosticCode {
@@ -52,7 +48,7 @@ pub enum NativeArrowSemanticDiagnosticCode {
     UnsupportedType,
     UnsupportedQueryShape,
     NativeOutputMismatch,
-    NativeModelTraceMismatch,
+    NativeSchemaMismatch,
 }
 
 impl NativeArrowSemanticDiagnosticCode {
@@ -65,7 +61,7 @@ impl NativeArrowSemanticDiagnosticCode {
             Self::UnsupportedType => "unsupported-type",
             Self::UnsupportedQueryShape => "unsupported-query-shape",
             Self::NativeOutputMismatch => "native-output-mismatch",
-            Self::NativeModelTraceMismatch => "native-model-trace-mismatch",
+            Self::NativeSchemaMismatch => "native-schema-mismatch",
         }
     }
 }
@@ -140,6 +136,7 @@ pub struct NativeArrowSemanticCodegenSupportReport {
     pub row_count: u64,
     pub column_count: usize,
     pub schema_fingerprint: String,
+    schema: SchemaRef,
     columns: Vec<NativeArrowSemanticCodegenColumnInput>,
     diagnostics: Vec<NativeArrowSemanticDiagnostic>,
 }
@@ -169,6 +166,7 @@ impl NativeArrowSemanticCodegenSupportReport {
             row_count: 0,
             column_count: 0,
             schema_fingerprint: String::new(),
+            schema: Arc::new(Schema::empty()),
             columns: Vec::new(),
             diagnostics: vec![diagnostic],
         }
@@ -192,7 +190,7 @@ pub struct NativeArrowSemanticCodegenExecutionReport {
     pub column_count: usize,
     pub schema_fingerprint: String,
     output: Option<RecordBatch>,
-    validation: Option<NativeArrowSemanticModelValidationReport>,
+    validation: Option<NativeArrowSemanticValidationReport>,
     diagnostics: Vec<NativeArrowSemanticDiagnostic>,
 }
 
@@ -210,7 +208,7 @@ impl NativeArrowSemanticCodegenExecutionReport {
         self.output.as_ref()
     }
 
-    pub fn validation(&self) -> Option<&NativeArrowSemanticModelValidationReport> {
+    pub fn validation(&self) -> Option<&NativeArrowSemanticValidationReport> {
         self.validation.as_ref()
     }
 
@@ -257,8 +255,8 @@ pub struct NativeArrowSemanticCodegenReplayEvidence {
     pub schema_fingerprint: String,
     pub support_fingerprint: String,
     pub output_buffer_fingerprint: String,
-    pub reference_trace_fingerprint: String,
-    pub native_trace_fingerprint: String,
+    pub reference_batch_fingerprint: String,
+    pub native_batch_fingerprint: String,
     pub validation_fingerprint: String,
     pub runtime_cache_stable_id: String,
     pub runtime_cache_canonical_input: String,
@@ -327,33 +325,21 @@ impl NativeArrowSemanticEquivalenceReport {
 }
 
 #[derive(Debug, Clone)]
-pub struct NativeArrowSemanticModelValidationReport {
+pub struct NativeArrowSemanticValidationReport {
     pub backend: String,
     pub artifact_kind: String,
     pub row_count: u64,
     pub column_count: usize,
-    pub model_trace_matches: bool,
+    pub schema_equivalent: bool,
     pub value_equivalent: bool,
-    reference_trace: Vec<String>,
-    native_trace: Vec<String>,
+    pub reference_batch_fingerprint: String,
+    pub native_batch_fingerprint: String,
     diagnostics: Vec<NativeArrowSemanticDiagnostic>,
-    /// When `Some`, the K oracle was skipped (referee absent or unsupported
-    /// program).  The route should NOT fail-close; this field carries the
-    /// skip reason for observability.
-    pub oracle_skip_reason: Option<String>,
 }
 
-impl NativeArrowSemanticModelValidationReport {
+impl NativeArrowSemanticValidationReport {
     pub fn is_validated(&self) -> bool {
-        self.model_trace_matches && self.value_equivalent && self.diagnostics.is_empty()
-    }
-
-    pub fn reference_trace(&self) -> &[String] {
-        &self.reference_trace
-    }
-
-    pub fn native_trace(&self) -> &[String] {
-        &self.native_trace
+        self.schema_equivalent && self.value_equivalent && self.diagnostics.is_empty()
     }
 
     pub fn diagnostics(&self) -> &[NativeArrowSemanticDiagnostic] {
@@ -363,22 +349,30 @@ impl NativeArrowSemanticModelValidationReport {
     pub fn first_error(&self) -> Option<&NativeArrowSemanticDiagnostic> {
         self.diagnostics.first()
     }
+
+    fn rejected(
+        artifact_kind: String,
+        output: &RecordBatch,
+        diagnostic: NativeArrowSemanticDiagnostic,
+    ) -> Self {
+        Self {
+            backend: NATIVE_ARROW_SEMANTIC_BACKEND.to_string(),
+            artifact_kind,
+            row_count: output.num_rows() as u64,
+            column_count: output.num_columns(),
+            schema_equivalent: false,
+            value_equivalent: false,
+            reference_batch_fingerprint: String::new(),
+            native_batch_fingerprint: String::new(),
+            diagnostics: vec![diagnostic],
+        }
+    }
 }
 
-/// **Offline differential oracle — NOT a production decoder.**
+/// Execute the Arrow-semantic reference path and rematerialize supported columns.
 ///
-/// This entry point consumes an `LMC2`/`LMA1` Arrow-semantic artifact whose
-/// payload *already contains* the answer as embedded Arrow, decodes that
-/// reference batch, and re-materializes each column under a support predicate.
-/// It proves the native model reproduces a known-good Arrow batch; it does
-/// **not** decode physical bytes via the L2Core IR.
-///
-/// The production decode path is [`crate::interp::l2core_interp::interpret_l2core`]
-/// (wired into [`crate::ffi::loom_decode`]). This LMA1 path is retained
-/// only as the offline differential oracle that the interpreter is checked
-/// against in tests (see `tests/interp_lma1_differential.rs`). Per
-/// [`execute_verified_native_arrow_semantic`]'s Phase-50.1 note, LMC2/LMA1
-/// acceptance must not leak into the production FFI surface.
+/// The embedded Arrow batch is the reference for subsequent native output
+/// validation. This entry point does not decode physical input bytes.
 pub fn execute_native_arrow_semantic(bytes: &[u8]) -> NativeArrowSemanticExecutionReport {
     execute_native_arrow_semantic_with_options(bytes, &ArtifactVerificationOptions::default())
 }
@@ -471,131 +465,6 @@ pub fn execute_verified_native_arrow_semantic(
         output: Some(output),
         diagnostics: Vec::new(),
     }
-}
-
-/// Execute native Arrow semantic with internal builder-event trace.
-///
-/// This is Phase 1's traced variant of [`execute_verified_native_arrow_semantic`].
-/// It uses [`TracedOutputBuilder`] so the trace is emitted *inside* the builder
-/// API rather than reconstructed from the output [`RecordBatch`].
-///
-/// Returns the execution report together with the internal trace. The trace
-/// format aligns with the K spec-oracle (Phase 40+):
-/// `append-value:{builder_id}:{type_name}` / `append-null:{builder_id}:{type_name}`
-/// followed by `terminal:finished`.
-pub fn execute_verified_native_arrow_semantic_with_internal_trace(
-    bytes: &[u8],
-    verification: &ArtifactVerificationReport,
-) -> (NativeArrowSemanticExecutionReport, Vec<String>) {
-    if verification.status() != ArtifactVerificationStatus::Accepted || !verification.is_ok() {
-        let report = NativeArrowSemanticExecutionReport::rejected(
-            NativeArrowSemanticDiagnostic::new(
-                NativeArrowSemanticDiagnosticCode::VerifierRejected,
-                "$.verification",
-                "native Arrow semantic execution requires an accepted artifact verifier report",
-            ),
-        );
-        return (report, Vec::new());
-    }
-
-    let Some(facts) = verification.facts() else {
-        let report = NativeArrowSemanticExecutionReport::rejected(
-            NativeArrowSemanticDiagnostic::new(
-                NativeArrowSemanticDiagnosticCode::VerifierRejected,
-                "$.facts",
-                "accepted artifact verifier report did not expose facts",
-            ),
-        );
-        return (report, Vec::new());
-    };
-
-    // Phase 50.1: LMC2/LMA1 kept for backward compat with existing test fixtures.
-    // Phase 50 will re-anchor native execution to sidecar overlay.
-    // DO NOT remove LMC2/LMA1 acceptance until sidecar-native track is production-ready.
-    if !matches!(facts.artifact_kind.as_str(), "LMC2" | "LMA1") {
-        let report = NativeArrowSemanticExecutionReport::rejected(
-            NativeArrowSemanticDiagnostic::new(
-                NativeArrowSemanticDiagnosticCode::UnsupportedArtifact,
-                "$.facts.artifact_kind",
-                format!(
-                    "unsupported artifact kind '{}'; expected LMC2 or LMA1",
-                    facts.artifact_kind
-                ),
-            ),
-        );
-        return (report, Vec::new());
-    }
-
-    if facts.payload_kind.as_deref() != Some("Arrow semantic payload") {
-        let report = NativeArrowSemanticExecutionReport::rejected(
-            NativeArrowSemanticDiagnostic::new(
-                NativeArrowSemanticDiagnosticCode::UnsupportedPayload,
-                "$.facts.payload_kind",
-                "native Arrow semantic execution requires an Arrow semantic payload",
-            ),
-        );
-        return (report, Vec::new());
-    }
-
-    let reference = match decode_reference_batch(bytes) {
-        Ok(batch) => batch,
-        Err(diagnostic) => {
-            return (NativeArrowSemanticExecutionReport::rejected(diagnostic), Vec::new())
-        }
-    };
-
-    let mut copied_columns = Vec::with_capacity(reference.num_columns());
-    let mut internal_trace = Vec::new();
-    for (idx, (field, column)) in reference
-        .schema()
-        .fields()
-        .iter()
-        .zip(reference.columns())
-        .enumerate()
-    {
-        match copy_supported_column_traced(column.as_ref(), field, idx) {
-            Ok((array, trace)) => {
-                copied_columns.push(array);
-                internal_trace.extend(trace);
-            }
-            Err(diagnostic) => {
-                return (
-                    NativeArrowSemanticExecutionReport::rejected(diagnostic),
-                    Vec::new(),
-                )
-            }
-        }
-    }
-    internal_trace.push("terminal:finished".to_string());
-
-    let row_count = reference.num_rows() as u64;
-    let column_count = reference.num_columns();
-    let output = match RecordBatch::try_new(reference.schema(), copied_columns) {
-        Ok(batch) => batch,
-        Err(_) => {
-            return (
-                NativeArrowSemanticExecutionReport::rejected(
-                    NativeArrowSemanticDiagnostic::new(
-                        NativeArrowSemanticDiagnosticCode::UnsupportedBatchShape,
-                        "$.native.output",
-                        "native Arrow semantic output batch construction failed",
-                    ),
-                ),
-                Vec::new(),
-            );
-        }
-    };
-
-    let report = NativeArrowSemanticExecutionReport {
-        backend: NATIVE_ARROW_SEMANTIC_BACKEND.to_string(),
-        artifact_kind: facts.artifact_kind.clone(),
-        payload_kind: facts.payload_kind.clone().unwrap_or_default(),
-        row_count,
-        column_count,
-        output: Some(output),
-        diagnostics: Vec::new(),
-    };
-    (report, internal_trace)
 }
 
 pub fn prepare_native_arrow_semantic_codegen_support(
@@ -698,6 +567,7 @@ pub fn prepare_verified_native_arrow_semantic_codegen_support(
         row_count: reference.num_rows() as u64,
         column_count: reference.num_columns(),
         schema_fingerprint: schema_fingerprint(&reference),
+        schema: reference.schema(),
         columns,
         diagnostics: Vec::new(),
     }
@@ -750,7 +620,7 @@ fn validate_native_arrow_semantic_codegen_output_inner(
     };
 
     let validation =
-        verify_native_arrow_semantic_model_for_output(bytes, support.artifact_kind.clone(), &batch, None);
+        validate_native_arrow_semantic_output_inner(bytes, support.artifact_kind.clone(), &batch);
     let diagnostics = validation.diagnostics().to_vec();
     NativeArrowSemanticCodegenExecutionReport {
         backend: PRODUCTION_NATIVE_ARROW_SEMANTIC_CODEGEN_BACKEND.to_string(),
@@ -843,7 +713,7 @@ pub fn validated_native_arrow_semantic_codegen_runtime_cache_key_with_shape(
             NativeArrowSemanticDiagnosticCode::UnsupportedPayload,
             "$.cache.native_arrow_semantic_codegen",
             format!(
-                "only Phase 40 validated production native codegen output may seed runtime cache keys{fallback_note}"
+                "only RecordBatch-validated production native codegen output may seed runtime cache keys{fallback_note}"
             ),
         ));
     }
@@ -856,18 +726,20 @@ pub fn validated_native_arrow_semantic_codegen_runtime_cache_key_with_shape(
         abi_version: RuntimeAbiVersion::CURRENT,
         artifact_digest: stable_digest("artifact", bytes),
         facts_fingerprint: format!(
-            "artifact_kind={};payload_kind={};schema={};model_trace={};native_trace={}",
+            "artifact_kind={};payload_kind={};schema={};schema_equivalent={};reference={};native={}",
             execution.artifact_kind,
             execution.payload_kind,
             execution.schema_fingerprint,
-            stable_digest_for_lines("reference-trace", validation.reference_trace()),
-            stable_digest_for_lines("native-trace", validation.native_trace())
+            validation.schema_equivalent,
+            validation.reference_batch_fingerprint,
+            validation.native_batch_fingerprint
         ),
         verifier_identity: "not-required".to_string(),
         production_lowering_fingerprint: format!(
-            "backend={};identity={};validation=native-model:phase40;rows={};columns={};output={}",
+            "backend={};identity={};validation={};rows={};columns={};output={}",
             PRODUCTION_NATIVE_ARROW_SEMANTIC_CODEGEN_BACKEND,
             execution.backend_identity,
+            NATIVE_ARROW_SEMANTIC_VALIDATION_VERSION,
             execution.row_count,
             execution.column_count,
             output_buffer_fingerprint_for_execution(execution)
@@ -875,7 +747,7 @@ pub fn validated_native_arrow_semantic_codegen_runtime_cache_key_with_shape(
         ),
         backend_identity: RuntimeBackendIdentity {
             backend: PRODUCTION_NATIVE_ARROW_SEMANTIC_CODEGEN_BACKEND.to_string(),
-            backend_version: "phase43.1-production-codegen".to_string(),
+            backend_version: NATIVE_ARROW_SEMANTIC_VALIDATION_VERSION.to_string(),
             toolchain: execution.backend_identity.clone(),
             target_triple: "engine-neutral".to_string(),
             cpu_features: Vec::new(),
@@ -911,7 +783,7 @@ pub fn native_arrow_semantic_codegen_replay_evidence(
             NativeArrowSemanticDiagnostic::new(
                 NativeArrowSemanticDiagnosticCode::UnsupportedPayload,
                 "$.codegen.replay.execution",
-                "production native codegen replay evidence requires Phase 40 validated execution",
+                "production native codegen replay evidence requires RecordBatch-validated execution",
             )
         });
         return Err(diagnostic);
@@ -926,20 +798,18 @@ pub fn native_arrow_semantic_codegen_replay_evidence(
     let artifact_digest = stable_digest("artifact", bytes);
     let support_fingerprint = support_fingerprint(support);
     let output_buffer_fingerprint = output_buffer_fingerprint_for_execution(execution)?;
-    let reference_trace_fingerprint =
-        stable_digest_for_lines("reference-trace", validation.reference_trace());
-    let native_trace_fingerprint =
-        stable_digest_for_lines("native-trace", validation.native_trace());
+    let reference_batch_fingerprint = validation.reference_batch_fingerprint.clone();
+    let native_batch_fingerprint = validation.native_batch_fingerprint.clone();
     let validation_fingerprint = stable_digest(
-        "validation",
+        NATIVE_ARROW_SEMANTIC_VALIDATION_VERSION,
         format!(
-            "model={};values={};reference={reference_trace_fingerprint};native={native_trace_fingerprint}",
-            validation.model_trace_matches, validation.value_equivalent,
+            "schema={};values={};reference={reference_batch_fingerprint};native={native_batch_fingerprint}",
+            validation.schema_equivalent, validation.value_equivalent,
         )
         .as_bytes(),
     );
     let replay_fingerprint = stable_digest(
-        "codegen-replay",
+        "codegen-replay-v2",
         format!(
             "artifact={artifact_digest};support={support_fingerprint};output={output_buffer_fingerprint};validation={validation_fingerprint};cache={}:{}",
             cache_key.stable_id, cache_key.canonical_input
@@ -955,8 +825,8 @@ pub fn native_arrow_semantic_codegen_replay_evidence(
         schema_fingerprint: execution.schema_fingerprint.clone(),
         support_fingerprint,
         output_buffer_fingerprint,
-        reference_trace_fingerprint,
-        native_trace_fingerprint,
+        reference_batch_fingerprint,
+        native_batch_fingerprint,
         validation_fingerprint,
         runtime_cache_stable_id: cache_key.stable_id,
         runtime_cache_canonical_input: cache_key.canonical_input,
@@ -1072,142 +942,33 @@ pub fn verify_native_arrow_semantic_output_equivalence(
     verify_native_arrow_semantic_equivalence_for_output(bytes, artifact_kind.into(), output)
 }
 
-pub fn verify_native_arrow_semantic_model(
-    bytes: &[u8],
-) -> NativeArrowSemanticModelValidationReport {
+pub fn validate_native_arrow_semantic(bytes: &[u8]) -> NativeArrowSemanticValidationReport {
     let execution = execute_native_arrow_semantic(bytes);
-    verify_native_arrow_semantic_model_from_execution(bytes, &execution)
-}
-
-pub fn verify_native_arrow_semantic_model_from_execution(
-    bytes: &[u8],
-    execution: &NativeArrowSemanticExecutionReport,
-) -> NativeArrowSemanticModelValidationReport {
     if !execution.is_supported() {
-        return NativeArrowSemanticModelValidationReport {
+        return NativeArrowSemanticValidationReport {
             backend: NATIVE_ARROW_SEMANTIC_BACKEND.to_string(),
             artifact_kind: execution.artifact_kind.clone(),
             row_count: execution.row_count,
             column_count: execution.column_count,
-            model_trace_matches: false,
+            schema_equivalent: false,
             value_equivalent: false,
-            reference_trace: Vec::new(),
-            native_trace: Vec::new(),
+            reference_batch_fingerprint: String::new(),
+            native_batch_fingerprint: String::new(),
             diagnostics: execution.diagnostics.clone(),
-            oracle_skip_reason: None,
         };
     }
-
     let output = execution
         .output()
         .expect("supported execution report must expose output");
-    verify_native_arrow_semantic_model_for_output(
-        bytes,
-        execution.artifact_kind.clone(),
-        output,
-        None,
-    )
+    validate_native_arrow_semantic_output(bytes, execution.artifact_kind.clone(), output)
 }
 
-pub fn verify_native_arrow_semantic_model_output(
+pub fn validate_native_arrow_semantic_output(
     bytes: &[u8],
     artifact_kind: impl Into<String>,
     output: &RecordBatch,
-) -> NativeArrowSemanticModelValidationReport {
-    verify_native_arrow_semantic_model_for_output(bytes, artifact_kind.into(), output, None)
-}
-
-/// Phase 1: verify using the internal builder-event trace rather than the
-/// post-hoc reconstructed trace.
-///
-/// This is the entry point for the transitioned trace path. It executes the
-/// artifact through [`execute_verified_native_arrow_semantic_with_internal_trace`],
-/// then validates the internal trace against the K spec-oracle trace.
-pub fn verify_native_arrow_semantic_model_with_internal_trace(
-    bytes: &[u8],
-) -> NativeArrowSemanticModelValidationReport {
-    let registry = L2KernelRegistry::default_for_mvp0();
-    let options = ArtifactVerificationOptions::default();
-    let verification = verify_artifact(bytes, &registry, &options);
-
-    let (execution, internal_trace) =
-        execute_verified_native_arrow_semantic_with_internal_trace(bytes, &verification);
-
-    if !execution.is_supported() {
-        return NativeArrowSemanticModelValidationReport {
-            backend: NATIVE_ARROW_SEMANTIC_BACKEND.to_string(),
-            artifact_kind: execution.artifact_kind.clone(),
-            row_count: execution.row_count,
-            column_count: execution.column_count,
-            model_trace_matches: false,
-            value_equivalent: false,
-            reference_trace: Vec::new(),
-            native_trace: internal_trace,
-            diagnostics: execution.diagnostics.clone(),
-            oracle_skip_reason: None,
-        };
-    }
-
-    let output = execution
-        .output()
-        .expect("supported execution report must expose output");
-
-    // Phase 2: independent trace checker (mirrors Lean checkAppendTrace).
-    let reference_batch = match decode_reference_batch(bytes) {
-        Ok(batch) => batch,
-        Err(diagnostic) => {
-            return NativeArrowSemanticModelValidationReport {
-                backend: NATIVE_ARROW_SEMANTIC_BACKEND.to_string(),
-                artifact_kind: execution.artifact_kind.clone(),
-                row_count: execution.row_count,
-                column_count: execution.column_count,
-                model_trace_matches: false,
-                value_equivalent: false,
-                reference_trace: Vec::new(),
-                native_trace: internal_trace.clone(),
-                diagnostics: vec![diagnostic],
-                oracle_skip_reason: None,
-            };
-        }
-    };
-    let reference_program = match reference_program_for_batch(&reference_batch) {
-        Ok(program) => program,
-        Err(diagnostic) => {
-            return NativeArrowSemanticModelValidationReport {
-                backend: NATIVE_ARROW_SEMANTIC_BACKEND.to_string(),
-                artifact_kind: execution.artifact_kind.clone(),
-                row_count: execution.row_count,
-                column_count: execution.column_count,
-                model_trace_matches: false,
-                value_equivalent: false,
-                reference_trace: Vec::new(),
-                native_trace: internal_trace.clone(),
-                diagnostics: vec![diagnostic],
-                oracle_skip_reason: None,
-            };
-        }
-    };
-    if let Err(diagnostic) = check_native_model_trace(&internal_trace, &reference_program) {
-        return NativeArrowSemanticModelValidationReport {
-            backend: NATIVE_ARROW_SEMANTIC_BACKEND.to_string(),
-            artifact_kind: execution.artifact_kind.clone(),
-            row_count: execution.row_count,
-            column_count: execution.column_count,
-            model_trace_matches: false,
-            value_equivalent: false,
-            reference_trace: Vec::new(),
-            native_trace: internal_trace,
-            diagnostics: vec![diagnostic],
-            oracle_skip_reason: None,
-        };
-    }
-
-    verify_native_arrow_semantic_model_for_output(
-        bytes,
-        execution.artifact_kind.clone(),
-        output,
-        Some(internal_trace),
-    )
+) -> NativeArrowSemanticValidationReport {
+    validate_native_arrow_semantic_output_inner(bytes, artifact_kind.into(), output)
 }
 
 fn verify_native_arrow_semantic_equivalence_for_output(
@@ -1250,175 +1011,58 @@ fn verify_native_arrow_semantic_equivalence_for_output(
     }
 }
 
-fn verify_native_arrow_semantic_model_for_output(
+fn validate_native_arrow_semantic_output_inner(
     bytes: &[u8],
     artifact_kind: String,
     output: &RecordBatch,
-    internal_trace: Option<Vec<String>>,
-) -> NativeArrowSemanticModelValidationReport {
+) -> NativeArrowSemanticValidationReport {
     let reference = match decode_reference_batch(bytes) {
         Ok(batch) => batch,
         Err(diagnostic) => {
-            return NativeArrowSemanticModelValidationReport {
-                backend: NATIVE_ARROW_SEMANTIC_BACKEND.to_string(),
-                artifact_kind,
-                row_count: output.num_rows() as u64,
-                column_count: output.num_columns(),
-                model_trace_matches: false,
-                value_equivalent: false,
-                reference_trace: Vec::new(),
-                native_trace: Vec::new(),
-                diagnostics: vec![diagnostic],
-                oracle_skip_reason: None,
-            };
+            return NativeArrowSemanticValidationReport::rejected(artifact_kind, output, diagnostic)
         }
     };
 
-    let reference_trace = match reference_model_trace_for_batch(&reference) {
-        Ok(KOracleOutcome::ProducedTrace(trace)) => trace,
-        Ok(KOracleOutcome::SkippedRefereeAbsent { reason }) => {
-            let value_equivalent = output == &reference;
-            return NativeArrowSemanticModelValidationReport {
-                backend: NATIVE_ARROW_SEMANTIC_BACKEND.to_string(),
-                artifact_kind,
-                row_count: output.num_rows() as u64,
-                column_count: output.num_columns(),
-                model_trace_matches: true,
-                value_equivalent,
-                reference_trace: Vec::new(),
-                native_trace: Vec::new(),
-                diagnostics: Vec::new(),
-                oracle_skip_reason: Some(reason),
-            };
-        }
-        Ok(KOracleOutcome::UnsupportedProgram { reason }) => {
-            let value_equivalent = output == &reference;
-            return NativeArrowSemanticModelValidationReport {
-                backend: NATIVE_ARROW_SEMANTIC_BACKEND.to_string(),
-                artifact_kind,
-                row_count: output.num_rows() as u64,
-                column_count: output.num_columns(),
-                model_trace_matches: true,
-                value_equivalent,
-                reference_trace: Vec::new(),
-                native_trace: Vec::new(),
-                diagnostics: Vec::new(),
-                oracle_skip_reason: Some(reason),
-            };
-        }
-        Err(diagnostic) => {
-            return NativeArrowSemanticModelValidationReport {
-                backend: NATIVE_ARROW_SEMANTIC_BACKEND.to_string(),
-                artifact_kind,
-                row_count: output.num_rows() as u64,
-                column_count: output.num_columns(),
-                model_trace_matches: false,
-                value_equivalent: false,
-                reference_trace: Vec::new(),
-                native_trace: Vec::new(),
-                diagnostics: vec![diagnostic],
-                oracle_skip_reason: None,
-            };
-        }
-    };
-
-    // Phase 1 transition: if an internal trace is provided, use it as the
-    // native trace and additionally compare it against the post-hoc trace as a
-    // regression guard.  When the transition is complete the post-hoc path can
-    // be removed.
-    let (native_trace, posthoc_trace) = match internal_trace {
-        Some(internal) => {
-            let posthoc = match native_model_trace_for_batch(output) {
-                Ok(t) => t,
-                Err(diagnostic) => {
-                    return NativeArrowSemanticModelValidationReport {
-                        backend: NATIVE_ARROW_SEMANTIC_BACKEND.to_string(),
-                        artifact_kind,
-                        row_count: output.num_rows() as u64,
-                        column_count: output.num_columns(),
-                        model_trace_matches: false,
-                        value_equivalent: false,
-                        reference_trace,
-                        native_trace: internal,
-                        diagnostics: vec![diagnostic],
-                        oracle_skip_reason: None,
-                    };
-                }
-            };
-            (internal, Some(posthoc))
-        }
-        None => {
-            let posthoc = match native_model_trace_for_batch(output) {
-                Ok(t) => t,
-                Err(diagnostic) => {
-                    return NativeArrowSemanticModelValidationReport {
-                        backend: NATIVE_ARROW_SEMANTIC_BACKEND.to_string(),
-                        artifact_kind,
-                        row_count: output.num_rows() as u64,
-                        column_count: output.num_columns(),
-                        model_trace_matches: false,
-                        value_equivalent: false,
-                        reference_trace,
-                        native_trace: Vec::new(),
-                        diagnostics: vec![diagnostic],
-                        oracle_skip_reason: None,
-                    };
-                }
-            };
-            (posthoc, None)
-        }
-    };
-
-    let model_trace_matches = reference_trace == native_trace;
-    let value_equivalent = output == &reference;
+    let schema_equivalent = output.schema() == reference.schema();
+    let value_equivalent =
+        output.num_rows() == reference.num_rows() && output.columns() == reference.columns();
+    let reference_batch_fingerprint = output_buffer_fingerprint_for_batch(&reference)
+        .unwrap_or_else(|_| "reference-batch=unavailable".to_string());
+    let native_batch_fingerprint = output_buffer_fingerprint_for_batch(output)
+        .unwrap_or_else(|_| "native-batch=unavailable".to_string());
     let mut diagnostics = Vec::new();
-    if !model_trace_matches {
+    if !schema_equivalent {
         diagnostics.push(NativeArrowSemanticDiagnostic::new(
-            NativeArrowSemanticDiagnosticCode::NativeModelTraceMismatch,
-            "$.native.model_trace",
-            "native Arrow semantic output trace does not match K spec-oracle trace",
+            NativeArrowSemanticDiagnosticCode::NativeSchemaMismatch,
+            "$.native.output.schema",
+            "native Arrow semantic output schema does not match the decoded reference schema",
         ));
     }
     if !value_equivalent {
         diagnostics.push(NativeArrowSemanticDiagnostic::new(
             NativeArrowSemanticDiagnosticCode::NativeOutputMismatch,
-            "$.native.output",
-            "native Arrow semantic output does not match decoded reference batch",
+            "$.native.output.values",
+            "native Arrow semantic output values do not match the decoded reference batch",
         ));
     }
 
-    // Transition-period guard: internal trace must agree with post-hoc trace.
-    // This is observational only — a mismatch here does not fail validation,
-    // but it signals that the internal instrumentation or the post-hoc
-    // reconstruction has drifted.
-    if let Some(posthoc) = posthoc_trace {
-        if native_trace != posthoc {
-            diagnostics.push(NativeArrowSemanticDiagnostic::new(
-                NativeArrowSemanticDiagnosticCode::NativeModelTraceMismatch,
-                "$.native.internal_posthoc_divergence",
-                "internal builder trace diverges from post-hoc reconstructed trace; this is a Phase 1 transition warning",
-            ));
-        }
-    }
-
-    NativeArrowSemanticModelValidationReport {
+    NativeArrowSemanticValidationReport {
         backend: NATIVE_ARROW_SEMANTIC_BACKEND.to_string(),
         artifact_kind,
         row_count: output.num_rows() as u64,
         column_count: output.num_columns(),
-        model_trace_matches,
+        schema_equivalent,
         value_equivalent,
-        reference_trace,
-        native_trace,
+        reference_batch_fingerprint,
+        native_batch_fingerprint,
         diagnostics,
-        oracle_skip_reason: None,
     }
 }
 
 pub fn native_arrow_semantic_backend_identity() -> RuntimeBackendIdentity {
     RuntimeBackendIdentity {
         backend: NATIVE_ARROW_SEMANTIC_BACKEND.to_string(),
-        backend_version: "phase35".to_string(),
+        backend_version: NATIVE_ARROW_SEMANTIC_VALIDATION_VERSION.to_string(),
         toolchain: "rust-arrow-rs-58.3".to_string(),
         target_triple: "engine-neutral".to_string(),
         cpu_features: Vec::new(),
@@ -1460,7 +1104,7 @@ pub fn decide_native_arrow_semantic_runtime(
 }
 
 pub fn decide_validated_native_arrow_semantic_runtime(
-    validation: &NativeArrowSemanticModelValidationReport,
+    validation: &NativeArrowSemanticValidationReport,
     policy: RuntimeSafetyPolicy,
 ) -> RuntimePlanDecisionReport {
     let verifier_rejected = validation.first_error().is_some_and(|diagnostic| {
@@ -1548,7 +1192,7 @@ pub fn native_arrow_semantic_runtime_cache_key(
 
 pub fn validated_native_arrow_semantic_runtime_cache_key(
     bytes: &[u8],
-    validation: &NativeArrowSemanticModelValidationReport,
+    validation: &NativeArrowSemanticValidationReport,
     projection: ProjectionSet,
     policy: RuntimeSafetyPolicy,
 ) -> Result<RuntimeCacheKey, NativeArrowSemanticDiagnostic> {
@@ -1568,9 +1212,9 @@ pub fn validated_native_arrow_semantic_runtime_cache_key(
         };
         return Err(NativeArrowSemanticDiagnostic::new(
             NativeArrowSemanticDiagnosticCode::UnsupportedPayload,
-            "$.cache.native_arrow_semantic_model",
+            "$.cache.native_arrow_semantic_validation",
             format!(
-                "only successful native/model validation may seed runtime cache keys{fallback_note}"
+                "only successful RecordBatch validation may seed runtime cache keys{fallback_note}"
             ),
         ));
     }
@@ -1579,22 +1223,26 @@ pub fn validated_native_arrow_semantic_runtime_cache_key(
         abi_version: RuntimeAbiVersion::CURRENT,
         artifact_digest: stable_digest("artifact", bytes),
         facts_fingerprint: format!(
-            "artifact_kind={};rows={};columns={};model_trace={};native_trace={}",
+            "artifact_kind={};rows={};columns={};schema_equivalent={};reference={};native={}",
             validation.artifact_kind,
             validation.row_count,
             validation.column_count,
-            stable_digest_for_lines("reference-trace", validation.reference_trace()),
-            stable_digest_for_lines("native-trace", validation.native_trace())
+            validation.schema_equivalent,
+            validation.reference_batch_fingerprint,
+            validation.native_batch_fingerprint
         ),
         verifier_identity: "not-required".to_string(),
         production_lowering_fingerprint: format!(
-            "backend={};validation=native-model:phase40;rows={};columns={}",
-            NATIVE_ARROW_SEMANTIC_BACKEND, validation.row_count, validation.column_count
+            "backend={};validation={};rows={};columns={}",
+            NATIVE_ARROW_SEMANTIC_BACKEND,
+            NATIVE_ARROW_SEMANTIC_VALIDATION_VERSION,
+            validation.row_count,
+            validation.column_count
         ),
         backend_identity: RuntimeBackendIdentity {
             backend: NATIVE_ARROW_SEMANTIC_BACKEND.to_string(),
-            backend_version: "phase40-native-model-validation".to_string(),
-            toolchain: "per-run-validation;mlir-llvm-native-lowering-tcb".to_string(),
+            backend_version: NATIVE_ARROW_SEMANTIC_VALIDATION_VERSION.to_string(),
+            toolchain: "per-run-record-batch-equivalence".to_string(),
             target_triple: "engine-neutral".to_string(),
             cpu_features: Vec::new(),
         },
@@ -1713,12 +1361,7 @@ fn record_batch_from_codegen_output(
         arrays.push(array_from_codegen_column(expected, output)?);
     }
 
-    let fields = support
-        .columns
-        .iter()
-        .map(|column| Field::new(&column.name, column.data_type.clone(), column.nullable))
-        .collect::<Vec<_>>();
-    RecordBatch::try_new(Arc::new(arrow_schema::Schema::new(fields)), arrays).map_err(|err| {
+    RecordBatch::try_new(support.schema.clone(), arrays).map_err(|err| {
         NativeArrowSemanticDiagnostic::new(
             NativeArrowSemanticDiagnosticCode::UnsupportedBatchShape,
             "$.codegen.output.record_batch",
@@ -1885,16 +1528,35 @@ fn fixed_width_value_bytes(
 }
 
 fn schema_fingerprint(batch: &RecordBatch) -> String {
-    let mut text = format!("rows={};columns={}", batch.num_rows(), batch.num_columns());
-    for (idx, field) in batch.schema().fields().iter().enumerate() {
+    let schema = batch.schema();
+    let mut text = format!(
+        "version=record-batch-schema-v2;rows={};columns={}",
+        batch.num_rows(),
+        batch.num_columns()
+    );
+    append_metadata(&mut text, "schema", schema.metadata());
+    for (idx, field) in schema.fields().iter().enumerate() {
         text.push_str(&format!(
             ";field[{idx}]={}:{:?}:nullable={}",
             field.name(),
             field.data_type(),
             field.is_nullable()
         ));
+        append_metadata(&mut text, &format!("field[{idx}]"), field.metadata());
     }
     stable_digest("schema", text.as_bytes())
+}
+
+fn append_metadata(
+    text: &mut String,
+    prefix: &str,
+    metadata: &std::collections::HashMap<String, String>,
+) {
+    let mut entries = metadata.iter().collect::<Vec<_>>();
+    entries.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+    for (key, value) in entries {
+        text.push_str(&format!(";{prefix}.metadata[{key}]={value}"));
+    }
 }
 
 fn support_fingerprint(support: &NativeArrowSemanticCodegenSupportReport) -> String {
@@ -2010,290 +1672,6 @@ fn decode_reference_batch(bytes: &[u8]) -> Result<RecordBatch, NativeArrowSemant
     Ok(batches.into_iter().next().expect("one batch checked"))
 }
 
-fn reference_model_trace_for_batch(
-    batch: &RecordBatch,
-) -> Result<KOracleOutcome, NativeArrowSemanticDiagnostic> {
-    let program = reference_program_for_batch(batch)?;
-    kloom_trace_for_program(&program).map_err(|e| {
-        NativeArrowSemanticDiagnostic::new(
-            NativeArrowSemanticDiagnosticCode::NativeModelTraceMismatch,
-            "$.reference.trace",
-            format!("kloom harness error: {e}"),
-        )
-    })
-}
-
-fn reference_program_for_batch(
-    batch: &RecordBatch,
-) -> Result<L2CoreProgram, NativeArrowSemanticDiagnostic> {
-    let row_count = batch.num_rows() as u64;
-    let column_count = batch.num_columns() as u64;
-    let total_events = row_count.saturating_mul(column_count);
-    let mut capabilities = Vec::with_capacity(batch.num_columns());
-    let mut body = Vec::with_capacity(total_events as usize);
-
-    for (column_index, field) in batch.schema().fields().iter().enumerate() {
-        ensure_model_supported_type(field.data_type(), column_index)?;
-        let builder = model_builder_id(column_index, field.name());
-        capabilities.push(Capability::OutputBuilder(OutputBuilderCapability {
-            id: builder.clone(),
-            arrow_type: crate::arrow_to_l2(field.data_type()).ok_or_else(|| {
-                NativeArrowSemanticDiagnostic::new(
-                    NativeArrowSemanticDiagnosticCode::UnsupportedType,
-                    format!("$.schema.fields[{column_index}].type"),
-                    format!(
-                        "unsupported Arrow type for L2Core IR: {:?}",
-                        field.data_type()
-                    ),
-                )
-            })?,
-            nullable: field.is_nullable(),
-            max_events: row_count,
-        }));
-
-        let column = batch.column(column_index);
-        for row_index in 0..batch.num_rows() {
-            if column.is_null(row_index) {
-                body.push(L2CoreStmt::AppendNull {
-                    builder: builder.clone(),
-                });
-            } else {
-                body.push(L2CoreStmt::AppendValue {
-                    builder: builder.clone(),
-                    value: scalar_expr_for_array_value(column.as_ref(), column_index, row_index)?,
-                });
-            }
-        }
-    }
-
-    Ok(L2CoreProgram {
-        artifact_version: 1,
-        required_features: vec!["native-model-validation.v0".to_string()],
-        optional_features: vec![],
-        capabilities,
-        resource_budget: ResourceBudget {
-            max_steps: total_events.saturating_add(16),
-            max_input_bytes_read: 0,
-            max_scratch_bytes: 0,
-            max_builder_events: total_events,
-            max_rows: total_events,
-            max_constraint_count: 0,
-        },
-        body,
-    })
-}
-
-fn native_model_trace_for_batch(
-    batch: &RecordBatch,
-) -> Result<Vec<String>, NativeArrowSemanticDiagnostic> {
-    let mut trace = Vec::new();
-    for (column_index, field) in batch.schema().fields().iter().enumerate() {
-        ensure_model_supported_type(field.data_type(), column_index)?;
-        let builder = model_builder_id(column_index, field.name());
-        let type_name = model_type_name(field.data_type(), column_index)?;
-        let column = batch.column(column_index);
-        for row_index in 0..batch.num_rows() {
-            if column.is_null(row_index) {
-                trace.push(format!("append-null:{builder}:{type_name}"));
-            } else {
-                trace.push(format!("append-value:{builder}:{type_name}"));
-            }
-        }
-    }
-    trace.push("terminal:finished".to_string());
-    Ok(trace)
-}
-
-fn model_builder_id(column_index: usize, name: &str) -> String {
-    format!("col{column_index}_{name}")
-}
-
-// ---------------------------------------------------------------------------
-// Phase 2: lightweight independent trace checker
-// ---------------------------------------------------------------------------
-
-/// Check a native model trace independently of the K spec-oracle.
-///
-/// This mirrors Lean `checkAppendTrace` at the Rust level: validates that
-/// every event targets a declared builder with matching type and nullability,
-/// and that the trace length is within the row budget.
-fn check_native_model_trace(
-    trace: &[String],
-    program: &L2CoreProgram,
-) -> Result<(), NativeArrowSemanticDiagnostic> {
-    let mut event_count: u64 = 0;
-    for line in trace {
-        if line == "terminal:finished" {
-            continue;
-        }
-        // Parse: {kind}:{builder_id}:{type_name}
-        // builder_id itself may contain ':' (e.g. "col0:ok"), so we split
-        // from the right: kind is the first segment, type_name is the last.
-        let first_colon = line.find(':').ok_or_else(|| {
-            NativeArrowSemanticDiagnostic::new(
-                NativeArrowSemanticDiagnosticCode::NativeModelTraceMismatch,
-                "$.native.model_trace.format",
-                format!("malformed trace line (no colon): {line}"),
-            )
-        })?;
-        let last_colon = line.rfind(':').ok_or_else(|| {
-            NativeArrowSemanticDiagnostic::new(
-                NativeArrowSemanticDiagnosticCode::NativeModelTraceMismatch,
-                "$.native.model_trace.format",
-                format!("malformed trace line (no colon): {line}"),
-            )
-        })?;
-        if first_colon == last_colon {
-            return Err(NativeArrowSemanticDiagnostic::new(
-                NativeArrowSemanticDiagnosticCode::NativeModelTraceMismatch,
-                "$.native.model_trace.format",
-                format!("malformed trace line (only one colon): {line}"),
-            ));
-        }
-        let kind = &line[..first_colon];
-        let builder_id = &line[first_colon + 1..last_colon];
-        let type_name = &line[last_colon + 1..];
-
-        // Locate the declared output builder.
-        let builder = program
-            .capabilities
-            .iter()
-            .find_map(|cap| match cap {
-                Capability::OutputBuilder(b) if b.id == builder_id => Some(b),
-                _ => None,
-            })
-            .ok_or_else(|| {
-                NativeArrowSemanticDiagnostic::new(
-                    NativeArrowSemanticDiagnosticCode::NativeModelTraceMismatch,
-                    "$.native.model_trace.builder",
-                    format!("trace references undeclared builder: {builder_id}"),
-                )
-            })?;
-
-        // Verify type name matches the builder's Arrow type.
-        let arrow_dt = crate::l2_to_arrow(&builder.arrow_type);
-        let expected = model_type_name(&arrow_dt, 0).map_err(|_| {
-            NativeArrowSemanticDiagnostic::new(
-                NativeArrowSemanticDiagnosticCode::NativeModelTraceMismatch,
-                "$.native.model_trace.type",
-                format!("unsupported builder type for trace check: {:?}", builder.arrow_type),
-            )
-        })?;
-        if expected != type_name {
-            return Err(NativeArrowSemanticDiagnostic::new(
-                NativeArrowSemanticDiagnosticCode::NativeModelTraceMismatch,
-                "$.native.model_trace.type",
-                format!(
-                    "type mismatch for builder {builder_id}: expected {expected}, got {type_name}"
-                ),
-            ));
-        }
-
-        // append-null requires nullable builder.
-        if kind == "append-null" && !builder.nullable {
-            return Err(NativeArrowSemanticDiagnostic::new(
-                NativeArrowSemanticDiagnosticCode::NativeModelTraceMismatch,
-                "$.native.model_trace.nullability",
-                format!("append-null on non-nullable builder: {builder_id}"),
-            ));
-        }
-
-        event_count += 1;
-    }
-
-    // Phase 2 note: length check against max_builder_events rather than max_rows,
-    // because a pure-append program emits row_count * column_count events.
-    if event_count > program.resource_budget.max_builder_events {
-        return Err(NativeArrowSemanticDiagnostic::new(
-            NativeArrowSemanticDiagnosticCode::NativeModelTraceMismatch,
-            "$.native.model_trace.length",
-            format!(
-                "trace event count {event_count} exceeds max_builder_events {}",
-                program.resource_budget.max_builder_events
-            ),
-        ));
-    }
-
-    Ok(())
-}
-
-fn ensure_model_supported_type(
-    data_type: &DataType,
-    column_index: usize,
-) -> Result<(), NativeArrowSemanticDiagnostic> {
-    model_type_name(data_type, column_index).map(|_| ())
-}
-
-fn model_type_name(
-    data_type: &DataType,
-    column_index: usize,
-) -> Result<&'static str, NativeArrowSemanticDiagnostic> {
-    match data_type {
-        DataType::Boolean => Ok("bool"),
-        DataType::Int32 => Ok("int32"),
-        DataType::Int64 => Ok("int64"),
-        DataType::Float32 => Ok("float32"),
-        DataType::Float64 => Ok("float64"),
-        other => Err(NativeArrowSemanticDiagnostic::new(
-            NativeArrowSemanticDiagnosticCode::UnsupportedType,
-            format!("$.schema.fields[{column_index}].type"),
-            format!(
-                "unsupported native/model validation type {other:?}; expected Boolean, Int32, Int64, Float32, or Float64"
-            ),
-        )),
-    }
-}
-
-fn scalar_expr_for_array_value(
-    column: &dyn Array,
-    column_index: usize,
-    row_index: usize,
-) -> Result<ScalarExpr, NativeArrowSemanticDiagnostic> {
-    match column.data_type() {
-        DataType::Boolean => {
-            let Some(values) = column.as_any().downcast_ref::<BooleanArray>() else {
-                return Err(downcast_diagnostic(column, column_index));
-            };
-            Ok(ScalarExpr::Const(ScalarValue::Bool(values.value(row_index))))
-        }
-        DataType::Int32 => {
-            let Some(values) = column.as_any().downcast_ref::<PrimitiveArray<Int32Type>>() else {
-                return Err(downcast_diagnostic(column, column_index));
-            };
-            Ok(ScalarExpr::Const(ScalarValue::Int32(values.value(row_index))))
-        }
-        DataType::Int64 => {
-            let Some(values) = column.as_any().downcast_ref::<PrimitiveArray<Int64Type>>() else {
-                return Err(downcast_diagnostic(column, column_index));
-            };
-            Ok(ScalarExpr::Const(ScalarValue::Int64(values.value(row_index))))
-        }
-        DataType::Float32 => {
-            let Some(values) = column.as_any().downcast_ref::<PrimitiveArray<Float32Type>>() else {
-                return Err(downcast_diagnostic(column, column_index));
-            };
-            Ok(ScalarExpr::Const(ScalarValue::Float32Bits(
-                values.value(row_index).to_bits(),
-            )))
-        }
-        DataType::Float64 => {
-            let Some(values) = column.as_any().downcast_ref::<PrimitiveArray<Float64Type>>() else {
-                return Err(downcast_diagnostic(column, column_index));
-            };
-            Ok(ScalarExpr::Const(ScalarValue::Float64Bits(
-                values.value(row_index).to_bits(),
-            )))
-        }
-        other => Err(NativeArrowSemanticDiagnostic::new(
-            NativeArrowSemanticDiagnosticCode::UnsupportedType,
-            format!("$.schema.fields[{column_index}].type"),
-            format!(
-                "unsupported native/model validation value type {other:?}; expected Boolean, Int32, Int64, Float32, or Float64"
-            ),
-        )),
-    }
-}
-
 fn copy_supported_column(
     column: &dyn Array,
     column_index: usize,
@@ -2317,37 +1695,6 @@ fn copy_supported_column(
 // ---------------------------------------------------------------------------
 // Traced copy variants — Phase 1: internal trace instrumentation
 // ---------------------------------------------------------------------------
-
-fn copy_supported_column_traced(
-    column: &dyn Array,
-    field: &arrow_schema::Field,
-    column_index: usize,
-) -> Result<(ArrayRef, Vec<String>), NativeArrowSemanticDiagnostic> {
-    let builder_id = model_builder_id(column_index, field.name());
-    let type_name = model_type_name(field.data_type(), column_index)?;
-    match column.data_type() {
-        DataType::Boolean => copy_boolean_column_traced(column, &builder_id, type_name),
-        DataType::Int32 => {
-            copy_primitive_column_traced::<Int32Type>(column, &builder_id, type_name)
-        }
-        DataType::Int64 => {
-            copy_primitive_column_traced::<Int64Type>(column, &builder_id, type_name)
-        }
-        DataType::Float32 => {
-            copy_primitive_column_traced::<Float32Type>(column, &builder_id, type_name)
-        }
-        DataType::Float64 => {
-            copy_primitive_column_traced::<Float64Type>(column, &builder_id, type_name)
-        }
-        other => Err(NativeArrowSemanticDiagnostic::new(
-            NativeArrowSemanticDiagnosticCode::UnsupportedType,
-            format!("$.schema.fields[{column_index}].type"),
-            format!(
-                "unsupported native Arrow semantic type {other:?}; expected Boolean, Int32, Int64, Float32, or Float64"
-            ),
-        )),
-    }
-}
 
 fn copy_boolean_column(
     column: &dyn Array,
@@ -2386,76 +1733,6 @@ where
         }
     }
     Ok(arrow_array::make_array(builder.finish()))
-}
-
-// Traced variants — emit builder-event trace inside the append API.
-
-fn copy_boolean_column_traced(
-    column: &dyn Array,
-    builder_id: &str,
-    type_name: &str,
-) -> Result<(ArrayRef, Vec<String>), NativeArrowSemanticDiagnostic> {
-    use super::arrow_builder_output::TracedOutputBuilder;
-    let Some(values) = column.as_any().downcast_ref::<BooleanArray>() else {
-        return Err(downcast_diagnostic(column, 0));
-    };
-    let mut builder =
-        TracedOutputBuilder::new(&DataType::Boolean, builder_id.to_string(), type_name.to_string());
-    for row in 0..values.len() {
-        if values.is_null(row) {
-            builder.append_null();
-        } else {
-            builder.append_bool(values.value(row));
-        }
-    }
-    let trace = builder.take_trace();
-    Ok((arrow_array::make_array(builder.finish()), trace))
-}
-
-fn copy_primitive_column_traced<T>(
-    column: &dyn Array,
-    builder_id: &str,
-    type_name: &str,
-) -> Result<(ArrayRef, Vec<String>), NativeArrowSemanticDiagnostic>
-where
-    T: arrow_array::types::ArrowPrimitiveType,
-{
-    use super::arrow_builder_output::TracedOutputBuilder;
-    let Some(values) = column.as_any().downcast_ref::<PrimitiveArray<T>>() else {
-        return Err(downcast_diagnostic(column, 0));
-    };
-    let mut builder = TracedOutputBuilder::new(
-        column.data_type(),
-        builder_id.to_string(),
-        type_name.to_string(),
-    );
-    for row in 0..values.len() {
-        if values.is_null(row) {
-            builder.append_null();
-        } else {
-            append_primitive_value_traced::<T>(&mut builder, values.value(row));
-        }
-    }
-    let trace = builder.take_trace();
-    Ok((arrow_array::make_array(builder.finish()), trace))
-}
-
-fn append_primitive_value_traced<T>(builder: &mut crate::arrow_builder_output::TracedOutputBuilder, value: T::Native)
-where
-    T: arrow_array::types::ArrowPrimitiveType,
-{
-    let any = &value as &dyn std::any::Any;
-    if let Some(v) = any.downcast_ref::<i32>() {
-        builder.append_i32(*v);
-    } else if let Some(v) = any.downcast_ref::<i64>() {
-        builder.append_i64(*v);
-    } else if let Some(v) = any.downcast_ref::<f32>() {
-        builder.append_f32(*v);
-    } else if let Some(v) = any.downcast_ref::<f64>() {
-        builder.append_f64(*v);
-    } else {
-        panic!("unsupported primitive type for TracedOutputBuilder")
-    }
 }
 
 fn append_primitive_value<T>(builder: &mut OutputBuilder, value: T::Native)
@@ -2529,20 +1806,7 @@ fn stable_digest(label: &str, bytes: &[u8]) -> String {
     format!("{label}:{hash:016x}")
 }
 
-fn stable_digest_for_lines(label: &str, lines: &[String]) -> String {
-    let mut bytes = Vec::new();
-    for line in lines {
-        bytes.extend_from_slice(line.as_bytes());
-        bytes.push(b'\n');
-    }
-    stable_digest(label, &bytes)
-}
-
 #[allow(dead_code)]
 fn _assert_record_batch_is_owned(batch: &RecordBatch) -> Vec<ArrayRef> {
-    batch
-        .columns()
-        .iter()
-        .map(Arc::clone)
-        .collect()
+    batch.columns().iter().map(Arc::clone).collect()
 }

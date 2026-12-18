@@ -7,8 +7,8 @@ use arrow_array::{
     StringArray, StructArray,
 };
 use arrow_schema::{DataType, Field, Schema};
-use lance::Dataset;
 use futures::TryStreamExt;
+use lance::Dataset;
 use loom_ffi::arrow_semantic::{ArrowSemanticBatch, ArrowSemanticPayload};
 use loom_ffi::arrow_semantic_codec::{
     decode_arrow_semantic_container_payload, encode_arrow_semantic_container_payload,
@@ -35,54 +35,118 @@ async fn write_lance_dataset(path: &Path, batch: RecordBatch) {
 /// Dev-time oracle: read Arrow RecordBatches from a Lance dataset.
 async fn dev_time_lance_oracle(path: &Path) -> Result<Vec<RecordBatch>, String> {
     let dataset = Dataset::open(path.to_str().ok_or("non-utf8 path")?)
-        .await.map_err(|e| format!("open: {e}"))?;
+        .await
+        .map_err(|e| format!("open: {e}"))?;
     let scanner = dataset.scan();
-    let stream = scanner.try_into_stream().await.map_err(|e| format!("scan: {e}"))?;
-    stream.try_collect::<Vec<_>>().await.map_err(|e| format!("collect: {e}"))
+    let stream = scanner
+        .try_into_stream()
+        .await
+        .map_err(|e| format!("scan: {e}"))?;
+    stream
+        .try_collect::<Vec<_>>()
+        .await
+        .map_err(|e| format!("collect: {e}"))
 }
 
 /// Dev-time packaging: replicates old dev_time_emit_lmc2.
-async fn dev_time_emit_lmc2(path: &Path) -> Result<SourceIngressAcceptedArtifact, SourceIngressReport> {
+async fn dev_time_emit_lmc2(
+    path: &Path,
+) -> Result<SourceIngressAcceptedArtifact, SourceIngressReport> {
     let source_facts = lance_source_facts_from_path(path).await?;
     let batches = dev_time_lance_oracle(path).await.map_err(|msg| {
-        SourceIngressReport::unsupported(Some(source_facts.clone()),
-            SourceDiagnostic::new(SourceDiagnosticCode::UnsupportedConversion, "$.oracle", msg))
+        SourceIngressReport::unsupported(
+            Some(source_facts.clone()),
+            SourceDiagnostic::new(SourceDiagnosticCode::UnsupportedConversion, "$.oracle", msg),
+        )
     })?;
     let schema = batches.first().map(RecordBatch::schema).ok_or_else(|| {
-        SourceIngressReport::unsupported(Some(source_facts.clone()),
-            SourceDiagnostic::new(SourceDiagnosticCode::UnsupportedConversion, "$.oracle", "no batches"))
+        SourceIngressReport::unsupported(
+            Some(source_facts.clone()),
+            SourceDiagnostic::new(
+                SourceDiagnosticCode::UnsupportedConversion,
+                "$.oracle",
+                "no batches",
+            ),
+        )
     })?;
-    let semantic = batches.iter().map(ArrowSemanticBatch::from_record_batch)
-        .collect::<Result<Vec<_>, _>>().map_err(|err| {
-            SourceIngressReport::unsupported(Some(source_facts.clone()),
-                SourceDiagnostic::new(SourceDiagnosticCode::UnsupportedConversion, "$.oracle", format!("batch: {err}")))
+    let semantic = batches
+        .iter()
+        .map(ArrowSemanticBatch::from_record_batch)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|err| {
+            SourceIngressReport::unsupported(
+                Some(source_facts.clone()),
+                SourceDiagnostic::new(
+                    SourceDiagnosticCode::UnsupportedConversion,
+                    "$.oracle",
+                    format!("batch: {err}"),
+                ),
+            )
         })?;
     let payload = ArrowSemanticPayload::try_new(schema, semantic).map_err(|err| {
-        SourceIngressReport::unsupported(Some(source_facts.clone()),
-            SourceDiagnostic::new(SourceDiagnosticCode::UnsupportedConversion, "$.oracle", format!("payload: {err}")))
+        SourceIngressReport::unsupported(
+            Some(source_facts.clone()),
+            SourceDiagnostic::new(
+                SourceDiagnosticCode::UnsupportedConversion,
+                "$.oracle",
+                format!("payload: {err}"),
+            ),
+        )
     })?;
     let artifact_bytes = encode_arrow_semantic_container_payload(&payload).map_err(|err| {
-        SourceIngressReport::unsupported(Some(source_facts.clone()),
-            SourceDiagnostic::new(SourceDiagnosticCode::UnsupportedConversion, "$.oracle", format!("LMC2: {err}")))
+        SourceIngressReport::unsupported(
+            Some(source_facts.clone()),
+            SourceDiagnostic::new(
+                SourceDiagnosticCode::UnsupportedConversion,
+                "$.oracle",
+                format!("LMC2: {err}"),
+            ),
+        )
     })?;
     let registry = L2KernelRegistry::default_for_mvp0();
     let verification = verify_artifact(&artifact_bytes, &registry, &Default::default());
     if verification.status() != ArtifactVerificationStatus::Accepted {
-        return Err(SourceIngressReport::unsupported(Some(source_facts.clone()),
-            SourceDiagnostic::new(SourceDiagnosticCode::UnsupportedConversion, "$.artifact", format!("verification: {}", verification.status().as_str()))));
+        return Err(SourceIngressReport::unsupported(
+            Some(source_facts.clone()),
+            SourceDiagnostic::new(
+                SourceDiagnosticCode::UnsupportedConversion,
+                "$.artifact",
+                format!("verification: {}", verification.status().as_str()),
+            ),
+        ));
     }
     let artifact_facts = verification.facts().expect("accepted");
-    let artifact_summary = SourceArtifactVerificationSummary::accepted(artifact_bytes.len(),
-        format!("{} verifier accepted {}", artifact_facts.artifact_kind,
-            artifact_facts.payload_kind.as_deref().unwrap_or("unknown payload")));
+    let artifact_summary = SourceArtifactVerificationSummary::accepted(
+        artifact_bytes.len(),
+        format!(
+            "{} verifier accepted {}",
+            artifact_facts.artifact_kind,
+            artifact_facts
+                .payload_kind
+                .as_deref()
+                .unwrap_or("unknown payload")
+        ),
+    );
     let row_count = batches.iter().map(|b| b.num_rows() as u64).sum();
-    let mut oracle = SourceOracleEvidence::accepted(SourceOracleStrategy::SourceNativeScan, row_count);
+    let mut oracle =
+        SourceOracleEvidence::accepted(SourceOracleStrategy::SourceNativeScan, row_count);
     oracle.nulls_checked = true;
-    oracle.notes.push("dev-time Lance source-native oracle evidence only".to_string());
-    let report = SourceIngressReport::accepted(source_facts, SourceEmissionKind::ArrowSemantic,
-        SourceEmissionDisposition::SemanticArrow, SourceLoweringDisposition::InterpreterOnly,
-        artifact_summary, oracle).expect("accepted");
-    Ok(SourceIngressAcceptedArtifact { bytes: artifact_bytes, report })
+    oracle
+        .notes
+        .push("dev-time Lance source-native oracle evidence only".to_string());
+    let report = SourceIngressReport::accepted(
+        source_facts,
+        SourceEmissionKind::ArrowSemantic,
+        SourceEmissionDisposition::SemanticArrow,
+        SourceLoweringDisposition::InterpreterOnly,
+        artifact_summary,
+        oracle,
+    )
+    .expect("accepted");
+    Ok(SourceIngressAcceptedArtifact {
+        bytes: artifact_bytes,
+        report,
+    })
 }
 
 async fn semantic_case_path(temp: &TempDir, name: &str, batch: RecordBatch) -> std::path::PathBuf {

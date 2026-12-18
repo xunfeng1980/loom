@@ -98,9 +98,11 @@ impl Program {
                 Some(("add" | "subtract" | "multiply", "i32_i32" | "i64_i64")) => {
                     Risk::IntegerOverflow
                 }
-                Some(("add" | "subtract" | "multiply", "fp64_fp64")) => Risk::NonFiniteFloat,
+                Some(("add" | "subtract" | "multiply", "fp32_fp32" | "fp64_fp64")) => {
+                    Risk::NonFiniteFloat
+                }
                 Some(("sum", "i32" | "i64")) => Risk::AggregateOverflow,
-                Some(("sum" | "avg", "fp64")) => Risk::NonFiniteAggregate,
+                Some(("sum" | "avg", "fp32" | "fp64")) => Risk::NonFiniteAggregate,
                 Some(("count" | "min" | "max", _)) => continue,
                 _ => Risk::UnclassifiedFunction,
             };

@@ -3,14 +3,20 @@
 //! Extracted from `loom-container::artifact_types` — zero dependency on
 //! the legacy container packaging layer.
 
-use loom_ir_core::l2_core::VerifiedArtifactFacts;
+use arrow_schema::DataType;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArtifactOutputSchemaFact {
+    pub builder_id: String,
+    pub arrow_type: DataType,
+    pub nullable: bool,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArtifactVerificationStage {
     Container,
     Manifest,
     L1Structural,
-    L2Core,
     Facts,
     LoweringReadiness,
 }
@@ -21,7 +27,6 @@ impl ArtifactVerificationStage {
             Self::Container => "container",
             Self::Manifest => "manifest",
             Self::L1Structural => "l1-structural",
-            Self::L2Core => "l2core",
             Self::Facts => "facts",
             Self::LoweringReadiness => "lowering-readiness",
         }
@@ -137,20 +142,12 @@ pub struct ArtifactVerificationFacts {
     pub kernel_manifest_section_present: bool,
     pub stats_section_present: bool,
     pub row_count_bound: Option<u64>,
-    pub l2_core: Option<VerifiedArtifactFacts>,
+    pub output_schema: Vec<ArtifactOutputSchemaFact>,
     pub constraint_ids: Vec<String>,
     pub proof_obligation_ids: Vec<String>,
-    /// In-TCB constraint discharge status. Always `false` in Phases A–C because
-    /// no bounded prover is in the TCB yet. Phase D may upgrade this.
     pub constraints_discharged: bool,
-    /// Out-of-TCB evidence only: whether the kloom spec-oracle produced a trace
-    /// for this artifact. Never gates a production fact.
-    pub spec_oracle_trace_validated: bool,
     pub lowering_ready: ArtifactLoweringReadiness,
 
-    /// TCB status of the artifact kind. "in-tcb" for L2Core IR artifacts;
-    /// "out-of-tcb" for LMC2/LMA1 (demoted to dev-time packaging in Phase 50.1).
-    /// None for LMC1 artifacts (inherits default: L1 structural only).
     pub tcb_status: Option<String>,
 
     /// Production role of the artifact kind.
@@ -172,11 +169,10 @@ impl ArtifactVerificationFacts {
             kernel_manifest_section_present: false,
             stats_section_present: false,
             row_count_bound: None,
-            l2_core: None,
+            output_schema: Vec::new(),
             constraint_ids: Vec::new(),
             proof_obligation_ids: Vec::new(),
             constraints_discharged: false,
-            spec_oracle_trace_validated: false,
             lowering_ready: ArtifactLoweringReadiness::default(),
             tcb_status: None,
             artifact_role: None,
@@ -186,7 +182,6 @@ impl ArtifactVerificationFacts {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ArtifactVerificationOptions {
-    pub require_l2_core_for_lowering: bool,
     pub lowering_backend: Option<String>,
     pub compute_lowering_readiness: bool,
 }
@@ -346,9 +341,14 @@ fn verify_arrow_semantic_container_artifact(
     facts.payload_kind = Some("Arrow semantic payload".to_string());
     facts.schema_section_present = true;
     facts.row_count_bound = Some(payload.row_count() as u64);
-    if options.compute_lowering_readiness || options.require_l2_core_for_lowering {
+    if options.compute_lowering_readiness {
         facts.lowering_ready = ArtifactLoweringReadiness::with_diagnostic(
-            Some(options.lowering_backend.clone().unwrap_or_else(|| "textual-mlir".to_string())),
+            Some(
+                options
+                    .lowering_backend
+                    .clone()
+                    .unwrap_or_else(|| "textual-mlir".to_string()),
+            ),
             ArtifactLoweringDiagnostic::new(
                 "arrow-semantic-lowering-deferred",
                 "$.facts.lowering_ready",
@@ -387,7 +387,12 @@ fn verify_arrow_semantic_artifact(
     facts.row_count_bound = Some(payload.row_count() as u64);
     if options.compute_lowering_readiness || options.lowering_backend.is_some() {
         facts.lowering_ready = ArtifactLoweringReadiness::with_diagnostic(
-            Some(options.lowering_backend.clone().unwrap_or_else(|| "textual-mlir".to_string())),
+            Some(
+                options
+                    .lowering_backend
+                    .clone()
+                    .unwrap_or_else(|| "textual-mlir".to_string()),
+            ),
             ArtifactLoweringDiagnostic::new(
                 "arrow-semantic-lowering-deferred",
                 "$.facts.lowering_ready",

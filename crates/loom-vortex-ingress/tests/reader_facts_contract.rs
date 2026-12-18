@@ -95,7 +95,10 @@ fn reader_facts_contract_inspected_i32_reports_complete_boundary_fields() {
     assert_eq!(facts.row_count, 3);
     assert_eq!(facts.support, VortexReaderSupport::Unsupported);
     assert_eq!(facts.emission_kind, VortexReaderEmissionKind::None);
-    assert_eq!(facts.coverage.reader_support, VortexReaderSupport::Unsupported);
+    assert_eq!(
+        facts.coverage.reader_support,
+        VortexReaderSupport::Unsupported
+    );
     assert_eq!(facts.coverage.emission_kind, VortexReaderEmissionKind::None);
     assert_eq!(
         facts.coverage.emission_disposition,

@@ -53,15 +53,7 @@ arrow-schema = { workspace = true }
 
 # These integration targets import modules compiled only with the jit feature.
 [[test]]
-name = "builder"
-required-features = ["jit"]
-
-[[test]]
 name = "decode_dialect_manifest"
-required-features = ["jit"]
-
-[[test]]
-name = "jit"
 required-features = ["jit"]
 
 [[test]]
@@ -82,10 +74,6 @@ required-features = ["jit"]
 
 [[test]]
 name = "production_backend_contract"
-required-features = ["jit"]
-
-[[test]]
-name = "production_backend_jit"
 required-features = ["jit"]
 
 [[test]]

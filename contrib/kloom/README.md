@@ -5,10 +5,12 @@ Independent executable semantics for Loom's L2Core language, serving as a
 
 ## Position in Loom Architecture
 
-K executes a bounded subset of L2Core offline. CI checks the standalone K
-examples, then runs the same read and loop corpus as the Lean verifier job.
-The production interpreter runs without K. See [semantics and verification
-scope](docs/SEMANTICS.md) for the precise comparison and remaining limits.
+K executes a bounded subset of the legacy L2Core reference offline. CI checks
+the standalone K examples, then runs the same read and loop corpus through the
+explicit `contrib/l2core-reference/Cargo.toml` manifest. The new
+`substrait-l2core` production interpreter has no K or legacy L2Core dependency.
+See [semantics and verification scope](docs/SEMANTICS.md) for the precise
+comparison and remaining limits.
 
 ## Supported vocabulary
 
@@ -31,25 +33,25 @@ scope](docs/SEMANTICS.md) for the precise comparison and remaining limits.
 
 The Rust harness that invokes krun returns one of four typed outcomes:
 
-| Outcome | Meaning | Route impact |
-|---------|---------|--------------|
-| `ProducedTrace` | krun ran and emitted a reference trace | Compared against native trace |
-| `SkippedRefereeAbsent` | krun/kompile missing or timed out | Recorded skip; route proceeds |
-| `UnsupportedProgram` | The program contains an unmodelled construct that the harness cannot faithfully serialize. `If` and `Bitcast` currently trigger this outcome; `Min`/`Max` and `Bytes` are modelled. | Recorded skip; route proceeds |
+| Outcome | Meaning | Reference route impact |
+|---------|---------|------------------------|
+| `ProducedTrace` | krun ran and emitted a reference trace | Compared against reference native trace |
+| `SkippedRefereeAbsent` | krun/kompile missing or timed out | Recorded skip; reference route proceeds |
+| `UnsupportedProgram` | The program contains an unmodelled construct that the harness cannot faithfully serialize. `If` and `Bitcast` currently trigger this outcome; `Min`/`Max` and `Bytes` are modelled. | Recorded skip; reference route proceeds |
 | Hard error (garbled / non-zero exit) | K present but output unusable | Fail-closed |
 
-- `SkippedRefereeAbsent` and `UnsupportedProgram` do **not** disable the native
-  route; only a genuine trace divergence does.
+- `SkippedRefereeAbsent` and `UnsupportedProgram` do **not** disable the
+  reference native route; only a genuine trace divergence does.
 - The `LOOM_ALLOW_K_ORACLE_SKIP=1` environment variable enables skip tolerance
   for local development without K installed. CI gates run strict (no skip).
 
-## Per-Shape Native-Route Disable
+## Per-Shape Reference-Native-Route Disable
 
-On a native↔K trace divergence, the shape's `schema_fingerprint` is recorded in
-an in-process registry. Subsequent route requests for that shape short-circuit
-before JIT execution and before any krun invocation, falling back to the
-interpreter (or fail-closed per policy). Disabled shapes are never admitted to
-the runtime cache or replay evidence.
+On a reference-native↔K trace divergence, the shape's `schema_fingerprint` is
+recorded in an in-process registry. Subsequent reference route requests for that
+shape short-circuit before JIT execution and before any krun invocation, falling
+back to the reference interpreter (or fail-closed per policy). Disabled shapes
+are never admitted to the reference runtime cache or replay evidence.
 
 ## Reproduce the checks
 

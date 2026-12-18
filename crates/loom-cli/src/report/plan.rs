@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use loom_ir_core::l2_core::L2CoreProgram;
+use loom_sensor::Program;
 use reqwest::Url;
 use serde::{de::IgnoredAny, Deserialize};
 
@@ -88,9 +88,9 @@ struct Budget {
 }
 
 /// Execution uses the parsed, verified program and the host's resolved
-/// resources. It never re-opens the plan, policy or IR.
+/// resources. It never re-opens the task, policy or program.
 pub(super) struct Verified {
-    pub(super) program: L2CoreProgram,
+    pub(super) program: Program,
     pub(super) path: PathBuf,
     pub(super) offset: u64,
     pub(super) url: Url,
@@ -180,15 +180,13 @@ pub(super) fn verify(plan_path: &Path, policy_path: &Path) -> Check<Verified> {
         return Err("report_target");
     }
 
-    // Only sibling Substrait Kernel plans are executable here.
+    // Only sibling canonical Substrait L2S1 plans are executable here.
     let name = Path::new(program);
-    if name.file_name() != Some(name.as_os_str())
-        || name.extension().is_none_or(|e| e != "substrait")
-    {
+    if name.file_name() != Some(name.as_os_str()) || name.extension().is_none_or(|e| e != "plan") {
         return Err("program_path");
     }
     let ir = control_file(&plan_path.with_file_name(name))?;
-    let program = loom_ir_core::substrait::decode_l2core_program(&ir).map_err(|_| "invalid_ir")?;
+    let program = Program::load(&ir).map_err(|_| "invalid_ir")?;
     loom_sensor::verify(&program, policy.compute.max_steps, policy.compute.max_rows)?;
     Ok(Verified {
         program,

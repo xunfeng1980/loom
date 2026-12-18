@@ -9,9 +9,9 @@ including any rows hidden by a dataset deletion.
 Build the current extension with DuckDB CLI v1.5.3. For Lance datasets and
 rich Lance files, point the generator at Python 3.12 with the pinned SDKs.
 The independent plan inspection in `duckdb-ai.py` also requires `protoc` on PATH.
-The test also builds a bound Kernel directly in Python and checks a relative
-read, its public output name and rejection of a changed plan digest.
-Python runs during generation and reference checks only. The DuckDB process reads the original
+The test also builds typed Indexed bindings directly in Python and checks
+relative spans, public output names and rejection of a changed plan digest.
+Python runs during generation and native-oracle checks only. The DuckDB process reads the original
 local files and their adjacent sidecar.
 
 ```sh
@@ -77,10 +77,11 @@ low-cardinality string column with bit-packed dictionary indices.
 
 ## Compatibility, validation and cost
 
-Both paths use a single Substrait 0.110.0 `Plan`. The
-[nine-file matrix](duckdb-file-versions.md) exercises fixed-width L2Core
-copy loops in `loom.physical.v1.Kernel`. Snapshots and richer columns use
+Both paths use a single Substrait 0.110.0 `Plan`. The current
+[nine-file matrix](duckdb-file-versions.md), snapshots and richer columns use
 [`loom.physical.v1.IndexedScan`](../crates/loom-ir-core/physical.proto).
+Contiguous layouts may use FixedWidthScan. Legacy Kernel plans are rejected;
+they are not regenerated internally as Indexed plans.
 Each group identifies a file and row count. Its columns contain ordered
 spans and optional page tails or FSST table offsets and row ends.
 `Plan.advanced_extensions.enhancement` carries the input bindings.

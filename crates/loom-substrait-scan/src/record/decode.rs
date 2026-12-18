@@ -20,6 +20,7 @@ const MAX_GROUP_DEPTH: usize = 16;
 enum Scalar {
     I32,
     I64,
+    F32,
     F64,
     Text,
     Bool,
@@ -30,7 +31,7 @@ impl Scalar {
         match self {
             Self::I32 | Self::I64 => Some(ExprType::Int),
             Self::Bool => Some(ExprType::Bool),
-            Self::Text | Self::F64 => None,
+            Self::Text | Self::F32 | Self::F64 => None,
         }
     }
 
@@ -46,6 +47,10 @@ impl Scalar {
                 ..Default::default()
             }),
             Self::I64 => ty::Kind::I64(ty::I64 {
+                nullability,
+                ..Default::default()
+            }),
+            Self::F32 => ty::Kind::Fp32(ty::Fp32 {
                 nullability,
                 ..Default::default()
             }),
@@ -150,7 +155,8 @@ fn check_field(
         Kind::U4le | Kind::U4be | Kind::U8le | Kind::U8be | Kind::S8le | Kind::S8be => {
             Some(Scalar::I64)
         }
-        Kind::F4le | Kind::F4be | Kind::F8le | Kind::F8be => Some(Scalar::F64),
+        Kind::F4le | Kind::F4be => Some(Scalar::F32),
+        Kind::F8le | Kind::F8be => Some(Scalar::F64),
         Kind::Bytes | Kind::Ascii | Kind::Utf8 => Some(Scalar::Text),
         Kind::BitsBe | Kind::BitsLe => Some(match f.bits {
             1 => Scalar::Bool,
@@ -520,10 +526,10 @@ impl Reader {
             Kind::U8be => return unsigned(u64::from_be_bytes(fixed(bytes)?)),
             Kind::S8le => i64::from_le_bytes(fixed(bytes)?),
             Kind::S8be => i64::from_be_bytes(fixed(bytes)?),
-            Kind::F4le => return float(f32::from_le_bytes(fixed(bytes)?) as f64),
-            Kind::F4be => return float(f32::from_be_bytes(fixed(bytes)?) as f64),
-            Kind::F8le => return float(f64::from_le_bytes(fixed(bytes)?)),
-            Kind::F8be => return float(f64::from_be_bytes(fixed(bytes)?)),
+            Kind::F4le => return float(f32::from_le_bytes(fixed(bytes)?)),
+            Kind::F4be => return float(f32::from_be_bytes(fixed(bytes)?)),
+            Kind::F8le => return double(f64::from_le_bytes(fixed(bytes)?)),
+            Kind::F8be => return double(f64::from_be_bytes(fixed(bytes)?)),
             Kind::Bytes | Kind::Ascii | Kind::Utf8 => return self.bytes(f, bytes),
             Kind::BitsLe | Kind::BitsBe => return self.bits(f.bits, f.kind == Kind::BitsLe, bytes),
             Kind::Value => {
@@ -639,11 +645,18 @@ fn unsigned(n: u64) -> Result<Value, String> {
     ))
 }
 
-fn float(n: f64) -> Result<Value, String> {
+fn float(n: f32) -> Result<Value, String> {
     if !n.is_finite() {
         return Err("non-finite record float".into());
     }
     Ok(Value::Float(n))
+}
+
+fn double(n: f64) -> Result<Value, String> {
+    if !n.is_finite() {
+        return Err("non-finite record float".into());
+    }
+    Ok(Value::Double(n))
 }
 
 pub(super) fn visit(
@@ -660,7 +673,7 @@ pub(super) fn visit(
 mod tests {
     use super::*;
     use record_term::Kind::{self as Term, Field, Integer, Op};
-    use Value::{Bool, Float, Int, Null, Text};
+    use Value::{Bool, Double, Float, Int, Null, Text};
 
     fn expr(terms: &[Term]) -> Option<RecordExpr> {
         Some(RecordExpr {
@@ -1128,8 +1141,8 @@ mod tests {
             (Kind::S8le, i64::MIN.to_le_bytes().to_vec(), Int(i64::MIN)),
             (Kind::F4le, 1.25f32.to_le_bytes().to_vec(), Float(1.25)),
             (Kind::F4be, 1.25f32.to_be_bytes().to_vec(), Float(1.25)),
-            (Kind::F8le, 2.5f64.to_le_bytes().to_vec(), Float(2.5)),
-            (Kind::F8be, 2.5f64.to_be_bytes().to_vec(), Float(2.5)),
+            (Kind::F8le, 2.5f64.to_le_bytes().to_vec(), Double(2.5)),
+            (Kind::F8be, 2.5f64.to_be_bytes().to_vec(), Double(2.5)),
         ] {
             let layout = once(vec![field("n", kind)]);
             assert_eq!(rows(&layout, &data).unwrap(), [[value]]);
@@ -1143,6 +1156,14 @@ mod tests {
             &f32::INFINITY.to_be_bytes()
         )
         .is_err());
+    }
+
+    #[test]
+    fn floating_schema_preserves_the_wire_width() {
+        for (kind, scalar) in [(Kind::F4le, Scalar::F32), (Kind::F8le, Scalar::F64)] {
+            let checked = validate(&once(vec![field("n", kind)])).unwrap();
+            assert_eq!(checked.columns[0].1, scalar.column(false));
+        }
     }
 
     #[test]

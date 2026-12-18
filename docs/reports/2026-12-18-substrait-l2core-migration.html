@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Loom 改造方案 · substrait-l2core</title>
+<style>
+:root{--bg:#f4f6f3;--paper:#fff;--ink:#172b29;--muted:#586a67;--line:#d8e0dc;--tint:#edf2ef;--green:#08745e;--soft:#e2f3ec;--amber:#9a5717;--warn:#fff1dd;--mono:ui-monospace,SFMono-Regular,Consolas,monospace}
+@media(prefers-color-scheme:dark){:root{--bg:#101817;--paper:#172321;--ink:#e4eeea;--muted:#a8bbb5;--line:#334641;--tint:#21322e;--green:#87dfc2;--soft:#173d32;--amber:#ffc486;--warn:#48321c}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.7 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;overflow-wrap:anywhere}main,header,footer{width:min(1080px,91%);margin:auto}a{color:var(--green)}code,.num,.eyebrow,.idx,.tag{font-family:var(--mono)}h1,h2,h3,p,ul{margin:0}h1,h2,h3{line-height:1.3;text-wrap:balance}h1{font-size:clamp(31px,4.8vw,50px);letter-spacing:-.045em;margin:14px 0 17px}h2{font-size:clamp(23px,2.8vw,30px)}h3{font-size:17px}ul{padding-left:21px}li+li{margin-top:7px}.muted,small,.sub{color:var(--muted)}header{padding:18px 0;border-bottom:1px solid var(--line);display:flex;justify-content:space-between;align-items:center;gap:18px;flex-wrap:wrap}.brand{font-size:24px;font-weight:700}.brand span{font-size:13px;color:var(--muted);font-weight:500;border-left:1px solid var(--line);padding-left:12px;margin-left:5px}nav{display:flex;gap:19px;flex-wrap:wrap}nav a{font-size:13px;color:var(--muted);text-decoration:none}.hero{padding:43px 0 34px}.eyebrow{display:flex;gap:14px;flex-wrap:wrap;color:var(--green);font-size:12px;font-weight:650}.eyebrow time{color:var(--muted)}.hero>p{max-width:900px;font-size:clamp(16px,1.8vw,19px);color:var(--muted)}strong{font-weight:650}.metrics{display:grid;grid-template-columns:repeat(4,1fr);margin-top:27px;border-top:1px solid var(--line);padding-top:21px}.metric{padding:0 20px;border-left:1px solid var(--line)}.metric:first-child{border-left:0;padding-left:0}.num{display:block;color:var(--green);font-size:clamp(25px,3vw,35px);line-height:1.25}.metric strong{display:block;font-size:14px;margin:4px 0}.metric small{display:block;line-height:1.5}section{padding:33px 0 38px;border-top:1px solid var(--line);scroll-margin-top:10px}.secthead{display:flex;align-items:baseline;gap:14px;margin-bottom:12px}.idx{color:var(--green);font-weight:650}.sub{max-width:920px;margin-bottom:20px}.grid{display:grid;grid-template-columns:repeat(2,1fr);gap:16px}.card,.box{background:var(--paper);border:1px solid var(--line);border-radius:15px;padding:20px}.card h3{margin:7px 0 9px}.card p,.card li,.box li{font-size:14px}.card p{color:var(--muted)}.tag{display:inline-block;padding:2px 8px;border-radius:6px;background:var(--soft);color:var(--green);font-size:12px}.tag.warn{background:var(--warn);color:var(--amber)}.callout{margin-top:19px;padding:16px 18px;border-left:4px solid var(--green);background:var(--soft);border-radius:0 11px 11px 0}.callout.warn{border-color:var(--amber);background:var(--warn)}.tablewrap{overflow:auto;border:1px solid var(--line);border-radius:13px;background:var(--paper);margin-top:17px}table{border-collapse:collapse;width:100%;min-width:720px;font-size:13.5px}th,td{text-align:left;vertical-align:top;padding:11px 13px;border-bottom:1px solid var(--line)}th{background:var(--tint)}tr:last-child td{border-bottom:0}.flow{display:flex;align-items:center;gap:9px;margin:20px 0}.node{flex:1;background:var(--tint);padding:13px;border-radius:10px;text-align:center}.node b,.node small{display:block}.arrow{color:var(--muted);font:21px var(--mono)}footer{padding:20px 0 30px;border-top:1px solid var(--line);color:var(--muted);font-size:13px;display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap}
+@media(max-width:760px){.metrics{grid-template-columns:repeat(2,1fr);gap:17px}.metric:nth-child(3){border-left:0;padding-left:0}.grid{grid-template-columns:1fr}.flow{flex-wrap:wrap}.node{flex-basis:40%}}
+@media(max-width:540px){nav{width:100%;gap:14px}.metrics{grid-template-columns:1fr}.metric,.metric:nth-child(3){border-left:0;padding:0}.flow{display:grid;grid-template-columns:1fr}.arrow{transform:rotate(90deg);margin:auto}.card,.box{padding:16px}}
+@media print{:root{--bg:#fff;--paper:#fff;--ink:#172b29;--muted:#465a56;--line:#ccd8d2;--green:#08745e;--soft:#e8f3ed;--tint:#eff3f0;--amber:#8a4d12;--warn:#fff1dd}*{print-color-adjust:exact}main,header,footer{width:100%}body{font-size:11.5px}nav{display:none}.hero,section{padding:18px 0}.card,.box,tr{break-inside:avoid}.tablewrap{overflow:visible}table{min-width:0;font-size:10px}th,td{padding:7px}}
+</style>
+</head>
+<body>
+<header><div class="brand">Loom <span>改造方案 · 待确认</span></div><nav aria-label="章节"><a href="#target">目标</a><a href="#profile">子集</a><a href="#migration">下游</a><a href="#disable">禁用</a><a href="#agents">分工</a><a href="#acceptance">验收</a></nav></header>
+<main>
+<div class="hero">
+  <div class="eyebrow"><time datetime="2026-12-18">2026.12.18</time><span>基于 main / fc5f988</span><span>两份只读分析已合并</span></div>
+  <h1>用 Substrait 子集替换 L2Core 生产路径</h1>
+  <p>新建生产级 <strong><code>crates/substrait-l2core</code></strong>，逻辑层只使用标准 Substrait relation 和 expression。旧 L2Core 移入独立的 <strong><code>contrib/l2core-reference</code></strong>，只用于差分对照；生产依赖、FFI 和 DuckDB fallback 全部移除。</p>
+  <div class="metrics">
+    <div class="metric"><span class="num">4</span><strong>标准关系构造</strong><small>Read / Project / Filter / RelRoot</small></div>
+    <div class="metric"><span class="num">6</span><strong>下游改造区域</strong><small>core / ingress / FFI / CLI / JIT / formal</small></div>
+    <div class="metric"><span class="num">0</span><strong>旧生产回退</strong><small>不自动翻译、不兼容旧 Kernel</small></div>
+    <div class="metric"><span class="num">1</span><strong>参考 oracle</strong><small>独立 excluded crate，仅测试使用</small></div>
+  </div>
+</div>
+<section id="target">
+  <div class="secthead"><span class="idx">01</span><h2>目标架构</h2></div>
+  <p class="sub">替换独立 statement interpreter，而不是再增加一个 L2Core 包装层。新入口复用现有 Portable runtime 和物理 readers。</p>
+  <div class="flow">
+    <div class="node"><b>标准 Substrait</b><small>Read / Project / Filter</small></div><div class="arrow">→</div>
+    <div class="node"><b>substrait-l2core</b><small>canonical profile / schema / requirements</small></div><div class="arrow">→</div>
+    <div class="node"><b>现有执行器</b><small>Record / Decode / Indexed / Portable</small></div><div class="arrow">→</div>
+    <div class="node"><b>宿主输出</b><small>Rows / Arrow / DuckDB</small></div>
+  </div>
+  <div class="grid">
+    <div class="card"><span class="tag">新生产入口</span><h3><code>crates/substrait-l2core</code></h3><ul><li>producer=<code>substrait-l2core/1</code></li><li>canonical Plan、schema、requirements、static bounds</li><li>host 每次提供 input、policy、RunLimits</li><li>buffered 原子输出，结构化阶段错误</li></ul></div>
+    <div class="card"><span class="tag warn">仅对照参考</span><h3><code>contrib/l2core-reference</code></h3><ul><li>旧 L2CoreProgram、full_verifier、interpreter</li><li>旧 copy JIT、K/Lean corpus 和差分 oracle</li><li>独立于默认 workspace，生产 crate 不依赖</li><li>只通过显式 manifest 命令运行</li></ul></div>
+  </div>
+</section>
+<section id="profile">
+  <div class="secthead"><span class="idx">02</span><h2>标准子集 L2S1</h2></div>
+  <p class="sub">只接受明确支持的标准构造；物理字节布局继续由类型化 ExtensionTable 承担，不把任意循环翻译成关系算子。</p>
+  <div class="tablewrap"><table><thead><tr><th>层</th><th>允许</th><th>明确拒绝</th></tr></thead><tbody>
+    <tr><td>Plan</td><td>Substrait 0.110、一个 RelRoot、canonical bytes、最多 64KiB</td><td>额外 roots、Reference、detached relation、自定义 logical extension</td></tr>
+    <tr><td>Read</td><td>VirtualTable、anonymous RecordInput / DecodeInput</td><td>NamedTable、多个物理输入、plan 中的路径和宿主授权</td></tr>
+    <tr><td>Relation</td><td>Project + 显式 emit、Filter(bool)</td><td>首版 Join / Aggregate / Sort / Fetch / Window / Set</td></tr>
+    <tr><td>Expression</td><td>literal、field、IfThen、注册函数、受控 cast</td><td>动态地址、赋值、循环、append、subquery、lambda、自定义 URN</td></tr>
+    <tr><td>物理布局</td><td>RecordInput、DecodeInput、FixedWidthScan、IndexedScan</td><td>旧 Bitcast→Cast、通用 CursorLoop、任意动态 byte address</td></tr>
+    <tr><td>预算</td><td>宿主 RunLimits；input/steps/output/text 累计</td><td>producer 自带 scratch、builder event、constraint budget</td></tr>
+  </tbody></table></div>
+  <div class="callout warn"><strong>切换前置：</strong>必须补齐 portable value/evaluator 的 <code>fp32</code> 和关系表达式累计 step 计费。nullable f32 不能静默变成 f64。</div>
+</section>
+<section id="migration">
+  <div class="secthead"><span class="idx">03</span><h2>下游直接重新适配</h2></div>
+  <p class="sub">不考虑旧 artifact bytes、RON、builder 命名、content hash 或旧 ABI 兼容；生产者根据原始布局重新生成 Plan 和 binding。</p>
+  <div class="tablewrap"><table><thead><tr><th>区域</th><th>新路径</th><th>移除/重建</th></tr></thead><tbody>
+    <tr><td>Parquet / Lance</td><td>多页、多 row group 统一生成 <strong>IndexedScan</strong>；连续布局用 FixedWidthScan</td><td>旧 fixed_width loop generator、decode_ir_gen</td></tr>
+    <tr><td>CLI / sensor</td><td><code>loom-program/1</code> 与新 substrait-l2core Program</td><td>gen-ir、convert、verify-l2core、RON 和 --allow-bytes</td></tr>
+    <tr><td>FFI / DuckDB</td><td>typed plan → Indexed/Portable reader</td><td>loom_verify/route/decode、scan_open、decode_carray fallback</td></tr>
+    <tr><td>Native / JIT</td><td>Arrow 中立的 output facts 和直接 RecordBatch equivalence</td><td>旧 copy JIT 进参考 crate；生产路径删除隐藏 K oracle 依赖</td></tr>
+    <tr><td>资产</td><td>quickstart→VirtualTable；pair/status→Record；sensor→Record+Project</td><td>旧 RON 和 3 个 Kernel substrait 全部重建</td></tr>
+    <tr><td>Formal / CI / docs</td><td>Indexed/Record 检查保留；reference job 独立运行</td><td>生产文档不再宣称内部 L2Core 可执行</td></tr>
+  </tbody></table></div>
+</section>
+<section id="disable">
+  <div class="secthead"><span class="idx">04</span><h2>旧路径如何确保不可用</h2></div>
+  <div class="grid">
+    <div class="box"><h3>物理隔离</h3><ul><li>生产 <code>loom-ir-core</code> 删除 L2Core 模块和 re-export</li><li>physical.proto 只保留 Indexed 共享类型；Kernel 移出</li><li>bound plan 只接受 Indexed，旧 Kernel 返回 <code>legacy_kernel</code></li><li>生产 crate 不依赖 reference crate，无运行时 feature 可重新启用</li></ul></div>
+    <div class="box"><h3>删除执行出口</h3><ul><li>删除旧 FFI ABI、C header 和 DuckDB fallback</li><li>删除 CLI 旧执行路由与 sensor worker 依赖</li><li>删除生产 native recognizer 和 K trace 依赖</li><li>增加 bare/bound Kernel、DuckDB bind 的生产拒绝负例</li></ul></div>
+  </div>
+  <div class="callout"><strong>单路径守卫：</strong>生产源码引用扫描 + cargo tree + FFI/DuckDB 负例共同保证：旧 Kernel 不会进入 decoder、recognizer 或 host-native 成功读取。</div>
+</section>
+<section id="agents">
+  <div class="secthead"><span class="idx">05</span><h2>确认后的多 agent 分工</h2></div>
+  <div class="tablewrap"><table><thead><tr><th>Agent</th><th>负责范围</th><th>集成约束</th></tr></thead><tbody>
+    <tr><td>A · 新核心</td><td>substrait-l2core、L2S1、fp32、计费、builder</td><td>先提供稳定 public API 和 golden fixtures</td></tr>
+    <tr><td>B · Reference/core</td><td>loom-ir-core、loom-substrait-scan、l2core-reference</td><td>生产只接受 Indexed；旧实现物理隔离</td></tr>
+    <tr><td>C · Ingress</td><td>Parquet、Lance、Vortex corpus、Indexed 资产</td><td>不改 FFI；重建 bound plan 和 binding</td></tr>
+    <tr><td>D · FFI/DuckDB</td><td>ffi、scan/index、C header、DuckDB C++ 和脚本</td><td>等 ingress 输出；删除旧 ABI 和 fallback</td></tr>
+    <tr><td>E · CLI/sensor/native</td><td>CLI、sensor、production lowering、native JIT</td><td>各自独占模块；删除隐藏 K 生产依赖</td></tr>
+    <tr><td>F · Formal/CI/docs</td><td>formal coverage、reference CI、文档与单路径检查</td><td>最后整合，保留历史报告不改写</td></tr>
+  </tbody></table></div>
+</section>
+<section id="acceptance">
+  <div class="secthead"><span class="idx">06</span><h2>验收标准与主要风险</h2></div>
+  <div class="grid">
+    <div class="box"><h3>必须通过</h3><ul><li>golden assets、nullable、Utf8、recurrence、表达式与预算矩阵</li><li>Parquet/Lance 多页、digest、snapshot 和投影回归</li><li>新旧 oracle 仅在 reference 测试中比较</li><li>完整 workspace、DuckDB、sensor seccomp、reference 独立测试</li><li>生产依赖与源码无 L2Core，旧 Kernel 全部 fail closed</li></ul></div>
+    <div class="box"><h3>高风险点</h3><ul><li>nullable validity/value 与 Utf8 offset/data 必须重排为顺序 record</li><li>native validation、disable-shape、replay fingerprint 必须同步升版</li><li>physical.proto 的 Indexed 共享类型不能误删</li><li>cbindgen、DuckDB ABI 脚本和旧 test target 同步清理</li><li>seccomp 和 syscall 范围会随解释器变化</li></ul></div>
+  </div>
+  <div class="callout warn"><strong>本方案尚未实施。</strong>确认后将按上述命名、L2S1 子集、无旧兼容策略和多 agent 分工开始改造；若需调整范围，请先修改方案再执行。</div>
+</section>
+</main>
+<footer><span>Loom · substrait-l2core 改造方案 · 待用户确认</span><span>生产替换 + reference-only + 下游重构</span></footer>
+</body>
+</html>

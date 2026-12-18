@@ -10,20 +10,19 @@ use loom_ffi::native_arrow_semantic::prepare_native_arrow_semantic_codegen_suppo
 
 use loom_ffi::native_arrow_semantic::{
     decide_validated_native_arrow_semantic_codegen_runtime,
-    validate_native_arrow_semantic_codegen_output,
+    validate_native_arrow_semantic_codegen_output, validate_native_arrow_semantic_output,
     validated_native_arrow_semantic_codegen_runtime_cache_key,
 };
 
-use loom_ffi::runtime_abi::{ProjectionSet, RuntimeExecutionDecision, RuntimeSafetyPolicy};
 use loom_ffi::backend::NativeBackendCancellation;
+use loom_ffi::runtime_abi::{ProjectionSet, RuntimeExecutionDecision, RuntimeSafetyPolicy};
 
 use loom_ffi::jit::execute_arrow_semantic_codegen_jit;
 
 use loom_ffi::jit::ARROW_SEMANTIC_CODEGEN_JIT_ENTRY_SYMBOL;
 
-
 #[test]
-fn arrow_semantic_jit_produces_validated_phase35_record_batch() {
+fn arrow_semantic_jit_produces_record_batch_validated_output() {
     let batch = full_primitive_nullable_batch();
     let bytes = encode_lmc2(&batch);
     let support = prepare_native_arrow_semantic_codegen_support(&bytes);
@@ -67,20 +66,56 @@ fn arrow_semantic_jit_produces_validated_phase35_record_batch() {
         RuntimeSafetyPolicy::default(),
     )
     .expect("validated production codegen cache key");
-    assert!(key.canonical_input.contains("phase43.1-production-codegen"));
-    assert!(key
-        .canonical_input
-        .contains("validation=native-model:phase40"));
+    assert!(key.canonical_input.contains("record-batch-equivalence-v1"));
+    let validation = execution.validation().expect("validation");
+    assert!(validation.schema_equivalent);
+    assert!(validation.value_equivalent);
+    assert_eq!(
+        validation.reference_batch_fingerprint,
+        validation.native_batch_fingerprint
+    );
 }
 
+#[test]
+fn record_batch_validation_checks_schema_independently_of_values() {
+    let batch = full_primitive_nullable_batch();
+    let bytes = encode_lmc2(&batch);
+    let fields = batch
+        .schema()
+        .fields()
+        .iter()
+        .map(|field| {
+            Field::new(
+                format!("renamed_{}", field.name()),
+                field.data_type().clone(),
+                field.is_nullable(),
+            )
+        })
+        .collect::<Vec<_>>();
+    let wrong_schema = RecordBatch::try_new(
+        Arc::new(Schema::new(fields)),
+        batch.columns().iter().map(Arc::clone).collect(),
+    )
+    .expect("wrong-schema batch");
+
+    let validation = validate_native_arrow_semantic_output(&bytes, "LMC2", &wrong_schema);
+    assert!(!validation.schema_equivalent);
+    assert!(validation.value_equivalent);
+    assert!(!validation.is_validated());
+    assert_eq!(
+        validation.first_error().expect("schema diagnostic").code,
+        loom_ffi::native_arrow_semantic::NativeArrowSemanticDiagnosticCode::NativeSchemaMismatch
+    );
+}
 
 #[test]
 fn arrow_semantic_jit_executes_by_default() {
     let batch = full_primitive_nullable_batch();
     let bytes = encode_lmc2(&batch);
     let support = prepare_native_arrow_semantic_codegen_support(&bytes);
-    let output = execute_arrow_semantic_codegen_jit(&support, &NativeBackendCancellation::default())
-        .expect("production JIT must succeed by default (melior always available)");
+    let output =
+        execute_arrow_semantic_codegen_jit(&support, &NativeBackendCancellation::default())
+            .expect("production JIT must succeed by default (melior always available)");
     assert_eq!(output.row_count, 9);
     assert_eq!(output.column_count, 5);
 }

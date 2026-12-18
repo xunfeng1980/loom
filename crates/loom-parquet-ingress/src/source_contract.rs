@@ -9,17 +9,18 @@ use std::sync::Arc;
 
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use loom_source_ingress::{
-    SourceCoverage, SourceDiagnostic, SourceDiagnosticCode,
-    SourceEmissionDisposition, SourceEmissionKind, SourceFacts, SourceIdentity,
-    SourceIngressReport, SourceIngressStatus, SourceLayoutFact,
-    SourceLoweringDisposition, SourceSchemaFact,
-    SourceSplitFact,
+    SourceCoverage, SourceDiagnostic, SourceDiagnosticCode, SourceEmissionDisposition,
+    SourceEmissionKind, SourceFacts, SourceIdentity, SourceIngressReport, SourceIngressStatus,
+    SourceLayoutFact, SourceLoweringDisposition, SourceSchemaFact, SourceSplitFact,
 };
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::file::metadata::{ParquetMetaData, RowGroupMetaData};
 
 /// Extract source-neutral facts from a local Parquet file.
-#[expect(clippy::result_large_err, reason = "preserve the shared ingress report API")]
+#[expect(
+    clippy::result_large_err,
+    reason = "preserve the shared ingress report API"
+)]
 pub fn parquet_source_facts_from_path(path: &Path) -> Result<SourceFacts, SourceIngressReport> {
     let file = File::open(path).map_err(|error| {
         rejected_report(
@@ -70,26 +71,35 @@ pub fn parquet_source_facts_from_path(path: &Path) -> Result<SourceFacts, Source
 /// [`sidecar_parquet::extract_sidecar_from_parquet_metadata`].
 /// On success, re-encodes the overlay bytes. Returns `Ok(None)` when
 /// no `"loom.sidecar.v1"` KeyValue entry exists.
-#[expect(clippy::result_large_err, reason = "preserve the shared ingress report API")]
+#[expect(
+    clippy::result_large_err,
+    reason = "preserve the shared ingress report API"
+)]
 pub fn extract_sidecar_bytes_from_parquet_path(
     path: &Path,
 ) -> Result<Option<Vec<u8>>, SourceIngressReport> {
     let file = File::open(path).map_err(|error| {
-        rejected_report(path, diagnostic_with_detail(
-            SourceDiagnosticCode::OpenFailed,
-            "$.open",
-            "local Parquet file could not be opened",
-            error.to_string(),
-        ))
+        rejected_report(
+            path,
+            diagnostic_with_detail(
+                SourceDiagnosticCode::OpenFailed,
+                "$.open",
+                "local Parquet file could not be opened",
+                error.to_string(),
+            ),
+        )
     })?;
 
     let builder = ParquetRecordBatchReaderBuilder::try_new(file).map_err(|error| {
-        rejected_report(path, diagnostic_with_detail(
-            SourceDiagnosticCode::ReadFailed,
-            "$.metadata",
-            "local Parquet metadata could not be read",
-            error.to_string(),
-        ))
+        rejected_report(
+            path,
+            diagnostic_with_detail(
+                SourceDiagnosticCode::ReadFailed,
+                "$.metadata",
+                "local Parquet metadata could not be read",
+                error.to_string(),
+            ),
+        )
     })?;
 
     match crate::sidecar_parquet::extract_sidecar_from_parquet_metadata(builder.metadata())

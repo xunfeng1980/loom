@@ -13,9 +13,9 @@
 
 #define EXPECTED_MLIR_MAJOR 22
 
-#define LOOM_PLAN_MAX_BYTES 1048576
-
 #define LOOM_DECODE_MAX_OPS 16
+
+#define LOOM_PLAN_MAX_BYTES 1048576
 
 #define LOOM_UDF_MAX_BYTES 4096
 
@@ -45,8 +45,6 @@ typedef struct LoomHttp LoomHttp;
 
 typedef struct LoomIndex LoomIndex;
 
-typedef struct LoomScanPlan LoomScanPlan;
-
 typedef struct RuntimeAbiVersion RuntimeAbiVersion;
 
 typedef struct LoomDecodeProgram {
@@ -56,17 +54,6 @@ typedef struct LoomDecodeProgram {
   enum LoomDecodeOp first[LOOM_DECODE_MAX_OPS];
   enum LoomDecodeOp next[LOOM_DECODE_MAX_OPS];
 } LoomDecodeProgram;
-
-/**
- * Operands are 0 for the input, 1..N for earlier results, -1 for the
- * immediate. At least one operand always depends on the input.
- */
-typedef struct LoomUdfStep {
-  enum LoomUdfOp op;
-  int32_t left;
-  int32_t right;
-  int64_t immediate;
-} LoomUdfStep;
 
 typedef int32_t (*LoomInvoke)(void *context,
                               const char *name,
@@ -79,300 +66,87 @@ typedef struct LoomHttpEndpoint {
   uint8_t token[64];
 } LoomHttpEndpoint;
 
+/**
+ * Operands are 0 for the input, 1..N for earlier results, -1 for the
+ * immediate. At least one operand always depends on the input.
+ */
+typedef struct LoomUdfStep {
+  enum LoomUdfOp op;
+  int32_t left;
+  int32_t right;
+  int64_t immediate;
+} LoomUdfStep;
+
 
 
 /**
- * Extract the sidecar overlay from a host file.
+ * Verify a Substrait integer stream, returning zero on success.
+ * # Safety
+ * Provide len readable bytes and one disjoint writable output.
+ */
+int32_t loom_decode_verify(const uint8_t *bytes, uintptr_t len, struct LoomDecodeProgram *out);
+
+/**
+ * Check the pinned compressed bytes before JIT compilation.
+ * # Safety
+ * Supply a verified program and len bytes readable for this call.
+ */
+bool loom_decode_matches(const struct LoomDecodeProgram *p, const uint8_t *bytes, uintptr_t len);
+
+/**
+ * Extract a typed Indexed sidecar from an adjacent file or Parquet metadata.
  *
- * Tries in order:
- * 1. External sidecar file at `<file_path>.substrait` (production path).
- * 2. Embedded `"loom.sidecar.v1"` KeyValue metadata in Parquet metadata.
- *
- * On success, the encoded overlay bytes are boxed and returned through
- * `out_bytes`/`out_len`. The caller must free the returned buffer via
- * [`loom_free_bytes`].
- *
- * # Returns
- *
- * * `0` — Sidecar found, bytes written to `out_bytes`/`out_len`.
- * * `1` — `file_path`, `out_bytes`, or `out_len` is null.
- * * `2` — File could not be opened or read.
- * * `3` — Sidecar data found but could not be decoded.
- * * `4` — Internal panic caught.
- * * `5` — No sidecar found (neither external nor embedded).
+ * On success, the encoded sidecar bytes are returned through
+ * `out_bytes`/`out_len`. Release them with [`loom_free_bytes`].
  *
  * # Safety
  *
- * The path must be a valid C string. Both output pointers must be writable and disjoint.
+ * The path must be a valid C string. Both output pointers must be writable
+ * and disjoint.
  */
 int32_t loom_extract(const char *file_path, uint8_t **out_bytes, uintptr_t *out_len);
 
 /**
- * Verify a bound Substrait Kernel and compute its content-hash identity.
- *
- * Decodes the overlay bytes, runs full semantic verification of the inner
- * program via [`verify_l2_core`], and computes the BLAKE3
- * content-hash identity string. The hash is returned as a null-terminated
- * C string through `out_hash`. The caller must free this string via
- * `loom_free_cstr`.
- *
- * # Returns
- *
- * * `0` — Overlay decoded, IR semantically verified, hash written to `out_hash`.
- * * `1` — `overlay_bytes` or `out_hash` is null.
- * * `3` — Overlay or IR bytes are malformed/truncated.
- * * `6` — IR program failed semantic verification.
- * * `4` — Internal panic caught.
+ * Free a byte buffer returned by [`loom_extract`] or another Loom C API.
  *
  * # Safety
  *
- * The overlay must be readable for its declared length and the output slot writable and disjoint.
+ * A non-null pointer and length must identify a live allocation returned by
+ * Loom. Free it exactly once.
  */
-int32_t loom_verify(const uint8_t *overlay_bytes, uintptr_t overlay_len, const char **out_hash);
+int32_t loom_free_bytes(uint8_t *ptr, uintptr_t len);
 
 /**
- * Evaluate the 4-gate sidecar routing decision.
- *
- * Decodes the overlay, verifies each chunk binding against the provided host
- * data bytes (if any), and runs the full routing gate.  The routing decision
- * is returned as a JSON string through `out_decision`.
- * The caller must free this string via `loom_free_cstr`.
- *
- * # Returns
- *
- * * `0` — Routing decision computed, JSON written to `out_decision`.
- * * `1` — A required pointer argument is null.
- * * `3` — Overlay decode or routing failure.
- * * `4` — Internal panic caught.
+ * Free a C string returned by a Loom C API.
  *
  * # Safety
  *
- * Input buffers must be readable for their declared lengths. The output slot must be writable and disjoint.
- */
-int32_t loom_route(const uint8_t *overlay_bytes,
-                   uintptr_t overlay_len,
-                   const uint8_t *host_data,
-                   uintptr_t host_data_len,
-                   const char **out_decision);
-
-/**
- * Verify a bound Substrait Kernel and return structured facts and
- * diagnostics as a JSON string.
- *
- * Decodes the overlay, runs full semantic verification via
- * [`verify_l2_core_bytes`], and emits a JSON object with the verification
- * result, content-hash identity, artifact facts, and diagnostic messages.
- * The JSON is returned as a null-terminated C string through `out_json`.
- * The caller must free this string via `loom_free_cstr`.
- *
- * # JSON schema
- *
- * ```json
- * {
- *   "accepted": true,
- *   "ir_hash": "blake3:...",
- *   "artifact_version": 1,
- *   "required_features": [],
- *   "input_ranges": [],
- *   "output_schema": [],
- *   "row_count_bound": 1024,
- *   "constraint_count": 0,
- *   "proof_obligation_count": 0,
- *   "diagnostics": []
- * }
- * ```
- *
- * # Returns
- *
- * * `0` — Verification completed, JSON written to `out_json`.
- * * `1` — A required pointer argument is null.
- * * `3` — Overlay or IR bytes are malformed/truncated.
- * * `4` — Internal panic caught.
- *
- * # Safety
- *
- * The overlay must be readable for its declared length and the output slot writable and disjoint.
- */
-int32_t loom_verify_json(const uint8_t *overlay_bytes,
-                         uintptr_t overlay_len,
-                         const char **out_json);
-
-/**
- * Decode a sidecar overlay and export the decoded columns as a single Arrow
- * C Data Interface **struct array**: one `ArrowSchema` + one `ArrowArray`
- * whose children are the output columns. This is the zero-copy boundary a
- * host engine (e.g. the DuckDB extension) uses to materialize typed rows.
- *
- * `out_schema` / `out_array` are pointers to caller-allocated C
- * `ArrowSchema` / `ArrowArray` structs (passed as `void*`). On success (`0`)
- * both are populated and the **caller owns them** — it must invoke each
- * struct's `release` callback per the Arrow C Data Interface contract. On any
- * non-success code the out structs are left untouched and the caller falls
- * back to a host-native reader.
- *
- * # Returns
- * * `0` — decoded; struct array written to the out pointers.
- * * `1` — a required pointer argument is null.
- * * `3` — overlay/IR malformed, or the program is not materializable.
- * * `4` — internal panic caught.
- * * `6` — IR verification, feature checks or host binding validation failed.
- *
- * # Safety
- * `overlay_bytes`/`host_data` must be valid for their stated lengths;
- * `out_schema`/`out_array` must point to writable `ArrowSchema`/`ArrowArray`.
- */
-int32_t loom_decode_carray(const uint8_t *overlay_bytes,
-                           uintptr_t overlay_len,
-                           const uint8_t *host_data,
-                           uintptr_t host_data_len,
-                           void *out_schema,
-                           void *out_array);
-
-/**
- * Decode a sidecar overlay through the full Loom execution loop.
- *
- * 1. Decodes the sidecar overlay and inner L2Core IR.
- * 2. Runs semantic verification.
- * 3. Evaluates the 4-gate routing decision.
- * 4. If Loom-native, runs the general L2Core interpreter and returns the
- *    decoded columns as a **bare Arrow IPC stream** through `out_ipc_bytes` /
- *    `out_ipc_len`. The buffer is a plain Arrow IPC stream (the encoding
- *    produced by `arrow_ipc::writer::StreamWriter`) with **no `LMA1`/`LMC2`
- *    container header** — consume it directly with `arrow_scan` / nanoarrow /
- *    `StreamReader` without unwrapping a Loom container.
- * 5. Returns routing+execution metadata as a JSON string through `out_json`.
- *
- * On any non-`loom-native` route (host-native fallback, verifier rejection,
- * unsupported encoding), `out_ipc_len` is `0` and the caller must use a
- * host-native reader. Always check the JSON `route` field before reading IPC.
- *
- * The caller must free both outputs: `loom_free_cstr` for the JSON,
- * `loom_free_bytes` for the IPC buffer (safe to call on a zero-length
- * buffer).
- *
- * # JSON schema
- *
- * ```json
- * {
- *   "route": "loom-native" | "host-native",
- *   "reason": "all-gates-passed" | "hash-mismatch" | "encoding-unsupported" | ...,
- *   "decode_status": "ok" | "unsupported" | "error",
- *   "ir_hash": "blake3:...",
- *   "row_count": 1024,
- *   "column_count": 1,
- *   "diagnostics": []
- * }
- * ```
- *
- * # Returns
- *
- * * `0` — Decode completed (check JSON `route` field for outcome).
- * * `1` — A required pointer argument is null.
- * * `3` — Overlay or IR bytes are malformed/truncated.
- * * `4` — Internal panic caught.
- *
- * # Safety
- *
- * Input buffers must be readable for their declared lengths. Output slots must be writable and disjoint from each other and the inputs.
- */
-int32_t loom_decode(const uint8_t *overlay_bytes,
-                    uintptr_t overlay_len,
-                    const uint8_t *host_data,
-                    uintptr_t host_data_len,
-                    const char **out_json,
-                    uint8_t **out_ipc_bytes,
-                    uintptr_t *out_ipc_len);
-
-/**
- * Free a byte buffer previously returned by [`loom_extract`].
- *
- * Reconstructs the `Vec<u8>` from the pointer and length and drops it.
- * The caller must ensure `ptr` and `len` came from a prior call to
- * `loom_extract` and that this function is called at most once
- * per allocation.
- *
- * # Returns
- *
- * * `0` — Buffer freed.
- * * `1` — `ptr` is null.
- *
- * # Safety
- *
- * A non-null pointer and length must identify a live byte buffer returned by Loom. Free it only once.
- */
-int32_t loom_free_bytes(uint8_t *ptr,
-                        uintptr_t len);
-
-/**
- * Free a C string previously returned by [`loom_verify`] or
- * [`loom_route`].
- *
- * Reconstructs the `CString` from the raw pointer and drops it.  The caller
- * must ensure `ptr` came from a prior call to `loom_verify` or
- * `loom_route` and that this function is called at most once per
- * allocation.
- *
- * # Returns
- *
- * * `0` — String freed.
- * * `1` — `ptr` is null.
- *
- * # Safety
- *
- * A non-null pointer must identify a live C string returned by Loom. Free it only once.
+ * A non-null pointer must identify a live C string returned by Loom. Free it
+ * exactly once.
  */
 int32_t loom_free_cstr(char *ptr);
 
 /**
- * Compile a Substrait Plan with host-granted table names and optional input.
- * Returns 0 with one SELECT, 3 with a diagnostic, 1 on null arguments or
- * 4 on panic. Free any non-null output with loom_free_cstr.
+ * Bind IPv4 loopback, returning an owned handle or NULL on failure.
  *
  * # Safety
- * bytes must be readable for len bytes. tables must point to table_count
- * C string pointers (may be null for zero tables). Non-null strings must be
- * NUL-terminated. out must be writable and disjoint from all inputs.
+ * endpoint must be writable. The callback must be non-null, safe to call from a worker,
+ * never unwind, and borrow its buffers only for the call. context must stay
+ * live and synchronized until loom_http_stop returns.
  */
-int32_t loom_plan_compile(const uint8_t *bytes,
-                          uintptr_t len,
-                          const char *const *tables,
-                          uintptr_t table_count,
-                          const char *input,
-                          uintptr_t root,
-                          char **out);
+struct LoomHttp *loom_http_start(uint16_t port,
+                                 LoomInvoke invoke,
+                                 void *context,
+                                 struct LoomHttpEndpoint *endpoint);
 
 /**
- * Return an immutable physical plan, row count and Arrow C schema. Success
- * with a null plan requests the legacy interpreter for nonphysical programs.
+ * Stop accepting requests and join the worker.
+ *
  * # Safety
- * Supply a valid C path, readable overlay and disjoint writable outputs.
- * Release a returned schema and plan independently after use.
+ * server must be NULL or a live handle returned by loom_http_start. Call once
+ * from the owning connection, never from the worker or while holding its lock.
  */
-int32_t loom_scan_open(const char *path,
-                       const uint8_t *bytes,
-                       uintptr_t len,
-                       struct LoomScanPlan **plan,
-                       uint64_t *rows,
-                       void *schema);
-
-/**
- * Fill one non-null fixed-width vector. Concurrent reads may share a plan.
- * # Safety
- * The plan must remain live. Output must contain exactly len writable bytes
- * and must not alias the plan or any other active vector.
- */
-int32_t loom_scan_read(const struct LoomScanPlan *plan,
-                       uintptr_t column,
-                       uint64_t row,
-                       uint64_t count,
-                       uint8_t *out,
-                       uintptr_t len);
-
-/**
- * # Safety
- * Pass null or the unique plan from loom_scan_open after all readers finish.
- */
-void loom_scan_close(struct LoomScanPlan *plan);
+void loom_http_stop(struct LoomHttp *server);
 
 /**
  * Open a fixed-width Substrait extension table on a host-supplied local file.
@@ -397,7 +171,7 @@ bool loom_substrait_is_bound(const uint8_t *bytes, uintptr_t len);
 
 /**
  * Open an indexed plan for a local host. Version zero selects the head.
- * A successful null plan delegates a non-indexed single file to L2Core.
+ * Every non-Indexed or invalid plan is rejected; no fallback handle is returned.
  * # Safety
  * Provide a valid C string, readable bytes and disjoint writable outputs.
  * Release a returned Arrow schema and index independently.
@@ -428,18 +202,22 @@ int32_t loom_index_read(const struct LoomIndex *index,
 void loom_index_close(struct LoomIndex *index);
 
 /**
- * Verify a Substrait integer stream, returning zero on success.
+ * Compile a Substrait Plan with host-granted table names and optional input.
+ * Returns 0 with one SELECT, 3 with a diagnostic, 1 on null arguments or
+ * 4 on panic. Free any non-null output with loom_free_cstr.
+ *
  * # Safety
- * Provide len readable bytes and one disjoint writable output.
+ * bytes must be readable for len bytes. tables must point to table_count
+ * C string pointers (may be null for zero tables). Non-null strings must be
+ * NUL-terminated. out must be writable and disjoint from all inputs.
  */
-int32_t loom_decode_verify(const uint8_t *bytes, uintptr_t len, struct LoomDecodeProgram *out);
-
-/**
- * Check the pinned compressed bytes before JIT compilation.
- * # Safety
- * Supply a verified program and len bytes readable for this call.
- */
-bool loom_decode_matches(const struct LoomDecodeProgram *p, const uint8_t *bytes, uintptr_t len);
+int32_t loom_plan_compile(const uint8_t *bytes,
+                          uintptr_t len,
+                          const char *const *tables,
+                          uintptr_t table_count,
+                          const char *input,
+                          uintptr_t root,
+                          char **out);
 
 /**
  * Validate a Substrait ExtendedExpression and write its vector program.
@@ -450,27 +228,5 @@ bool loom_decode_matches(const struct LoomDecodeProgram *p, const uint8_t *bytes
  * The output must not overlap the input.
  */
 int32_t loom_udf_compile(const uint8_t *bytes, uintptr_t len, struct LoomUdfStep *out);
-
-/**
- * Bind IPv4 loopback, returning an owned handle or NULL on failure.
- *
- * # Safety
- * endpoint must be writable. The callback must be non-null, safe to call from a worker,
- * never unwind, and borrow its buffers only for the call. context must stay
- * live and synchronized until loom_http_stop returns.
- */
-struct LoomHttp *loom_http_start(uint16_t port,
-                                 LoomInvoke invoke,
-                                 void *context,
-                                 struct LoomHttpEndpoint *endpoint);
-
-/**
- * Stop accepting requests and join the worker.
- *
- * # Safety
- * server must be NULL or a live handle returned by loom_http_start. Call once
- * from the owning connection, never from the worker or while holding its lock.
- */
-void loom_http_stop(struct LoomHttp *server);
 
 #endif  /* LOOM_SIDECAR_H */

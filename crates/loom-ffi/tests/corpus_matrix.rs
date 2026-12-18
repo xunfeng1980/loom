@@ -99,10 +99,9 @@ fn corpus_matrix_all_backends() {
     let mut report = HashMap::new();
 
     for case in &cases {
-        let payload = ArrowSemanticPayload::from_record_batches(&[case.batch.clone()])
-            .expect("payload");
-        let bytes = encode_arrow_semantic_container_payload(&payload)
-            .expect("encode LMC2");
+        let payload =
+            ArrowSemanticPayload::from_record_batches(&[case.batch.clone()]).expect("payload");
+        let bytes = encode_arrow_semantic_container_payload(&payload).expect("encode LMC2");
 
         let mut row = MatrixRow::default();
 

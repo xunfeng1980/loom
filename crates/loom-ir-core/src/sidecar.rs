@@ -3,68 +3,7 @@
 
 use std::fmt;
 
-use crate::l2_core::{Capability, L2CoreProgram};
 use crate::substrait;
-
-/// Every input window and the intervening layout bytes are bound to the IR.
-pub const PHYSICAL_FEATURE: &str = "l2core.physical.v1";
-
-/// Canonical, disjoint partition of the file. The gaps protect page headers,
-/// indices and footer without hashing the entire file again for each column.
-pub fn physical_ranges(
-    program: &L2CoreProgram,
-    host_len: u64,
-) -> Result<Vec<(String, std::ops::Range<u64>)>, SidecarCodecError> {
-    let mut slices: Vec<_> = program
-        .capabilities
-        .iter()
-        .filter_map(|c| match c {
-            Capability::InputSlice(s) => Some(s),
-            _ => None,
-        })
-        .collect();
-    if slices.is_empty() || slices.len() > u16::MAX as usize {
-        return Err(SidecarCodecError::Malformed(
-            "invalid physical input count".into(),
-        ));
-    }
-    slices.sort_unstable_by_key(|s| s.offset);
-    let mut ranges = Vec::new();
-    let mut start = 0;
-    let mut ids = std::collections::HashSet::new();
-    for s in slices {
-        if s.id.is_empty()
-            || s.id.len() > 255
-            || s.id.starts_with("layout.")
-            || !ids.insert(&s.id)
-            || s.length == 0
-            || s.offset < start
-        {
-            return Err(SidecarCodecError::Malformed(
-                "invalid or overlapping physical input".into(),
-            ));
-        }
-        let end = s
-            .offset
-            .checked_add(s.length)
-            .filter(|&end| end <= host_len)
-            .ok_or(SidecarCodecError::Truncated)?;
-        if start < s.offset {
-            ranges.push((format!("layout.{start}"), start..s.offset));
-        }
-        ranges.push((s.id.clone(), s.offset..end));
-        start = end;
-    }
-    if start < host_len {
-        ranges.push((format!("layout.{start}"), start..host_len));
-    }
-    if ranges.len() > u16::MAX as usize {
-        return Err(SidecarCodecError::Malformed(
-            "too many physical bindings".into(),
-        ));
-    }
-    Ok(ranges)
-}
 
 // ---------------------------------------------------------------------------
 // Types
@@ -75,7 +14,7 @@ pub fn physical_ranges(
 /// bindings that tie host data ranges to the IR identity.
 #[derive(Debug, serde::Serialize, serde::Deserialize, Clone, PartialEq, Eq)]
 pub struct SidecarOverlay {
-    /// Unbound Substrait Kernel or IndexedScan Plan.
+    /// Unbound Substrait IndexedScan Plan.
     pub ir_bytes: Vec<u8>,
     /// Per-granule content-hash bindings tying host data ranges to the IR.
     pub bindings: Vec<ChunkBinding>,
@@ -224,18 +163,24 @@ mod tests {
     use super::*;
 
     fn make_overlay(ir_bytes: Vec<u8>, bindings: Vec<ChunkBinding>) -> SidecarOverlay {
-        use crate::l2_core::*;
-        let ir_bytes = substrait::encode_l2core_program(&L2CoreProgram {
-            artifact_version: 1,
-            required_features: vec![],
-            optional_features: vec![],
-            capabilities: vec![],
-            resource_budget: ResourceBudget::bounded_rows(1),
-            body: vec![L2CoreStmt::LetScalar {
-                name: "literal".into(),
-                expr: ScalarExpr::Const(ScalarValue::Bytes(ir_bytes)),
+        use crate::indexed::{Field, Group, Kind, Plan, Span};
+        let width = ir_bytes.len() as u64;
+        let plan = Plan {
+            version: None,
+            sources: vec![String::new()],
+            fields: vec![Field {
+                name: "payload".into(),
+                kind: Kind::Binary,
+                dimension: 0,
+                nullable: false,
             }],
-        });
+            groups: vec![Group {
+                file: 0,
+                rows: 1,
+                columns: vec![vec![Span(Some(0), width, 1, None)]],
+            }],
+        };
+        let ir_bytes = substrait::encode_indexed(&plan).unwrap();
         SidecarOverlay { ir_bytes, bindings }
     }
 

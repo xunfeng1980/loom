@@ -94,14 +94,14 @@ pub fn emit_decode_dialect_text(facts: &ProductionLoweringFacts) -> DecodeDialec
             "    {} @{} {{arrow_type = \"{}\", nullable = {}}}\n",
             DecodeDialectOp::Column,
             sanitize_symbol(&column.builder_id),
-            arrow_type_name(&crate::l2_to_arrow(&column.arrow_type)),
+            arrow_type_name(&column.arrow_type),
             column.nullable
         ));
         text.push_str(&format!(
             "    {} @{} {{arrow_type = \"{}\", validity = \"all_valid\"}}\n",
             DecodeDialectOp::Builder,
             sanitize_symbol(&column.builder_id),
-            arrow_type_name(&crate::l2_to_arrow(&column.arrow_type))
+            arrow_type_name(&column.arrow_type)
         ));
     }
     text.push_str(&format!(
@@ -136,7 +136,11 @@ pub fn emit_decode_dialect_text(facts: &ProductionLoweringFacts) -> DecodeDialec
             "artifact_kind={};payload_kind={};constraint_status={};rows={};columns={}",
             module.artifact_kind,
             module.payload_kind,
-            if module.constraints_discharged { "discharged" } else { "collected" },
+            if module.constraints_discharged {
+                "discharged"
+            } else {
+                "collected"
+            },
             module.row_count,
             module.columns.len()
         ),

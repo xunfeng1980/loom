@@ -6,15 +6,14 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use loom_ir_core::l2_core::L2CoreProgram;
-use loom_sensor::{Status, SIZE};
+use loom_sensor::{Program, Status, SIZE};
 
 use super::Check;
 
 const DEADLINE: Duration = Duration::from_secs(5);
 const IMAGE: &str = "loom-sensor:local";
 
-pub(super) fn evaluate(program: &L2CoreProgram, data: &[u8; SIZE]) -> Check<Status> {
+pub(super) fn evaluate(program: &Program, data: &[u8; SIZE]) -> Check<Status> {
     let frame = loom_sensor::request(program, data)?;
     loom_sensor::response(&run(frame)?)
 }

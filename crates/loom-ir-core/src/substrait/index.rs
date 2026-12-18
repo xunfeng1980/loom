@@ -85,6 +85,7 @@ pub(crate) fn encode_indexed(r: &Ranges) -> Result<Vec<u8>, String> {
 
 pub(crate) fn decode_indexed(bytes: &[u8]) -> Result<Ranges, String> {
     let p: Plan = parse(bytes)?;
+    physical_type(&p)?;
     let scan: w::IndexedScan = parse(payload(&p, INDEXED)?)?;
     let fields = scan
         .fields

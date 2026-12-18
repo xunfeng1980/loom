@@ -1,14 +1,20 @@
 //! One task per pipe. Input is eight snapshot bytes followed by one canonical
-//! Substrait Kernel plan through EOF. No names, URLs, access tokens or host policy.
-use arrow_array::{Array, StringArray};
-use loom_ffi::interp::l2core_interp::{interpret_l2core, InputSlices};
-use loom_ir_core::full_verifier::verify_l2_core;
-use loom_ir_core::l2_core::{Capability, L2CoreProgram, L2DataType};
-use loom_ir_core::substrait::{decode_l2core_program, encode_l2core_program};
+//! Substrait L2S1 plan through EOF. No names, URLs, access tokens or host policy.
 use serde::{Deserialize, Serialize};
+use substrait_l2core::{
+    builder,
+    proto::{
+        plan_rel,
+        r#type::{Kind, Nullability},
+        rel::RelType,
+        ReadRel, Rel,
+    },
+    record::{record_field, record_input, RecordField, RecordInput},
+    Cell, HostCatalog, Program as L2Program, RunLimits, MAX_PLAN_BYTES,
+};
 
 pub const SIZE: usize = 8;
-pub const MAX_FRAME: usize = SIZE + 256 * 1024;
+pub const MAX_FRAME: usize = SIZE + MAX_PLAN_BYTES;
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
@@ -19,63 +25,132 @@ pub enum Status {
 
 type Check<T> = Result<T, &'static str>;
 
-pub fn verify(program: &L2CoreProgram, max_steps: u64, max_rows: u64) -> Check<()> {
-    let b = &program.resource_budget;
-    if b.max_steps > max_steps
-        || b.max_rows > max_rows
-        || b.max_rows != 1
-        || b.max_builder_events != 1
-        || b.max_scratch_bytes != 0
-        || b.max_input_bytes_read > SIZE as u64
-    {
+pub struct Program(L2Program);
+
+impl Program {
+    pub fn load(bytes: &[u8]) -> Check<Self> {
+        L2Program::load(bytes).map(Self).map_err(|_| "invalid_ir")
+    }
+
+    pub fn content_hash(&self) -> String {
+        self.0.hash().to_hex().to_string()
+    }
+
+    fn limits(&self) -> RunLimits {
+        let bounds = self.0.static_bounds();
+        RunLimits {
+            max_steps: bounds.max_steps.unwrap_or(0),
+            max_input_bytes: SIZE,
+            max_output_cells: 1,
+            max_output_bytes: 256,
+            max_scratch_bytes: 0,
+        }
+    }
+}
+
+pub fn sensor_layout() -> RecordInput {
+    RecordInput {
+        row: ["a", "b"]
+            .into_iter()
+            .map(|name| RecordField {
+                name: name.into(),
+                kind: record_field::Kind::S4le as i32,
+                ..Default::default()
+            })
+            .collect(),
+        repeat: record_input::Repeat::Once as i32,
+        ..Default::default()
+    }
+}
+
+fn read(rel: Option<&Rel>) -> Check<&ReadRel> {
+    let mut current = rel.ok_or("ir_input")?;
+    loop {
+        match current.rel_type.as_ref() {
+            Some(RelType::Read(read)) => return Ok(read),
+            Some(RelType::Filter(filter)) => {
+                current = filter.input.as_deref().ok_or("ir_input")?;
+            }
+            Some(RelType::Project(project)) => {
+                current = project.input.as_deref().ok_or("ir_input")?;
+            }
+            _ => return Err("ir_input"),
+        }
+    }
+}
+
+fn expected_read() -> Check<ReadRel> {
+    let rel = builder::record(&sensor_layout()).map_err(|_| "ir_input")?;
+    match rel.rel_type {
+        Some(RelType::Read(read)) => Ok(*read),
+        _ => Err("ir_input"),
+    }
+}
+
+pub fn verify(program: &Program, max_steps: u64, max_rows: u64) -> Check<()> {
+    if max_rows != 1 {
         return Err("compute_budget");
     }
-    let [Capability::InputSlice(s), Capability::OutputBuilder(out)] =
-        program.capabilities.as_slice()
-    else {
-        return Err("ir_capability");
+    let [relation] = program.0.plan().relations.as_slice() else {
+        return Err("ir_input");
     };
-    if program.artifact_version != 1
-        || program
-            .required_features
-            .iter()
-            .any(|f| f != "l2core.copy.v0")
-        || s.id != "sensor"
-        || s.offset != 0
-        || s.length != SIZE as u64
-        || out.id != "status"
-        || out.arrow_type != L2DataType::Utf8
-        || out.nullable
-        || out.max_events != 1
-    {
-        return Err("ir_capability");
+    let Some(plan_rel::RelType::Root(root)) = &relation.rel_type else {
+        return Err("ir_input");
+    };
+    if read(root.input.as_ref())? != &expected_read()? {
+        return Err("ir_input");
     }
-    if let Some(error) = verify_l2_core(program).first_error() {
-        return Err(error.code.as_str());
+    let schema = program.0.schema();
+    let [name] = schema.names.as_slice() else {
+        return Err("ir_shape");
+    };
+    let [ty] = schema.types.as_slice() else {
+        return Err("ir_shape");
+    };
+    if name != "status"
+        || !matches!(
+            ty.kind,
+            Some(Kind::String(ref string))
+                if string.nullability == Nullability::Required as i32
+        )
+    {
+        return Err("ir_shape");
+    }
+    let bounds = program.0.static_bounds();
+    let steps = bounds.max_steps.ok_or("compute_budget")?;
+    if u64::try_from(steps).unwrap_or(u64::MAX) > max_steps
+        || bounds.max_output_cells != Some(1)
+        || bounds.max_scratch_bytes != Some(0)
+    {
+        return Err("compute_budget");
     }
     Ok(())
 }
 
-/// Both execution modes use this interpreter on a verified program.
-pub fn evaluate(program: &L2CoreProgram, data: &[u8; SIZE]) -> Check<Status> {
-    let inputs = InputSlices::from([("sensor".into(), data.as_slice())]);
-    let columns = interpret_l2core(program, &inputs).map_err(|_| "ir_execution")?;
-    let [column] = columns.as_slice() else {
+pub fn evaluate(program: &Program, data: &[u8; SIZE]) -> Check<Status> {
+    verify(program, u64::MAX, 1)?;
+    let rows = program
+        .0
+        .run(
+            &HostCatalog::new().with_input(data.as_slice()),
+            &program.limits(),
+        )
+        .map_err(|_| "ir_execution")?;
+    let [row] = rows.as_slice() else {
         return Err("output_shape");
     };
-    let values = StringArray::from(column.data.clone());
-    if values.len() != 1 || values.is_null(0) {
+    let [Cell::Text(value)] = row.as_slice() else {
         return Err("output_shape");
-    }
-    match values.value(0) {
+    };
+    match value.as_ref() {
         "OK" => Ok(Status::Ok),
         "ALERT" => Ok(Status::Alert),
         _ => Err("output_status"),
     }
 }
 
-pub fn request(program: &L2CoreProgram, data: &[u8; SIZE]) -> Check<Vec<u8>> {
-    let bytes = encode_l2core_program(program);
+pub fn request(program: &Program, data: &[u8; SIZE]) -> Check<Vec<u8>> {
+    let bytes = program.0.encoded();
     if bytes.len() > MAX_FRAME - SIZE {
         return Err("sandbox_size");
     }
@@ -88,12 +163,8 @@ pub fn process(frame: &[u8]) -> Check<u8> {
     if !(SIZE..=MAX_FRAME).contains(&frame.len()) {
         return Err("sandbox_size");
     }
-    let (data, ir) = frame.split_at(SIZE);
-    let program = decode_l2core_program(ir).map_err(|_| "sandbox_ir")?;
-    if encode_l2core_program(&program) != ir {
-        return Err("sandbox_ir");
-    }
-    // The host already applied its private step budget to these exact bytes.
+    let (data, plan) = frame.split_at(SIZE);
+    let program = Program::load(plan).map_err(|_| "sandbox_ir")?;
     verify(&program, u64::MAX, 1)?;
     match evaluate(&program, data.try_into().unwrap()) {
         Ok(Status::Ok) => Ok(b'O'),
@@ -162,20 +233,51 @@ pub fn lock_down() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use prost::Message;
+    use substrait_l2core::proto::Plan;
+
+    const FIXTURE: &[u8] = include_bytes!("../../../assets/sensor-report/detect.plan");
+
+    fn fixture() -> Program {
+        Program::load(FIXTURE).unwrap()
+    }
+
+    fn replace_input(layout: &RecordInput) -> Vec<u8> {
+        let mut plan = Plan::decode(FIXTURE).unwrap();
+        let [relation] = plan.relations.as_mut_slice() else {
+            panic!("missing root")
+        };
+        let Some(plan_rel::RelType::Root(root)) = &mut relation.rel_type else {
+            panic!("missing root")
+        };
+        let Some(RelType::Project(project)) = &mut root.input.as_mut().unwrap().rel_type else {
+            panic!("missing project")
+        };
+        let expression = project.expressions[0].clone();
+        let input = builder::record(layout).unwrap();
+        *root.input.as_mut().unwrap() = builder::project(input, vec![expression]).unwrap();
+        plan.encode_to_vec()
+    }
 
     #[test]
     fn one_program_one_reply() {
-        let ir = include_str!("../../../assets/sensor-report/detect.ron");
-        let program = ron::from_str(ir).unwrap();
+        let program = fixture();
+        assert!(program
+            .content_hash()
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit()));
+        assert_eq!(program.content_hash().len(), 64);
+        verify(&program, 100, 1).unwrap();
+        assert_eq!(verify(&program, 0, 1), Err("compute_budget"));
+        assert_eq!(verify(&program, 100, 0), Err("compute_budget"));
+
         let mut frame = request(&program, &[0; SIZE]).unwrap();
         assert_eq!(&frame[..SIZE], &[0; SIZE]);
-        assert_eq!(
-            &frame[SIZE..],
-            include_bytes!("../../../assets/sensor-report/detect.substrait")
-        );
+        assert_eq!(&frame[SIZE..], FIXTURE);
         assert_eq!(process(&frame), Ok(b'O'));
         frame[7] = 0x80;
         assert_eq!(process(&frame), Ok(b'A'));
+
         let mut old_frame = [0; SIZE].to_vec();
         old_frame.extend_from_slice(b"L2IR\x01\x00");
         assert_eq!(process(&old_frame), Err("sandbox_ir"));
@@ -183,10 +285,31 @@ mod tests {
         assert_eq!(process(&frame), Err("sandbox_ir"));
         assert!(process(&frame[..7]).is_err());
         assert!(process(&vec![0; MAX_FRAME + 1]).is_err());
-        let invalid = ron::from_str(&ir.replace("length: 8", "length: 9")).unwrap();
+
+        let mut wide = sensor_layout();
+        wide.row.push(RecordField {
+            name: "extra".into(),
+            kind: record_field::Kind::U1 as i32,
+            ..Default::default()
+        });
+        let wide = Program::load(&replace_input(&wide)).unwrap();
+        assert_eq!(verify(&wide, 100, 1), Err("ir_input"));
         assert_eq!(
-            process(&request(&invalid, &[0; SIZE]).unwrap()),
-            Err("ir_capability")
+            process(&request(&wide, &[0; SIZE]).unwrap()),
+            Err("ir_input")
+        );
+
+        let mut invalid_status = FIXTURE.to_vec();
+        let offset = invalid_status
+            .windows(5)
+            .position(|bytes| bytes == b"ALERT")
+            .unwrap();
+        invalid_status[offset..offset + 5].copy_from_slice(b"BAD!!");
+        let mut negative = [0; SIZE];
+        negative[7] = 0x80;
+        assert_eq!(
+            evaluate(&Program::load(&invalid_status).unwrap(), &negative),
+            Err("output_status")
         );
         for bytes in [b"".as_slice(), b"?", b"AA", b"O\n", b"Asecret"] {
             assert_eq!(response(bytes), Err("sandbox_protocol"));

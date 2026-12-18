@@ -21,7 +21,8 @@ const MAX_BYTES: usize = 64 << 20;
 pub enum Value {
     Null,
     Int(i64),
-    Float(f64),
+    Float(f32),
+    Double(f64),
     Text(String),
     Bool(bool),
 }

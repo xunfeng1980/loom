@@ -1,20 +1,16 @@
-//! Production native-lowering support gate for Phase 20+.
+//! Production native-lowering support for Arrow output schemas.
 //!
-//! This module is deliberately separate from `native_lowering`, which preserves
-//! the Phase 14 bounded-copy spike. Production lowering consumes the unified
-//! artifact verifier report and requires discharged solver facts before any
-//! dialect or MLIR artifact can be emitted.
+//! Lowering consumes verifier-owned artifact facts and Arrow types directly.
 
 use std::fmt;
 
 use arrow_schema::DataType;
 
 use super::artifact_types::{
-    ArtifactVerificationReport, ArtifactVerificationStatus,
+    ArtifactOutputSchemaFact, ArtifactVerificationReport, ArtifactVerificationStatus,
 };
 use super::decode_dialect::{emit_decode_dialect_text, DecodeDialectTextArtifact};
 use super::l1_model::{LayoutDescription, LayoutNode};
-use loom_ir_core::l2_core::OutputSchemaFact;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProductionLoweringBackend {
@@ -39,7 +35,7 @@ impl fmt::Display for ProductionLoweringBackend {
 pub enum ProductionLoweringDiagnosticCode {
     VerifierRejected,
     MissingArtifactFacts,
-    MissingL2Facts,
+    MissingOutputSchema,
     MissingRowCountBound,
     ConstraintsNotDischarged,
     UnsupportedPayload,
@@ -56,7 +52,7 @@ impl ProductionLoweringDiagnosticCode {
         match self {
             Self::VerifierRejected => "verifier-rejected",
             Self::MissingArtifactFacts => "missing-artifact-facts",
-            Self::MissingL2Facts => "missing-l2-facts",
+            Self::MissingOutputSchema => "missing-output-schema",
             Self::MissingRowCountBound => "missing-row-count-bound",
             Self::ConstraintsNotDischarged => "constraints-not-discharged",
             Self::UnsupportedPayload => "unsupported-payload",
@@ -83,12 +79,10 @@ pub struct ProductionLoweringDiagnostic {
     pub message: String,
 }
 
-use loom_ir_core::l2_core::L2DataType;
-
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProductionColumnShape {
     pub builder_id: String,
-    pub arrow_type: L2DataType,
+    pub arrow_type: DataType,
     pub nullable: bool,
 }
 
@@ -230,16 +224,16 @@ pub fn check_production_lowering_support(
         );
     }
 
-    let Some(l2_facts) = facts.l2_core.as_ref() else {
+    if facts.output_schema.is_empty() {
         support.push(
-            ProductionLoweringDiagnosticCode::MissingL2Facts,
-            "$.facts.l2_core",
-            "production native lowering requires associated L2/native facts",
+            ProductionLoweringDiagnosticCode::MissingOutputSchema,
+            "$.facts.output_schema",
+            "production native lowering requires an Arrow output schema",
         );
         return support;
-    };
+    }
 
-    let columns = supported_columns(&l2_facts.output_schema, &mut support);
+    let columns = supported_columns(&facts.output_schema, &mut support);
     let Some(row_count) = row_count else {
         return support;
     };
@@ -255,7 +249,7 @@ pub fn check_production_lowering_support(
         "LMP1 layout" => {
             support.push(
                 ProductionLoweringDiagnosticCode::UnsupportedMultiColumnShape,
-                "$.facts.l2_core.output_schema",
+                "$.facts.output_schema",
                 "single-column layout payload must expose exactly one output column",
             );
             return support;
@@ -292,13 +286,13 @@ pub fn lower_to_decode_dialect_text(
 }
 
 fn supported_columns(
-    output_schema: &[OutputSchemaFact],
+    output_schema: &[ArtifactOutputSchemaFact],
     support: &mut ProductionLoweringSupportReport,
 ) -> Vec<ProductionColumnShape> {
     if output_schema.is_empty() {
         support.push(
             ProductionLoweringDiagnosticCode::UnsupportedShape,
-            "$.facts.l2_core.output_schema",
+            "$.facts.output_schema",
             "production native lowering requires at least one output column",
         );
         return Vec::new();
@@ -306,7 +300,7 @@ fn supported_columns(
 
     let mut columns = Vec::with_capacity(output_schema.len());
     for (idx, column) in output_schema.iter().enumerate() {
-        let path = format!("$.facts.l2_core.output_schema[{idx}]");
+        let path = format!("$.facts.output_schema[{idx}]");
         if !is_supported_primitive(&column.arrow_type) {
             support.push(
                 ProductionLoweringDiagnosticCode::UnsupportedType,
@@ -335,10 +329,10 @@ fn supported_columns(
     columns
 }
 
-pub fn is_supported_primitive(data_type: &L2DataType) -> bool {
+pub fn is_supported_primitive(data_type: &DataType) -> bool {
     matches!(
         data_type,
-        L2DataType::Int32 | L2DataType::Int64 | L2DataType::Float32 | L2DataType::Float64
+        DataType::Int32 | DataType::Int64 | DataType::Float32 | DataType::Float64
     )
 }
 

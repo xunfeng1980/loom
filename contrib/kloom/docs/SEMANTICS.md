@@ -7,31 +7,30 @@ files and K Framework with the Haskell backend available on PATH.
 
 ```sh
 bash scripts/full-verifier-test.sh
+bash conformance/formal/run-reference-tests.sh
 bash contrib/kloom/scripts/kloom-diff.sh
 bash scripts/duckdb-smoke-test.sh
 ```
 
-The first two scripts set `LOOM_PARITY` to `lean` and `k` respectively for
-[the same Rust test](../../../crates/loom-ffi/tests/semantic_parity.rs).
-Each case encodes a [Kernel](../../../crates/loom-ir-core/physical.proto)
-as a Substrait Plan, decodes it through the production reader and compares
-the resulting L2Core program and verification report with the original.
-Both jobs read the required Int32 column from the Plan’s base schema and
-run the Rust verifier and interpreter. Each test specifies rejection or the
-expected offsets for 4-byte reads. Rust decodes distinct bytes into an
-Int32 array. Lean checks the offsets, event count and acceptance. Accepted
-examples apply the Lean schema theorem to the decoded field. K checks the
-interleaved reads, widths and terminal status, comparing builder events
-with that field. Rejected runs must fail closed. Partial traces on failure
-are diagnostic only. A missing oracle or stuck K configuration fails its job.
-
-The first script also checks the shared syntax inventory in the Protobuf,
-Rust, Lean and K sources. This catches missing names. The differential
-tests check execution behavior.
+The production gate checks L2S1, Indexed and Record separately from the legacy
+reference. The reference and K commands select
+`contrib/l2core-reference/Cargo.toml` explicitly and set `LOOM_PARITY` to `lean`
+and `k` respectively for the same copied Rust test. Each case encodes a legacy
+Kernel as a Substrait Plan, decodes it through the reference reader and compares
+the resulting L2Core program and verification report with the original. Both
+jobs read the required Int32 column from the Plan’s base schema and run the
+reference Rust verifier and interpreter. Each test specifies rejection or the
+expected offsets for 4-byte reads. Rust decodes distinct bytes into an Int32
+array. Lean checks the offsets, event count and acceptance. Accepted examples
+apply the Lean schema theorem to the decoded field. K checks the interleaved
+reads, widths and terminal status, comparing builder events with that field.
+Rejected runs must fail closed. Partial traces on failure are diagnostic only.
+A missing oracle, reference manifest or stuck K configuration fails its job.
 
 The 14 standalone K tests also compare the status and number of appends with
 [expected.txt](../tests/semantics/expected.txt). The separate stride test
-compares K with the interpreter. These jobs run without LLVM or a JIT.
+compares K with the reference interpreter. These jobs run without LLVM or a JIT
+and do not make the legacy implementation a production dependency.
 
 ## Address and budget rules
 
@@ -54,6 +53,9 @@ compares K with the interpreter. These jobs run without LLVM or a JIT.
   four times uses four events. A zero-trip loop emits no events.
 
 ## Proof boundary
+
+These L2Core and pure-append results apply to the checked-in reference models,
+not to the new `substrait-l2core` production relation/evaluator path.
 
 [LoomCore.lean](../formal/LoomCore.lean) has a structural pass and a bounded
 preflight execution. Dynamic reads have to resolve before a read event

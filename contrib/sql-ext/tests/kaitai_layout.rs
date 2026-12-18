@@ -62,7 +62,7 @@ seq:
             Int(1 << 60)
         ]
     );
-    assert!(matches!(rows[0][8], Cell::Double(f) if f.get() == 2.5));
+    assert!(matches!(rows[0][8], Cell::Float(f) if f.get() == 2.5));
     assert!(matches!(rows[0][9], Cell::Double(f) if f.get() == -3.75));
     rejects(&p, &data[..data.len() - 1]);
     data.push(0);

@@ -12,6 +12,7 @@
     "status": "unverified",
     "statement": "Loom has scoped model theorems and implementation evidence. The components listed here lack an end-to-end correctness proof spanning parsing, lowering, execution, and their external interfaces.",
     "excluded_components": [
+      "substrait-l2core",
       "RecordInput",
       "Streaming",
       "SQL",
@@ -21,10 +22,54 @@
       "format readers"
     ]
   },
+  "execution_paths": {
+    "production": [
+      "substrait-l2core-production",
+      "indexed-model",
+      "record-layout-rust-checks",
+      "portable-backend-differential",
+      "kaitai-official-oracle",
+      "kaitai-real-producer-official-oracle",
+      "kaitai-real-producer-native-differential",
+      "mcap-m0-m1-rust-container",
+      "mcap-rosbag2-official-oracle",
+      "record-input-end-to-end",
+      "streaming-end-to-end",
+      "sql-end-to-end",
+      "llvm-end-to-end",
+      "duckdb-end-to-end",
+      "arrow-abi-end-to-end",
+      "format-readers-end-to-end"
+    ],
+    "reference": [
+      "l2core-model",
+      "k-lean-pure-append-refinement",
+      "l2core-rust-verifier",
+      "k-l2core-differential"
+    ]
+  },
   "entries": [
     {
+      "id": "substrait-l2core-production",
+      "component": "substrait-l2core",
+      "category": "unverified",
+      "scope": "End-to-end correctness of the production L2S1 Substrait profile over NamedTable, VirtualTable and typed ExtensionTable reads, including host binding, relation and expression evaluation, budgets and buffered output.",
+      "evidence": [
+        "crates/substrait-l2core/src",
+        "crates/substrait-l2core/tests/l2s1.rs",
+        "docs/runtime.md",
+        "docs/substrait.md",
+        "scripts/full-verifier-test.sh"
+      ],
+      "limits": [
+        "L2S1 structural checks, host authorization and finite execution tests are implementation evidence; no model currently proves parsing, host binding, evaluation, output memory safety or their external interfaces.",
+        "The legacy L2Core model and pure-append refinement are reference-only evidence and do not prove the new production Substrait path."
+      ],
+      "end_to_end_proof": false
+    },
+    {
       "id": "l2core-model",
-      "component": "L2Core Lean model",
+      "component": "Reference L2Core Lean model",
       "category": "model-proved",
       "scope": "For accepted modeled programs: slice-contained reads, fixed-cost loop effects, typed append events, step and event budgets, and schema matching under the stated schema-equality premise.",
       "evidence": [
@@ -69,12 +114,14 @@
     },
     {
       "id": "l2core-rust-verifier",
-      "component": "L2Core Rust verifier",
+      "component": "Reference L2Core Rust verifier",
       "category": "rust-checked",
-      "scope": "Executable structural, type, loop, conservative interval-address, capability, and resource checks with diagnostics and artifact facts.",
+      "scope": "Reference-only executable structural, type, loop, conservative interval-address, capability, and resource checks with diagnostics and artifact facts.",
       "evidence": [
-        "crates/loom-ir-core/src/full_verifier.rs",
-        "crates/loom-ffi/tests/semantic_parity.rs"
+        "contrib/l2core-reference/src/full_verifier.rs",
+        "contrib/l2core-reference/tests/semantic_parity.rs",
+        "conformance/formal/run-reference-tests.sh",
+        "contrib/kloom/docs/SEMANTICS.md"
       ],
       "limits": [
         "The verifier and its ProofObligationTrace are not independent proof certificates; SMT-style constraints are emitted as comments or obligations and are not discharged by a solver."
@@ -97,13 +144,15 @@
     },
     {
       "id": "k-l2core-differential",
-      "component": "K and Rust L2Core traces",
+      "component": "K and reference Rust L2Core traces",
       "category": "differential",
-      "scope": "Finite shared cases compare acceptance plus ordered read, append, and terminal traces, including fail-closed behavior in the modeled subset.",
+      "scope": "Finite shared reference-only cases compare acceptance plus ordered read, append, and terminal traces, including fail-closed behavior in the modeled subset.",
       "evidence": [
         "contrib/kloom/src/kloom.k",
-        "crates/loom-ffi/src/interp/kloom_harness.rs",
-        "crates/loom-ffi/tests/semantic_parity.rs"
+        "contrib/l2core-reference/src/interp/kloom_harness.rs",
+        "contrib/l2core-reference/tests/semantic_parity.rs",
+        "contrib/kloom/scripts/kloom-diff.sh",
+        "conformance/formal/run-reference-tests.sh"
       ],
       "limits": [
         "If and Bitcast are outside the K oracle vocabulary; finite traces do not establish value-level, floating-point, complete error-class, or universal semantic equivalence."

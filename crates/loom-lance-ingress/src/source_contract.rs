@@ -8,11 +8,9 @@ use std::path::Path;
 use arrow_schema::{DataType, Field, Schema};
 use lance::Dataset;
 use loom_source_ingress::{
-    SourceCoverage, SourceDiagnostic, SourceDiagnosticCode,
-    SourceEmissionDisposition, SourceEmissionKind, SourceFacts, SourceIdentity,
-    SourceIngressReport, SourceIngressStatus, SourceLayoutFact,
-    SourceLoweringDisposition, SourceSchemaFact,
-    SourceSplitFact,
+    SourceCoverage, SourceDiagnostic, SourceDiagnosticCode, SourceEmissionDisposition,
+    SourceEmissionKind, SourceFacts, SourceIdentity, SourceIngressReport, SourceIngressStatus,
+    SourceLayoutFact, SourceLoweringDisposition, SourceSchemaFact, SourceSplitFact,
 };
 
 /// Extract source-neutral facts from a local Lance dataset path.

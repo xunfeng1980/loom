@@ -206,7 +206,7 @@ fn stream_budgets_and_denials_survive_fragmentation() -> Result<()> {
         window_rows: None,
     };
     let l = Limits {
-        max_steps: 80,
+        max_steps: 113,
         max_cells: 3,
         ..Limits::default()
     };
@@ -220,8 +220,12 @@ fn stream_budgets_and_denials_survive_fragmentation() -> Result<()> {
             .err()
             .unwrap();
         assert!(err.is::<PolicyDenial>());
+        let short_steps = if backend == INTERP { 112 } else { 79 };
         for limit in [
-            Limits { max_steps: 79, ..l },
+            Limits {
+                max_steps: short_steps,
+                ..l
+            },
             Limits { max_cells: 2, ..l },
             Limits { max_bytes: 1, ..l },
         ] {

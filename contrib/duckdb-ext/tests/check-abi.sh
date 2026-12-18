@@ -22,8 +22,16 @@ fi
 for name in loom_duckdb_audit loom_duckdb_decode_plan; do
     grep -Eq "^int32_t ${name}[(]" "$header"
 done
-for name in loom_duckdb_audit loom_duckdb_decode_plan loom_plan_compile loom_scan_open loom_udf_compile \
-            loom_http_start loom_decode_verify loom_index_open loom_free_cstr loom_free_bytes; do
+for name in loom_duckdb_audit loom_duckdb_decode_plan loom_plan_compile loom_substrait_open loom_udf_compile \
+            loom_http_start loom_decode_verify loom_index_open loom_index_read loom_index_close \
+            loom_free_cstr loom_free_bytes; do
     grep -Eq "[[:space:]]T[[:space:]]_?$name$" "$work/symbols"
 done
-echo "PASS DuckDB adapter dependencies and C ABI"
+for name in loom_verify loom_verify_json loom_route loom_decode loom_decode_carray \
+            loom_scan_open loom_scan_read loom_scan_close; do
+    if grep -Eq "[[:space:]]T[[:space:]]_?$name$" "$work/symbols"; then
+        echo "Retired Kernel ABI is still exported: $name" >&2
+        exit 1
+    fi
+done
+echo "PASS DuckDB adapter dependencies and typed C ABI"

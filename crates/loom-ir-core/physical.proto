@@ -1,4 +1,4 @@
-// Substrait ReadRel.extension_table.detail accepts Kernel or IndexedScan.
+// Substrait ReadRel.extension_table.detail accepts IndexedScan.
 // Plan.advanced_extensions.enhancement carries Bindings for immutable inputs.
 syntax = "proto3";
 package loom.physical.v1;
@@ -37,20 +37,6 @@ message Tail { repeated Slice parts = 1; }
 message Slice { uint64 offset = 1; uint64 length = 2; }
 message Fsst { uint64 table = 1; repeated uint32 ends = 2; }
 
-message Kernel {
-  optional uint32 artifact_version = 1;
-  repeated string required_features = 2;
-  repeated string optional_features = 3;
-  repeated Capability capabilities = 4;
-  Budget budget = 5;
-  repeated Statement body = 6;
-}
-message Capability {
-  oneof kind { Input input = 1; Scratch scratch = 2; Builder builder = 3; }
-}
-message Input { string id = 1; uint64 offset = 2; uint64 length = 3; }
-message Scratch { string id = 1; uint64 max_bytes = 2; }
-message Builder { string id = 1; DataType kind = 2; bool nullable = 3; uint64 max_events = 4; }
 enum DataType {
   UNSPECIFIED = 0;
   BOOLEAN = 1;
@@ -64,52 +50,3 @@ enum DataType {
   U64 = 9;
   ROW_INDEX = 10;
 }
-message Budget {
-  uint64 max_steps = 1;
-  uint64 max_input_bytes_read = 2;
-  uint64 max_scratch_bytes = 3;
-  uint64 max_builder_events = 4;
-  uint64 max_rows = 5;
-  uint64 max_constraint_count = 6;
-}
-
-message Statement {
-  oneof kind {
-    RangeLoop for_range = 1;
-    CursorLoop cursor_loop = 2;
-    Read read_input = 3;
-    Let let_scalar = 4;
-    Append append_value = 5;
-    string append_null = 6;
-    string fail_closed = 7;
-    Branch branch = 8;
-  }
-}
-message RangeLoop { string index = 1; Expr start = 2; Expr end = 3; repeated Statement body = 4; }
-message CursorLoop { string cursor = 1; Expr limit = 2; Expr progress = 3; repeated Statement body = 4; }
-message Read { string capability = 1; Expr offset = 2; Expr width = 3; string bind = 4; }
-message Let { string name = 1; Expr expr = 2; }
-message Append { string builder = 1; Expr value = 2; }
-message Branch { Expr cond = 1; repeated Statement then_body = 2; repeated Statement else_body = 3; }
-message Expr {
-  oneof kind {
-    bool boolean = 1;
-    sint32 i32_value = 2;
-    sint64 i64_value = 3;
-    fixed32 f32_bits = 4;
-    fixed64 f64_bits = 5;
-    uint32 u32_value = 6;
-    uint64 u64_value = 7;
-    bytes literal = 8;
-    string var = 9;
-    Binary binary = 10;
-    Cast bitcast = 11;
-  }
-}
-message Binary {
-  enum Op { INVALID = 0; ADD = 1; SUB = 2; MUL = 3; MIN = 4; MAX = 5; EQ = 6; LT = 7; LE = 8; }
-  Op op = 1;
-  Expr left = 2;
-  Expr right = 3;
-}
-message Cast { DataType target = 1; Expr value = 2; }

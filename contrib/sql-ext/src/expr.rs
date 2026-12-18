@@ -133,6 +133,7 @@ pub(crate) enum K {
     Unknown,
     I32,
     I64,
+    Float,
     Double,
     Bool,
     Text,
@@ -149,6 +150,7 @@ impl K {
         match self {
             Self::I32 => Ok("i32"),
             Self::I64 => Ok("i64"),
+            Self::Float => Ok("fp32"),
             Self::Double => Ok("fp64"),
             _ => bail!("expected numeric value"),
         }
@@ -159,7 +161,8 @@ impl K {
             (Unknown, x) | (x, Unknown) => x,
             (x, y) if x == y => x,
             (I32, I64) | (I64, I32) => I64,
-            (I32 | I64, Double) | (Double, I32 | I64) => Double,
+            (I32 | I64, Float) | (Float, I32 | I64) => Float,
+            (I32 | I64 | Float, Double) | (Double, I32 | I64 | Float) => Double,
             _ => bail!("incompatible types {self:?} and {other:?}"),
         })
     }
@@ -196,6 +199,7 @@ impl Ty {
             kind: Some(match self.kind {
                 K::I32 | K::Unknown => kind!(I32, I32),
                 K::I64 => kind!(I64, I64),
+                K::Float => kind!(Fp32, Fp32),
                 K::Double => kind!(Fp64, Fp64),
                 K::Bool => kind!(Bool, Boolean),
                 K::Text => kind!(String, String),
@@ -231,6 +235,7 @@ fn widen(bound: Bound, data_type: &DataType) -> Result<Bound> {
     let k = match data_type {
         DataType::BigInt(None) => K::I64,
         DataType::Integer(None) | DataType::Int(None) => K::I32,
+        DataType::Real | DataType::Float(ExactNumberInfo::None) => K::Float,
         DataType::Double(ExactNumberInfo::None) | DataType::DoublePrecision => K::Double,
         DataType::Boolean => K::Bool,
         DataType::Varchar(None) => K::Text,
@@ -345,7 +350,7 @@ pub(crate) struct Binder<'a> {
 }
 impl Binder<'_> {
     fn function(&mut self, library: &str, sig: &str, args: Vec<Expression>, ty: Ty) -> Bound {
-        let options = if library == "arithmetic" && ty.kind != K::Double {
+        let options = if library == "arithmetic" && matches!(ty.kind, K::I32 | K::I64) {
             vec![FunctionOption {
                 name: "overflow".into(),
                 preference: vec!["ERROR".into()],

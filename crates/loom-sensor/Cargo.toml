@@ -2,16 +2,14 @@
 name = "loom-sensor"
 version = "0.1.0"
 edition = "2021"
-description = "Single-use L2Core sensor interpreter for the Loom isolation experiment"
+description = "Single-use Substrait L2S1 sensor worker for the Loom isolation experiment"
 
 [dependencies]
-arrow-array = { workspace = true }
-loom-ffi = { path = "../loom-ffi", default-features = false }
-loom-ir-core = { path = "../loom-ir-core" }
 serde = { workspace = true }
+substrait-l2core = { path = "../substrait-l2core", default-features = false }
 
 [dev-dependencies]
-ron = { workspace = true }
+prost = "0.14"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"

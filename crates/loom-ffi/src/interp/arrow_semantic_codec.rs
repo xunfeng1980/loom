@@ -1,9 +1,7 @@
 //! `LMA1` Arrow semantic payload codec and `LMC2` wrapper.
 //!
-//! **Phase 50.1: OUT-OF-TCB — dev-time reference packaging only.**
-//! These codecs are retained for kloom/verifier test fixtures and backward-compat
-//! decode. Production emission paths do NOT use LMC2/LMA1 (replaced by sidecar
-//! overlay in Phase 50). Encode functions are explicitly documented as dev-time only.
+//! These codecs provide the Arrow reference batches used by native output
+//! equivalence checks. Encode functions are intended for fixtures and tests.
 
 use std::io::Cursor;
 

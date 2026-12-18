@@ -3,10 +3,11 @@
 // Exports: loom_duckdb_cpp_init (via DUCKDB_CPP_EXTENSION_ENTRY macro)
 // Registers loom_plan, loom_compile, loom_query, loom_scan, loom_apply, the SQL service controls and optionally loom_apply_jit.
 //
-// A verified physical plan streams projected windows into DuckDB vectors.
-// Nonphysical Kernel plans use the Arrow interpreter at bind time.
+// Verified Indexed plans stream projected windows into DuckDB vectors.
+// Bounded DecodeScan programs use the typed decoder path.
 //
-// Failed binds raise SQL errors. A diagnostic must never be counted as data.
+// Failed binds raise SQL errors. Legacy Kernel plans and execution fallback
+// are rejected before any rows become visible.
 // The optional scalar JIT links LLVM separately from the Rust scan runtime.
 //
 // Scans own their bind and global state. Scalar UDF plans are immutable.
@@ -27,7 +28,6 @@ extern "C" {
 #include <cstdint>
 #include <cstddef>
 #include <cstring>
-#include <fstream>
 #include <memory>
 #include <string>
 #include <vector>
@@ -106,41 +106,16 @@ static unique_ptr<TableRef> PlanBindReplace(ClientContext &context, TableFunctio
     return BindLoomSelect(context, input, text);
 }
 
-// Read an entire file into a byte buffer. Returns false on failure.
-static bool ReadFileBytes(const string &path, std::vector<uint8_t> &out) {
-    std::ifstream in(path, std::ios::binary | std::ios::ate);
-    if (!in) {
-        return false;
-    }
-    std::streamsize size = in.tellg();
-    if (size < 0) {
-        return false;
-    }
-    in.seekg(0, std::ios::beg);
-    out.resize(static_cast<size_t>(size));
-    if (size == 0) {
-        return true;
-    }
-    return static_cast<bool>(in.read(reinterpret_cast<char *>(out.data()), size));
-}
-
-// Physical scans own an Arrow C schema and immutable plan. Nonphysical Kernels
-// instead own the schema and a materialized Arrow array.
+// Typed scans own an Arrow C schema and immutable Indexed reader.
 struct ScanSource {
-    LoomScanPlan *plan = nullptr;
     LoomIndex *index = nullptr;
     ArrowSchema schema {};
-    ArrowArray array {};
 #ifdef LOOM_UDF_JIT
     std::unique_ptr<LoomDecodeJit> decode;
 #endif
     ScanSource() = default;
     ~ScanSource() {
         loom_index_close(index);
-        loom_scan_close(plan);
-        if (array.release) {
-            array.release(&array);
-        }
         if (schema.release) {
             schema.release(&schema);
         }
@@ -306,48 +281,24 @@ static void FillVector(Vector &vec, const LogicalType &type, const ArrowArray *c
     }
 }
 
-// A bound Kernel or IndexedScan uses the same validation and execution path
-// whether the caller supplied its location or DuckDB discovered it.
+// A bound IndexedScan uses the same validation and execution path whether the
+// caller supplied its location or DuckDB discovered it. Every other bound
+// profile, including legacy Kernel, is a bind error.
 static shared_ptr<ScanSource> OpenBoundPlan(const string &path, uint64_t version,
                                             const uint8_t *overlay_bytes, uintptr_t overlay_len,
                                             uint64_t &rows) {
     auto decoded = make_shared_ptr<ScanSource>();
     int32_t rc = loom_index_open(path.c_str(), version, overlay_bytes, overlay_len,
                                  &decoded->index, &rows, &decoded->schema);
-    if (rc == 0 && !decoded->index) {
-        rc = loom_scan_open(path.c_str(), overlay_bytes, overlay_len,
-                            &decoded->plan, &rows, &decoded->schema);
-    }
     if (rc == 2) {
         throw IOException("loom_scan[host/read-failed]: cannot read '%s'", path);
     }
     if (rc == 6) {
-        throw BinderException("loom_scan[verification/HashMismatch]: invalid IR or host binding for '%s'",
+        throw BinderException("loom_scan[verification/HashMismatch]: invalid Indexed plan or host binding for '%s'",
                               path);
     }
-    if (rc != 0) {
+    if (rc != 0 || !decoded->index) {
         throw BinderException("loom_scan[plan/failed]: code %d for '%s'", rc, path);
-    }
-    if (!decoded->plan && !decoded->index) {
-        std::vector<uint8_t> host;
-        if (!ReadFileBytes(path, host)) {
-            throw IOException("loom_scan[host/read-failed]: cannot read '%s'", path);
-        }
-        const uint8_t *host_ptr = host.empty() ? nullptr : host.data();
-        uintptr_t host_len = host.size();
-
-        int32_t decode_rc = loom_decode_carray(overlay_bytes, overlay_len, host_ptr, host_len,
-                                             &decoded->schema, &decoded->array);
-        if (decode_rc != 0 || !decoded->schema.release || !decoded->array.release) {
-            const char *decision_json = nullptr;
-            loom_route(overlay_bytes, overlay_len, host_ptr, host_len, &decision_json);
-            std::unique_ptr<char, decltype(&loom_free_cstr)> decision(
-                const_cast<char *>(decision_json), &loom_free_cstr);
-            throw BinderException("loom_scan[decode/failed]: code %d for '%s'. %s",
-                                  decode_rc, path, CStringOrEmpty(decision.get()));
-        }
-
-        rows = static_cast<uint64_t>(decoded->array.length);
     }
     return decoded;
 }
@@ -502,7 +453,7 @@ static unique_ptr<FunctionData> SidecarBind(
         names.emplace_back("value");
     }
 #endif
-    // The exported struct array's children are the output columns of Arrow scans.
+    // The Arrow schema's children are the output columns of Indexed scans.
     int64_t n_children = decoded->schema.n_children;
     for (int64_t c = 0; c < n_children; c++) {
         const ArrowSchema *child = decoded->schema.children[c];
@@ -530,7 +481,7 @@ static unique_ptr<GlobalTableFunctionState> SidecarInit(
     auto &bind = input.bind_data->Cast<SidecarBindData>();
     state->columns = input.column_ids;
     // Stateful decode programs use a single ordered worker across all partitions.
-    state->partitions = bind.row_count && (bind.decoded->plan || bind.decoded->index)
+    state->partitions = bind.row_count && bind.decoded->index
         ? (bind.row_count + PARTITION_ROWS - 1) / PARTITION_ROWS : 1;
     return std::move(state);
 }
@@ -598,15 +549,8 @@ static void SidecarScan(ClientContext &, TableFunctionInput &data, DataChunk &ou
             auto release = [](ArrowArray *a) { a->release(a); };
             std::unique_ptr<ArrowArray, decltype(release)> guard(&array, release);
             FillVector(vec, bind.col_types[id], &array, 0, n);
-        } else if (source.plan) {
-            auto bytes = n * GetTypeIdSize(vec.GetType().InternalType());
-            auto rc = loom_scan_read(source.plan, id, local.pos, n, FlatVector::GetData(vec), bytes);
-            if (rc != 0) {
-                throw IOException("loom_scan[host/read-failed]: changed or unreadable file '%s' (code %d)",
-                                  bind.file_path, rc);
-            }
         } else {
-            FillVector(vec, bind.col_types[id], source.array.children[id], local.pos, n);
+            throw InternalException("loom_scan has no typed execution source");
         }
     }
     output.SetCardinality(n);

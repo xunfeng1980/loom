@@ -4,7 +4,7 @@ pub(crate) mod streaming;
 
 use crate::{
     distribution::Decoder,
-    value::{argument, index},
+    value::{argument, expression_steps, index},
     Cell, Limits, Query,
 };
 use anyhow::{bail, ensure, Context, Result};
@@ -162,6 +162,7 @@ impl State {
             ("min", old, v) => old.clone().min(v),
             ("max", old, v) => old.clone().max(v),
             ("sum", Int(a), Int(b)) => Int(a.checked_add(b).context("BIGINT overflow")?),
+            ("sum" | "avg", Float(a), Float(b)) => Cell::float(a.get() + b.get())?,
             ("sum" | "avg", Double(a), Double(b)) => Cell::double(a.get() + b.get())?,
             _ => bail!("unsupported aggregate type"),
         };
@@ -170,6 +171,7 @@ impl State {
     fn finish(self, m: &Measure) -> Result<Cell> {
         match (m.op, self.value) {
             ("count", _) => Ok(Int(self.count)),
+            ("avg", Float(v)) => Cell::float(v.get() / self.count as f32),
             ("avg", Double(v)) => Cell::double(v.get() / self.count as f64),
             (_, v) => Ok(v),
         }
@@ -224,6 +226,11 @@ impl Query<'_> {
             ..Default::default()
         };
         leaf.encode_to_vec()
+    }
+
+    fn eval_charged(&self, x: &Expression, row: &[Cell], b: &Budget) -> Result<Cell> {
+        b.steps(expression_steps(x)?)?;
+        self.eval(x, row)
     }
 
     pub(crate) fn program(&self, rel: &Rel) -> Result<program::Program> {
@@ -294,10 +301,11 @@ impl Query<'_> {
         }
         let mut keys = Vec::with_capacity(a.grouping_expressions.len());
         self.visit(child(a.input.as_deref())?, b, &mut |row| {
+            b.steps(1)?;
             let i = if grouped {
                 keys.clear();
                 for e in &a.grouping_expressions {
-                    keys.push(self.eval(e, row)?)
+                    keys.push(self.eval_charged(e, row, b)?)
                 }
                 if let Some(&i) = lookup.get(&keys) {
                     i
@@ -318,7 +326,7 @@ impl Query<'_> {
             };
             for (state, m) in groups[i].1.iter_mut().zip(&measures) {
                 let v = match m.expr {
-                    Some(x) => self.eval(x, row)?,
+                    Some(x) => self.eval_charged(x, row, b)?,
                     None => Bool(true),
                 };
                 state.add(m, v)?;
@@ -327,6 +335,7 @@ impl Query<'_> {
         })?;
         let map = mapping(a)?;
         for (mut keys, states) in groups {
+            b.steps(1)?;
             for (s, m) in states.into_iter().zip(&measures) {
                 keys.push(s.finish(m)?)
             }
@@ -383,6 +392,7 @@ impl Query<'_> {
         let mut table = HashMap::<Vec<Cell>, Vec<Vec<Cell>>>::new();
         let mut key = Vec::with_capacity(keys.len());
         self.visit(right, b, &mut |row| {
+            b.steps(1)?;
             charge(&b.build, 1, b.limits.max_build_rows, "join build row")?;
             key.clear();
             for &(_, r) in &keys {
@@ -397,6 +407,7 @@ impl Query<'_> {
         })?;
         let mut out = Vec::with_capacity(lw + rw);
         self.visit(left, b, &mut |row| {
+            b.steps(1)?;
             key.clear();
             for &(l, _) in &keys {
                 key.push(row[l].clone())
@@ -442,6 +453,7 @@ impl Query<'_> {
             let mut heap = BinaryHeap::new();
             let mut position = 0;
             self.visit(child(s.input.as_deref())?, b, &mut |row| {
+                b.steps(2)?;
                 position += 1;
                 if heap.len() < n {
                     charge(&b.sort, 1, b.limits.max_sort_rows, "sort row")?;
@@ -477,6 +489,7 @@ impl Query<'_> {
         }
         let mut rows = vec![];
         self.visit(child(s.input.as_deref())?, b, &mut |row| {
+            b.steps(1)?;
             charge(&b.sort, 1, b.limits.max_sort_rows, "sort row")?;
             b.store(row, 0)?;
             rows.push(row.to_vec());
@@ -498,7 +511,7 @@ impl Query<'_> {
                         let row = v
                             .fields
                             .iter()
-                            .map(|e| self.eval(e, &[]))
+                            .map(|e| self.eval_charged(e, &[], b))
                             .collect::<Result<Vec<_>>>()?;
                         emit(&row)?
                     }
@@ -517,7 +530,8 @@ impl Query<'_> {
             R::Filter(f) => {
                 let test = f.condition.as_deref().context("missing condition")?;
                 self.visit(child(f.input.as_deref())?, b, &mut |row| {
-                    if self.eval(test, row)? == Bool(true) {
+                    b.steps(1)?;
+                    if self.eval_charged(test, row, b)? == Bool(true) {
                         emit(row)?
                     }
                     Ok(())
@@ -526,9 +540,10 @@ impl Query<'_> {
             R::Project(p) => {
                 let mut out = Vec::with_capacity(p.expressions.len());
                 self.visit(child(p.input.as_deref())?, b, &mut |row| {
+                    b.steps(1)?;
                     out.clear();
                     for x in &p.expressions {
-                        out.push(self.eval(x, row)?)
+                        out.push(self.eval_charged(x, row, b)?)
                     }
                     emit(&out)
                 })
@@ -538,7 +553,7 @@ impl Query<'_> {
             R::Join(j) => self.join(j, b, emit),
             R::Fetch(f) => {
                 let Int(mut n) =
-                    self.eval(f.count_expr.as_deref().context("missing limit")?, &[])?
+                    self.eval_charged(f.count_expr.as_deref().context("missing limit")?, &[], b)?
                 else {
                     bail!("invalid limit")
                 };
@@ -547,6 +562,7 @@ impl Query<'_> {
                     return self.sort(s, b, Some(usize::try_from(n)?), emit);
                 }
                 self.visit(input, b, &mut |row| {
+                    b.steps(1)?;
                     if n > 0 {
                         n -= 1;
                         emit(row)?
@@ -620,7 +636,8 @@ fn record_cells(
             Value::Null => Null,
             Value::Int(i) => Int(*i),
             Value::Bool(v) => Bool(*v),
-            Value::Float(v) => Cell::double(*v).map_err(|e| e.to_string())?,
+            Value::Float(v) => Cell::float(*v).map_err(|e| e.to_string())?,
+            Value::Double(v) => Cell::double(*v).map_err(|e| e.to_string())?,
             Value::Text(s) => Text(s.as_str().into()),
         });
     }

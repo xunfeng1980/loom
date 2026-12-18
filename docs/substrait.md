@@ -8,7 +8,7 @@ prefix, JSON body or fallback to a retired decoder.
 | --- | --- | --- |
 | [`loom_compile`, `loom_query`](duckdb-sql.md) | `Plan` | Produce a Plan from a restricted SELECT for export or inline execution |
 | `loom verify-plan`, `loom_plan`, [`loom_plan_bytes`](../contrib/duckdb-ext/host/README.md) | `Plan` | A read-only relational query and explicit grants |
-| `loom run`, `loom verify-l2core` | `Plan` | Unbound `Kernel` |
+| `loom run`, `loom inspect` | `Plan` | Canonical `substrait-l2core/1` L2S1 relations, expressions and typed reads |
 | `loom_scan` | `Plan` | A supported, file-bound read |
 | `loom_apply`, `loom_apply_jit`, `loom_register` | `ExtendedExpression` | [One supported scalar expression](duckdb-udf.md) |
 
@@ -60,9 +60,10 @@ indexes **all** entries in `Plan.relations`.
 - `input := 'data.parquet'` or CLI `--input` grants a local input. A standard
   file URI must match it. Physical extensions go through `loom_scan` with
   the binary leaf supplied as `substrait_bytes`. This is mutually exclusive
-  with the `substrait` path argument. A Kernel or IndexedScan keeps the
-  original leaf's producer, digest and binding. Use one bound leaf per
-  plan and reference it for reuse.
+  with the `substrait` path argument. An IndexedScan keeps the original
+  leaf's producer, digest and binding. Use one bound leaf per plan and
+  reference it for reuse. A legacy Kernel leaf is rejected even when its
+  binding is otherwise valid.
 - [Rust validation](../crates/loom-ir-core/src/substrait/plan) checks every
   PlanRel, resolves reachable detached trees and rejects cycles, unknown
   wire fields, unsupported semantic enhancements and invalid expressions.
@@ -194,6 +195,37 @@ anchor. Consumers must implement the following signatures to replay them.
 The two aggregate operations require the initial-to-result phase. The
 profile excludes window invocations and user-defined literals.
 
+## L2S1 production profile
+
+`substrait-l2core` consumes the standard Substrait relation and expression tree
+directly. Set the producer to `substrait-l2core/1`, use Substrait 0.110.0 and
+serialize one canonical `PlanRel.root`. The initial profile accepts explicit
+`Project`/`emit` and boolean `Filter` relations with the registered literal,
+field, conditional, function and controlled-cast expressions. Unsupported
+relations, dynamic addresses, loops, appends, custom logical extensions and
+unknown URNs fail closed.
+
+L2S1 supports three read forms without rewriting them into a private AST:
+
+| `ReadRel` form | Contract |
+| --- | --- |
+| `NamedTable` | Logical names resolved and authorized by the host catalog on every call. This permits direct plans from SQL producers without a plan-to-plan compatibility conversion. |
+| `VirtualTable` | Constant or expression rows embedded in the Plan, useful for no-input programs and deterministic fixtures. |
+| `ExtensionTable` | A registered anonymous `RecordInput` or `DecodeInput`. Unknown Any URLs receive no pass-through semantics. FixedWidthScan and IndexedScan retain their separate typed host/FFI read profiles. |
+
+The host supplies physical inputs, catalog bindings, function grants and
+cumulative `RunLimits`; producer-declared scratch, builder-event or constraint
+budgets do not replace them. Buffered output is atomic on failure. Static
+validation, host authorization and execution are separate stages.
+
+The retired `loom.physical.v1.Kernel` message is not an L2S1 input, including
+when the Plan carries `loom.physical.v1.Bindings` for an Indexed-style file.
+Bare and bound legacy Kernel plans return `legacy_kernel` at the production boundary. No old interpreter, JIT, FFI, DuckDB or host-native route
+may accept them. Their copied implementation and RON tooling live only in
+`contrib/l2core-reference`, outside the default workspace, for explicit
+differential tests. The legacy Lean/K theorems do not prove this new production
+relation/evaluator path.
+
 ## Build a physical read
 
 Use one `PlanRel.root` with one `ReadRel` input. Set the version to 0.110.0
@@ -206,28 +238,28 @@ fully qualified message name.
 
 | Extension | What the producer supplies | File binding |
 | --- | --- | --- |
-| [loom.physical.v1.Kernel](../crates/loom-ir-core/physical.proto) | Input windows, scratch and output capabilities, a budget and bounded statements | `Bindings` for file scans |
+| [loom.scan.v1.RecordInput](../crates/loom-substrait-scan/scan.proto) | Checked record fields, offsets, sizes and expressions | Host-supplied anonymous input |
+| [loom.scan.v1.DecodeInput](../crates/loom-substrait-scan/scan.proto) | Bounded integer decode expressions and input ranges | Host-supplied anonymous input |
 | [loom.physical.v1.IndexedScan](../crates/loom-ir-core/physical.proto) | Ordered input files, fields and groups of column spans, including nulls, split vectors and FSST | `Bindings` for each input |
 | [loom.scan.v1.FixedWidthScan](../crates/loom-substrait-scan/scan.proto) | Contiguous offsets and dimensions | Internal file length and digest |
 | [loom.scan.v1.DecodeScan](../crates/loom-substrait-scan/scan.proto) | Two verified integer programs for the first and subsequent values | Internal file length and digest |
 
-Kernel reads are relative to their declared input window. Builder order
-determines column order. A leading `output_` on a builder ID is removed
-from the public column name. The declared nullability applies to every
-batch, even when no observed value is null. List dimensions for indexed
-and contiguous reads live in the extension, with a required list element
-in the Substrait schema.
+Record and decode reads are relative to their declared input ranges. Root names
+and the extension schema determine public columns. The declared nullability
+applies to every batch, even when no observed value is null. List dimensions
+for indexed and contiguous reads live in the extension, with a required list
+element in the Substrait schema.
 
 The standalone scan validates its shape and types. It rejects additional roots,
 filters, schema disagreement, unsupported enhancements and unknown operations.
 Each consumer needs an implementation of the chosen extension. A generic
 Substrait parser alone can inspect the envelope.
 
-## Bind a Kernel or IndexedScan to files
+## Bind an IndexedScan to files
 
 1. Serialize the unbound Plan in deterministic field order using the pinned
    schema. Include the producer and the one read type URL. Omit the
-   enhancement entirely. The Rust reference emits the canonical bytes
+   enhancement entirely. The Rust producer emits the canonical bytes
    with `prost`. Use the [Python test](../scripts/duckdb-ai.py) as a second
    implementation. Protobuf serialization can vary across implementations.
 2. Hash the unbound bytes with BLAKE3. Use `blake3:` and 64 lowercase hex
@@ -254,15 +286,18 @@ provenance checks in the host.
 ## Rebuild and check
 
 ```sh
-target/release/loom convert assets/quickstart.ron target/example.substrait
-target/release/loom verify-l2core target/example.substrait
+target/release/loom run assets/quickstart.substrait
+target/release/loom verify-plan assets/quickstart.substrait --stage validate
 target/release/loom sidecar generate orders.parquet
 ```
 
-For a standalone Kernel, the host provides authorized inputs at execution.
-For a file scan, regenerate bindings from the original data. Old L2IR,
-LIX1 and length-prefixed sidecars require regeneration. The CLI retains
-RON as local source syntax. The [formal checks](../contrib/kloom/docs/SEMANTICS.md)
-cover modeled execution and compare the lowered programs against Lean and K.
-The Protobuf parser, lowering implementation and LLVM compiler remain
-outside those proofs.
+For an anonymous RecordInput or DecodeInput, the host provides authorized
+input bytes and fresh limits at execution. For a file scan, regenerate Indexed
+bindings from the original data. Old Kernel, L2IR, LIX1, RON and
+length-prefixed sidecars require regeneration from the source layout as
+standard Substrait; there is no production compatibility fallback.
+
+The [formal checks](../contrib/kloom/docs/SEMANTICS.md) retain scoped legacy
+reference models, the pure-append refinement, Indexed theorems and Record
+implementation checks. The new L2S1 Protobuf parser, relation lowering,
+evaluator, host binding and LLVM compiler remain outside those model proofs.

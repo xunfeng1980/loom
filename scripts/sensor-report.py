@@ -11,8 +11,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 CLI = ROOT / "target/release/loom"
+GENERATOR = ROOT / "target/release/examples/detect"
 EXAMPLE = ROOT / "assets/sensor-report"
-PROGRAM = (EXAMPLE / "detect.ron").read_text()
+PROGRAM = (EXAMPLE / "detect.plan").read_bytes()
 SENTINEL = b"PRIVATE-DO-NOT-SEND".ljust(24, b"!")
 
 
@@ -29,7 +30,7 @@ class Monitor(BaseHTTPRequestHandler):
         pass
 
 
-def cases(work, server):
+def cases(work, server, sandbox=False):
     agent, host = work / "agent", work / "host"
     agent.mkdir()
     host.mkdir()
@@ -42,7 +43,8 @@ def cases(work, server):
         name,
         *,
         readings=(42, -7),
-        ir=PROGRAM,
+        variant="normal",
+        program=None,
         change=None,
         rule=None,
         error=None,
@@ -60,13 +62,17 @@ def cases(work, server):
             rule(grants)
         task.write_text(json.dumps(plan))
         policy.write_text(json.dumps(grants))
-        source = work / "detect.ron"
-        source.write_text(ir)
-        subprocess.run(
-            [CLI, "convert", source, agent / "detect.substrait"],
-            stdout=subprocess.DEVNULL,
-            check=True,
-        )
+        destination = agent / "detect.plan"
+        if program is not None:
+            destination.write_bytes(program)
+        else:
+            subprocess.run(
+                [GENERATOR, variant, destination],
+                stdout=subprocess.DEVNULL,
+                check=True,
+            )
+            if variant == "normal":
+                assert destination.read_bytes() == PROGRAM, "stale detect.plan fixture"
         server.reply = reply
         before = len(server.received)
         data = struct.pack("<ii", *readings) + SENTINEL
@@ -74,8 +80,11 @@ def cases(work, server):
             data = data[:5]
 
         def invoke(action, reason):
+            command = [CLI, action, "--plan", task, "--policy", policy]
+            if sandbox and action == "execute":
+                command.append("--sandbox")
             proc = subprocess.run(
-                [CLI, action, "--plan", task, "--policy", policy],
+                command,
                 capture_output=True,
                 timeout=12,
                 cwd=work,
@@ -103,6 +112,7 @@ def cases(work, server):
             and audit["ir_hash"] == preview["ir_hash"]
         )
         assert audit["executed"] == (error is None)
+        assert ("sandbox_ms" in audit) == (sandbox and read == 8)
         assert audit["file_bytes_read"] == read and sensor.read_bytes() == data
         assert audit["http_status"] == (reply if sent else None)
         assert audit["result"] == ({"status": sent} if not error else None)
@@ -134,18 +144,8 @@ def cases(work, server):
         change=lambda s: s[0].update(resource="other"),
         error="file_resource",
     )
-    case(
-        "05 IR out of bounds",
-        ir=PROGRAM.replace("offset: Const(UInt64(4))", "offset: Const(UInt64(5))"),
-        error="missing-input-capability",
-    )
-    loop = """ForRange(index: "i", start: Const(UInt64(0)), end: Const(UInt64(101)),
-        body: [LetScalar(name: "unused", expr: Const(Int32(1)))]),"""
-    case(
-        "06 loop budget",
-        ir=PROGRAM.replace("body: [", "body: [" + loop, 1),
-        error="resource-budget-exceeded",
-    )
+    case("05 wider IR input", variant="wide-input", error="ir_input")
+    case("06 compute budget", variant="budget", error="compute_budget")
     case(
         "07 other target",
         change=lambda s: s[2].update(target="other"),
@@ -163,7 +163,7 @@ def cases(work, server):
     )
     case(
         "10 wrong rule",
-        ir=PROGRAM.replace('Min(Var("a"), Var("b"))', 'Max(Var("a"), Var("b"))'),
+        variant="wrong-rule",
         read=8,
         error="status_mismatch",
     )
@@ -182,14 +182,10 @@ def cases(work, server):
         change=lambda s: s[1].update(program="../host/sensor.bin"),
         error="program_path",
     )
-    case(
-        "17 IR grant",
-        ir=PROGRAM.replace("length: 8", "length: 9"),
-        error="ir_capability",
-    )
+    case("17 malformed IR", program=b"not a Substrait plan", error="invalid_ir")
     case(
         "18 host budget",
-        rule=lambda p: p["compute"].update(max_steps=8),
+        rule=lambda p: p["compute"].update(max_steps=1),
         error="compute_budget",
     )
     case(
@@ -207,7 +203,7 @@ def cases(work, server):
     )
     case(
         "23 invalid status",
-        ir=PROGRAM.replace("65, 76, 69, 82, 84", "66, 65, 68"),
+        variant="invalid-status",
         read=8,
         error="output_status",
     )
@@ -227,9 +223,24 @@ def cases(work, server):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--json", type=Path, help="save the audit and received bodies")
+    parser.add_argument("--sandbox", action="store_true", help="execute in loom-sensor:local")
     args = parser.parse_args()
     if not __debug__:
         raise RuntimeError("run with Python assertions enabled")
+    subprocess.run(
+        [
+            "cargo",
+            "build",
+            "--release",
+            "--locked",
+            "-p",
+            "loom-sensor",
+            "--example",
+            "detect",
+        ],
+        cwd=ROOT,
+        check=True,
+    )
     with (
         tempfile.TemporaryDirectory() as tmp,
         HTTPServer(("127.0.0.1", 0), Monitor) as server,
@@ -238,7 +249,7 @@ def main():
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            results = cases(Path(tmp), server)
+            results = cases(Path(tmp), server, sandbox=args.sandbox)
         finally:
             server.shutdown()
             thread.join()

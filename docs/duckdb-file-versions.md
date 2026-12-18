@@ -10,17 +10,18 @@ The [frozen reader check](../scripts/duckdb-frozen.sh) builds a consumer in
 a separate directory and runs this matrix with `<file>.substrait` plans
 from the current CLI. Its baseline is the first revision containing the
 [physical extension schema](../crates/loom-ir-core/physical.proto).
-Use `LOOM_FROZEN_REF` to specify another compatible revision. The test
-targets fixed-width `Kernel` programs. A consumer built before the migration
-cannot read this profile. The [snapshot, embedding and FSST tests](duckdb-ai.md)
-exercise `IndexedScan` with the current consumer.
+Use `LOOM_FROZEN_REF` to specify another compatible revision. Current plans
+use IndexedScan for these typed spans. The [snapshot, embedding and FSST tests](duckdb-ai.md)
+exercise additional IndexedScan layouts with the current consumer. Legacy
+Kernel plans are rejected rather than routed to the old fixed-width decoder.
 
 ## Substrait results
 
-These sizes include both the typed Kernel and file bindings. We repeated
-the matrix with a separately built consumer from `17a726d`, the initial
-Substrait physical baseline. This run establishes a baseline for later
-producer changes. It provides no backwards compatibility with L2IR.
+The historical measurements below included typed Kernel programs and file
+bindings from the initial Substrait physical baseline at `17a726d`. Those
+artifacts are compatibility evidence for that old profile, not inputs accepted
+by the current production consumer. Regenerate current Indexed plans from the
+original files; no L2IR or legacy Kernel compatibility follows from this run.
 
 On macOS ARM64, all nine files matched the reference readers at both one
 and four DuckDB threads. The reference readers were PyArrow 22.0.0 and
@@ -84,11 +85,11 @@ change must also fail. An unknown Lance version must produce no sidecar.
   uncompressed, required PLAIN values. Lance accepts all-valid flat 2.0
   buffers and 2.1/2.2 mini-blocks. Unsupported layouts fail at generation.
 - Offline generation loads the file in memory. At query bind, the reader
-  verifies the L2Core program, requires the exact copy-loop pattern, and
-  checks BLAKE3 for every binding, including metadata. This reads the whole
-  file once even for a single-column projection. Execution uses positional
-  reads into DuckDB vectors and assigns 32,768-row ranges to workers.
-- Each mini-block needs its own copy loop and hash binding. Blocks with
+  validates the typed Indexed spans and checks BLAKE3 for every binding,
+  including metadata. This reads the whole file once even for a single-column
+  projection. Execution uses positional reads into DuckDB vectors and assigns
+  32,768-row ranges to workers.
+- Each mini-block needs its own typed span group and hash binding. Blocks with
   headers also introduce gaps with separate layout hashes. This accounts
   for the larger sidecars on Lance 2.1 and 2.2. The current wire
   format allows at most 65,535 bindings including gaps. In the earlier run on these larger

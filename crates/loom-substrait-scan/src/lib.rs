@@ -234,7 +234,7 @@ pub fn compile_plan(
 }
 
 fn verify_leaf(bytes: &[u8]) -> Result<(), String> {
-    use loom_ir_core::{full_verifier, indexed, sidecar, substrait};
+    use loom_ir_core::{indexed, sidecar, substrait};
     if !substrait::is_bound(bytes) {
         let plan = parse(bytes)?;
         let read = read_table(&plan).ok_or("missing physical read")?;
@@ -249,19 +249,10 @@ fn verify_leaf(bytes: &[u8]) -> Result<(), String> {
     }
     let overlay =
         sidecar::SidecarOverlay::decode(bytes).map_err(|e| format!("invalid binding: {e:?}"))?;
-    if substrait::is_indexed(&overlay.ir_bytes) {
-        indexed::Plan::verified(&overlay)?;
-    } else {
-        let program = substrait::decode_l2core_program(&overlay.ir_bytes)?;
-        if !full_verifier::verify_l2_core(&program).is_ok() {
-            return Err("Kernel verifier rejected physical read".into());
-        }
-        let identity = overlay.plan_hash();
-        if overlay.bindings.is_empty() || overlay.bindings.iter().any(|b| b.ir_identity != identity)
-        {
-            return Err("invalid Kernel identity".into());
-        }
+    if !substrait::is_indexed(&overlay.ir_bytes) {
+        return Err("legacy Kernel physical read is unsupported".into());
     }
+    indexed::Plan::verified(&overlay)?;
     Ok(())
 }
 
@@ -292,6 +283,28 @@ mod tests {
 
     fn plan(field: Field, scan: FixedWidthScan) -> Plan {
         envelope(&[field], scan.encode_to_vec(), "external".into(), TYPE_URL)
+    }
+
+    #[test]
+    fn bound_legacy_kernel_is_rejected_without_execution() {
+        let mut legacy = envelope(
+            &[],
+            vec![],
+            "external".into(),
+            "type.googleapis.com/loom.physical.v1.Kernel",
+        );
+        legacy.advanced_extensions = Some(substrait_prost::extensions::AdvancedExtension {
+            enhancement: Some(Any {
+                type_url: "type.googleapis.com/loom.physical.v1.Bindings".into(),
+                value: vec![],
+            }),
+            ..Default::default()
+        });
+        legacy
+            .expected_type_urls
+            .push("type.googleapis.com/loom.physical.v1.Bindings".into());
+        let error = verify_leaf(&legacy.encode_to_vec()).unwrap_err();
+        assert!(error.contains("legacy"), "{error}");
     }
 
     #[test]

@@ -1,9 +1,4 @@
-//! Tests for per-shape native-route disable (Phase 48-02).
-//!
-//! When the `melior` feature is enabled, these tests drive the full production
-//! route and verify that a trace divergence disables the shape for the process
-//! lifetime.  When `melior` is unavailable, only the registry-level smoke tests
-//! run.
+//! Tests for per-shape native-route disable after RecordBatch divergence.
 
 use std::sync::Arc;
 
@@ -13,9 +8,8 @@ use arrow_array::{
 use arrow_schema::{DataType, Field, Schema};
 use loom_ffi::arrow_semantic::ArrowSemanticPayload;
 use loom_ffi::arrow_semantic_codec::encode_arrow_semantic_container_payload;
-use loom_ffi::native_arrow_semantic::prepare_native_arrow_semantic_codegen_support;
 use loom_ffi::backend::NativeBackendCancellation;
-
+use loom_ffi::native_arrow_semantic::prepare_native_arrow_semantic_codegen_support;
 
 // ---------------------------------------------------------------------------
 // Registry smoke tests (no melior required)
@@ -25,29 +19,30 @@ use loom_ffi::backend::NativeBackendCancellation;
 // with melior tests that also call reset_disabled_shapes().
 
 // ---------------------------------------------------------------------------
-// Full production-route tests (require melior + K oracle)
+// Full production-route tests
 // ---------------------------------------------------------------------------
-
 
 mod melior_tests {
     use super::*;
-    use loom_ffi::runtime_abi::{
-        PredicateEnvelope, ProjectionSet, RuntimeSafetyPolicy, SplitDescriptor,
+
+    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    use loom_ffi::backend::NativeBackendDiagnosticCode;
+    use loom_ffi::jit::ArrowSemanticCodegenRouteStatus;
+    use loom_ffi::jit::{
+        disable_shape, execute_arrow_semantic_codegen_jit,
+        execute_arrow_semantic_codegen_production_route, is_shape_disabled, reset_disabled_shapes,
     };
     use loom_ffi::jit::{
         validate_arrow_semantic_codegen_production_route_output_with_cancellation,
         ArrowSemanticCodegenJitOutput,
     };
-    use loom_ffi::backend::NativeBackendDiagnosticCode;
-    use loom_ffi::jit::ArrowSemanticCodegenRouteStatus;
-    use loom_ffi::jit::{
-        disable_shape, execute_arrow_semantic_codegen_jit,
-        execute_arrow_semantic_codegen_production_route,
-        is_shape_disabled, reset_disabled_shapes,
+    use loom_ffi::runtime_abi::{
+        PredicateEnvelope, ProjectionSet, RuntimeSafetyPolicy, SplitDescriptor,
     };
 
     #[test]
     fn divergence_disables_shape_and_fails_closed() {
+        let _guard = TEST_LOCK.lock().unwrap();
         reset_disabled_shapes();
 
         let batch = full_primitive_nullable_batch();
@@ -55,16 +50,12 @@ mod melior_tests {
         let support = prepare_native_arrow_semantic_codegen_support(&bytes);
         assert!(support.is_supported(), "{support:?}");
 
-        let jit = execute_arrow_semantic_codegen_jit(&support, &NativeBackendCancellation::default())
-            .expect("melior JIT must succeed for this test");
+        let jit =
+            execute_arrow_semantic_codegen_jit(&support, &NativeBackendCancellation::default())
+                .expect("melior JIT must succeed for this test");
 
-        // Mutate the JIT output to create a divergence.
-        //
-        // We flip TWO bits in the first column's validity buffer so the null
-        // count stays the same (2) and passes `null_buffer_from_codegen_column`,
-        // but the builder-event trace changes (row0: append-value → append-null,
-        // row1: append-null → append-value).  This guarantees a
-        // NativeModelTraceMismatch.
+        // Flip two validity bits while preserving the null count. Buffer-shape
+        // checks still pass, but RecordBatch value equivalence fails.
         //
         // Boolean column original validity (byte0, LSB=row0):
         //   bit0=1(valid), bit1=0(null), bit5=0(null) → null_count = 2
@@ -100,6 +91,18 @@ mod melior_tests {
             RuntimeSafetyPolicy::default(),
         );
 
+        let validation = report
+            .execution
+            .as_ref()
+            .and_then(|execution| execution.validation())
+            .expect("RecordBatch validation");
+        assert!(validation.schema_equivalent);
+        assert!(!validation.value_equivalent);
+        assert_ne!(
+            validation.reference_batch_fingerprint,
+            validation.native_batch_fingerprint
+        );
+
         // Divergence should disable the shape and return fallback/fail-closed.
         assert!(
             matches!(
@@ -110,16 +113,16 @@ mod melior_tests {
             "expected fallback/fail-closed on divergence, got {:?}",
             report.status
         );
-        assert!(
-            !report.cacheable,
-            "divergent shape must not be cacheable"
-        );
+        assert!(!report.cacheable, "divergent shape must not be cacheable");
         assert!(
             report.replay_evidence.is_none(),
             "divergent shape must not produce replay evidence"
         );
         assert!(
-            report.diagnostics.iter().any(|d| d.code == NativeBackendDiagnosticCode::NativeShapeDisabled),
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.code == NativeBackendDiagnosticCode::NativeShapeDisabled),
             "expected NativeShapeDisabled diagnostic, got {:?}",
             report.diagnostics
         );
@@ -131,11 +134,10 @@ mod melior_tests {
 
     #[test]
     fn pre_check_fast_fallback_on_disabled_shape() {
+        let _guard = TEST_LOCK.lock().unwrap();
         reset_disabled_shapes();
 
-        // Use a batch with a *different* schema fingerprint from the divergence
-        // test so the two tests can run concurrently without racing on the
-        // shared global disable registry.
+        // Use a distinct schema fingerprint from the divergence test.
         let batch = full_primitive_nullable_batch_v3();
         let bytes = encode_lmc2_v3(&batch);
         let support = prepare_native_arrow_semantic_codegen_support(&bytes);
@@ -166,33 +168,29 @@ mod melior_tests {
             report.status
         );
         assert!(
-            report.diagnostics.iter().any(|d| d.code == NativeBackendDiagnosticCode::NativeShapeDisabled),
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.code == NativeBackendDiagnosticCode::NativeShapeDisabled),
             "expected NativeShapeDisabled diagnostic on pre-check, got {:?}",
             report.diagnostics
         );
-        assert!(
-            !report.cacheable,
-            "disabled shape must not be cacheable"
-        );
+        assert!(!report.cacheable, "disabled shape must not be cacheable");
     }
 
     #[test]
-    fn skip_does_not_disable_shape() {
+    fn clean_validation_does_not_disable_shape() {
+        let _guard = TEST_LOCK.lock().unwrap();
         reset_disabled_shapes();
 
-        // Use a slightly different batch so the schema fingerprint is unique
-        // to this test, avoiding race conditions with the divergence test
-        // that shares the same static disable registry.
-        // Use a batch with different column names so the schema fingerprint
-        // is unique to this test, avoiding race conditions with the divergence
-        // test that shares the same static disable registry.
+        // Use different column names for a distinct schema fingerprint.
         let batch = full_primitive_nullable_batch_v2();
 
         let bytes = encode_lmc2(&batch);
         let support = prepare_native_arrow_semantic_codegen_support(&bytes);
         assert!(support.is_supported());
 
-        // Run the full production route (JIT + K-oracle validation).
+        // Run the full production route (JIT + RecordBatch validation).
         let report = execute_arrow_semantic_codegen_production_route(
             &bytes,
             &NativeBackendCancellation::default(),
@@ -209,7 +207,10 @@ mod melior_tests {
             "a clean run must not disable the shape"
         );
         assert!(
-            !report.diagnostics.iter().any(|d| d.code == NativeBackendDiagnosticCode::NativeShapeDisabled),
+            !report
+                .diagnostics
+                .iter()
+                .any(|d| d.code == NativeBackendDiagnosticCode::NativeShapeDisabled),
             "clean run must not emit NativeShapeDisabled, got {:?}",
             report.diagnostics
         );
@@ -291,8 +292,6 @@ mod melior_tests {
         encode_arrow_semantic_container_payload(&payload).expect("encode LMC2")
     }
 }
-
-
 
 /// Same data shape as `full_primitive_nullable_batch` but with different column
 /// names so the schema fingerprint is distinct.  Used by tests that must not
@@ -382,29 +381,59 @@ fn full_primitive_nullable_batch_v3() -> RecordBatch {
         schema,
         vec![
             Arc::new(BooleanArray::from(vec![
-                Some(true), None, Some(false),
-                Some(true), Some(false), None,
-                Some(true), Some(false), Some(true),
+                Some(true),
+                None,
+                Some(false),
+                Some(true),
+                Some(false),
+                None,
+                Some(true),
+                Some(false),
+                Some(true),
             ])) as ArrayRef,
             Arc::new(Int32Array::from(vec![
-                Some(7), None, Some(-1),
-                Some(128), Some(-2048), None,
-                Some(33), Some(44), Some(55),
+                Some(7),
+                None,
+                Some(-1),
+                Some(128),
+                Some(-2048),
+                None,
+                Some(33),
+                Some(44),
+                Some(55),
             ])) as ArrayRef,
             Arc::new(Int64Array::from(vec![
-                Some(70), None, Some(-10),
-                Some(7000), Some(-9000), None,
-                Some(330), Some(440), Some(550),
+                Some(70),
+                None,
+                Some(-10),
+                Some(7000),
+                Some(-9000),
+                None,
+                Some(330),
+                Some(440),
+                Some(550),
             ])) as ArrayRef,
             Arc::new(Float32Array::from(vec![
-                Some(0.25), None, Some(-1.5),
-                Some(3.75), Some(-8.5), None,
-                Some(9.25), Some(10.5), Some(11.75),
+                Some(0.25),
+                None,
+                Some(-1.5),
+                Some(3.75),
+                Some(-8.5),
+                None,
+                Some(9.25),
+                Some(10.5),
+                Some(11.75),
             ])) as ArrayRef,
             Arc::new(Float64Array::from(vec![
-                Some(1.5), None, Some(-2.25),
-                Some(4.5), Some(-16.75), None,
-                Some(18.25), Some(20.5), Some(22.75),
+                Some(1.5),
+                None,
+                Some(-2.25),
+                Some(4.5),
+                Some(-16.75),
+                None,
+                Some(18.25),
+                Some(20.5),
+                Some(22.75),
             ])) as ArrayRef,
         ],
     )

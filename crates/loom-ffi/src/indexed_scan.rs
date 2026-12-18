@@ -406,7 +406,7 @@ pub unsafe extern "C" fn loom_substrait_is_bound(bytes: *const u8, len: usize) -
 }
 
 /// Open an indexed plan for a local host. Version zero selects the head.
-/// A successful null plan delegates a non-indexed single file to L2Core.
+/// Every non-Indexed or invalid plan is rejected; no fallback handle is returned.
 /// # Safety
 /// Provide a valid C string, readable bytes and disjoint writable outputs.
 /// Release a returned Arrow schema and index independently.
@@ -430,11 +430,7 @@ pub unsafe extern "C" fn loom_index_open(
         let path = Path::new(CStr::from_ptr(path).to_str().map_err(|_| IoError)?);
         let overlay = SidecarOverlay::decode(bytes).map_err(|_| DecodeFailed)?;
         if !loom_ir_core::substrait::is_indexed(&overlay.ir_bytes) {
-            return if version != 0 || path.is_dir() {
-                Err(VerificationFailed)
-            } else {
-                Ok(())
-            };
+            return Err(VerificationFailed);
         }
         let (index, fields) = LoomIndex::open(path, version, overlay)?;
         let arrow = FFI_ArrowSchema::try_from(&fields).map_err(|_| DecodeFailed)?;

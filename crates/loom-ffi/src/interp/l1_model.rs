@@ -26,9 +26,9 @@ use arrow_data::ArrayData;
 use arrow_schema::DataType;
 
 use super::arrow_builder_output::OutputBuilder;
-use loom_ir_core::error::LoomDecodeError;
 use super::l2_kernel_registry::L2KernelRegistry;
 use super::verify_layout_types::verify_layout;
+use loom_ir_core::error::LoomDecodeError;
 
 // ---------------------------------------------------------------------------
 // LayoutNode — pure-data physical layout description (D-04)

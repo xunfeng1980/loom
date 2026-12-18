@@ -1,7 +1,5 @@
 use std::fmt;
 
-pub const ENTRY_SYMBOL: &str = "loom_l2core_copy_i32";
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MeliorBackendDiagnosticCode {
     VerifierRejected,

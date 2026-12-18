@@ -2,7 +2,7 @@
 
 The host runs `loom execute --sandbox` for the existing [three-step
 plan](../assets/sensor-report/README.md). The agent supplies `task.json` and a sibling
-`detect.substrait` Kernel plan. Only the trusted launcher chooses the
+`detect.plan` canonical Substrait L2S1 plan. Only the trusted launcher chooses the
 policy, Docker environment, local image and CLI arguments. The default
 `execute` mode remains local.
 
@@ -18,8 +18,9 @@ cargo build --release --locked -p loom-cli
 sandbox/build.sh
 ```
 
-The build script uses Rust's bundled linker to cross-compile a static worker
-and packages it in the local scratch image `loom-sensor:local`.
+The build script compiles the host-side Substrait fixture generator without
+default features, then uses Rust's bundled linker to cross-compile a static
+portable worker and package it in the local scratch image `loom-sensor:local`.
 Supply a host policy, the sensor file it grants and a listening loopback
 receiver. An authorized execution sends a real POST.
 
@@ -31,8 +32,9 @@ target/release/loom execute --sandbox \
 ## Scope and failure handling
 
 1. The [host](../crates/loom-cli/src/report.rs) verifies the complete plan,
-   capabilities and compute budget before opening the sensor. It reads a
-   single eight-byte snapshot. Static denials and short inputs skip Docker.
+   fixed record layout, output shape and compute budget before opening the
+   sensor. It reads a single eight-byte snapshot. Static denials and short
+   inputs skip Docker.
 2. The [broker](../crates/loom-cli/src/report/sandbox.rs) starts a single-use
    worker with no mounts from the project, no external network, a read-only
    root filesystem, UID 65532, no Linux capabilities and no new privileges.
@@ -42,10 +44,10 @@ target/release/loom execute --sandbox \
 3. The [worker](../crates/loom-sensor/src/main.rs) installs an additional
    syscall allowlist before reading stdin. Failure to install it aborts the
    worker. Input is the eight-byte snapshot followed by a canonical
-   Substrait Kernel plan (up to 256 KiB) and EOF. The worker decodes the
-   plan and verifies the sensor capabilities and L2Core program again,
-   then interprets the program. No host path, policy, target or credential
-   is part of this protocol.
+   Substrait L2S1 plan (up to 64 KiB) and EOF. The worker loads the plan through
+   `substrait-l2core`, verifies the sensor record layout and output shape again,
+   then runs it on the portable interpreter without SQL/YAML parsers. No host
+   path, policy, target or credential is part of this protocol.
 4. The broker accepts one byte followed by EOF and a successful exit.
    `O` and `A` are candidate statuses. `V`, `S` and `E` report invalid status,
    invalid output shape and interpreter failure. Extra bytes or any other
@@ -56,7 +58,7 @@ target/release/loom execute --sandbox \
    call including Docker startup, IPC and exit.
 
 This isolates the interpreter in a trusted-host experiment. The host still
-parses untrusted plans and IR. Keep the staged directories stable, and do
+parses untrusted tasks and Substrait plans. Keep the staged directories stable, and do
 not give an agent host shell or Docker access. The kernel, Docker daemon,
 image and host broker are trusted. The worker has no general shell, HTTP
 proxy or file API. There is no hardware attestation, protection from a

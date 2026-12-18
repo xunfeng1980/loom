@@ -1,19 +1,12 @@
-#![allow(deprecated)]
 mod execute;
 mod report;
 
 use std::env;
 use std::fs;
-use std::io::{self, Read};
+use std::io::Read;
 use std::path::Path;
 
-use loom_ir_core::full_verifier::verify_l2_core;
-use loom_ir_core::l2_core::L2CoreProgram;
 use loom_ir_core::sidecar::SidecarOverlay;
-use loom_ir_core::substrait::{decode_l2core_program, encode_l2core_program, l2core_program_hash};
-use loom_parquet_ingress::sidecar_parquet::{
-    chunk_bindings_from_parquet, embed_sidecar_into_parquet_file,
-};
 
 fn main() {
     if let Err(err) = run() {
@@ -28,50 +21,22 @@ fn run() -> Result<(), String> {
 
     match command.as_str() {
         "verify" | "execute" => report::run(&command, args),
-        "inspect" => loom_sql::distribution::inspect_cli(args).map_err(|e| format!("{e:#}")),
+        "inspect" => execute::inspect(args.collect()),
         "compile" => loom_sql::distribution::compile_cli(args).map_err(|e| format!("{e:#}")),
         "run" => {
             let args: Vec<_> = args.collect();
             if matches!(args.first().map(String::as_str), Some("-h" | "--help")) {
                 println!("{}\n{}", loom_sql::distribution::USAGE, execute::USAGE);
-                return Ok(());
-            }
-            // Existing Kernel operations always require an explicit byte grant.
-            if args
-                .first()
-                .is_some_and(|p| !p.starts_with('-') && !p.ends_with(".ron"))
-                && !args
-                    .iter()
-                    .any(|a| matches!(a.as_str(), "--allow-bytes" | "--ir" | "--op" | "--dry-run"))
-            {
-                loom_sql::distribution::run_cli(args.into_iter()).map_err(|e| format!("{e:#}"))
+                Ok(())
             } else {
-                execute::run(args.into_iter())
+                execute::run(args)
             }
         }
         "sidecar" => {
             let mode = args.next().ok_or_else(sidecar_usage)?;
             sidecar(&mode, args.collect())
         }
-        "gen-ir" => {
-            let path = args
-                .next()
-                .ok_or_else(|| "USAGE: loom gen-ir <output.substrait|output.ron>".to_string())?;
-            gen_ir(&path)
-        }
-        "convert" => {
-            let input = args.next().ok_or_else(convert_usage)?;
-            let output = args.next().ok_or_else(convert_usage)?;
-            convert(&input, &output)
-        }
         "verify-plan" => verify_plan(args),
-        "verify-l2core" => {
-            let mode = args.next().ok_or_else(usage)?;
-            if args.next().is_some() {
-                return Err(usage());
-            }
-            verify_l2core_cmd(&mode)
-        }
         "-h" | "--help" | "help" => {
             println!("{}", usage());
             Ok(())
@@ -82,7 +47,7 @@ fn run() -> Result<(), String> {
 
 fn usage() -> String {
     let mut s = String::new();
-    s.push_str("loom — verify and execute Substrait decode plans\n\n");
+    s.push_str("loom — verify and execute Substrait plans\n\n");
     s.push_str("USAGE:\n");
     s.push_str("  ");
     s.push_str(loom_sql::distribution::COMPILE_USAGE);
@@ -90,20 +55,15 @@ fn usage() -> String {
     s.push_str(loom_sql::distribution::INSPECT_USAGE);
     s.push_str("\n  ");
     s.push_str(loom_sql::distribution::USAGE);
-    s.push_str("\n      Execute a portable program with a host-supplied byte buffer.\n  ");
+    s.push_str("\n  ");
+    s.push_str(execute::USAGE);
+    s.push('\n');
+    s.push_str("  ");
     s.push_str(report::USAGE);
     s.push_str("\n      Verify or execute the two-reading sensor report with a local monitor.\n");
-    s.push_str("  ");
-    s.push_str(execute::USAGE);
-    s.push_str("\n      Grant the first N input bytes and emit JSON lines.\n");
     s.push_str("  loom sidecar generate <file.parquet|file.lance|dataset.lance> [--version N]\n");
     s.push_str("  loom sidecar generate <file.safetensors> [--tensor NAME] [--format indexed|fixed-width]\n");
-    s.push_str("  loom sidecar embed <parquet_file> [program.substrait]          Embed sidecar inline (dev only)\n");
-    s.push_str("  loom sidecar embed-external <parquet_file> [program.substrait] Write external .substrait file\n");
-    s.push_str("  loom gen-ir <output.substrait|output.ron>                 Generate a Substrait Kernel or its RON source\n");
-    s.push_str("  loom convert <input> <output>                         Convert between a Substrait Kernel and RON source\n");
     s.push_str("  loom verify-plan <plan.substrait> [--stage validate|capabilities|authorize|all] [--table NAME]... [--input FILE] [--root N]\n");
-    s.push_str("  loom verify-l2core <program.ron|program.substrait|--sample>  Verify a Substrait Kernel or RON source\n");
     s.push_str("  loom help                                            Print this message\n");
     s
 }
@@ -168,10 +128,8 @@ fn verify_plan(mut args: impl Iterator<Item = String>) -> Result<(), String> {
 }
 
 fn sidecar_usage() -> String {
-    "USAGE: loom sidecar generate <file.parquet|file.lance|dataset.lance> [--version N]\n       loom sidecar generate <file.safetensors> [--tensor NAME] [--format indexed|fixed-width]\n       loom sidecar <embed|embed-external> <parquet_file> [program.substrait]".to_string()
+    "USAGE: loom sidecar generate <file.parquet|file.lance|dataset.lance> [--version N]\n       loom sidecar generate <file.safetensors> [--tensor NAME] [--format indexed|fixed-width]".to_string()
 }
-
-// ── sidecar ───────────────────────────────────────────────────────────────
 
 fn sidecar(mode: &str, args: Vec<String>) -> Result<(), String> {
     match mode {
@@ -201,8 +159,6 @@ fn sidecar(mode: &str, args: Vec<String>) -> Result<(), String> {
             }
             _ => Err(sidecar_usage()),
         },
-        "embed" => sidecar_embed(args),
-        "embed-external" => sidecar_embed_external(args),
         _ => Err(sidecar_usage()),
     }
 }
@@ -309,147 +265,4 @@ fn lance_index(root: &Path, version: Option<u64>) -> Result<SidecarOverlay, Stri
         inputs.push((bytes.len() as u64, compute_chunk_hash(&bytes)));
     }
     plan.overlay(inputs)
-}
-
-// Both storage modes use the same typed Plan and binding identity.
-fn bound_program(args: &[String]) -> Result<(&str, SidecarOverlay, String), String> {
-    let (parquet_path, program) = match args {
-        [path] => (path, default_sidecar_program()),
-        [path, file] if file.ends_with(".substrait") => (path, read_program(file)?),
-        _ => return Err(sidecar_usage()),
-    };
-    verify_program(&program)?;
-    let ir_bytes = encode_l2core_program(&program);
-    let identity = loom_ir_core::sidecar::compute_chunk_hash(&ir_bytes);
-    let bindings = chunk_bindings_from_parquet(Path::new(parquet_path), &identity)
-        .map_err(|e| format!("failed to compute chunk bindings: {e}"))?;
-    Ok((
-        parquet_path,
-        SidecarOverlay { ir_bytes, bindings },
-        identity,
-    ))
-}
-
-fn sidecar_embed(args: Vec<String>) -> Result<(), String> {
-    let (path, overlay, hash) = bound_program(&args)?;
-    embed_sidecar_into_parquet_file(Path::new(path), &overlay)
-        .map_err(|e| format!("failed to embed sidecar: {e}"))?;
-    eprintln!("WARNING: embed rewrites data pages via ArrowWriter (non-production).");
-    eprintln!("  For production, use metadata-only embed or the external sidecar model.");
-    println!("Embedded sidecar in {path}");
-    println!("Program content hash: {hash}");
-    Ok(())
-}
-
-/// Keep the Parquet file intact and write the bound plan next to it.
-fn sidecar_embed_external(args: Vec<String>) -> Result<(), String> {
-    let (path, overlay, hash) = bound_program(&args)?;
-    let plan = overlay.encode().map_err(|e| e.to_string())?;
-    let out = format!("{path}.substrait");
-    fs::write(&out, plan).map_err(|e| format!("failed to write {out}: {e}"))?;
-    println!("Wrote external Substrait plan: {out}");
-    println!("  original: {path} (unchanged)");
-    println!("Program content hash: {hash}");
-    Ok(())
-}
-
-fn gen_ir(path: &str) -> Result<(), String> {
-    let program = default_sidecar_program();
-    write_program(path, &program)?;
-    println!("Content hash: {}", program.content_hash());
-    Ok(())
-}
-
-fn convert_usage() -> String {
-    "USAGE: loom convert <input> <output>\n  input/output extensions: .substrait (Kernel plan) or .ron (source)".to_string()
-}
-
-fn read_program(input: &str) -> Result<L2CoreProgram, String> {
-    const LIMIT: u64 = 128 << 20;
-    let reader: Box<dyn Read> = match input {
-        "-" => Box::new(io::stdin()),
-        path if path.ends_with(".ron") || path.ends_with(".substrait") => {
-            Box::new(fs::File::open(path).map_err(|e| format!("open {input}: {e}"))?)
-        }
-        _ => return Err("expected .substrait or .ron source".into()),
-    };
-    let mut bytes = Vec::new();
-    reader
-        .take(LIMIT + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| format!("read {input}: {e}"))?;
-    if bytes.len() as u64 > LIMIT {
-        return Err(format!("program exceeds 128 MiB: {input}"));
-    }
-    // Local RON authoring uses the same Substrait lowering as distributed plans.
-    // A .substrait file is never retried as source text.
-    let source = input.ends_with(".ron")
-        || (input == "-"
-            && bytes
-                .iter()
-                .find(|b| !b.is_ascii_whitespace())
-                .is_some_and(|b| matches!(*b, b'(' | b'/' | b'#')));
-    if source {
-        let program =
-            ron::de::from_bytes(&bytes).map_err(|e| format!("RON parse error in {input}: {e}"))?;
-        bytes = encode_l2core_program(&program);
-    }
-    decode_l2core_program(&bytes)
-        .map_err(|e| format!("Substrait Kernel decode error in {input}: {e}"))
-}
-
-fn write_program(output: &str, program: &L2CoreProgram) -> Result<(), String> {
-    let bytes = if output.ends_with(".ron") {
-        ron::ser::to_string_pretty(program, ron::ser::PrettyConfig::default())
-            .map_err(|e| format!("RON serialization: {e}"))?
-            .into_bytes()
-    } else if output.ends_with(".substrait") {
-        encode_l2core_program(program)
-    } else {
-        return Err("expected .substrait or .ron output".into());
-    };
-    fs::write(output, bytes).map_err(|e| format!("write {output}: {e}"))?;
-    println!("Wrote {output}");
-    Ok(())
-}
-
-fn convert(input: &str, output: &str) -> Result<(), String> {
-    write_program(output, &read_program(input)?)
-}
-
-// Keep the constant-output demo separate from physical generation.
-fn default_sidecar_program() -> L2CoreProgram {
-    decode_l2core_program(include_bytes!("../../../assets/quickstart.substrait"))
-        .expect("the bundled quickstart Kernel must decode")
-}
-
-// ── verify-l2core ────────────────────────────────────────────────────────
-
-fn verify_l2core_cmd(mode: &str) -> Result<(), String> {
-    let program = match mode {
-        "--sample" => default_sidecar_program(),
-        path => {
-            let program = read_program(path)?;
-            println!("Substrait Kernel hash: {}", l2core_program_hash(&program));
-            program
-        }
-    };
-    verify_program(&program)?;
-    println!("Verification: passed");
-    Ok(())
-}
-
-fn verify_program(program: &L2CoreProgram) -> Result<(), String> {
-    let result = verify_l2_core(program);
-    if !result.is_ok() {
-        let mut error = String::from("Verification: failed");
-        for diag in result.diagnostics() {
-            error.push_str(&format!(
-                "\n  [{:?}] {}: {}",
-                diag.code, diag.path, diag.message
-            ));
-        }
-        return Err(error);
-    }
-    Ok(())
 }

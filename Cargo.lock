@@ -3589,8 +3589,6 @@ dependencies = [
 name = "loom-cli"
 version = "0.1.0"
 dependencies = [
- "arrow",
- "hex",
  "libc",
  "loom-ffi",
  "loom-ir-core",
@@ -3600,10 +3598,10 @@ dependencies = [
  "loom-sensor",
  "loom-sql",
  "reqwest",
- "ron",
  "serde",
  "serde_json",
  "sha2",
+ "substrait-l2core",
  "tempfile",
 ]
 
@@ -3746,13 +3744,11 @@ dependencies = [
 name = "loom-sensor"
 version = "0.1.0"
 dependencies = [
- "arrow-array",
  "libc",
- "loom-ffi",
- "loom-ir-core",
- "ron",
+ "prost",
  "seccompiler",
  "serde",
+ "substrait-l2core",
 ]
 
 [[package]]
@@ -3799,6 +3795,7 @@ dependencies = [
  "arrow-schema",
  "fastlanes",
  "loom-ffi",
+ "loom-ir-core",
  "loom-source-ingress",
  "vortex-array",
  "vortex-buffer",
@@ -5579,6 +5576,19 @@ dependencies = [
  "quote",
  "rustversion",
  "syn 2.0.117",
+]
+
+[[package]]
+name = "substrait-l2core"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "loom-ir-core",
+ "loom-sql",
+ "loom-substrait-scan",
+ "prost",
+ "prost-types",
+ "substrait-prost",
 ]
 
 [[package]]

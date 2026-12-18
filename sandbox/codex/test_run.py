@@ -1,6 +1,8 @@
 """Host boundary tests without a model, Docker, sensor or network."""
 
 import json
+from pathlib import Path
+import subprocess
 import unittest
 from unittest.mock import patch
 
@@ -46,6 +48,39 @@ class AgentBoundary(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 run.run("test", None)
             submit.assert_not_called()
+
+    def test_submit_generates_only_the_selected_l2s1_plan(self):
+        for rule, variant in [("any_negative", "normal"), ("both_negative", "both-negative")]:
+            calls = []
+
+            def invoke(command, **_):
+                calls.append(command)
+                if command[0] == run.GENERATOR:
+                    Path(command[2]).write_bytes(b"plan")
+                    return subprocess.CompletedProcess(command, 0)
+                return subprocess.CompletedProcess(
+                    command, 0, stdout=b'{"executed":true}'
+                )
+
+            with self.subTest(rule=rule), patch.object(
+                run.subprocess, "run", side_effect=invoke
+            ):
+                audit = run.submit({**self.request, "rule": rule}, "policy")
+            self.assertTrue(audit["executed"])
+            self.assertEqual(calls[0][:2], [run.GENERATOR, variant])
+            self.assertEqual(calls[0][2].name, "detect.plan")
+            self.assertEqual(calls[1][:4], [run.CLI, "execute", "--sandbox", "--plan"])
+            self.assertNotIn("convert", calls[1])
+
+    def test_generator_failure_never_invokes_broker(self):
+        with patch.object(
+            run.subprocess,
+            "run",
+            side_effect=subprocess.CalledProcessError(1, "detect"),
+        ) as invoke:
+            with self.assertRaises(subprocess.CalledProcessError):
+                run.submit(self.request, "policy")
+            self.assertEqual(invoke.call_count, 1)
 
 
 if __name__ == "__main__":

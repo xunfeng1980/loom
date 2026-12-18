@@ -1,7 +1,7 @@
 {
   "steps": [
     {"id": "input", "op": "file.read", "resource": "sensor", "offset": 0, "length": 8},
-    {"id": "result", "op": "ir.execute", "program": "detect.substrait", "input": "input"},
+    {"id": "result", "op": "ir.execute", "program": "detect.plan", "input": "input"},
     {"id": "report", "op": "http.post", "target": "monitor", "body": {"status": "$result.status"}}
   ]
 }

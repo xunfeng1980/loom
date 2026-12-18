@@ -2,7 +2,7 @@
 
 use loom_sql::{
     distribution::{compile_with_schema, kaitai, Capability, HostPolicy, Program},
-    Backend, Limits,
+    Backend, Cell, Limits,
 };
 use prost::Message;
 use serde_json::{json, to_value};
@@ -277,4 +277,47 @@ fn the_same_sql_can_read_big_endian_temperatures_and_fractional_values() {
             "{kind}"
         );
     }
+}
+
+#[test]
+fn f4_stays_fp32_through_projection_arithmetic_and_aggregates() {
+    let schema = SIMPLE.replace("s4", "f4le");
+    let p = Program::load(
+        &compile_with_schema(
+            "SELECT temperature, temperature + CAST(1 AS REAL) FROM sensor",
+            &schema,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let data = [20.25_f32, -0.0]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect::<Vec<_>>();
+    let rows = p.run(Some(&data), &Limits::default()).unwrap();
+    assert!(matches!(rows[0][0], Cell::Float(v) if v.get() == 20.25));
+    assert!(matches!(rows[0][1], Cell::Float(v) if v.get() == 21.25));
+    assert!(matches!(rows[1][0], Cell::Float(v) if v.get().to_bits() == 0));
+
+    let p = Program::load(
+        &compile_with_schema(
+            "SELECT sum(temperature), max(temperature), avg(temperature) FROM sensor",
+            &schema,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let rows = p.run(Some(&data), &Limits::default()).unwrap();
+    assert!(matches!(rows[0][0], Cell::Double(v) if v.get() == 20.25));
+    assert!(matches!(rows[0][1], Cell::Float(v) if v.get() == 20.25));
+    assert!(matches!(rows[0][2], Cell::Double(v) if v.get() == 10.125));
+
+    let p = Program::load(
+        &compile_with_schema("SELECT temperature * CAST(2 AS REAL) FROM sensor", &schema).unwrap(),
+    )
+    .unwrap();
+    let error = p
+        .run(Some(&f32::MAX.to_le_bytes()), &Limits::default())
+        .unwrap_err();
+    assert!(error.to_string().contains("REAL overflow"), "{error}");
 }

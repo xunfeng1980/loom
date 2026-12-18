@@ -92,13 +92,13 @@ fn recursive_state_and_exhaustion() {
     let q = compile(ACCUMULATOR, None).unwrap();
     assert!(q
         .execute_with(&Limits {
-            max_steps: 5,
+            max_steps: 48,
             ..Default::default()
         })
         .is_err());
     assert!(q
         .execute_with(&Limits {
-            max_steps: 6,
+            max_steps: 49,
             ..Default::default()
         })
         .is_ok());
@@ -150,6 +150,29 @@ fn budgets_are_shared_and_reset_each_run() {
         })
         .is_err());
     assert_eq!(q.execute().unwrap(), [[Some(9)]]);
+}
+
+#[test]
+fn expression_budget_includes_short_circuit_and_unselected_branches() {
+    let q = compile(
+        "SELECT FALSE AND (1 + 2 = 3), CASE WHEN TRUE THEN 1 ELSE 2 + 3 END",
+        None,
+    )
+    .unwrap();
+    assert!(q
+        .execute_with(&Limits {
+            max_steps: 14,
+            ..Default::default()
+        })
+        .is_err());
+    assert_eq!(
+        q.execute_with(&Limits {
+            max_steps: 15,
+            ..Default::default()
+        })
+        .unwrap(),
+        [[loom_sql::Cell::Bool(false), loom_sql::Cell::Int(1)]]
+    );
 }
 
 #[test]

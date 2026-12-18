@@ -239,26 +239,16 @@ def physical_types():
         message_factory.GetMessageClass(
             pool.FindMessageTypeByName(f"loom.physical.v1.{name}")
         )
-        for name in ("IndexedScan", "Bindings", "Kernel")
+        for name in ("IndexedScan", "Bindings")
     )
 
 
 def external_kernel(work):
-    # Construct the entire Plan outside Loom. The input holds a little-endian
-    # integer at byte 2, relative to a two-byte prefix.
+    # Construct legacy plans outside Loom. Both the bare extension and its
+    # bound form must be bind errors, even when all digest fields are valid.
     path = work / "external.bin"
     path.write_bytes(b"XX" + (42).to_bytes(4, "little"))
-    _, bindings_type, kernel_type = physical_types()
-    kernel = kernel_type(artifact_version=1)
-    kernel.capabilities.add(input=dict(id="src", offset=2, length=4))
-    kernel.capabilities.add(builder=dict(id="output_id", kind="I32", max_events=1))
-    kernel.budget.max_rows = kernel.budget.max_builder_events = 1
-    kernel.budget.max_input_bytes_read = 4
-    kernel.budget.max_steps = kernel.budget.max_constraint_count = 16
-    load = kernel.body.add().read_input
-    load.capability, load.bind = "src", "x"
-    load.offset.u64_value, load.width.u64_value = 0, 4
-    kernel.body.add(append_value=dict(builder="output_id", value=dict(var="x")))
+    _, bindings_type = physical_types()
 
     plan = Plan()
     plan.version.minor_number, plan.version.producer = 110, "python"
@@ -269,12 +259,13 @@ def external_kernel(work):
     read.base_schema.struct.nullability = Type.NULLABILITY_REQUIRED
     read.base_schema.struct.types.add().i32.nullability = Type.NULLABILITY_REQUIRED
     detail = read.extension_table.detail
-    detail.Pack(kernel)
+    detail.type_url = "type.googleapis.com/loom.physical.v1.Kernel"
+    detail.value = b"\x08\x01"  # legacy Kernel.artifact_version = 1
     plan.expected_type_urls.append(detail.type_url)
     out = Path(f"{path}.substrait")
     bare = plan.SerializeToString(deterministic=True)
     out.write_bytes(bare)
-    run([CLI, "verify-l2core", out])
+    sql(f"SELECT id FROM {scan(path)}", "rejected")
 
     bindings = bindings_type()
     binding = bindings.inputs.add(granule_id="src", offset=2, length=4)
@@ -283,12 +274,12 @@ def external_kernel(work):
     plan.advanced_extensions.enhancement.Pack(bindings)
     plan.expected_type_urls.append(plan.advanced_extensions.enhancement.type_url)
     out.write_bytes(plan.SerializeToString(deterministic=True))
-    assert sql(f"SELECT id FROM {scan(path)}").strip() == "42"
+    sql(f"SELECT count(*) FROM {scan(path)}", "failed")
     binding.ir_identity = "blake3:" + "0" * 64
     plan.advanced_extensions.enhancement.Pack(bindings)
     out.write_bytes(plan.SerializeToString(deterministic=True))
-    sql(f"SELECT count(*) FROM {scan(path)}", "IR identity changed")
-    print("PASS external Python Kernel, input window, public schema and plan identity")
+    sql(f"SELECT count(*) FROM {scan(path)}", "failed")
+    print("PASS bare and bound external legacy Kernel plans fail closed")
 
 
 def indexed_columns(path):
@@ -296,7 +287,7 @@ def indexed_columns(path):
     assert plan.version.minor_number == 110
     (relation,) = plan.relations
     read = relation.root.input.read
-    indexed_type, bindings_type, _ = physical_types()
+    indexed_type, bindings_type = physical_types()
     indexed = indexed_type()
     bindings = bindings_type()
     assert read.extension_table.detail.Unpack(indexed)

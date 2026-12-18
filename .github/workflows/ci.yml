@@ -85,6 +85,7 @@ jobs:
       - name: Check decoder dependencies and FFI invariants
         run: |
           bash scripts/check-core-invariants.sh
+          python3 conformance/formal/check-production-residue.py
           bash contrib/duckdb-ext/tests/check-abi.sh
 
       - uses: actions/setup-python@v5
@@ -260,6 +261,20 @@ jobs:
 
       - name: Run verifier gate
         run: bash scripts/full-verifier-test.sh
+
+  l2core-reference:
+    name: Independent legacy L2Core reference tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned Rust and Lean toolchains
+        run: |
+          rustup show active-toolchain
+          sudo apt-get update -y
+          sudo apt-get install -y elan protobuf-compiler
+          elan toolchain install "$(cat lean-toolchain)"
+      - name: Test only the explicit reference manifest
+        run: bash conformance/formal/run-reference-tests.sh
 
   # ---------------------------------------------------------------------------
   # Job 3: kloom — K Framework spec-oracle differential gate.

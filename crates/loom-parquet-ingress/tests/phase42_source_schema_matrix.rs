@@ -46,22 +46,29 @@ fn dev_time_parquet_lmc2_bytes(path: &Path) -> Result<Vec<u8>, String> {
     let file = File::open(path).map_err(|e| format!("open: {e}"))?;
     let builder = ParquetRecordBatchReaderBuilder::try_new(file)
         .map_err(|e| format!("parquet reader: {e}"))?;
-    let reader = builder.build().map_err(|e| format!("parquet reader: {e}"))?;
-    let batches: Vec<RecordBatch> =
-        reader.map(|r| r.map_err(|e| format!("read: {e}"))).collect::<Result<_, _>>()?;
-    let schema = batches.first().map(RecordBatch::schema).ok_or("no batches")?;
+    let reader = builder
+        .build()
+        .map_err(|e| format!("parquet reader: {e}"))?;
+    let batches: Vec<RecordBatch> = reader
+        .map(|r| r.map_err(|e| format!("read: {e}")))
+        .collect::<Result<_, _>>()?;
+    let schema = batches
+        .first()
+        .map(RecordBatch::schema)
+        .ok_or("no batches")?;
     let semantic = batches
         .iter()
         .map(ArrowSemanticBatch::from_record_batch)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| format!("batch: {e}"))?;
-    let payload = ArrowSemanticPayload::try_new(schema, semantic)
-        .map_err(|e| format!("payload: {e}"))?;
+    let payload =
+        ArrowSemanticPayload::try_new(schema, semantic).map_err(|e| format!("payload: {e}"))?;
     encode_arrow_semantic_container_payload(&payload).map_err(|e| format!("encode: {e}"))
 }
 
 fn assert_lmc2_verifier_accepts(path: &Path) {
-    let artifact_bytes = dev_time_parquet_lmc2_bytes(path).expect("Parquet source should emit LMC2");
+    let artifact_bytes =
+        dev_time_parquet_lmc2_bytes(path).expect("Parquet source should emit LMC2");
     let report = verify_artifact(
         &artifact_bytes,
         &L2KernelRegistry::default_for_mvp0(),

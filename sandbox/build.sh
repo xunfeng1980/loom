@@ -14,8 +14,9 @@ esac
 target="$arch-unknown-linux-musl"
 export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld
 export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld
+cargo build --locked --release --no-default-features -p loom-sensor --example detect
 # Avoid a cross C compiler for BLAKE3.
-cargo build --locked --release --target "$target" -p loom-ir-core --features blake3/pure -p loom-sensor
+cargo build --locked --release --no-default-features --target "$target" -p loom-ir-core --features blake3/pure -p loom-sensor
 context="$(mktemp -d)"
 trap 'rm -rf "$context"' EXIT
 cp sandbox/Dockerfile "$context/"

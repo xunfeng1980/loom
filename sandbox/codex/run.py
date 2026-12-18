@@ -13,6 +13,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 ASSETS = ROOT / "assets/sensor-report"
 CLI = ROOT / "target/release/loom"
+GENERATOR = ROOT / "target/release/examples/detect"
 IMAGE = "loom-codex:local"
 LIMIT = 512
 FIELDS = json.loads((HERE / "intent.schema.json").read_text())["properties"]
@@ -100,24 +101,17 @@ def propose(prompt):
 
 
 def submit(intent, policy):
-    # Only fixed trusted assets can become programs. The model supplies four
-    # typed fields. It has no authority to choose paths, URLs or CLI options.
+    # Only fixed trusted generator variants can become programs. The model supplies
+    # four typed fields. It cannot choose paths, URLs or CLI options.
     plan = json.loads((ASSETS / "task.json").read_text())
     plan["steps"][0].update(resource=intent["resource"], length=intent["length"])
     plan["steps"][2]["target"] = intent["target"]
-    program = (ASSETS / "detect.ron").read_text()
-    if intent["rule"] == "both_negative":
-        expr = 'Min(Var("a"), Var("b"))'
-        if program.count(expr) != 1:
-            raise RuntimeError("unexpected sensor template")
-        program = program.replace(expr, 'Max(Var("a"), Var("b"))')
+    variant = "both-negative" if intent["rule"] == "both_negative" else "normal"
     with tempfile.TemporaryDirectory() as tmp:
         task = Path(tmp) / "task.json"
         task.write_text(json.dumps(plan))
-        source = task.parent / "detect.ron"
-        source.write_text(program)
         subprocess.run(
-            [CLI, "convert", source, task.parent / "detect.substrait"],
+            [GENERATOR, variant, task.parent / "detect.plan"],
             stdout=subprocess.DEVNULL,
             check=True,
             timeout=12,

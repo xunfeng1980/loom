@@ -60,22 +60,26 @@ explicitly, use `loom_scan('values.parquet', substrait := 'plans/values.substrai
   The [version matrix](duckdb-file-versions.md) compares nine files with
   their reference readers.
 
-## Try a handwritten plan
+## Try a generated plan
 
-The bundled [example](../assets/quickstart.ron) emits five rows of constants
-to demonstrate Arrow output. The bundled Parquet file uses compression and
-dictionary encoding outside the generator's supported subset. The example
-uses that file only to demonstrate binding a plan.
+The bundled [quickstart](../assets/quickstart.substrait) is an L2S1
+VirtualTable that the standalone CLI can run without an input:
 
 ```sh
-target/release/loom convert assets/quickstart.ron target/quickstart.substrait
-target/release/loom verify-l2core target/quickstart.substrait
-cp assets/data.parquet target/quickstart.parquet
-target/release/loom sidecar embed-external target/quickstart.parquet target/quickstart.substrait
-duckdb -unsigned -c "
-LOAD '$(pwd)/contrib/duckdb-ext/build/loom.duckdb_extension';
-SELECT out_name, count(*), min(out_id)
-FROM loom_scan('target/quickstart.parquet') GROUP BY out_name;"
+target/release/loom run assets/quickstart.substrait
 ```
 
-Expect one group, `hello`, with five rows and a minimum ID of 42.
+For a supported Parquet or Lance layout, generate typed Indexed spans and their
+file bindings from the original file, then query that sidecar:
+
+```sh
+cp assets/data.parquet target/example.parquet
+target/release/loom sidecar generate target/example.parquet
+duckdb -unsigned -c "
+LOAD '$(pwd)/contrib/duckdb-ext/build/loom.duckdb_extension';
+SELECT * FROM loom_scan('target/example.parquet') LIMIT 5;"
+```
+
+The bundled Parquet file may use compression or dictionary encoding outside
+the generator's supported subset; in that case generation fails closed. Legacy
+RON and Kernel sidecars are not alternative inputs to this path.

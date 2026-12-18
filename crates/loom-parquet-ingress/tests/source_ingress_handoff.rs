@@ -44,54 +44,112 @@ fn dev_time_parquet_oracle(path: &Path) -> Result<Vec<RecordBatch>, String> {
     let file = File::open(path).map_err(|e| format!("open: {e}"))?;
     let builder = ParquetRecordBatchReaderBuilder::try_new(file)
         .map_err(|e| format!("parquet reader build: {e}"))?;
-    let reader = builder.build().map_err(|e| format!("parquet reader: {e}"))?;
-    reader.map(|r| r.map_err(|e| format!("parquet read: {e}"))).collect()
+    let reader = builder
+        .build()
+        .map_err(|e| format!("parquet reader: {e}"))?;
+    reader
+        .map(|r| r.map_err(|e| format!("parquet read: {e}")))
+        .collect()
 }
 
 /// Dev-time packaging helper: replicates old dev_time_emit_lmc2.
 fn dev_time_emit_lmc2(path: &Path) -> Result<SourceIngressAcceptedArtifact, SourceIngressReport> {
     let source_facts = parquet_source_facts_from_path(path)?;
     let batches = dev_time_parquet_oracle(path).map_err(|msg| {
-        SourceIngressReport::unsupported(Some(source_facts.clone()),
-            SourceDiagnostic::new(SourceDiagnosticCode::UnsupportedConversion, "$.oracle", msg))
+        SourceIngressReport::unsupported(
+            Some(source_facts.clone()),
+            SourceDiagnostic::new(SourceDiagnosticCode::UnsupportedConversion, "$.oracle", msg),
+        )
     })?;
     let schema = batches.first().map(RecordBatch::schema).ok_or_else(|| {
-        SourceIngressReport::unsupported(Some(source_facts.clone()),
-            SourceDiagnostic::new(SourceDiagnosticCode::UnsupportedConversion, "$.oracle", "oracle produced no batches"))
+        SourceIngressReport::unsupported(
+            Some(source_facts.clone()),
+            SourceDiagnostic::new(
+                SourceDiagnosticCode::UnsupportedConversion,
+                "$.oracle",
+                "oracle produced no batches",
+            ),
+        )
     })?;
-    let semantic_batches = batches.iter().map(ArrowSemanticBatch::from_record_batch)
-        .collect::<Result<Vec<_>, _>>().map_err(|err| {
-            SourceIngressReport::unsupported(Some(source_facts.clone()),
-                SourceDiagnostic::new(SourceDiagnosticCode::UnsupportedConversion, "$.oracle", format!("ArrowSemanticBatch: {err}")))
+    let semantic_batches = batches
+        .iter()
+        .map(ArrowSemanticBatch::from_record_batch)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|err| {
+            SourceIngressReport::unsupported(
+                Some(source_facts.clone()),
+                SourceDiagnostic::new(
+                    SourceDiagnosticCode::UnsupportedConversion,
+                    "$.oracle",
+                    format!("ArrowSemanticBatch: {err}"),
+                ),
+            )
         })?;
     let payload = ArrowSemanticPayload::try_new(schema, semantic_batches).map_err(|err| {
-        SourceIngressReport::unsupported(Some(source_facts.clone()),
-            SourceDiagnostic::new(SourceDiagnosticCode::UnsupportedConversion, "$.oracle", format!("ArrowSemanticPayload: {err}")))
+        SourceIngressReport::unsupported(
+            Some(source_facts.clone()),
+            SourceDiagnostic::new(
+                SourceDiagnosticCode::UnsupportedConversion,
+                "$.oracle",
+                format!("ArrowSemanticPayload: {err}"),
+            ),
+        )
     })?;
     let artifact_bytes = encode_arrow_semantic_container_payload(&payload).map_err(|err| {
-        SourceIngressReport::unsupported(Some(source_facts.clone()),
-            SourceDiagnostic::new(SourceDiagnosticCode::UnsupportedConversion, "$.oracle", format!("LMC2 encoding: {err}")))
+        SourceIngressReport::unsupported(
+            Some(source_facts.clone()),
+            SourceDiagnostic::new(
+                SourceDiagnosticCode::UnsupportedConversion,
+                "$.oracle",
+                format!("LMC2 encoding: {err}"),
+            ),
+        )
     })?;
     let registry = L2KernelRegistry::default_for_mvp0();
     let verification = verify_artifact(&artifact_bytes, &registry, &Default::default());
     if verification.status() != ArtifactVerificationStatus::Accepted {
-        return Err(SourceIngressReport::unsupported(Some(source_facts.clone()),
-            SourceDiagnostic::new(SourceDiagnosticCode::UnsupportedConversion, "$.artifact",
-                format!("verification: {}", verification.status().as_str()))));
+        return Err(SourceIngressReport::unsupported(
+            Some(source_facts.clone()),
+            SourceDiagnostic::new(
+                SourceDiagnosticCode::UnsupportedConversion,
+                "$.artifact",
+                format!("verification: {}", verification.status().as_str()),
+            ),
+        ));
     }
-    let artifact_facts = verification.facts().expect("accepted artifact verification exposes facts");
-    let artifact_summary = SourceArtifactVerificationSummary::accepted(artifact_bytes.len(),
-        format!("{} verifier accepted {}", artifact_facts.artifact_kind,
-            artifact_facts.payload_kind.as_deref().unwrap_or("unknown payload")));
+    let artifact_facts = verification
+        .facts()
+        .expect("accepted artifact verification exposes facts");
+    let artifact_summary = SourceArtifactVerificationSummary::accepted(
+        artifact_bytes.len(),
+        format!(
+            "{} verifier accepted {}",
+            artifact_facts.artifact_kind,
+            artifact_facts
+                .payload_kind
+                .as_deref()
+                .unwrap_or("unknown payload")
+        ),
+    );
     let row_count = batches.iter().map(|b| b.num_rows() as u64).sum();
     let mut oracle = SourceOracleEvidence::accepted(SourceOracleStrategy::ArrowScan, row_count);
     oracle.nulls_checked = true;
-    oracle.notes.push("dev-time Parquet arrow scan oracle evidence only".to_string());
-    let report = SourceIngressReport::accepted(source_facts, SourceEmissionKind::ArrowSemantic,
-        SourceEmissionDisposition::SemanticArrow, SourceLoweringDisposition::InterpreterOnly,
-        artifact_summary, oracle)
-        .expect("accepted Parquet semantic facts map to an accepted source report");
-    Ok(SourceIngressAcceptedArtifact { bytes: artifact_bytes, report })
+    oracle
+        .notes
+        .push("dev-time Parquet arrow scan oracle evidence only".to_string());
+    let report = SourceIngressReport::accepted(
+        source_facts,
+        SourceEmissionKind::ArrowSemantic,
+        SourceEmissionDisposition::SemanticArrow,
+        SourceLoweringDisposition::InterpreterOnly,
+        artifact_summary,
+        oracle,
+    )
+    .expect("accepted Parquet semantic facts map to an accepted source report");
+    Ok(SourceIngressAcceptedArtifact {
+        bytes: artifact_bytes,
+        report,
+    })
 }
 
 fn single_i32_path(temp: &TempDir) -> std::path::PathBuf {
@@ -163,8 +221,7 @@ fn assert_lmc2_matches_arrow_oracle(path: &Path, bytes: &[u8]) {
 fn accepted_single_column_handoff_is_verifier_routed_lmc2() {
     let temp = TempDir::new().expect("tempdir");
     let path = single_i32_path(&temp);
-    let accepted =
-        dev_time_emit_lmc2(&path).expect("accepted Parquet handoff");
+    let accepted = dev_time_emit_lmc2(&path).expect("accepted Parquet handoff");
 
     assert!(!accepted.bytes.is_empty());
     assert!(accepted.bytes.starts_with(b"LMC2"));
@@ -206,8 +263,7 @@ fn accepted_single_column_handoff_is_verifier_routed_lmc2() {
 fn accepted_table_handoff_is_verifier_routed_lmc2_and_arrow_equivalent() {
     let temp = TempDir::new().expect("tempdir");
     let path = primitive_table_path(&temp);
-    let accepted =
-        dev_time_emit_lmc2(&path).expect("accepted Parquet handoff");
+    let accepted = dev_time_emit_lmc2(&path).expect("accepted Parquet handoff");
 
     assert!(!accepted.bytes.is_empty());
     assert!(accepted.bytes.starts_with(b"LMC2"));
@@ -237,8 +293,7 @@ fn accepted_table_handoff_is_verifier_routed_lmc2_and_arrow_equivalent() {
 fn accepted_handoff_records_arrow_scan_oracle_evidence() {
     let temp = TempDir::new().expect("tempdir");
     let path = primitive_table_path(&temp);
-    let accepted =
-        dev_time_emit_lmc2(&path).expect("accepted Parquet handoff");
+    let accepted = dev_time_emit_lmc2(&path).expect("accepted Parquet handoff");
 
     let oracle = accepted
         .report
@@ -267,8 +322,7 @@ fn nullable_extension_nested_and_string_paths_emit_semantic_lmc2() {
     .expect("nullable batch");
     let nullable_path = parquet_path_for_batch(&temp, "nullable", nullable);
 
-    let accepted = dev_time_emit_lmc2(&nullable_path)
-        .expect("nullable Parquet emits LMC2");
+    let accepted = dev_time_emit_lmc2(&nullable_path).expect("nullable Parquet emits LMC2");
     assert_eq!(accepted.report.status, SourceIngressStatus::Accepted);
     assert_lmc2_matches_arrow_oracle(&nullable_path, &accepted.bytes);
 
@@ -287,8 +341,7 @@ fn nullable_extension_nested_and_string_paths_emit_semantic_lmc2() {
     )
     .expect("extension batch");
     let extension_path = parquet_path_for_batch(&temp, "extension", extension);
-    let accepted = dev_time_emit_lmc2(&extension_path)
-        .expect("extension Parquet emits LMC2");
+    let accepted = dev_time_emit_lmc2(&extension_path).expect("extension Parquet emits LMC2");
     assert_lmc2_matches_arrow_oracle(&extension_path, &accepted.bytes);
 
     let nested_field = Arc::new(Field::new("nested_id", DataType::Int32, false));
@@ -303,8 +356,7 @@ fn nullable_extension_nested_and_string_paths_emit_semantic_lmc2() {
     )]));
     let nested = RecordBatch::try_new(nested_schema, vec![nested_array]).expect("nested batch");
     let nested_path = parquet_path_for_batch(&temp, "nested", nested);
-    let accepted = dev_time_emit_lmc2(&nested_path)
-        .expect("nested Parquet emits LMC2");
+    let accepted = dev_time_emit_lmc2(&nested_path).expect("nested Parquet emits LMC2");
     assert_lmc2_matches_arrow_oracle(&nested_path, &accepted.bytes);
 
     let string_schema = Arc::new(Schema::new(vec![Field::new("name", DataType::Utf8, false)]));
@@ -314,8 +366,7 @@ fn nullable_extension_nested_and_string_paths_emit_semantic_lmc2() {
     )
     .expect("string batch");
     let string_path = parquet_path_for_batch(&temp, "string", string);
-    let accepted = dev_time_emit_lmc2(&string_path)
-        .expect("string Parquet emits LMC2");
+    let accepted = dev_time_emit_lmc2(&string_path).expect("string Parquet emits LMC2");
     assert_lmc2_matches_arrow_oracle(&string_path, &accepted.bytes);
 }
 
@@ -324,8 +375,7 @@ fn malformed_path_returns_rejected_report_without_artifact_bytes() {
     let temp = TempDir::new().expect("tempdir");
     let malformed = temp.path().join("malformed.parquet");
     std::fs::write(&malformed, b"not a parquet file").expect("write malformed bytes");
-    let report = dev_time_emit_lmc2(&malformed)
-        .expect_err("malformed Parquet is rejected");
+    let report = dev_time_emit_lmc2(&malformed).expect_err("malformed Parquet is rejected");
     assert_eq!(report.status, SourceIngressStatus::Rejected);
     assert!(report.facts.is_none());
     assert_eq!(report.diagnostics[0].code, SourceDiagnosticCode::ReadFailed);

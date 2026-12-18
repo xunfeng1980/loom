@@ -49,10 +49,11 @@ impl<'a> Aggregate<'a> {
         })
     }
 
-    fn update(&mut self, q: &Query, row: &[Cell]) -> Result<()> {
+    fn update(&mut self, q: &Query, row: &[Cell], steps_left: &mut usize) -> Result<()> {
+        *steps_left = steps_left.checked_sub(1).context("step budget exceeded")?;
         for (state, m) in self.states.iter_mut().zip(&self.measures) {
             let value = match m.expr {
-                Some(x) => q.eval(x, row)?,
+                Some(x) => eval_charged(q, x, row, steps_left)?,
                 None => Bool(true),
             };
             state.add(m, value)?;
@@ -86,6 +87,13 @@ impl<'a> Aggregate<'a> {
             })
             .collect()
     }
+}
+
+fn eval_charged(q: &Query, x: &Expression, row: &[Cell], steps_left: &mut usize) -> Result<Cell> {
+    *steps_left = steps_left
+        .checked_sub(expression_steps(x)?)
+        .context("step budget exceeded")?;
+    q.eval(x, row)
 }
 
 enum Stage<'a> {
@@ -178,21 +186,29 @@ impl<'a> Pipeline<'a> {
         for stage in &mut self.stages {
             match stage {
                 Stage::Filter(test) => {
-                    if self.query.eval(test, row)? != Bool(true) {
+                    self.steps_left = self
+                        .steps_left
+                        .checked_sub(1)
+                        .context("step budget exceeded")?;
+                    if eval_charged(self.query, test, row, &mut self.steps_left)? != Bool(true) {
                         return Ok(());
                     }
                 }
                 Stage::Project(exprs, buf) => {
+                    self.steps_left = self
+                        .steps_left
+                        .checked_sub(1)
+                        .context("step budget exceeded")?;
                     buf.clear();
                     for x in *exprs {
-                        buf.push(self.query.eval(x, row)?);
+                        buf.push(eval_charged(self.query, x, row, &mut self.steps_left)?);
                     }
                     row = buf;
                 }
             }
         }
         if let Some(a) = &mut self.aggregate {
-            a.update(self.query, row)
+            a.update(self.query, row, &mut self.steps_left)
         } else {
             let owned = row.to_vec();
             self.store(owned)
@@ -216,6 +232,10 @@ impl<'a> Pipeline<'a> {
 
     fn flush(&mut self, emit: &mut Output<'_>) -> Result<()> {
         if let Some(a) = &mut self.aggregate {
+            self.steps_left = self
+                .steps_left
+                .checked_sub(1)
+                .context("step budget exceeded")?;
             let row = a.finish()?;
             self.store(row)?;
         }

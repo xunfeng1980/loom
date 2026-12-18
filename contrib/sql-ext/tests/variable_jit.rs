@@ -87,11 +87,12 @@ fn limits_charge_every_consumed_field_even_on_filtered_rows() {
     // Group, four fields, seven temperature and three humidity predicate
     // terms, and the size reference make 16 steps per input row.
     let l = Limits {
-        max_steps: 80,
+        max_steps: 113,
         ..Limits::default()
     };
+    let jit_limits = Limits { max_steps: 80, ..l };
     assert_eq!(
-        q.run(Some(DATA), &l).unwrap().rows,
+        q.run(Some(DATA), &jit_limits).unwrap().rows,
         p.run(Some(DATA), &l).unwrap()
     );
     for tight in [

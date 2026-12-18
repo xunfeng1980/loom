@@ -11,10 +11,12 @@ programs can run on the bounded interpreter, optional LLVM JIT, or DuckDB
 adapters, depending on the plan and build features.
 
 Current public wire format: **Substrait 0.110.0 Protobuf**. The main paths are
-read-only relational `Plan`, portable `loom-program/1`, typed physical read
-extensions, scalar `ExtendedExpression`, and resumable record decoding. The
-standalone ARM64 Linux runtime needs no SQL parser, YAML parser, DuckDB, LLVM,
-Python, shared libraries, or compiler.
+the `substrait-l2core/1` L2S1 profile, read-only relational `Plan`, portable
+`loom-program/1`, typed physical read extensions, scalar `ExtendedExpression`,
+and resumable record decoding. L2S1 accepts host-bound `NamedTable`, embedded
+`VirtualTable`, and registered `ExtensionTable` reads. The standalone ARM64
+Linux runtime needs no SQL parser, YAML parser, DuckDB, LLVM, Python, shared
+libraries, or compiler.
 
 **Core value:** Ship the decoder with the data without giving the producer
 control of host paths, capabilities, executor selection, or resource limits.
@@ -31,9 +33,11 @@ fall back to another backend.
 - Lean and K cover scoped models and differential traces. Parsers, Rust code,
   generated native code, Arrow ABI, and format readers remain outside those proofs.
 - BLAKE3 digests detect accidental changes; they do not authenticate a producer.
-- L2IR, LIX1, the custom scalar wire format, and the old `.loom` container path
-  are retired public formats. The verified internal Kernel/L2Core model remains.
-  Regenerate old artifacts as Substrait instead of recreating retired codecs.
+- L2IR, LIX1, the custom scalar wire format, the old `.loom` container path and
+  the production Kernel/L2Core route are retired. Bare and bound legacy Kernel
+  plans must fail closed with no interpreter, JIT, FFI, DuckDB or host-native
+  fallback. The old implementation and scoped Lean/K models are reference-only;
+  regenerate old artifacts as standard Substrait instead of recreating codecs.
 
 ### Constraints
 
@@ -49,6 +53,11 @@ fall back to another backend.
 - **Native boundary:** Keep `unsafe` confined to FFI/JIT adapters, document every
   pointer and buffer invariant, and differential-test generated code against the
   interpreter. Do not claim formal correctness for generated native code.
+- **Single production path:** `substrait-l2core` owns L2S1 execution.
+  `contrib/l2core-reference` is excluded from the default workspace and may only
+  be run through its explicit manifest. Production source and normal/build
+  dependencies must not reference the legacy Kernel decoder, interpreter or
+  full verifier. Keep legacy rejection fixtures in test directories.
 - **Scope discipline:** Prefer narrow, verified vertical slices over broad format
   coverage or unverified execution paths.
 
@@ -104,15 +113,17 @@ points; see the rationale in `Cargo.toml` and `crates/loom-ffi`.
 
 | Path | Responsibility |
 | --- | --- |
-| `crates/loom-ir-core` | Verified internal Kernel/L2Core model, structural/full verification, shared execution control types, sidecar routing, host-neutral runtime ABI |
-| `crates/loom-substrait-scan` | Typed physical scan extensions, checked record layouts, buffered and resumable decoding |
+| `crates/substrait-l2core` | Production `substrait-l2core/1` L2S1 profile, canonical Substrait validation, NamedTable/VirtualTable/ExtensionTable requirements and bounded evaluator |
+| `crates/loom-ir-core` | Shared Substrait relational validation, Indexed types and checks, execution control types and host-neutral runtime ABI; no legacy Kernel execution |
+| `crates/loom-substrait-scan` | Typed physical scan extensions, checked Record layouts, buffered and resumable decoding |
 | `crates/loom-mcap-ingress` | Host-owned, bounded MCAP container and uncompressed-chunk validation; compressed payloads remain outside M1 |
-| `crates/loom-ffi` | Interpreter, Arrow/vector readers, scalar lowering and C ABI |
+| `crates/loom-ffi` | Supported Indexed/Arrow readers, scalar lowering and C ABI without legacy Kernel fallback |
 | `crates/loom-cli` | Plan generation, validation, inspection and DuckDB-facing CLI |
 | `contrib/sql-ext` | Optional SQL/Kaitai compilers, portable `Program`, policy, interpreter, JIT, streaming/window events and DuckDB adapters |
 | `contrib/duckdb-ext` | C++ DuckDB extension and its thin Rust boundary |
-| `contrib/kloom` | Scoped K and Lean semantics and differential checks |
-| `conformance` | Versioned portable fixtures, backend parity, real-producer Kaitai and MCAP samples, formal evidence coverage |
+| `contrib/kloom` | Scoped reference K and Lean semantics, pure-append refinement and differential checks; no production dependency |
+| `contrib/l2core-reference` | Independent legacy L2Core verifier/interpreter/JIT test oracle, outside the default workspace |
+| `conformance` | Versioned portable fixtures, backend parity, real-producer Kaitai and MCAP samples, production/reference evidence coverage and single-path guards |
 | `fuzz` | Independent cargo-fuzz workspace for interpreter/JIT differential checks; never a production dependency |
 | `assets` | Runnable plans, example inputs and shared version fixtures |
 | `scripts` | Build, integration, distribution and large-stream checks |
@@ -123,6 +134,7 @@ profiles, and `docs/program-distribution.md` for portable execution and streamin
 ### Common focused checks
 
 ```sh
+cargo test --release --locked -p substrait-l2core --no-default-features
 cargo test --release --locked -p loom-substrait-scan
 cargo test --release --locked -p loom-sql --no-default-features --features portable
 cargo test --release --locked -p loom-sql --features jit
@@ -132,6 +144,8 @@ node conformance/kaitai/check.cjs --offline --jit
 node conformance/kaitai/real-check.cjs --offline --suite core
 python3 conformance/mcap/check.py
 python3 conformance/formal/check_coverage.py
+python3 conformance/formal/check-production-residue.py
+bash conformance/formal/run-reference-tests.sh
 python3 scripts/stream-input.py
 ```
 

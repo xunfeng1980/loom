@@ -457,7 +457,11 @@ fn measure(b: &mut Binder, f: &Function) -> Result<(pb::aggregate_rel::Measure, 
             bail!("expected one aggregate argument")
         };
         let (mut x, t) = b.scalar(arg, 0)?;
-        let k = t.kind.concrete();
+        let mut k = t.kind.concrete();
+        if n == "sum" && k == K::Float {
+            x = cast((x, t), K::Double.ty(t.nullable));
+            k = K::Double;
+        }
         let (lib, sig, out) = match n.as_str() {
             "count" => (
                 "aggregate_generic",
@@ -467,7 +471,7 @@ fn measure(b: &mut Binder, f: &Function) -> Result<(pb::aggregate_rel::Measure, 
             "min" | "max" | "sum" => (
                 "arithmetic",
                 format!("{n}:{}", k.numeric()?),
-                if n == "sum" && k != K::Double {
+                if n == "sum" && matches!(k, K::I32 | K::I64) {
                     K::I64
                 } else {
                     k
@@ -726,6 +730,7 @@ fn schema_table(mut reader: Plan, plan: &mut Plan) -> Result<Table> {
         let (k, n) = match &t.kind {
             Some(ty::Kind::I32(x)) => (K::I32, x.nullability),
             Some(ty::Kind::I64(x)) => (K::I64, x.nullability),
+            Some(ty::Kind::Fp32(x)) => (K::Float, x.nullability),
             Some(ty::Kind::Fp64(x)) => (K::Double, x.nullability),
             Some(ty::Kind::String(x)) => (K::Text, x.nullability),
             Some(ty::Kind::Bool(x)) => (K::Bool, x.nullability),

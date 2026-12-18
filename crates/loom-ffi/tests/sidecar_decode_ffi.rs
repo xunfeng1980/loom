@@ -1,197 +1,217 @@
-//! End-to-end FFI test for `loom_decode` (Plan 2).
-//!
-//! Builds a real sidecar overlay that passes all four routing gates, calls the
-//! C ABI entry point, and asserts the Loom-native path now returns a non-empty
-//! **bare Arrow IPC stream** that reads back correctly — then frees both
-//! outputs through the C ABI free functions (no-leak / double-free contract).
+//! Typed sidecar extraction and fail-closed legacy Kernel rejection.
 
-use std::ffi::{c_char, CStr};
+use std::ffi::{c_void, CString};
 
-use arrow_array::{Array, Int32Array};
-
-use loom_ffi::ffi::{
-    loom_decode, loom_decode_carray, loom_free_bytes,
-    loom_free_cstr,
+use arrow::ffi::{from_ffi, FFI_ArrowArray, FFI_ArrowSchema};
+use arrow_array::Int32Array;
+use arrow_schema::{DataType, Schema};
+use loom_ffi::decode_program::loom_decode_verify;
+use loom_ffi::ffi::{loom_extract, loom_free_bytes};
+use loom_ffi::indexed_scan::{
+    loom_index_close, loom_index_open, loom_index_read, loom_substrait_is_bound,
+    loom_substrait_open, LoomIndex,
 };
-use loom_ir_core::l2_core::{
-    Capability, InputSliceCapability, L2CoreProgram, L2CoreStmt, L2DataType,
-    OutputBuilderCapability, ResourceBudget, ScalarExpr, ScalarValue,
-};
-use loom_ir_core::substrait::{encode_l2core_program, l2core_program_hash};
-use loom_ir_core::sidecar::{compute_chunk_hash, ChunkBinding, SidecarOverlay};
+use loom_ir_core::indexed::{Field, Group, Kind, Plan, Span};
+use loom_ir_core::sidecar::compute_chunk_hash;
+use loom_ir_core::substrait;
+use prost::Message;
+use substrait_prost::extensions::AdvancedExtension;
 
-/// A verifier-accepted program that appends a constant i32 ten times. It needs
-/// no input reads, so it isolates the decode→IPC path from input windowing.
-fn const_append_program(rows: u64, host_len: u64) -> L2CoreProgram {
-    L2CoreProgram {
-        artifact_version: 1,
-        required_features: vec!["l2core.copy.v0".to_string()],
-        optional_features: vec![],
-        capabilities: vec![
-            Capability::InputSlice(InputSliceCapability {
-                id: "input".to_string(),
-                offset: 0,
-                length: host_len,
-            }),
-            Capability::OutputBuilder(OutputBuilderCapability {
-                id: "output".to_string(),
-                arrow_type: L2DataType::Int32,
-                nullable: false,
-                max_events: rows,
-            }),
-        ],
-        resource_budget: ResourceBudget::bounded_rows(rows),
-        body: vec![L2CoreStmt::ForRange {
-            index: "i".to_string(),
-            start: ScalarExpr::Const(ScalarValue::UInt64(0)),
-            end: ScalarExpr::Const(ScalarValue::UInt64(rows)),
-            body: vec![L2CoreStmt::AppendValue {
-                builder: "output".to_string(),
-                value: ScalarExpr::Const(ScalarValue::Int32(42)),
-            }],
+fn indexed_fixture() -> (tempfile::NamedTempFile, Vec<i32>, Vec<u8>) {
+    let values: Vec<i32> = vec![5, 6, 7, 8];
+    let host: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), &host).unwrap();
+    let plan = Plan {
+        version: None,
+        sources: vec![String::new()],
+        fields: vec![Field {
+            name: "id".into(),
+            kind: Kind::I32,
+            nullable: false,
+            dimension: 0,
         }],
+        groups: vec![Group {
+            file: 0,
+            rows: values.len() as u64,
+            columns: vec![vec![Span(Some(0), 4, values.len() as u64, None)]],
+        }],
+    };
+    let overlay = plan
+        .overlay(vec![(host.len() as u64, compute_chunk_hash(&host))])
+        .unwrap();
+    let encoded = overlay.encode().unwrap();
+    std::fs::write(format!("{}.substrait", file.path().display()), &encoded).unwrap();
+    (file, values, encoded)
+}
+
+#[test]
+fn indexed_sidecar_extracts_and_reads_arrow_windows() {
+    let (file, values, encoded) = indexed_fixture();
+    let path = CString::new(file.path().to_str().unwrap()).unwrap();
+    let mut extracted = std::ptr::null_mut();
+    let mut extracted_len = 0;
+    unsafe {
+        assert_eq!(
+            loom_extract(path.as_ptr(), &mut extracted, &mut extracted_len),
+            0
+        );
+        assert_eq!(
+            std::slice::from_raw_parts(extracted, extracted_len),
+            encoded
+        );
+        assert_eq!(loom_free_bytes(extracted, extracted_len), 0);
+
+        let mut index = std::ptr::null_mut();
+        let mut rows = 0;
+        let mut schema = FFI_ArrowSchema::empty();
+        assert_eq!(
+            loom_index_open(
+                path.as_ptr(),
+                0,
+                encoded.as_ptr(),
+                encoded.len(),
+                &mut index,
+                &mut rows,
+                std::ptr::from_mut(&mut schema).cast::<c_void>(),
+            ),
+            0
+        );
+        assert!(!index.is_null());
+        assert_eq!(rows, values.len() as u64);
+        assert_eq!(Schema::try_from(&schema).unwrap().field(0).name(), "id");
+
+        let mut array = FFI_ArrowArray::empty();
+        assert_eq!(
+            loom_index_read(index, 0, 1, 2, std::ptr::from_mut(&mut array).cast()),
+            0
+        );
+        let column_schema = FFI_ArrowSchema::try_from(&DataType::Int32).unwrap();
+        let data = from_ffi(array, &column_schema).unwrap();
+        assert_eq!(Int32Array::from(data).values(), &values[1..3]);
+        loom_index_close(index);
+    }
+}
+
+fn legacy_plan() -> substrait_prost::Plan {
+    substrait::envelope(
+        &[],
+        b"\x08\x01".to_vec(),
+        "external".into(),
+        "type.googleapis.com/loom.physical.v1.Kernel",
+    )
+}
+
+fn bound_legacy_plan() -> Vec<u8> {
+    let mut plan = legacy_plan();
+    plan.advanced_extensions = Some(AdvancedExtension {
+        enhancement: Some(Default::default()),
+        ..Default::default()
+    });
+    let enhancement = plan
+        .advanced_extensions
+        .as_mut()
+        .unwrap()
+        .enhancement
+        .as_mut()
+        .unwrap();
+    enhancement.type_url = "type.googleapis.com/loom.physical.v1.Bindings".into();
+    plan.expected_type_urls
+        .push("type.googleapis.com/loom.physical.v1.Bindings".into());
+    plan.encode_to_vec()
+}
+
+#[test]
+fn bare_and_bound_legacy_kernel_fail_closed() {
+    let (file, _, _) = indexed_fixture();
+    let path = CString::new(file.path().to_str().unwrap()).unwrap();
+    let bare = legacy_plan().encode_to_vec();
+    let bound = bound_legacy_plan();
+    assert!(unsafe { loom_substrait_is_bound(bound.as_ptr(), bound.len()) });
+
+    unsafe {
+        let mut index: *mut LoomIndex = std::ptr::null_mut();
+        let mut rows = 99;
+        let mut schema = FFI_ArrowSchema::empty();
+        assert_ne!(
+            loom_substrait_open(
+                path.as_ptr(),
+                bare.as_ptr(),
+                bare.len(),
+                &mut index,
+                &mut rows,
+                std::ptr::from_mut(&mut schema).cast::<c_void>(),
+            ),
+            0
+        );
+        assert!(index.is_null());
+        assert!(schema.release.is_none());
+        let mut decode = std::mem::zeroed();
+        assert_ne!(
+            loom_decode_verify(bare.as_ptr(), bare.len(), &mut decode),
+            0
+        );
+
+        assert_ne!(
+            loom_index_open(
+                path.as_ptr(),
+                0,
+                bound.as_ptr(),
+                bound.len(),
+                &mut index,
+                &mut rows,
+                std::ptr::from_mut(&mut schema).cast::<c_void>(),
+            ),
+            0
+        );
+        assert!(index.is_null());
+        assert!(schema.release.is_none());
+        assert_ne!(
+            loom_substrait_open(
+                path.as_ptr(),
+                bound.as_ptr(),
+                bound.len(),
+                &mut index,
+                &mut rows,
+                std::ptr::from_mut(&mut schema).cast::<c_void>(),
+            ),
+            0
+        );
+        assert!(index.is_null());
+
+        let legacy_path = format!("{}.substrait", file.path().display());
+        std::fs::write(&legacy_path, &bound).unwrap();
+        let mut extracted = std::ptr::null_mut();
+        let mut extracted_len = 0;
+        assert_ne!(
+            loom_extract(path.as_ptr(), &mut extracted, &mut extracted_len),
+            0
+        );
+        assert!(extracted.is_null());
+        assert_eq!(extracted_len, 0);
     }
 }
 
 #[test]
-fn loom_native_decode_returns_readable_ipc() {
-    let host = vec![0u8; 100];
-    let program = const_append_program(10, host.len() as u64);
-    let ir_bytes = encode_l2core_program(&program);
-
-    // Binding whose content hash matches the host window → Gate 3 passes.
-    let binding = ChunkBinding {
-        granule_id: "output".to_string(),
-        host_data_range: (0, host.len() as u64),
-        content_hash: compute_chunk_hash(&host),
-        ir_identity: l2core_program_hash(&program),
-    };
-    let overlay = SidecarOverlay {
-        ir_bytes,
-        bindings: vec![binding],
-    };
-    let overlay_bytes = overlay.encode().unwrap();
-
-    let mut out_json: *const c_char = std::ptr::null();
-    let mut out_ipc: *mut u8 = std::ptr::null_mut();
-    let mut out_ipc_len: usize = 0;
-
-    let code = unsafe {
-        loom_decode(
-            overlay_bytes.as_ptr(),
-            overlay_bytes.len(),
-            host.as_ptr(),
-            host.len(),
-            &mut out_json,
-            &mut out_ipc,
-            &mut out_ipc_len,
+fn non_indexed_input_never_returns_a_successful_null_index() {
+    let (file, _, _) = indexed_fixture();
+    let path = CString::new(file.path().to_str().unwrap()).unwrap();
+    let bare = legacy_plan().encode_to_vec();
+    let mut index = std::ptr::null_mut();
+    let mut rows = 0;
+    let mut schema = FFI_ArrowSchema::empty();
+    let rc = unsafe {
+        loom_index_open(
+            path.as_ptr(),
+            0,
+            bare.as_ptr(),
+            bare.len(),
+            &mut index,
+            &mut rows,
+            std::ptr::from_mut(&mut schema).cast::<c_void>(),
         )
     };
-    assert_eq!(code, 0, "decode should return Success");
-    assert!(!out_json.is_null(), "json must be set");
-
-    let json = unsafe { CStr::from_ptr(out_json) }
-        .to_str()
-        .expect("utf8 json")
-        .to_string();
-    assert!(json.contains("\"route\":\"loom-native\""), "json: {json}");
-    assert!(json.contains("\"row_count\":10"), "json: {json}");
-    assert!(json.contains("\"column_count\":1"), "json: {json}");
-
-    // Non-empty bare IPC stream that reads back to the decoded column.
-    assert!(out_ipc_len > 0, "loom-native must return non-empty IPC");
-    let ipc = unsafe { std::slice::from_raw_parts(out_ipc, out_ipc_len) }.to_vec();
-    let reader =
-        arrow_ipc::reader::StreamReader::try_new(std::io::Cursor::new(ipc), None).expect("reader");
-    let batches: Vec<_> = reader.map(|b| b.expect("batch")).collect();
-    assert_eq!(batches.len(), 1);
-    let col = batches[0]
-        .column(0)
-        .as_any()
-        .downcast_ref::<Int32Array>()
-        .expect("i32 column");
-    assert_eq!(col.values(), &[42i32; 10]);
-
-    // Free both outputs through the C ABI (no-leak / safe contract).
-    let free_bytes = unsafe { loom_free_bytes(out_ipc, out_ipc_len) };
-    assert_eq!(free_bytes, 0, "free_bytes should succeed");
-    let free_json = unsafe { loom_free_cstr(out_json as *mut c_char) };
-    assert_eq!(free_json, 0, "free_cstr should succeed");
-}
-
-#[test]
-fn loom_native_decode_carray_roundtrips_via_c_data_interface() {
-    use arrow::ffi::{from_ffi, FFI_ArrowArray, FFI_ArrowSchema};
-    use arrow_array::StructArray;
-
-    let host = vec![0u8; 100];
-    // const-append program: appends Int32(7) five times (no input reads).
-    let program = L2CoreProgram {
-        artifact_version: 1,
-        required_features: vec!["l2core.copy.v0".to_string()],
-        optional_features: vec![],
-        capabilities: vec![
-            Capability::InputSlice(InputSliceCapability {
-                id: "input".to_string(),
-                offset: 0,
-                length: host.len() as u64,
-            }),
-            Capability::OutputBuilder(OutputBuilderCapability {
-                id: "output".to_string(),
-                arrow_type: L2DataType::Int32,
-                nullable: false,
-                max_events: 5,
-            }),
-        ],
-        resource_budget: ResourceBudget::bounded_rows(5),
-        body: vec![L2CoreStmt::ForRange {
-            index: "i".to_string(),
-            start: ScalarExpr::Const(ScalarValue::UInt64(0)),
-            end: ScalarExpr::Const(ScalarValue::UInt64(5)),
-            body: vec![L2CoreStmt::AppendValue {
-                builder: "output".to_string(),
-                value: ScalarExpr::Const(ScalarValue::Int32(7)),
-            }],
-        }],
-    };
-    let ir_bytes = encode_l2core_program(&program);
-    let binding = ChunkBinding {
-        granule_id: "output".to_string(),
-        host_data_range: (0, host.len() as u64),
-        content_hash: compute_chunk_hash(&host),
-        ir_identity: l2core_program_hash(&program),
-    };
-    let overlay = SidecarOverlay {
-        ir_bytes,
-        bindings: vec![binding],
-    };
-    let overlay_bytes = overlay.encode().unwrap();
-
-    // Caller-allocated empty C structs.
-    let mut ffi_schema = FFI_ArrowSchema::empty();
-    let mut ffi_array = FFI_ArrowArray::empty();
-
-    let code = unsafe {
-        loom_decode_carray(
-            overlay_bytes.as_ptr(),
-            overlay_bytes.len(),
-            host.as_ptr(),
-            host.len(),
-            &mut ffi_schema as *mut FFI_ArrowSchema as *mut std::ffi::c_void,
-            &mut ffi_array as *mut FFI_ArrowArray as *mut std::ffi::c_void,
-        )
-    };
-    assert_eq!(code, 0, "decode_carray should succeed");
-
-    // Reconstruct the Arrow struct array from the C Data Interface and verify.
-    let data = unsafe { from_ffi(ffi_array, &ffi_schema) }.expect("from_ffi");
-    let struct_arr = StructArray::from(data);
-    assert_eq!(struct_arr.num_columns(), 1);
-    assert_eq!(struct_arr.len(), 5);
-    let col = struct_arr
-        .column(0)
-        .as_any()
-        .downcast_ref::<Int32Array>()
-        .expect("i32 column");
-    assert_eq!(col.values(), &[7i32; 5]);
+    assert_ne!(rc, 0);
+    assert!(index.is_null());
+    assert!(schema.release.is_none());
 }
