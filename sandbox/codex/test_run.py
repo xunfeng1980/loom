@@ -40,6 +40,12 @@ class AgentBoundary(unittest.TestCase):
             proposal = {**self.request, **change}
             self.assertEqual(run.parse(json.dumps(proposal).encode()), proposal)
 
+    def test_agent_container_stays_networkless_and_read_only(self):
+        args = run.docker_args()
+        self.assertIn("--network=none", args)
+        self.assertIn("--read-only", args)
+        self.assertNotIn("--privileged", args)
+
     def test_agent_failure_never_invokes_broker(self):
         with (
             patch.object(run, "propose", side_effect=RuntimeError),
