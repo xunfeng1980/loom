@@ -125,6 +125,32 @@ points; see the rationale in `Cargo.toml` and `crates/loom-ffi`.
 See `docs/runtime.md` for verification boundaries, `docs/substrait.md` for wire
 profiles, and `docs/program-distribution.md` for portable execution and streaming.
 
+### Spark JNI
+
+`contrib/spark-ext` hosts the Java 17/JNI bridge documented in `docs/spark.md`.
+Its `NativeProgram` API uses the interpreter-only `loom-ffi` L2S1 C ABI, accepts
+host-owned bytes (with zero-heap-copy direct `ByteBuffer` input), and returns a
+complete Arrow IPC stream. Java owns each program through `AutoCloseable`; calls
+on one instance are serialized, while distinct instances may run concurrently.
+Rust panics are contained at the C boundary, but native crashes still terminate
+the executor JVM.
+
+The host must authorize every input and supply fresh `RunLimits` on every run.
+`LocalFiles` has no native file-opening path. `NamedTable` requires an exact
+host-supplied logical name plus packed input bytes; neither a plan nor Spark's
+ambient catalog grants access. Keep validation, authorization and execution
+separate, and do not add JIT, DuckDB or filesystem fallback to this path.
+
+Build and test from the repository root with a Java 17 JDK:
+
+```sh
+CC=clang bash contrib/spark-ext/build.sh
+cargo test --release --locked -p loom-ffi --no-default-features
+mvn --batch-mode --no-transfer-progress -f contrib/spark-ext/pom.xml test
+```
+
+The Ubuntu gate is `.github/workflows/spark-jni.yml`.
+
 ### Common focused checks
 
 ```sh

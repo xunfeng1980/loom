@@ -1,0 +1,70 @@
+name: Spark JNI
+
+on:
+  push:
+    branches: ["**"]
+    paths:
+      - ".github/workflows/spark-jni.yml"
+      - "Cargo.lock"
+      - "Cargo.toml"
+      - "rust-toolchain.toml"
+      - "contrib/spark-ext/**"
+      - "crates/loom-ffi/**"
+      - "crates/substrait-l2core/**"
+  pull_request:
+    branches: ["**"]
+    paths:
+      - ".github/workflows/spark-jni.yml"
+      - "Cargo.lock"
+      - "Cargo.toml"
+      - "rust-toolchain.toml"
+      - "contrib/spark-ext/**"
+      - "crates/loom-ffi/**"
+      - "crates/substrait-l2core/**"
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    name: Java 17, Rust and JNI
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      JAVA_HOME: /usr/lib/jvm/java-17-openjdk-amd64
+      CC: clang
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Java 17 and native build prerequisites
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y openjdk-17-jdk maven cmake clang binutils
+          echo "$JAVA_HOME/bin" >> "$GITHUB_PATH"
+          rustup show active-toolchain
+          "$JAVA_HOME/bin/javac" -version
+          mvn -version
+          cmake --version
+          clang --version
+
+      - name: Cache Cargo artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-spark-jni-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-spark-jni-cargo-
+
+      - name: Build interpreter-only Rust and JNI libraries
+        run: bash contrib/spark-ext/build.sh
+
+      - name: Run Rust tests
+        run: cargo test --release --locked -p loom-ffi --no-default-features
+
+      - name: Run Java tests
+        run: mvn --batch-mode --no-transfer-progress -f contrib/spark-ext/pom.xml test

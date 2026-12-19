@@ -45,6 +45,7 @@ pub mod decode_program;
 pub mod ffi;
 pub mod http;
 pub mod indexed_scan;
+pub mod l2s1;
 pub mod plan;
 pub mod scan;
 pub mod udf;

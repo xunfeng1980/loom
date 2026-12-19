@@ -2,10 +2,10 @@
 name = "loom-ffi"
 version = "0.1.0"
 edition = "2021"
-description = "Loom sidecar FFI staticlib — production-core, Arrow materialization, melior/LLVM/JIT backend, and sidecar C ABI"
+description = "Loom sidecar and L2S1 FFI — staticlib/cdylib, Arrow IPC materialization, and optional melior/LLVM/JIT backend"
 
 [lib]
-crate-type = ["staticlib", "rlib"]
+crate-type = ["staticlib", "cdylib", "rlib"]
 
 [features]
 # `jit` pulls in melior/LLVM (the offline JIT verification backend). On by
@@ -27,6 +27,7 @@ blake3 = { workspace = true }
 loom-ir-core = { path = "../loom-ir-core" }
 loom-substrait-scan = { path = "../loom-substrait-scan" }
 loom-parquet-ingress = { path = "../loom-parquet-ingress" }
+substrait-l2core = { path = "../substrait-l2core" }
 arrow         = { workspace = true }
 arrow-array   = { workspace = true }
 arrow-buffer  = { workspace = true }

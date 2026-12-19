@@ -3,7 +3,7 @@
 //!
 //! # What this does
 //!
-//! 1. Parses `src/ffi.rs` for `#[no_mangle] pub extern "C"` functions.
+//! 1. Parses the crate for `#[no_mangle] pub extern "C"` functions.
 //! 2. Emits a C header to `include/loom.h`.
 //!
 //! # What this must NOT do
@@ -15,6 +15,7 @@
 fn main() {
     // Re-run this build script only when the FFI source or config changes.
     println!("cargo:rerun-if-changed=src/ffi.rs");
+    println!("cargo:rerun-if-changed=src/l2s1.rs");
     println!("cargo:rerun-if-changed=src/plan.rs");
     println!("cargo:rerun-if-changed=src/scan.rs");
     println!("cargo:rerun-if-changed=src/indexed_scan.rs");

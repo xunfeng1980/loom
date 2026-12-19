@@ -1,0 +1,96 @@
+#include "loom.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define CHECK(condition)                                                            \
+  do {                                                                              \
+    if (!(condition)) {                                                             \
+      fprintf(stderr, "C smoke check failed at line %d: %s\n", __LINE__, #condition); \
+      exit(1);                                                                      \
+    }                                                                               \
+  } while (0)
+
+static uint8_t *read_file(const char *path, uintptr_t *len) {
+  FILE *file = fopen(path, "rb");
+  CHECK(file != NULL);
+  CHECK(fseek(file, 0, SEEK_END) == 0);
+  long size = ftell(file);
+  CHECK(size >= 0);
+  CHECK(fseek(file, 0, SEEK_SET) == 0);
+  uint8_t *bytes = malloc(size == 0 ? 1 : (size_t)size);
+  CHECK(bytes != NULL);
+  CHECK(fread(bytes, 1, (size_t)size, file) == (size_t)size);
+  CHECK(fclose(file) == 0);
+  *len = (uintptr_t)size;
+  return bytes;
+}
+
+int main(int argc, char **argv) {
+  CHECK(argc == 2 || argc == 4);
+  CHECK(loom_l2s1_abi_version() == LOOM_L2S1_ABI_VERSION);
+  CHECK(loom_l2s1_abi_version() == 1);
+  CHECK(strcmp(loom_l2s1_last_error(), "") == 0);
+
+  const uint8_t invalid_plan = 0xff;
+  CHECK(loom_l2s1_load(&invalid_plan, 1) == NULL);
+  CHECK(strstr(loom_l2s1_last_error(), "load/") != NULL);
+
+  uintptr_t plan_len = 0;
+  uint8_t *plan = read_file(argv[1], &plan_len);
+  LoomL2S1Handle *handle = loom_l2s1_load(plan, plan_len);
+  free(plan);
+  CHECK(handle != NULL);
+  CHECK(strcmp(loom_l2s1_last_error(), "") == 0);
+
+  uintptr_t input_len = 0;
+  uint8_t *input = NULL;
+  const char *table_name = NULL;
+  if (argc == 4) {
+    table_name = argv[2];
+    input = read_file(argv[3], &input_len);
+  }
+
+  LoomRunLimits limits = {
+      1000000,
+      64 * 1024 * 1024,
+      1000000,
+      64 * 1024 * 1024,
+      0,
+  };
+  uint8_t *ipc = (uint8_t *)1;
+  uintptr_t ipc_len = 1;
+  CHECK(loom_l2s1_run(handle, table_name, input, input_len, &limits, &ipc, &ipc_len) ==
+        LOOM_L2S1_OK);
+  free(input);
+  CHECK(ipc != NULL);
+  CHECK(ipc_len > 0);
+  CHECK(strcmp(loom_l2s1_last_error(), "") == 0);
+
+  CHECK(loom_l2s1_free_bytes(ipc, ipc_len + 1) == LOOM_L2S1_INVALID_BUFFER);
+  CHECK(strstr(loom_l2s1_last_error(), "length mismatch") != NULL);
+  CHECK(loom_l2s1_free_bytes(ipc, ipc_len) == LOOM_L2S1_OK);
+  CHECK(loom_l2s1_free_bytes(ipc, ipc_len) == LOOM_L2S1_INVALID_BUFFER);
+  CHECK(strstr(loom_l2s1_last_error(), "already freed") != NULL);
+  CHECK(loom_l2s1_free_bytes(NULL, 0) == LOOM_L2S1_OK);
+  CHECK(strcmp(loom_l2s1_last_error(), "") == 0);
+
+  loom_l2s1_close(handle);
+  CHECK(strcmp(loom_l2s1_last_error(), "") == 0);
+  loom_l2s1_close(handle);
+  CHECK(strstr(loom_l2s1_last_error(), "closed or invalid") != NULL);
+
+  ipc = (uint8_t *)1;
+  ipc_len = 1;
+  CHECK(loom_l2s1_run(handle, NULL, NULL, 0, &limits, &ipc, &ipc_len) ==
+        LOOM_L2S1_INVALID_HANDLE);
+  CHECK(ipc == NULL);
+  CHECK(ipc_len == 0);
+  CHECK(strstr(loom_l2s1_last_error(), "closed or invalid") != NULL);
+  loom_l2s1_close(NULL);
+  CHECK(strcmp(loom_l2s1_last_error(), "") == 0);
+
+  puts("L2S1 C smoke passed");
+  return 0;
+}

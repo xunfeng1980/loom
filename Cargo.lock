@@ -3646,6 +3646,7 @@ dependencies = [
  "ron",
  "serde",
  "serde_json",
+ "substrait-l2core",
  "substrait-prost",
  "tempfile",
  "tokio",
