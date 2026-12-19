@@ -1,8 +1,11 @@
-//! Stable, interpreter-only C ABI for `substrait-l2core/1` programs.
+//! Stable C ABI for `substrait-l2core/1` programs and bounded input streams.
+
+#[path = "l2s1_carray.rs"]
+pub mod l2s1_carray;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::ffi::{c_char, CStr, CString};
+use std::ffi::{c_char, c_void, CStr, CString};
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -18,7 +21,10 @@ use substrait_l2core::proto::read_rel::ReadType;
 use substrait_l2core::proto::rel::RelType;
 use substrait_l2core::proto::{Plan, ReadRel, Rel, RelRoot};
 use substrait_l2core::record::{record_field, record_input, RecordField, RecordInput};
-use substrait_l2core::{Cell, HostCatalog, PhysicalInput, Program, RunLimits};
+use substrait_l2core::{
+    Backend as CoreBackend, BoundProgram, Cell, HostCatalog, InputStream, PhysicalInput, Program,
+    RunLimits, StreamEvent, StreamOptions,
+};
 
 pub const LOOM_L2S1_ABI_VERSION: u32 = 1;
 pub const LOOM_L2S1_OK: i32 = 0;
@@ -32,6 +38,104 @@ pub const LOOM_L2S1_PANIC: i32 = 6;
 pub struct LoomL2S1Handle {
     _private: [u8; 0],
 }
+
+pub struct LoomL2S1StreamHandle {
+    _private: [u8; 0],
+}
+
+#[allow(non_camel_case_types)]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LoomBackend {
+    LOOM_BACKEND_INTERP = 0,
+    LOOM_BACKEND_JIT = 1,
+    LOOM_BACKEND_AUTO = 2,
+}
+
+impl LoomBackend {
+    fn into_core(self) -> CoreBackend {
+        match self {
+            Self::LOOM_BACKEND_INTERP => CoreBackend::Interpreter,
+            Self::LOOM_BACKEND_JIT => CoreBackend::Jit,
+            Self::LOOM_BACKEND_AUTO => CoreBackend::Auto,
+        }
+    }
+
+    fn from_core(backend: CoreBackend) -> Result<Self, FfiError> {
+        match backend {
+            CoreBackend::Interpreter => Ok(Self::LOOM_BACKEND_INTERP),
+            CoreBackend::Jit => Ok(Self::LOOM_BACKEND_JIT),
+            CoreBackend::Auto => Err(FfiError::run("L2S1 did not resolve automatic backend")),
+        }
+    }
+}
+
+/// Host-owned stream limits. `window_rows == 0` disables early windows.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LoomStreamOptions {
+    pub chunk_bytes: u64,
+    pub max_record_bytes: u64,
+    pub max_input_bytes: u64,
+    pub window_rows: u64,
+}
+
+impl LoomStreamOptions {
+    fn into_core(self) -> Result<StreamOptions, FfiError> {
+        fn convert(name: &str, value: u64) -> Result<usize, FfiError> {
+            usize::try_from(value).map_err(|_| {
+                FfiError::invalid(format!("{name} does not fit this platform's usize"))
+            })
+        }
+        Ok(StreamOptions {
+            chunk_bytes: convert("chunk_bytes", self.chunk_bytes)?,
+            max_record_bytes: convert("max_record_bytes", self.max_record_bytes)?,
+            max_input_bytes: self.max_input_bytes,
+            window_rows: if self.window_rows == 0 {
+                None
+            } else {
+                Some(convert("window_rows", self.window_rows)?)
+            },
+        })
+    }
+}
+
+impl From<StreamOptions> for LoomStreamOptions {
+    fn from(options: StreamOptions) -> Self {
+        Self {
+            chunk_bytes: options.chunk_bytes as u64,
+            max_record_bytes: options.max_record_bytes as u64,
+            max_input_bytes: options.max_input_bytes,
+            window_rows: options.window_rows.unwrap_or(0) as u64,
+        }
+    }
+}
+
+#[allow(non_camel_case_types)]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LoomStreamEventKind {
+    LOOM_STREAM_WINDOW = 0,
+    LOOM_STREAM_END = 1,
+}
+
+/// One synchronous stream event. Window IPC is borrowed until the callback
+/// returns. End events have NULL IPC and zero `ipc_len`.
+#[repr(C)]
+pub struct LoomStreamEvent {
+    pub kind: LoomStreamEventKind,
+    pub backend: LoomBackend,
+    pub ipc_bytes: *const u8,
+    pub ipc_len: usize,
+    pub window_id: u64,
+    pub first: u64,
+    pub last: u64,
+    pub window_count: u64,
+    pub source_rows: u64,
+}
+
+pub type LoomStreamEmit =
+    Option<unsafe extern "C" fn(context: *mut c_void, event: *const LoomStreamEvent) -> i32>;
 
 /// Host-owned execution limits. All fields are required; zero has the same
 /// meaning as in `substrait_l2core::RunLimits`.
@@ -61,6 +165,7 @@ impl LoomRunLimits {
             max_output_cells: convert("max_output_cells", self.max_output_cells)?,
             max_output_bytes: convert("max_output_bytes", self.max_output_bytes)?,
             max_scratch_bytes: convert("max_scratch_bytes", self.max_scratch_bytes)?,
+            ..RunLimits::default()
         })
     }
 }
@@ -97,6 +202,12 @@ impl FfiError {
 
     fn run(message: impl Into<String>) -> Self {
         Self::new(LOOM_L2S1_RUN_ERROR, message)
+    }
+}
+
+impl From<substrait_l2core::Error> for FfiError {
+    fn from(error: substrait_l2core::Error) -> Self {
+        Self::run(error.to_string())
     }
 }
 
@@ -148,6 +259,74 @@ fn programs() -> &'static Mutex<HashMap<usize, Arc<Program>>> {
 fn buffers() -> &'static Mutex<HashMap<usize, usize>> {
     static BUFFERS: OnceLock<Mutex<HashMap<usize, usize>>> = OnceLock::new();
     BUFFERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+struct StreamOwners {
+    bound: *mut BoundProgram<'static>,
+    catalog: *mut HostCatalog,
+    program: *mut Arc<Program>,
+}
+
+impl StreamOwners {
+    fn new(program: Arc<Program>, catalog: HostCatalog) -> Self {
+        Self {
+            bound: std::ptr::null_mut(),
+            catalog: Box::into_raw(Box::new(catalog)),
+            program: Box::into_raw(Box::new(program)),
+        }
+    }
+
+    fn program(&self) -> Arc<Program> {
+        unsafe { (&*self.program).clone() }
+    }
+
+    fn bind(&mut self) -> Result<(), FfiError> {
+        let bound = unsafe { (&*self.program).bind(&*self.catalog) }?;
+        self.bound = Box::into_raw(Box::new(bound));
+        Ok(())
+    }
+
+    fn stream(
+        &self,
+        backend: CoreBackend,
+        limits: &RunLimits,
+        options: StreamOptions,
+    ) -> Result<InputStream<'static>, FfiError> {
+        unsafe { (&*self.bound).stream(backend, limits, options) }.map_err(FfiError::from)
+    }
+}
+
+impl Drop for StreamOwners {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.bound.is_null() {
+                drop(Box::from_raw(self.bound));
+            }
+            drop(Box::from_raw(self.catalog));
+            drop(Box::from_raw(self.program));
+        }
+    }
+}
+
+struct StreamSession {
+    stream: Option<InputStream<'static>>,
+    owners: StreamOwners,
+    poisoned: bool,
+}
+
+impl Drop for StreamSession {
+    fn drop(&mut self) {
+        self.stream.take();
+    }
+}
+
+// The borrowed program, catalog and bound plan have stable heap addresses.
+// Their owners outlive `stream`, and the session mutex serializes every access.
+unsafe impl Send for StreamSession {}
+
+fn streams() -> &'static Mutex<HashMap<usize, Arc<Mutex<StreamSession>>>> {
+    static STREAMS: OnceLock<Mutex<HashMap<usize, Arc<Mutex<StreamSession>>>>> = OnceLock::new();
+    STREAMS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -250,6 +429,18 @@ fn read_rel(rel: Option<&Rel>) -> Result<&ReadRel, FfiError> {
                     .input
                     .as_deref()
                     .ok_or_else(|| FfiError::run("loaded projection has no input"))?;
+            }
+            Some(RelType::Aggregate(aggregate)) => {
+                current = aggregate
+                    .input
+                    .as_deref()
+                    .ok_or_else(|| FfiError::run("loaded aggregate has no input"))?;
+            }
+            Some(RelType::Sort(sort)) => {
+                current = sort
+                    .input
+                    .as_deref()
+                    .ok_or_else(|| FfiError::run("loaded sort has no input"))?;
             }
             _ => return Err(FfiError::run("loaded program has an unsupported read path")),
         }
@@ -486,8 +677,58 @@ fn publish_bytes(
     Ok(())
 }
 
-/// Execute through `substrait_l2core::Program::run` and return one complete
-/// Arrow IPC stream. No JIT entry point is used or exposed.
+fn run_impl(
+    handle: *const LoomL2S1Handle,
+    table_name: *const c_char,
+    input_bytes: *const u8,
+    input_len: usize,
+    backend: LoomBackend,
+    limits: *const LoomRunLimits,
+    out_bytes: *mut *mut u8,
+    out_len: *mut usize,
+    out_backend: *mut LoomBackend,
+) -> Result<(), FfiError> {
+    if !out_bytes.is_null() {
+        unsafe {
+            std::ptr::write(out_bytes, std::ptr::null_mut());
+        }
+    }
+    if !out_len.is_null() {
+        unsafe {
+            std::ptr::write(out_len, 0);
+        }
+    }
+    if out_bytes.is_null() || out_len.is_null() {
+        return Err(FfiError::invalid("output pointers must not be NULL"));
+    }
+    if handle.is_null() {
+        return Err(FfiError::new(LOOM_L2S1_INVALID_HANDLE, "handle is NULL"));
+    }
+    if limits.is_null() {
+        return Err(FfiError::invalid("limits is NULL"));
+    }
+    let limits = unsafe { *limits }.into_core()?;
+    let input = unsafe { optional_input_slice(input_bytes, input_len) }?;
+    let program = lock(programs())
+        .get(&(handle as usize))
+        .cloned()
+        .ok_or_else(|| FfiError::new(LOOM_L2S1_INVALID_HANDLE, "handle is closed or invalid"))?;
+    let catalog = catalog(&program, table_name, input)?;
+    let execution = program
+        .bind(&catalog)?
+        .run_with_backend(backend.into_core(), &limits)?;
+    let actual = LoomBackend::from_core(execution.backend)?;
+    let bytes = ipc_stream(&program, &execution.rows)?;
+    publish_bytes(bytes, out_bytes, out_len)?;
+    if !out_backend.is_null() {
+        unsafe {
+            std::ptr::write(out_backend, actual);
+        }
+    }
+    Ok(())
+}
+
+/// Execute with the interpreter and return one complete Arrow IPC stream.
 ///
 /// `table_name == NULL` selects anonymous/virtual input. Otherwise it is a
 /// dot-separated logical NamedTable name and `input_bytes` contains packed,
@@ -514,43 +755,319 @@ pub unsafe extern "C" fn loom_l2s1_run(
     out_len: *mut usize,
 ) -> i32 {
     entry(|| {
-        if !out_bytes.is_null() {
+        run_impl(
+            handle,
+            table_name,
+            input_bytes,
+            input_len,
+            LoomBackend::LOOM_BACKEND_INTERP,
+            limits,
+            out_bytes,
+            out_len,
+            std::ptr::null_mut(),
+        )
+    })
+    .map(|_| LOOM_L2S1_OK)
+    .unwrap_or_else(|code| code)
+}
+
+/// Execute with an explicit backend or automatic selection. Explicit JIT
+/// failures are returned without interpreter fallback. `out_backend` is
+/// optional and receives the executor that produced the rows on success.
+///
+/// # Safety
+/// The same pointer requirements as `loom_l2s1_run` apply. `out_backend` must
+/// be NULL or writable and disjoint from the other outputs.
+#[no_mangle]
+pub unsafe extern "C" fn loom_l2s1_run_backend(
+    handle: *const LoomL2S1Handle,
+    table_name: *const c_char,
+    input_bytes: *const u8,
+    input_len: usize,
+    backend: LoomBackend,
+    limits: *const LoomRunLimits,
+    out_bytes: *mut *mut u8,
+    out_len: *mut usize,
+    out_backend: *mut LoomBackend,
+) -> i32 {
+    entry(|| {
+        run_impl(
+            handle,
+            table_name,
+            input_bytes,
+            input_len,
+            backend,
+            limits,
+            out_bytes,
+            out_len,
+            out_backend,
+        )
+    })
+    .map(|_| LOOM_L2S1_OK)
+    .unwrap_or_else(|code| code)
+}
+
+fn stream_session(
+    handle: *const LoomL2S1StreamHandle,
+) -> Result<Arc<Mutex<StreamSession>>, FfiError> {
+    if handle.is_null() {
+        return Err(FfiError::new(
+            LOOM_L2S1_INVALID_HANDLE,
+            "stream handle is NULL",
+        ));
+    }
+    lock(streams())
+        .get(&(handle as usize))
+        .cloned()
+        .ok_or_else(|| {
+            FfiError::new(
+                LOOM_L2S1_INVALID_HANDLE,
+                "stream handle is closed or invalid",
+            )
+        })
+}
+
+fn emit_stream_event(
+    program: &Program,
+    selected: LoomBackend,
+    event: StreamEvent,
+    emit: unsafe extern "C" fn(*mut c_void, *const LoomStreamEvent) -> i32,
+    context: *mut c_void,
+) -> Result<(), FfiError> {
+    let (kind, backend, ipc, window_id, first, last, window_count, source_rows) = match event {
+        StreamEvent::Window(window) => (
+            LoomStreamEventKind::LOOM_STREAM_WINDOW,
+            LoomBackend::from_core(window.execution.backend)?,
+            ipc_stream(program, &window.execution.rows)?,
+            window.window_id,
+            window.first,
+            window.last,
+            0,
+            0,
+        ),
+        StreamEvent::End(end) => (
+            LoomStreamEventKind::LOOM_STREAM_END,
+            selected,
+            Vec::new(),
+            0,
+            0,
+            0,
+            end.window_count,
+            end.source_rows,
+        ),
+    };
+    let event = LoomStreamEvent {
+        kind,
+        backend,
+        ipc_bytes: if ipc.is_empty() {
+            std::ptr::null()
+        } else {
+            ipc.as_ptr()
+        },
+        ipc_len: ipc.len(),
+        window_id,
+        first,
+        last,
+        window_count,
+        source_rows,
+    };
+    let status = unsafe { emit(context, &event) };
+    if status != LOOM_L2S1_OK {
+        return Err(FfiError::run(format!(
+            "stream event consumer failed with status {status}"
+        )));
+    }
+    Ok(())
+}
+
+/// Open a bounded incremental input session. The input starts empty and is
+/// supplied through `loom_l2s1_stream_push`. Explicit JIT support is checked
+/// before a handle is returned; there is no fallback for explicit JIT.
+///
+/// # Safety
+/// `handle` must be live, strings and option pointers must be valid, and
+/// `out_handle` must be writable. The returned token must be finished or closed.
+#[no_mangle]
+pub unsafe extern "C" fn loom_l2s1_stream_open(
+    handle: *const LoomL2S1Handle,
+    table_name: *const c_char,
+    limits: *const LoomRunLimits,
+    options: *const LoomStreamOptions,
+    backend: LoomBackend,
+    out_handle: *mut *mut LoomL2S1StreamHandle,
+) -> i32 {
+    entry(|| {
+        if !out_handle.is_null() {
             unsafe {
-                std::ptr::write(out_bytes, std::ptr::null_mut());
+                std::ptr::write(out_handle, std::ptr::null_mut());
             }
         }
-        if !out_len.is_null() {
-            unsafe {
-                std::ptr::write(out_len, 0);
-            }
-        }
-        if out_bytes.is_null() || out_len.is_null() {
-            return Err(FfiError::invalid("output pointers must not be NULL"));
+        if out_handle.is_null() {
+            return Err(FfiError::invalid("out_handle must not be NULL"));
         }
         if handle.is_null() {
             return Err(FfiError::new(LOOM_L2S1_INVALID_HANDLE, "handle is NULL"));
         }
-        if limits.is_null() {
-            return Err(FfiError::invalid("limits is NULL"));
+        if limits.is_null() || options.is_null() {
+            return Err(FfiError::invalid("limits and options must not be NULL"));
         }
         let limits = unsafe { *limits }.into_core()?;
-        let input = unsafe { optional_input_slice(input_bytes, input_len) }?;
+        let options = unsafe { *options }.into_core()?;
         let program = lock(programs())
             .get(&(handle as usize))
             .cloned()
             .ok_or_else(|| {
                 FfiError::new(LOOM_L2S1_INVALID_HANDLE, "handle is closed or invalid")
             })?;
-        let catalog = catalog(&program, table_name, input)?;
-        let rows = program
-            .run(&catalog, &limits)
-            .map_err(|error| FfiError::run(error.to_string()))?;
-        let bytes = ipc_stream(&program, &rows)?;
-        publish_bytes(bytes, out_bytes, out_len)?;
+        let catalog = catalog(&program, table_name, Some(&[]))?;
+        let mut owners = StreamOwners::new(program, catalog);
+        owners.bind()?;
+        let stream = owners.stream(backend.into_core(), &limits, options)?;
+        let session = Arc::new(Mutex::new(StreamSession {
+            stream: Some(stream),
+            owners,
+            poisoned: false,
+        }));
+        static NEXT_STREAM: AtomicUsize = AtomicUsize::new(1);
+        let token = NEXT_STREAM.fetch_add(1, Ordering::Relaxed);
+        if token == 0 {
+            return Err(FfiError::run("stream handle space exhausted"));
+        }
+        let mut streams = lock(streams());
+        if streams.contains_key(&token) {
+            return Err(FfiError::run("stream handle space exhausted"));
+        }
+        streams.insert(token, session);
+        unsafe {
+            std::ptr::write(out_handle, token as *mut LoomL2S1StreamHandle);
+        }
         Ok(())
     })
     .map(|_| LOOM_L2S1_OK)
     .unwrap_or_else(|code| code)
+}
+
+/// Push an arbitrary input fragment and synchronously emit every completed
+/// window. The callback returns `LOOM_L2S1_OK` to continue. Its IPC pointer is
+/// borrowed and must be copied if retained. Any push or callback error poisons
+/// the session; only close is valid afterwards.
+///
+/// # Safety
+/// The stream handle must be live, input must be readable for `input_len`
+/// bytes (NULL is allowed only for an empty fragment), and the callback must be
+/// valid for synchronous invocation with `context`.
+#[no_mangle]
+pub unsafe extern "C" fn loom_l2s1_stream_push(
+    handle: *const LoomL2S1StreamHandle,
+    input_bytes: *const u8,
+    input_len: usize,
+    emit: LoomStreamEmit,
+    context: *mut c_void,
+) -> i32 {
+    entry(|| {
+        let session = stream_session(handle)?;
+        let mut session = lock(&session);
+        if session.poisoned {
+            return Err(FfiError::run("stream is poisoned"));
+        }
+        session.poisoned = true;
+        let input = unsafe { optional_input_slice(input_bytes, input_len) }?.unwrap_or_default();
+        let emit = emit.ok_or_else(|| FfiError::invalid("stream callback must not be NULL"))?;
+        let program = session.owners.program();
+        let selected = LoomBackend::from_core(
+            session
+                .stream
+                .as_ref()
+                .ok_or_else(|| FfiError::new(LOOM_L2S1_INVALID_HANDLE, "stream is finishing"))?
+                .backend(),
+        )?;
+        let result = session
+            .stream
+            .as_mut()
+            .expect("stream presence was checked")
+            .push_events(input, |event| {
+                emit_stream_event(&program, selected, event, emit, context).map_err(|error| {
+                    std::io::Error::new(std::io::ErrorKind::Other, error.message).into()
+                })
+            });
+        match result {
+            Ok(()) => {
+                session.poisoned = false;
+                Ok(())
+            }
+            Err(error) => Err(FfiError::run(error.to_string())),
+        }
+    })
+    .map(|_| LOOM_L2S1_OK)
+    .unwrap_or_else(|code| code)
+}
+
+/// Finish at EOF, emit a final partial window when present, then one End event.
+/// This consumes the handle on both success and failure. No End event is
+/// emitted when decoding, execution, limits, IPC serialization or the callback
+/// fails.
+///
+/// # Safety
+/// The stream handle must be live and the callback must be valid for
+/// synchronous invocation with `context`.
+#[no_mangle]
+pub unsafe extern "C" fn loom_l2s1_stream_finish(
+    handle: *mut LoomL2S1StreamHandle,
+    emit: LoomStreamEmit,
+    context: *mut c_void,
+) -> i32 {
+    entry(|| {
+        if handle.is_null() {
+            return Err(FfiError::new(
+                LOOM_L2S1_INVALID_HANDLE,
+                "stream handle is NULL",
+            ));
+        }
+        let session = lock(streams()).remove(&(handle as usize)).ok_or_else(|| {
+            FfiError::new(
+                LOOM_L2S1_INVALID_HANDLE,
+                "stream handle is closed or invalid",
+            )
+        })?;
+        let emit = emit.ok_or_else(|| FfiError::invalid("stream callback must not be NULL"))?;
+        let mut session = lock(&session);
+        session.poisoned = true;
+        let program = session.owners.program();
+        let stream = session
+            .stream
+            .take()
+            .ok_or_else(|| FfiError::new(LOOM_L2S1_INVALID_HANDLE, "stream is finishing"))?;
+        let selected = LoomBackend::from_core(stream.backend())?;
+        stream
+            .finish_events(|event| {
+                emit_stream_event(&program, selected, event, emit, context).map_err(|error| {
+                    std::io::Error::new(std::io::ErrorKind::Other, error.message).into()
+                })
+            })
+            .map_err(|error| FfiError::run(error.to_string()))?;
+        Ok(())
+    })
+    .map(|_| LOOM_L2S1_OK)
+    .unwrap_or_else(|code| code)
+}
+
+/// Close a stream and discard pending output. NULL is a no-op. A repeated,
+/// finished, or foreign handle is rejected through `loom_l2s1_last_error`.
+#[no_mangle]
+pub extern "C" fn loom_l2s1_stream_close(handle: *mut LoomL2S1StreamHandle) {
+    let _ = entry(|| {
+        if handle.is_null() {
+            return Ok(());
+        }
+        let removed = lock(streams()).remove(&(handle as usize));
+        if removed.is_none() {
+            return Err(FfiError::new(
+                LOOM_L2S1_INVALID_HANDLE,
+                "stream handle is closed or invalid",
+            ));
+        }
+        Ok(())
+    });
 }
 
 /// Release the caller's ownership of a program handle. NULL is a no-op.

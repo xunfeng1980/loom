@@ -14,7 +14,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 # it links carries no LLVM symbols (the extension only needs the interp decode
 # path). See contrib/duckdb-ext/CMakeLists.txt.
 default = ["jit"]
-jit = ["dep:melior"]
+jit = ["dep:melior", "substrait-l2core/jit"]
 
 [dependencies]
 constant_time_eq = "=0.4.2"

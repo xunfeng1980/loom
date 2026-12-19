@@ -359,8 +359,6 @@ fn named_table_schema_mismatch_fails_before_execution() {
 fn unsupported_relations_and_sources_are_rejected() {
     for relation in [
         RelType::Join(Default::default()),
-        RelType::Aggregate(Default::default()),
-        RelType::Sort(Default::default()),
         RelType::Fetch(Default::default()),
         RelType::Set(Default::default()),
         RelType::Window(Default::default()),
@@ -389,7 +387,7 @@ fn unsupported_relations_and_sources_are_rejected() {
     read_mut(root_rel_mut(&mut path)).read_type = Some(ReadType::LocalFiles(LocalFiles::default()));
     assert_eq!(
         error(Program::load(&encoded(&path))).code(),
-        "host_path_forbidden"
+        "unsupported_read"
     );
 
     let bad_name = PlanBuilder::new().root(

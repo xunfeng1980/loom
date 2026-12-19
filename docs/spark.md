@@ -1,30 +1,36 @@
 # Spark JNI
 
-The Spark module embeds Loom's `substrait-l2core/1` interpreter in a Java 17
+The Spark module embeds Loom's `substrait-l2core/1` runtime in a Java 17
 process. [`SparkPlanRunner`](../contrib/spark-ext/src/main/java/io/loom/spark/SparkPlanRunner.java)
-converts supported Spark SQL plans and authorizes temporary views, while the
-lower-level [`NativeProgram`](../contrib/spark-ext/src/main/java/io/loom/spark/NativeProgram.java)
+converts supported Spark SQL plans and authorizes temporary views or one exact
+local file. The lower-level
+[`NativeProgram`](../contrib/spark-ext/src/main/java/io/loom/spark/NativeProgram.java)
 loads a binary Substrait `Plan`, accepts host-authorized input and fresh
-execution limits, and returns an Apache Arrow IPC stream. Spark task code can
-use `NativeProgram` on executors; table registration, file access and Spark
-session policy remain host responsibilities.
+execution limits, and returns Apache Arrow IPC or an owned Arrow C Data batch.
+[`NativeStream`](../contrib/spark-ext/src/main/java/io/loom/spark/NativeStream.java)
+adds bounded incremental input and explicit row windows. Spark task code can
+use these APIs on executors; table registration, file grants and Spark session
+policy remain host responsibilities.
 
 ## Architecture
 
 | Layer | Path | Responsibility |
 | --- | --- | --- |
-| Spark SQL adapter | [`contrib/spark-ext/src/main/java/io/loom/spark/SparkPlanRunner.java`](../contrib/spark-ext/src/main/java/io/loom/spark/SparkPlanRunner.java) | Spark 4 plan conversion, temporary-view authorization, record packing, Arrow IPC decoding and Spark result datasets |
-| Java native API | [`contrib/spark-ext/src/main/java/io/loom/spark/NativeProgram.java`](../contrib/spark-ext/src/main/java/io/loom/spark/NativeProgram.java) | Java 17 API, direct `ByteBuffer` handling, per-program synchronization, `AutoCloseable` lifecycle and `LoomException` failures |
+| Spark SQL adapter | [`contrib/spark-ext/src/main/java/io/loom/spark/SparkPlanRunner.java`](../contrib/spark-ext/src/main/java/io/loom/spark/SparkPlanRunner.java) | Spark 4 plan conversion, temporary-view and local-file authorization, record packing, Arrow decoding, streaming windows and Spark result datasets |
+| Java native API | [`contrib/spark-ext/src/main/java/io/loom/spark/NativeProgram.java`](../contrib/spark-ext/src/main/java/io/loom/spark/NativeProgram.java) | Java 17 API, explicit backend selection, direct `ByteBuffer` handling, per-program synchronization and `LoomException` failures |
+| Arrow and streaming owners | [`NativeArrowBatch`](../contrib/spark-ext/src/main/java/io/loom/spark/NativeArrowBatch.java), [`NativeStream`](../contrib/spark-ext/src/main/java/io/loom/spark/NativeStream.java) | Arrow C Data ownership, reusable vector roots, bounded push/finish sessions, window events and poisoned-session handling |
 | JNI bridge | [`contrib/spark-ext/native/loom_spark_jni.c`](../contrib/spark-ext/native/loom_spark_jni.c) | C11 JNI entry points, Java array/direct-buffer access, native-to-Java result copies and exception translation |
-| Stable C ABI | [`contrib/spark-ext/native/loom_l2s1.h`](../contrib/spark-ext/native/loom_l2s1.h), [`crates/loom-ffi/src/l2s1.rs`](../crates/loom-ffi/src/l2s1.rs) | ABI version 1, opaque process-local program tokens, per-call limits, output allocation and panic containment |
-| Execution | `substrait-l2core` | Plan validation, host catalog binding, bounded interpretation and typed result cells |
+| Stable C ABI | [`contrib/spark-ext/native/loom_l2s1.h`](../contrib/spark-ext/native/loom_l2s1.h), [`loom_l2s1_carray.h`](../contrib/spark-ext/native/loom_l2s1_carray.h), [`crates/loom-ffi/src/l2s1.rs`](../crates/loom-ffi/src/l2s1.rs) | ABI version 1, opaque program/stream tokens, per-call limits, backend selection, Arrow output and panic containment |
+| Execution | `substrait-l2core` | Plan validation, host catalog binding, bounded interpreter/JIT execution, typed result cells and stream windows |
 
 `NativeProgram.load` validates and retains an immutable `Program`. Each `run`
-binds a new host catalog and `RunLimits`, executes the interpreter, builds one
-Arrow `RecordBatch`, and serializes a complete Arrow IPC stream. The build uses
-`loom-ffi --no-default-features`, so the Spark path does not enable the default
-LLVM/JIT feature or select DuckDB. An unsupported plan or operator returns an
-error; execution does not switch backends.
+binds a new host catalog and `RunLimits`, executes the selected backend, and
+builds one Arrow `RecordBatch`. IPC runs serialize a complete stream; C Data
+runs transfer an owned struct array and schema to `NativeArrowBatch`. Backend
+`INTERPRETER` always uses the bounded interpreter. Backend `JIT` requires a JIT
+build and a supported plan; unavailable or unsupported JIT execution returns an
+error and never silently runs the interpreter. `AUTO` may select either supported
+Loom backend. This surface does not select DuckDB.
 
 The JNI API exposes Loom's stable L2S1 C ABI rather than Java-facing Rust types.
 Java code can query `NativeProgram.abiVersion()` when checking native-library
@@ -33,17 +39,28 @@ compatibility.
 ## Spark SQL adapter
 
 The Maven build pins Spark 4.0.2 for Scala 2.13 and Java 17.
-`SparkPlanRunner.toProtobuf` accepts an optimized `LocalRelation` beneath any
-number of `Project` and `Filter` nodes, converts it to Substrait, rebinds the
-local read to a named temporary view, and validates the resulting bytes.
-Aggregates, sorts and other Spark relations are outside this adapter's current
-conversion subset.
+`SparkPlanRunner.toProtobuf` accepts an optimized `LocalRelation` beneath
+`Project`, `Filter`, `Aggregate` and `Sort` nodes, converts it to Substrait,
+rebinds the local read to a named temporary view, and validates the resulting
+bytes. Both global and grouped aggregates are supported when the underlying
+Loom function and type profile accepts them. Other Spark relations remain
+outside this adapter's conversion subset.
 
 `runLoom` validates a binary plan, authorizes its `NamedTable`, collects and
 packs the temporary view, runs a new `NativeProgram`, and decodes the Arrow IPC
-result into a Spark `Dataset<Row>`. `run` additionally returns the Protobuf,
-Arrow IPC and native Spark dataset for differential checks. `toSparkDataset`
-requires the Spark 4 classic `SparkSession` implementation.
+result into a Spark `Dataset<Row>`. Its backend overload passes the host's
+explicit `NativeProgram.Backend` through to native execution. `run` additionally
+returns the Protobuf, Arrow IPC and native Spark dataset for differential
+checks. `toSparkDataset` requires the Spark 4 classic `SparkSession`
+implementation and rejects `LocalFiles` before Spark can resolve a path.
+
+`runLoomCData` returns a `NativeArrowBatch`. `fromArrowCData` reads its live
+`VectorSchemaRoot` without transferring or closing it, so one batch can be
+converted more than once. The caller closes the batch and its allocator.
+`runLoomStream` accepts `NativeStream.Options`, publishes each IPC window as a
+`StreamWindow`, and returns the final window and source-row counts. A window
+contains independent rows for its source interval; it is not a cumulative
+aggregate over earlier windows.
 
 The high-level adapter collects the complete temporary view on the Spark driver
 before native execution. Its `maxInputBytes` check applies to the packed bytes
@@ -79,14 +96,18 @@ format. Neither form treats input bytes as Arrow IPC.
 
 ### Results
 
-A successful run returns a Java `byte[]` containing an **Arrow IPC stream**, with
-its schema, one record batch and end-of-stream marker. Read it with Arrow Java's
-`ArrowStreamReader`; close both the reader and its allocator. Result columns
+An IPC run returns a Java `byte[]` containing an **Arrow IPC stream**, with its
+schema, one record batch and end-of-stream marker. Read it with Arrow Java's
+`ArrowStreamReader`; close both the reader and its allocator. A C Data run
+returns a `NativeArrowBatch` owning the imported vectors and dictionaries. Its
+`root()` remains live until `close()` and may be read repeatedly. Result columns
 support Boolean, Int32, Int64, Float32, Float64 and Utf8 values, including nulls
 where the validated result schema permits them.
 
-This transport uses Arrow IPC serialization. It does not pass Arrow C Data
-Interface pointers or Java Arrow vector ownership through JNI.
+C Data ownership moves from native code into Arrow Java during import. The
+batch releases child vectors before dictionaries, and close is idempotent.
+Native program close does not invalidate an already imported batch. Callers
+must not use `root()` after batch close or close the allocator before the batch.
 
 ```java
 import io.loom.spark.NativeProgram;
@@ -108,6 +129,8 @@ try (NativeProgram program = NativeProgram.load(planBytes)) {
 | Plan and input arrays/buffers | The JVM/caller retains ownership. Rust borrows readable bytes only for the C call. |
 | Program token | `loom_l2s1_load` creates a process-local opaque token. Java stores it in one `NativeProgram`; `close()` releases it exactly once at the Java layer. |
 | Native Arrow IPC allocation | Rust owns `out_bytes` after a successful C run. JNI copies the stated extent into a Java array and calls `loom_l2s1_free_bytes` with the original pointer and length, including allocation/error paths. |
+| Arrow C Data roots | Native code transfers one struct array and schema. Arrow Java imports their children into a `NativeArrowBatch`; batch close releases vectors and dictionaries exactly once. |
+| Stream token and window IPC | A `NativeStream` owns one session. Push/finish is serialized, window IPC is copied before its callback returns, and a failed session is poisoned. Finish consumes the native session; Java close is idempotent. |
 | `loom_l2s1_last_error()` string | Rust owns a borrowed, NUL-terminated, thread-local string. Copy it before the next L2S1 call on that thread; never free it. |
 
 Always use try-with-resources for `NativeProgram`. Java `close()` is idempotent,
@@ -134,6 +157,22 @@ for steps, input bytes, output cells, output bytes and scratch bytes. Spark task
 parallelism and executor memory settings are additional host controls; they do
 not enlarge Loom limits implicitly.
 
+## Streaming windows
+
+`NativeStream.open` binds one program and host-selected `RunLimits`, stream
+options and backend before any input is pushed. `push` accepts arbitrary byte
+fragments without changing a direct buffer's position or limit. `finish` emits
+any final partial window and one END event. A failure poisons the session;
+further push or finish calls fail instead of resuming with partial state.
+
+`windowRows == 0` disables early output and publishes only at successful EOF.
+A positive value publishes independent results every N decoded source rows.
+Each event carries its window id, half-open source-row interval and actual
+backend. `SparkPlanRunner.StreamResult` retains each window's IPC and Spark
+dataset together with final counts. Streaming supports the L2S1 sequential
+pipeline; grouped aggregation, sort and local-file input are not stream
+fallbacks. Explicit JIT streaming follows the same no-fallback rule.
+
 ## Error and crash boundary
 
 Expected load, binding, authorization, data, execution and limit failures cross
@@ -159,12 +198,27 @@ budget. The general L2S1 rules are in
 
 ### `LocalFiles`
 
-This JNI surface exposes no file-open, path-resolution or URI operation.
-`LocalFiles` is outside its accepted input surface, so adding a Java path check
-does not make such a plan executable. If a Spark host reads files, it must
-authorize and open them in trusted host code before handing bytes to a supported
-L2S1 input binding. Never reinterpret an untrusted `LocalFiles` URI as a
-`NamedTable` grant.
+`SparkPlanRunner.runLoom(plan, limits, localFilePolicy)` accepts exactly one
+`LocalFiles` item and one exact `LocalFilePolicy`. The policy supplies the
+expected `file://` URI, absolute host path, byte length and 64-character
+lowercase BLAKE3 digest. The plan URI and policy URI must match exactly. Globs,
+folders, scheme-less paths, non-file schemes, remote authorities, query or
+fragment components, multiple files and file slices are rejected.
+
+After the exact URI match, native code validates the original LocalFiles plan.
+The trusted Java adapter then requires a regular file,
+reads at most the authorized length plus one byte, rechecks its metadata and
+verifies BLAKE3 before execution. Length changes, content changes, directories,
+symbolic links, missing files and digest mismatches fail closed. The checked
+bytes and the item's typed extension become one anonymous L2S1 input; the plan
+cannot turn itself into a `NamedTable` grant or select another path. BLAKE3 uses
+Bouncy Castle's `Blake3Digest`, declared explicitly in the Spark module. The
+current file source uses the registered typed `RecordInput` extension and
+whole-file execution; it is not a general Parquet, glob or directory reader.
+
+The two-argument `runLoom(plan, limits)` and C Data convenience method retain
+their NamedTable-only policy. `toSparkDataset` also rejects LocalFiles before
+Substrait's Spark converter can resolve a location.
 
 ### `NamedTable`
 
@@ -198,31 +252,49 @@ Requirements:
 - the Rust toolchain pinned by `rust-toolchain.toml`, with Cargo;
 - a **Java 17 JDK**, including `javac` and JNI headers (a newer JDK does not
   satisfy the native build's Java 17 check);
-- Maven, CMake 3.16 or newer, clang and `nm` (`binutils` on Ubuntu).
+- Maven, CMake 3.16 or newer, clang, `nm` (`binutils` on Ubuntu), and LLVM
+  and MLIR development headers/libraries for the L2S1 JIT build.
 
 On Ubuntu x86-64:
 
 ```sh
 sudo apt-get update -y
-sudo apt-get install -y openjdk-17-jdk maven cmake clang binutils
+sudo apt-get install -y openjdk-17-jdk maven cmake clang binutils llvm-dev libmlir-dev
 export JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64
 export PATH="$JAVA_HOME/bin:$PATH"
 ```
 
-From the repository root, build the interpreter-only Rust dynamic library, check
-its C exports, and compile the JNI shared library:
+From the repository root, build the Rust dynamic library and JNI shared
+library, then enable L2S1 JIT in the final native library used by Java:
 
 ```sh
 CC=clang bash contrib/spark-ext/build.sh
-cargo test --release --locked -p loom-ffi --no-default-features
+CARGO_TARGET_DIR=target/spark-interp-tests cargo build --release --locked -p loom-ffi --no-default-features
+CARGO_TARGET_DIR=target/spark-interp-tests cargo test --release --locked -p loom-ffi --no-default-features
+cargo build --release --locked -p loom-ffi --no-default-features \
+  --features jit
+CARGO_TARGET_DIR=target/spark-jit-tests cargo test --release --locked -p substrait-l2core \
+  --features jit --test extended
 mvn --batch-mode --no-transfer-progress -f contrib/spark-ext/pom.xml test
 ```
 
+For an interpreter-only build, omit the JIT build/test commands and do not
+request `Backend.JIT` or `Backend.AUTO`. Explicit JIT requests on that build
+return an unavailable-backend error.
+
 The build script respects `JAVA_HOME`, `CARGO_TARGET_DIR` and
-`LOOM_SPARK_BUILD_DIR`. On macOS, select the JDK explicitly if needed:
+`LOOM_SPARK_BUILD_DIR`. On macOS, select the JDK explicitly if needed. Cargo
+records the `deps` library in the JNI install name, so the final
+`install_name_tool` step selects the JIT library built in the preceding command:
 
 ```sh
 JAVA_HOME="$(/usr/libexec/java_home -v 17)" bash contrib/spark-ext/build.sh
+cargo build --release --locked -p loom-ffi --no-default-features \
+  --features jit
+install_name_tool -change \
+  "$PWD/target/release/deps/libloom_ffi.dylib" \
+  "$PWD/target/release/libloom_ffi.dylib" \
+  contrib/spark-ext/build/native/libloom_spark_jni.dylib
 mvn --batch-mode --no-transfer-progress -f contrib/spark-ext/pom.xml test
 ```
 
@@ -234,12 +306,14 @@ to the Cargo library directory; deployed executor layouts must preserve a
 usable dynamic-loader path for both libraries.
 
 The Java tests exercise ABI discovery, the quickstart virtual table, Arrow IPC
-decoding, direct-buffer position preservation, named record input, program
-reuse, failure mapping, limits and idempotent close. A local Spark 4 session
-checks Project/Filter round trips against native Spark results, nulls and row
-order, plus rejection of unsupported relations, `LocalFiles` and unauthorized
-names. The focused Rust command covers the C ABI and its interpreter
-dependencies. The
-[Spark JNI workflow](../.github/workflows/spark-jni.yml) installs the Linux
-prerequisites, builds both native layers, and runs the Rust and Java tests on
-Ubuntu.
+and C Data ownership, direct-buffer position preservation, named record input,
+program reuse, failure mapping, limits, idempotent close and stream lifecycle.
+A `local[1]` Spark 4 session compares Project/Filter, global and grouped
+Aggregate, and ordered Sort results with Spark. It also checks explicit JIT
+success and no-fallback errors, reusable C Data conversion, independent stream
+windows, exact-file authorization, regular-file/digest failures, and rejection
+of globs, directories, other schemes and unauthorized names. The focused Rust
+commands cover the C ABI and its interpreter/JIT dependencies. The
+[Spark JNI workflow](../.github/workflows/spark-jni.yml) installs the Linux and
+LLVM prerequisites, builds both native layers with L2S1 JIT enabled for the
+Java run, and runs the Rust and Java tests on Ubuntu.

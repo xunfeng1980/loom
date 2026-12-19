@@ -5,14 +5,20 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.google.protobuf.Any;
+import com.google.protobuf.ByteString;
+import io.substrait.proto.JoinRel;
 import io.substrait.proto.Plan;
 import io.substrait.proto.PlanRel;
 import io.substrait.proto.ReadRel;
 import io.substrait.proto.Rel;
 import io.substrait.proto.RelRoot;
-import io.substrait.proto.SortRel;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Arrays;
+import java.util.Base64;
 import java.util.List;
+import org.apache.arrow.memory.RootAllocator;
 import org.apache.spark.api.java.JavaSparkContext;
 import org.apache.spark.sql.Dataset;
 import org.apache.spark.sql.Row;
@@ -25,12 +31,16 @@ import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 class SparkPlanRunnerTest {
     private static final String VIEW = "loom_input";
     private static SparkSession spark;
 
     private SparkPlanRunner runner;
+
+    @TempDir
+    Path tempDir;
 
     @BeforeAll
     static void startSpark() {
@@ -99,17 +109,99 @@ class SparkPlanRunnerTest {
     }
 
     @Test
-    void rejectsUnsupportedSparkRelations() {
-        Dataset<Row> aggregate = spark.table(VIEW).groupBy("id").count();
-        Dataset<Row> sort = spark.table(VIEW).sort("id");
+    void aggregateAndGroupedAggregateLoomResultsMatchSpark() throws Exception {
+        Dataset<Row> aggregate = spark.table(VIEW).agg(
+                functions.sum("amount").as("total"),
+                functions.count("id").as("rows"));
+        Dataset<Row> grouped = spark.table(VIEW)
+                .groupBy("id")
+                .agg(functions.sum("amount").as("total"))
+                .sort(functions.col("id"));
 
-        UnsupportedOperationException aggregateError = assertThrows(
-                UnsupportedOperationException.class, () -> runner.toProtobuf(aggregate, VIEW));
-        UnsupportedOperationException sortError = assertThrows(
-                UnsupportedOperationException.class, () -> runner.toProtobuf(sort, VIEW));
+        for (Dataset<Row> query : List.of(aggregate, grouped)) {
+            SparkPlanRunner.Execution execution = runner.run(query, VIEW, RunLimits.defaults());
+            assertTrue(containsAggregate(Plan.parseFrom(execution.protobuf())));
+            assertEquals(query.schema(), execution.sparkNative().schema());
+            assertEquals(query.schema(), execution.loom().schema());
+            assertEquals(query.collectAsList(), execution.sparkNative().collectAsList());
+            assertEquals(query.collectAsList(), execution.loom().collectAsList());
+        }
+    }
 
-        assertTrue(aggregateError.getMessage().contains("Aggregate"));
-        assertTrue(sortError.getMessage().contains("Sort"));
+    @Test
+    void sortLoomResultMatchesSparkOrder() throws Exception {
+        Dataset<Row> query = spark.table(VIEW).sort(functions.col("amount").desc());
+        SparkPlanRunner.Execution execution = runner.run(query, VIEW, RunLimits.defaults());
+
+        assertTrue(Plan.parseFrom(execution.protobuf())
+                .getRelations(0)
+                .getRoot()
+                .getInput()
+                .hasSort());
+        assertEquals(query.schema(), execution.sparkNative().schema());
+        assertEquals(query.schema(), execution.loom().schema());
+        assertEquals(query.collectAsList(), execution.sparkNative().collectAsList());
+        assertEquals(query.collectAsList(), execution.loom().collectAsList());
+        assertEquals(
+                List.of(4, 3, 2, 1),
+                execution.loom().collectAsList().stream().map(row -> row.getInt(0)).toList());
+    }
+
+    @Test
+    void explicitJitMatchesSparkAndUnsupportedPlansDoNotFallBack() throws Exception {
+        String jitView = "loom_jit_input";
+        integerInput().createOrReplaceTempView(jitView);
+        Dataset<Row> aggregate = spark.table(jitView).agg(functions.sum("id").as("total"));
+        SparkPlanRunner.Execution execution = runner.run(
+                aggregate, jitView, RunLimits.defaults(), NativeProgram.Backend.JIT);
+        assertEquals(aggregate.collectAsList(), execution.loom().collectAsList());
+
+        Dataset<Row> grouped = spark.table(jitView).groupBy("id").count();
+        assertThrows(
+                LoomException.class,
+                () -> runner.run(grouped, jitView, RunLimits.defaults(), NativeProgram.Backend.JIT));
+    }
+
+    @Test
+    void streamWindowsPublishIndependentAggregatesAndEndMetadata() throws Exception {
+        Dataset<Row> query = spark.table(VIEW).agg(functions.sum("amount").as("total"));
+        byte[] protobuf = runner.toProtobuf(query, VIEW);
+        NativeStream.Options options = new NativeStream.Options(7, 1024, 1024, 3);
+
+        SparkPlanRunner.StreamResult result = runner.runLoomStream(
+                protobuf, RunLimits.defaults(), options);
+
+        assertEquals(2, result.windowCount());
+        assertEquals(4, result.sourceRows());
+        assertEquals(2, result.windows().size());
+        assertEquals(0, result.windows().get(0).windowId());
+        assertEquals(0, result.windows().get(0).first());
+        assertEquals(3, result.windows().get(0).last());
+        assertEquals(1, result.windows().get(1).windowId());
+        assertEquals(3, result.windows().get(1).first());
+        assertEquals(4, result.windows().get(1).last());
+        assertEquals(60.75, result.windows().get(0).loom().collectAsList().get(0).getDouble(0));
+        assertEquals(40.75, result.windows().get(1).loom().collectAsList().get(0).getDouble(0));
+        assertTrue(result.windows().stream()
+                .allMatch(window -> window.backend() == NativeProgram.Backend.INTERPRETER
+                        && window.arrowIpc().length > 0));
+    }
+
+    @Test
+    void cDataResultCanBeReusedAndMatchesSpark() throws Exception {
+        Dataset<Row> query = spark.table(VIEW).filter(functions.col("id").geq(2));
+        byte[] protobuf = runner.toProtobuf(query, VIEW);
+
+        try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE);
+                NativeArrowBatch batch = runner.runLoomCData(protobuf, RunLimits.defaults(), allocator)) {
+            Dataset<Row> first = runner.fromArrowCData(batch);
+            Dataset<Row> second = runner.fromArrowCData(batch);
+
+            assertFalse(batch.isClosed());
+            assertEquals(query.schema(), first.schema());
+            assertEquals(query.collectAsList(), first.collectAsList());
+            assertEquals(query.collectAsList(), second.collectAsList());
+        }
     }
 
     @Test
@@ -128,10 +220,100 @@ class SparkPlanRunnerTest {
         Plan localPlan = replaceRootInput(
                 source, Rel.newBuilder().setRead(localRead).build());
 
-        UnsupportedOperationException error = assertThrows(
-                UnsupportedOperationException.class,
+        IllegalArgumentException error = assertThrows(
+                IllegalArgumentException.class,
                 () -> runner.toSparkDataset(localPlan.toByteArray()));
         assertTrue(error.getMessage().contains("LocalFiles"));
+    }
+
+    @Test
+    void authorizedLocalFileExecutesAndRequiresAnExactGrant() throws Exception {
+        byte[] data = new byte[] {3, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0};
+        Path path = tempDir.resolve("input.bin");
+        Files.write(path, data);
+        String uri = path.toUri().toString();
+        Plan plan = localRecordPlan(uri);
+        SparkPlanRunner.LocalFilePolicy policy = new SparkPlanRunner.LocalFilePolicy(
+                uri,
+                path,
+                data.length,
+                "b5c9ba865fbf8b6a96f38f11c1cbaf357bfe5ecd6ebada9c3a3a7cc54d413f2b");
+
+        Dataset<Row> result = runner.runLoom(plan.toByteArray(), RunLimits.defaults(), policy);
+
+        assertEquals(
+                DataTypes.createStructType(List.of(
+                        DataTypes.createStructField("n", DataTypes.IntegerType, false))),
+                result.schema());
+        assertEquals(
+                List.of(RowFactory.create(3), RowFactory.create(1), RowFactory.create(2)),
+                result.collectAsList());
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> runner.runLoom(plan.toByteArray(), RunLimits.defaults()));
+
+        Plan other = localRecordPlan(tempDir.resolve("other.bin").toUri().toString());
+        IllegalArgumentException denied = assertThrows(
+                IllegalArgumentException.class,
+                () -> runner.runLoom(other.toByteArray(), RunLimits.defaults(), policy));
+        assertTrue(denied.getMessage().contains("not authorized"));
+    }
+
+    @Test
+    void localFileRejectsDigestMismatchDirectoryGlobSchemeAndMultipleItems() throws Exception {
+        byte[] data = new byte[] {3, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0};
+        Path path = tempDir.resolve("input.bin");
+        Files.write(path, data);
+        String uri = path.toUri().toString();
+        Plan plan = localRecordPlan(uri);
+        SparkPlanRunner.LocalFilePolicy policy = new SparkPlanRunner.LocalFilePolicy(
+                uri, path, data.length, "0".repeat(64));
+        IllegalArgumentException digest = assertThrows(
+                IllegalArgumentException.class,
+                () -> runner.runLoom(plan.toByteArray(), RunLimits.defaults(), policy));
+        assertTrue(digest.getMessage().contains("digest"));
+
+        Path directory = Files.createDirectory(tempDir.resolve("directory"));
+        String directoryUri = directory.toUri().toString().replaceFirst("/$", "");
+        SparkPlanRunner.LocalFilePolicy directoryPolicy = new SparkPlanRunner.LocalFilePolicy(
+                directoryUri,
+                directory,
+                0,
+                "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262");
+        IllegalArgumentException regular = assertThrows(
+                IllegalArgumentException.class,
+                () -> runner.runLoom(
+                        localRecordPlan(directoryUri).toByteArray(),
+                        RunLimits.defaults(),
+                        directoryPolicy));
+        assertTrue(regular.getMessage().contains("regular file"));
+
+        SparkPlanRunner.LocalFilePolicy validPolicy = new SparkPlanRunner.LocalFilePolicy(
+                uri,
+                path,
+                data.length,
+                "b5c9ba865fbf8b6a96f38f11c1cbaf357bfe5ecd6ebada9c3a3a7cc54d413f2b");
+        for (Plan invalid : List.of(
+                localRecordPlan(uri + "*.bin"),
+                localRecordPlan("https://example.com/input.bin"))) {
+            assertThrows(
+                    IllegalArgumentException.class,
+                    () -> runner.runLoom(invalid.toByteArray(), RunLimits.defaults(), validPolicy));
+        }
+
+        ReadRel read = plan.getRelations(0).getRoot().getInput().getRead();
+        ReadRel.LocalFiles.FileOrFiles item = read.getLocalFiles().getItems(0);
+        Plan multiple = replaceRootInput(
+                plan,
+                Rel.newBuilder()
+                        .setRead(read.toBuilder()
+                                .setLocalFiles(read.getLocalFiles().toBuilder()
+                                        .addItems(item))
+                                .build())
+                        .build());
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> runner.runLoom(multiple.toByteArray(), RunLimits.defaults(), validPolicy));
     }
 
     @Test
@@ -161,17 +343,39 @@ class SparkPlanRunnerTest {
     void rejectsUnsupportedSubstraitRelations() throws Exception {
         Plan source = Plan.parseFrom(runner.toProtobuf(spark.table(VIEW), VIEW));
         Rel input = source.getRelations(0).getRoot().getInput();
-        Plan sortPlan = replaceRootInput(
+        Plan joinPlan = replaceRootInput(
                 source,
                 Rel.newBuilder()
-                        .setSort(SortRel.newBuilder().setInput(input))
+                        .setJoin(JoinRel.newBuilder().setLeft(input).setRight(input))
                         .build());
 
         UnsupportedOperationException error = assertThrows(
                 UnsupportedOperationException.class,
-                () -> runner.toSparkDataset(sortPlan.toByteArray()));
-        assertTrue(error.getMessage().contains("SORT"));
-        assertFalse(sortPlan.getRelations(0).getRoot().getInput().hasRead());
+                () -> runner.toSparkDataset(joinPlan.toByteArray()));
+        assertTrue(error.getMessage().contains("JOIN"));
+        assertFalse(joinPlan.getRelations(0).getRoot().getInput().hasRead());
+    }
+
+    private static Plan localRecordPlan(String uri) throws Exception {
+        Plan source = Plan.parseFrom(Base64.getDecoder().decode(
+                "GiMSIQocChoSDQoBbhIICgQqAhACGAI6CQoHbnVtYmVycxIBbjIWEG4qEnN1YnN0cmFpdC1sMmNvcmUvMVICCAE="));
+        ReadRel read = source.getRelations(0).getRoot().getInput().getRead();
+        Any recordInput = Any.newBuilder()
+                .setTypeUrl("type.googleapis.com/loom.scan.v1.RecordInput")
+                .setValue(ByteString.copyFrom(new byte[] {
+                    0x12, 0x05, 0x0a, 0x01, 0x6e, 0x10, 0x09, 0x18, 0x02
+                }))
+                .build();
+        ReadRel local = read.toBuilder()
+                .clearNamedTable()
+                .setLocalFiles(ReadRel.LocalFiles.newBuilder()
+                        .addItems(ReadRel.LocalFiles.FileOrFiles.newBuilder()
+                                .setUriFile(uri)
+                                .setExtension(recordInput)))
+                .build();
+        return replaceRootInput(
+                source.toBuilder().clearExpectedTypeUrls().build(),
+                Rel.newBuilder().setRead(local).build());
     }
 
     private static Dataset<Row> input() {
@@ -187,6 +391,37 @@ class SparkPlanRunnerTest {
         return spark.createDataFrame(context.parallelize(rows, 1), schema);
     }
 
+    private static Dataset<Row> integerInput() {
+        StructType schema = DataTypes.createStructType(List.of(
+                DataTypes.createStructField("id", DataTypes.IntegerType, false)));
+        List<Row> rows = List.of(
+                RowFactory.create(1),
+                RowFactory.create(2),
+                RowFactory.create(3),
+                RowFactory.create(4));
+        JavaSparkContext context = JavaSparkContext.fromSparkContext(spark.sparkContext());
+        return spark.createDataFrame(context.parallelize(rows, 1), schema);
+    }
+
+    private static boolean containsAggregate(Plan plan) {
+        Rel current = plan.getRelations(0).getRoot().getInput();
+        while (!current.hasRead()) {
+            if (current.hasAggregate()) {
+                return true;
+            }
+            if (current.hasProject()) {
+                current = current.getProject().getInput();
+            } else if (current.hasFilter()) {
+                current = current.getFilter().getInput();
+            } else if (current.hasSort()) {
+                current = current.getSort().getInput();
+            } else {
+                return false;
+            }
+        }
+        return false;
+    }
+
     private static ReadRel leaf(Plan plan) {
         Rel current = plan.getRelations(0).getRoot().getInput();
         while (!current.hasRead()) {
@@ -194,6 +429,10 @@ class SparkPlanRunnerTest {
                 current = current.getProject().getInput();
             } else if (current.hasFilter()) {
                 current = current.getFilter().getInput();
+            } else if (current.hasAggregate()) {
+                current = current.getAggregate().getInput();
+            } else if (current.hasSort()) {
+                current = current.getSort().getInput();
             } else {
                 throw new AssertionError("Unexpected relation " + current.getRelTypeCase());
             }

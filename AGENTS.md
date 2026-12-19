@@ -128,24 +128,31 @@ profiles, and `docs/program-distribution.md` for portable execution and streamin
 ### Spark JNI
 
 `contrib/spark-ext` hosts the Java 17/JNI bridge documented in `docs/spark.md`.
-Its `NativeProgram` API uses the interpreter-only `loom-ffi` L2S1 C ABI, accepts
-host-owned bytes (with zero-heap-copy direct `ByteBuffer` input), and returns a
-complete Arrow IPC stream. Java owns each program through `AutoCloseable`; calls
-on one instance are serialized, while distinct instances may run concurrently.
-Rust panics are contained at the C boundary, but native crashes still terminate
-the executor JVM.
+Its `NativeProgram` API accepts host-owned bytes (with zero-heap-copy direct
+`ByteBuffer` input), returns Arrow IPC or an owned `NativeArrowBatch`, and
+supports explicit interpreter, JIT or automatic L2S1 selection. Explicit JIT
+never falls back. `NativeStream` adds bounded push/finish sessions and explicit
+row windows. Java owns programs, streams and batches through `AutoCloseable`;
+calls on one instance are serialized. Rust panics are contained at the C
+boundary, but native crashes still terminate the executor JVM.
 
-The host must authorize every input and supply fresh `RunLimits` on every run.
-`LocalFiles` has no native file-opening path. `NamedTable` requires an exact
-host-supplied logical name plus packed input bytes; neither a plan nor Spark's
-ambient catalog grants access. Keep validation, authorization and execution
-separate, and do not add JIT, DuckDB or filesystem fallback to this path.
+`SparkPlanRunner` converts Project/Filter, global and grouped Aggregate, and
+Sort plans. The host must authorize every input and supply fresh `RunLimits` on
+every run. `NamedTable` requires an exact host-supplied logical name plus packed
+input bytes. `LocalFiles` requires one exact `file://` URI, host path, length
+and BLAKE3 grant; globs, directories and other schemes are denied, and trusted
+Java code checks the regular file and digest after authorization. Neither a plan nor
+Spark's ambient catalog grants access. Keep validation, authorization and
+execution separate; no DuckDB fallback is available.
 
-Build and test from the repository root with a Java 17 JDK:
+Build and test from the repository root with a Java 17 JDK and LLVM:
 
 ```sh
 CC=clang bash contrib/spark-ext/build.sh
-cargo test --release --locked -p loom-ffi --no-default-features
+CARGO_TARGET_DIR=target/spark-interp-tests cargo build --release --locked -p loom-ffi --no-default-features
+CARGO_TARGET_DIR=target/spark-interp-tests cargo test --release --locked -p loom-ffi --no-default-features
+cargo build --release --locked -p loom-ffi --no-default-features --features jit
+CARGO_TARGET_DIR=target/spark-jit-tests cargo test --release --locked -p substrait-l2core --features jit --test extended
 mvn --batch-mode --no-transfer-progress -f contrib/spark-ext/pom.xml test
 ```
 

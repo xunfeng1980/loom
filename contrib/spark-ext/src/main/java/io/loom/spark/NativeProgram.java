@@ -5,6 +5,9 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Objects;
 import java.util.Optional;
+import org.apache.arrow.c.ArrowArray;
+import org.apache.arrow.c.ArrowSchema;
+import org.apache.arrow.memory.BufferAllocator;
 
 /**
  * An independently owned native L2S1 program.
@@ -14,6 +17,31 @@ import java.util.Optional;
  * cannot be run again. Distinct instances may execute concurrently.
  */
 public final class NativeProgram implements AutoCloseable {
+    public enum Backend {
+        INTERPRETER(0),
+        JIT(1),
+        AUTO(2);
+
+        private final int nativeCode;
+
+        Backend(int nativeCode) {
+            this.nativeCode = nativeCode;
+        }
+
+        int nativeCode() {
+            return nativeCode;
+        }
+
+        static Backend fromNativeCode(int nativeCode) {
+            for (Backend backend : values()) {
+                if (backend.nativeCode == nativeCode && backend != AUTO) {
+                    return backend;
+                }
+            }
+            throw new LoomException("native", "backend", "unknown backend code " + nativeCode);
+        }
+    }
+
     private static final String NATIVE_LIBRARY_PROPERTY = "loom.spark.nativeLibrary";
 
     static {
@@ -117,6 +145,176 @@ public final class NativeProgram implements AutoCloseable {
                 limits.maxScratchBytes()));
     }
 
+    public synchronized byte[] run(
+            Optional<String> table, byte[] input, RunLimits limits, Backend backend) {
+        long currentHandle = openHandle();
+        Objects.requireNonNull(table, "table");
+        Objects.requireNonNull(input, "input");
+        Objects.requireNonNull(limits, "limits");
+        Objects.requireNonNull(backend, "backend");
+        return requireResult(nativeRunBackend(
+                currentHandle,
+                table.orElse(null),
+                input,
+                0,
+                input.length,
+                backend.nativeCode(),
+                limits.maxSteps(),
+                limits.maxInputBytes(),
+                limits.maxOutputCells(),
+                limits.maxOutputBytes(),
+                limits.maxScratchBytes()));
+    }
+
+    public synchronized byte[] run(
+            Optional<String> table, ByteBuffer input, RunLimits limits, Backend backend) {
+        long currentHandle = openHandle();
+        Objects.requireNonNull(table, "table");
+        Objects.requireNonNull(input, "input");
+        Objects.requireNonNull(limits, "limits");
+        Objects.requireNonNull(backend, "backend");
+
+        if (input.isDirect()) {
+            return requireResult(nativeRunBackendDirect(
+                    currentHandle,
+                    table.orElse(null),
+                    input,
+                    input.position(),
+                    input.remaining(),
+                    backend.nativeCode(),
+                    limits.maxSteps(),
+                    limits.maxInputBytes(),
+                    limits.maxOutputCells(),
+                    limits.maxOutputBytes(),
+                    limits.maxScratchBytes()));
+        }
+
+        byte[] copy = new byte[input.remaining()];
+        input.duplicate().get(copy);
+        return run(table, copy, limits, backend);
+    }
+
+    public synchronized NativeStream openStream(Optional<String> table, RunLimits limits) {
+        return openStream(table, limits, NativeStream.Options.DEFAULT);
+    }
+
+    public synchronized NativeStream openStream(
+            Optional<String> table, RunLimits limits, NativeStream.Options options) {
+        return openStream(table, limits, options, Backend.INTERPRETER);
+    }
+
+    public synchronized NativeStream openStream(
+            Optional<String> table,
+            RunLimits limits,
+            NativeStream.Options options,
+            Backend backend) {
+        return NativeStream.open(openHandle(), table, limits, options, backend);
+    }
+
+    public synchronized NativeArrowBatch runCArray(
+            Optional<String> table, byte[] input, RunLimits limits, BufferAllocator allocator) {
+        return runCArray(table, input, limits, allocator, Backend.INTERPRETER);
+    }
+
+    public synchronized NativeArrowBatch runCArray(
+            Optional<String> table,
+            byte[] input,
+            RunLimits limits,
+            BufferAllocator allocator,
+            Backend backend) {
+        long currentHandle = openHandle();
+        Objects.requireNonNull(table, "table");
+        Objects.requireNonNull(input, "input");
+        Objects.requireNonNull(limits, "limits");
+        Objects.requireNonNull(allocator, "allocator");
+        Objects.requireNonNull(backend, "backend");
+        requireCArrayBackend(backend);
+
+        ArrowArray array = ArrowArray.allocateNew(allocator);
+        ArrowSchema schema = null;
+        boolean importStarted = false;
+        try {
+            schema = ArrowSchema.allocateNew(allocator);
+            nativeRunCArray(
+                    currentHandle,
+                    table.orElse(null),
+                    input,
+                    0,
+                    input.length,
+                    limits.maxSteps(),
+                    limits.maxInputBytes(),
+                    limits.maxOutputCells(),
+                    limits.maxOutputBytes(),
+                    limits.maxScratchBytes(),
+                    array.memoryAddress(),
+                    schema.memoryAddress());
+            importStarted = true;
+            return NativeArrowBatch.importCData(allocator, array, schema);
+        } finally {
+            if (!importStarted) {
+                if (schema != null) {
+                    schema.close();
+                }
+                array.close();
+            }
+        }
+    }
+
+    public synchronized NativeArrowBatch runCArray(
+            Optional<String> table, ByteBuffer input, RunLimits limits, BufferAllocator allocator) {
+        return runCArray(table, input, limits, allocator, Backend.INTERPRETER);
+    }
+
+    public synchronized NativeArrowBatch runCArray(
+            Optional<String> table,
+            ByteBuffer input,
+            RunLimits limits,
+            BufferAllocator allocator,
+            Backend backend) {
+        long currentHandle = openHandle();
+        Objects.requireNonNull(table, "table");
+        Objects.requireNonNull(input, "input");
+        Objects.requireNonNull(limits, "limits");
+        Objects.requireNonNull(allocator, "allocator");
+        Objects.requireNonNull(backend, "backend");
+        requireCArrayBackend(backend);
+
+        if (!input.isDirect()) {
+            byte[] copy = new byte[input.remaining()];
+            input.duplicate().get(copy);
+            return runCArray(table, copy, limits, allocator, backend);
+        }
+
+        ArrowArray array = ArrowArray.allocateNew(allocator);
+        ArrowSchema schema = null;
+        boolean importStarted = false;
+        try {
+            schema = ArrowSchema.allocateNew(allocator);
+            nativeRunCArrayDirect(
+                    currentHandle,
+                    table.orElse(null),
+                    input,
+                    input.position(),
+                    input.remaining(),
+                    limits.maxSteps(),
+                    limits.maxInputBytes(),
+                    limits.maxOutputCells(),
+                    limits.maxOutputBytes(),
+                    limits.maxScratchBytes(),
+                    array.memoryAddress(),
+                    schema.memoryAddress());
+            importStarted = true;
+            return NativeArrowBatch.importCData(allocator, array, schema);
+        } finally {
+            if (!importStarted) {
+                if (schema != null) {
+                    schema.close();
+                }
+                array.close();
+            }
+        }
+    }
+
     @Override
     public synchronized void close() {
         long currentHandle = handle;
@@ -132,6 +330,13 @@ public final class NativeProgram implements AutoCloseable {
             throw LoomException.closed();
         }
         return handle;
+    }
+
+    private static void requireCArrayBackend(Backend backend) {
+        if (backend == Backend.JIT) {
+            throw new LoomException(
+                    "execute", "unsupported_backend", "Arrow C Data does not expose a JIT entry point");
+        }
     }
 
     private static byte[] requireResult(byte[] result) {
@@ -169,6 +374,64 @@ public final class NativeProgram implements AutoCloseable {
             long maxOutputCells,
             long maxOutputBytes,
             long maxScratchBytes)
+            throws LoomException;
+
+    private static native byte[] nativeRunBackend(
+            long handle,
+            String table,
+            byte[] input,
+            int offset,
+            int length,
+            int backend,
+            long maxSteps,
+            long maxInputBytes,
+            long maxOutputCells,
+            long maxOutputBytes,
+            long maxScratchBytes)
+            throws LoomException;
+
+    private static native byte[] nativeRunBackendDirect(
+            long handle,
+            String table,
+            ByteBuffer input,
+            int position,
+            int length,
+            int backend,
+            long maxSteps,
+            long maxInputBytes,
+            long maxOutputCells,
+            long maxOutputBytes,
+            long maxScratchBytes)
+            throws LoomException;
+
+    private static native void nativeRunCArray(
+            long handle,
+            String table,
+            byte[] input,
+            int offset,
+            int length,
+            long maxSteps,
+            long maxInputBytes,
+            long maxOutputCells,
+            long maxOutputBytes,
+            long maxScratchBytes,
+            long arrayAddress,
+            long schemaAddress)
+            throws LoomException;
+
+    private static native void nativeRunCArrayDirect(
+            long handle,
+            String table,
+            ByteBuffer input,
+            int position,
+            int length,
+            long maxSteps,
+            long maxInputBytes,
+            long maxOutputCells,
+            long maxOutputBytes,
+            long maxScratchBytes,
+            long arrayAddress,
+            long schemaAddress)
             throws LoomException;
 
     private static native void nativeClose(long handle);

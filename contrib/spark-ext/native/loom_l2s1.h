@@ -8,7 +8,21 @@
 extern "C" {
 #endif
 
+#define LOOM_L2S1_OK 0
+
 typedef struct LoomL2S1Handle LoomL2S1Handle;
+typedef struct LoomL2S1StreamHandle LoomL2S1StreamHandle;
+
+typedef enum LoomBackend {
+    LOOM_BACKEND_INTERP = 0,
+    LOOM_BACKEND_JIT = 1,
+    LOOM_BACKEND_AUTO = 2
+} LoomBackend;
+
+typedef enum LoomStreamEventKind {
+    LOOM_STREAM_WINDOW = 0,
+    LOOM_STREAM_END = 1
+} LoomStreamEventKind;
 
 typedef struct LoomRunLimits {
     uint64_t max_steps;
@@ -17,6 +31,27 @@ typedef struct LoomRunLimits {
     uint64_t max_output_bytes;
     uint64_t max_scratch_bytes;
 } LoomRunLimits;
+
+typedef struct LoomStreamOptions {
+    uint64_t chunk_bytes;
+    uint64_t max_record_bytes;
+    uint64_t max_input_bytes;
+    uint64_t window_rows;
+} LoomStreamOptions;
+
+typedef struct LoomStreamEvent {
+    LoomStreamEventKind kind;
+    LoomBackend backend;
+    const uint8_t *ipc_bytes;
+    size_t ipc_len;
+    uint64_t window_id;
+    uint64_t first;
+    uint64_t last;
+    uint64_t window_count;
+    uint64_t source_rows;
+} LoomStreamEvent;
+
+typedef int32_t (*LoomStreamEmit)(void *context, const LoomStreamEvent *event);
 
 uint32_t loom_l2s1_abi_version(void);
 LoomL2S1Handle *loom_l2s1_load(const uint8_t *plan, size_t plan_len);
@@ -28,6 +63,32 @@ int32_t loom_l2s1_run(
     const LoomRunLimits *limits,
     uint8_t **out_bytes,
     size_t *out_len);
+int32_t loom_l2s1_run_backend(
+    const LoomL2S1Handle *handle,
+    const char *table,
+    const uint8_t *input,
+    size_t input_len,
+    LoomBackend backend,
+    const LoomRunLimits *limits,
+    uint8_t **out_bytes,
+    size_t *out_len,
+    LoomBackend *out_backend);
+int32_t loom_l2s1_stream_open(
+    const LoomL2S1Handle *handle,
+    const char *table,
+    const LoomRunLimits *limits,
+    const LoomStreamOptions *options,
+    LoomBackend backend,
+    LoomL2S1StreamHandle **out_handle);
+int32_t loom_l2s1_stream_push(
+    const LoomL2S1StreamHandle *handle,
+    const uint8_t *input,
+    size_t input_len,
+    LoomStreamEmit emit,
+    void *context);
+int32_t loom_l2s1_stream_finish(
+    LoomL2S1StreamHandle *handle, LoomStreamEmit emit, void *context);
+void loom_l2s1_stream_close(LoomL2S1StreamHandle *handle);
 void loom_l2s1_close(LoomL2S1Handle *handle);
 const char *loom_l2s1_last_error(void);
 int32_t loom_l2s1_free_bytes(uint8_t *bytes, size_t len);

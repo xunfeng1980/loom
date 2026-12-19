@@ -2,6 +2,7 @@ use crate::{Error, Result};
 use loom_substrait_scan::{program, record};
 use prost::Message;
 use substrait_prost::{
+    aggregate_rel::{Grouping, Measure},
     expression::{
         self as e, field_reference::RootType, literal::LiteralType,
         reference_segment::ReferenceType as SegmentType, RexType,
@@ -13,11 +14,16 @@ use substrait_prost::{
     function_argument::ArgType,
     plan_rel,
     r#type::{Nullability, Struct},
-    read_rel::{ExtensionTable, NamedTable, ReadType, VirtualTable},
+    read_rel::{
+        local_files::{file_or_files::FileFormat, FileOrFiles},
+        ExtensionTable, LocalFiles, NamedTable, ReadType, VirtualTable,
+    },
     rel::RelType,
     rel_common::{Emit, EmitKind},
-    Expression, FilterRel, FunctionArgument, FunctionOption, NamedStruct, Plan, PlanRel,
-    ProjectRel, ReadRel, Rel, RelCommon, RelRoot, Type, Version,
+    sort_field::{SortDirection, SortKind},
+    AggregateFunction, AggregateRel, Expression, FilterRel, FunctionArgument, FunctionOption,
+    NamedStruct, Plan, PlanRel, ProjectRel, ReadRel, Rel, RelCommon, RelRoot, SortField, SortRel,
+    Type, Version,
 };
 
 pub const PRODUCER: &str = "substrait-l2core/1";
@@ -115,6 +121,42 @@ pub fn named(names: Vec<String>, schema: NamedStruct) -> Rel {
     }
 }
 
+pub fn local_file(uri: impl Into<String>, schema: NamedStruct, physical: &Rel) -> Result<Rel> {
+    let Some(RelType::Read(read)) = &physical.rel_type else {
+        return Err(Error::validate(
+            "invalid_physical_input",
+            "local file format must come from a physical read",
+        ));
+    };
+    let Some(ReadType::ExtensionTable(ExtensionTable {
+        detail: Some(detail),
+    })) = &read.read_type
+    else {
+        return Err(Error::validate(
+            "invalid_physical_input",
+            "local file format must be a typed extension",
+        ));
+    };
+    Ok(Rel {
+        rel_type: Some(RelType::Read(Box::new(ReadRel {
+            base_schema: Some(schema),
+            read_type: Some(ReadType::LocalFiles(LocalFiles {
+                items: vec![FileOrFiles {
+                    path_type: Some(
+                        substrait_prost::read_rel::local_files::file_or_files::PathType::UriFile(
+                            uri.into(),
+                        ),
+                    ),
+                    file_format: Some(FileFormat::Extension(detail.clone())),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })),
+            ..Default::default()
+        }))),
+    })
+}
+
 fn physical_rel(bytes: &[u8]) -> Result<Rel> {
     let plan = Plan::decode(bytes)
         .map_err(|e| Error::validate("invalid_physical_input", e.to_string()))?;
@@ -163,9 +205,25 @@ fn width(rel: &Rel) -> Result<usize> {
             .map(width)
             .unwrap_or_else(|| Err(Error::validate("invalid_relation", "missing filter input"))),
         Some(RelType::Project(project)) => Ok(project.expressions.len()),
+        Some(RelType::Aggregate(aggregate)) => aggregate
+            .common
+            .as_ref()
+            .and_then(|common| common.emit_kind.as_ref())
+            .map(|emit| match emit {
+                EmitKind::Emit(emit) => emit.output_mapping.len(),
+                EmitKind::Direct(_) => {
+                    aggregate.grouping_expressions.len() + aggregate.measures.len()
+                }
+            })
+            .ok_or_else(|| Error::validate("invalid_relation", "missing aggregate output")),
+        Some(RelType::Sort(sort)) => sort
+            .input
+            .as_deref()
+            .map(width)
+            .unwrap_or_else(|| Err(Error::validate("invalid_relation", "missing sort input"))),
         _ => Err(Error::validate(
             "invalid_relation",
-            "project input must be Read, Filter or Project",
+            "project input must be Read, Filter, Project, Aggregate or Sort",
         )),
     }
 }
@@ -195,6 +253,59 @@ pub fn filter(input: Rel, condition: Expression) -> Rel {
         rel_type: Some(RelType::Filter(Box::new(FilterRel {
             input: Some(Box::new(input)),
             condition: Some(Box::new(condition)),
+            ..Default::default()
+        }))),
+    }
+}
+
+pub fn aggregate(
+    input: Rel,
+    grouping_expressions: Vec<Expression>,
+    measures: Vec<Measure>,
+) -> Result<Rel> {
+    let grouping_count = u32::try_from(grouping_expressions.len())
+        .map_err(|_| Error::validate("invalid_relation", "too many grouping expressions"))?;
+    let output_count = grouping_expressions
+        .len()
+        .checked_add(measures.len())
+        .ok_or_else(|| Error::validate("invalid_relation", "aggregate output is too wide"))?;
+    let output_count = i32::try_from(output_count)
+        .map_err(|_| Error::validate("invalid_relation", "aggregate output is too wide"))?;
+    let groupings = if grouping_expressions.is_empty() {
+        vec![]
+    } else {
+        vec![Grouping {
+            expression_references: (0..grouping_count).collect(),
+        }]
+    };
+    Ok(Rel {
+        rel_type: Some(RelType::Aggregate(Box::new(AggregateRel {
+            input: Some(Box::new(input)),
+            grouping_expressions,
+            groupings,
+            measures,
+            common: Some(RelCommon {
+                emit_kind: Some(EmitKind::Emit(Emit {
+                    output_mapping: (0..output_count).collect(),
+                })),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }))),
+    })
+}
+
+pub fn sort(input: Rel, sorts: Vec<(Expression, SortDirection)>) -> Rel {
+    Rel {
+        rel_type: Some(RelType::Sort(Box::new(SortRel {
+            input: Some(Box::new(input)),
+            sorts: sorts
+                .into_iter()
+                .map(|(expression, direction)| SortField {
+                    expr: Some(expression),
+                    sort_kind: Some(SortKind::Direction(direction as i32)),
+                })
+                .collect(),
             ..Default::default()
         }))),
     }
@@ -275,6 +386,31 @@ impl PlanBuilder {
         }))
     }
 
+    pub fn measure(
+        &mut self,
+        library: &str,
+        signature: &str,
+        arguments: Vec<Expression>,
+        output_type: Type,
+    ) -> Measure {
+        let function_reference = self.declare(library, signature);
+        Measure {
+            measure: Some(AggregateFunction {
+                function_reference,
+                arguments: arguments
+                    .into_iter()
+                    .map(|value| FunctionArgument {
+                        arg_type: Some(ArgType::Value(value)),
+                    })
+                    .collect(),
+                phase: substrait_prost::AggregationPhase::InitialToResult as i32,
+                output_type: Some(output_type),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
     fn declare(&mut self, library: &str, signature: &str) -> u32 {
         let urn = format!("extension:io.substrait:functions_{library}");
         let urn_anchor = self
@@ -338,6 +474,8 @@ fn physical_url(rel: &Rel) -> Option<&str> {
         },
         Some(RelType::Filter(filter)) => physical_url(filter.input.as_deref()?),
         Some(RelType::Project(project)) => physical_url(project.input.as_deref()?),
+        Some(RelType::Aggregate(aggregate)) => physical_url(aggregate.input.as_deref()?),
+        Some(RelType::Sort(sort)) => physical_url(sort.input.as_deref()?),
         _ => None,
     }
 }

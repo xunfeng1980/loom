@@ -19,6 +19,7 @@
     <protobuf.java.version>4.36.2</protobuf.java.version>
     <jackson.version>2.18.2</jackson.version>
     <arrow.version>18.1.0</arrow.version>
+    <bouncycastle.version>1.78.1</bouncycastle.version>
     <junit.version>5.11.4</junit.version>
   </properties>
 
@@ -111,6 +112,16 @@
     <dependency>
       <groupId>org.apache.arrow</groupId>
       <artifactId>arrow-memory-netty</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>org.apache.arrow</groupId>
+      <artifactId>arrow-c-data</artifactId>
+      <version>${arrow.version}</version>
+    </dependency>
+    <dependency>
+      <groupId>org.bouncycastle</groupId>
+      <artifactId>bcprov-jdk18on</artifactId>
+      <version>${bouncycastle.version}</version>
     </dependency>
     <dependency>
       <groupId>org.junit.jupiter</groupId>

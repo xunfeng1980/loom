@@ -9,6 +9,7 @@ on:
       - "Cargo.toml"
       - "rust-toolchain.toml"
       - "contrib/spark-ext/**"
+      - "docs/spark.md"
       - "crates/loom-ffi/**"
       - "crates/substrait-l2core/**"
   pull_request:
@@ -19,6 +20,7 @@ on:
       - "Cargo.toml"
       - "rust-toolchain.toml"
       - "contrib/spark-ext/**"
+      - "docs/spark.md"
       - "crates/loom-ffi/**"
       - "crates/substrait-l2core/**"
 
@@ -29,7 +31,7 @@ jobs:
   build-and-test:
     name: Java 17, Rust and JNI
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       JAVA_HOME: /usr/lib/jvm/java-17-openjdk-amd64
       CC: clang
@@ -41,7 +43,7 @@ jobs:
       - name: Install Java 17 and native build prerequisites
         run: |
           sudo apt-get update -y
-          sudo apt-get install -y openjdk-17-jdk maven cmake clang binutils
+          sudo apt-get install -y openjdk-17-jdk maven cmake clang binutils llvm-dev libmlir-dev
           echo "$JAVA_HOME/bin" >> "$GITHUB_PATH"
           rustup show active-toolchain
           "$JAVA_HOME/bin/javac" -version
@@ -60,11 +62,19 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-spark-jni-cargo-
 
-      - name: Build interpreter-only Rust and JNI libraries
+      - name: Build Rust and JNI libraries
         run: bash contrib/spark-ext/build.sh
 
-      - name: Run Rust tests
-        run: cargo test --release --locked -p loom-ffi --no-default-features
+      - name: Run interpreter Rust tests
+        run: |
+          CARGO_TARGET_DIR=target/spark-interp-tests cargo build --release --locked -p loom-ffi --no-default-features
+          CARGO_TARGET_DIR=target/spark-interp-tests cargo test --release --locked -p loom-ffi --no-default-features
+
+      - name: Build the L2S1 JIT library used by Java tests
+        run: cargo build --release --locked -p loom-ffi --no-default-features --features jit
+
+      - name: Run JIT Rust tests
+        run: CARGO_TARGET_DIR=target/spark-jit-tests cargo test --release --locked -p substrait-l2core --features jit --test extended
 
       - name: Run Java tests
         run: mvn --batch-mode --no-transfer-progress -f contrib/spark-ext/pom.xml test

@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2021"
 description = "Canonical Substrait L2S1 programs bound to Loom's portable runtime"
 
+[features]
+default = []
+jit = ["loom-sql/jit"]
+
 [dependencies]
 blake3 = "1"
 loom-ir-core = { path = "../loom-ir-core" }

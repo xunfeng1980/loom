@@ -4,6 +4,8 @@ import io.substrait.plan.PlanProtoConverter;
 import io.substrait.plan.ProtoPlanConverter;
 import com.google.protobuf.Descriptors;
 import com.google.protobuf.Message;
+import io.substrait.proto.AggregateFunction;
+import io.substrait.proto.AggregateRel;
 import io.substrait.proto.Expression;
 import io.substrait.proto.FilterRel;
 import io.substrait.proto.Plan;
@@ -11,26 +13,38 @@ import io.substrait.proto.PlanRel;
 import io.substrait.proto.ProjectRel;
 import io.substrait.proto.ReadRel;
 import io.substrait.proto.Rel;
+import io.substrait.proto.RelCommon;
 import io.substrait.proto.SimpleExtensionDeclaration;
 import io.substrait.proto.SimpleExtensionURN;
 import io.substrait.proto.RelRoot;
+import io.substrait.proto.SortRel;
 import io.substrait.proto.Type;
 import io.substrait.proto.Version;
 import io.substrait.spark.logical.ToLogicalPlan;
 import io.substrait.spark.logical.ToSubstraitRel;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.UncheckedIOException;
+import java.net.URI;
+import java.net.URISyntaxException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.Path;
+import java.nio.file.attribute.BasicFileAttributes;
+import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.regex.Pattern;
+import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.FieldVector;
 import org.apache.arrow.vector.VectorSchemaRoot;
@@ -43,18 +57,22 @@ import org.apache.spark.sql.Dataset;
 import org.apache.spark.sql.Row;
 import org.apache.spark.sql.RowFactory;
 import org.apache.spark.sql.SparkSession;
+import org.apache.spark.sql.catalyst.plans.logical.Aggregate;
 import org.apache.spark.sql.catalyst.plans.logical.Filter;
 import org.apache.spark.sql.catalyst.plans.logical.LocalRelation;
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan;
 import org.apache.spark.sql.catalyst.plans.logical.Project;
+import org.apache.spark.sql.catalyst.plans.logical.Sort;
 import org.apache.spark.sql.execution.LogicalRDD;
 import org.apache.spark.sql.types.DataType;
 import org.apache.spark.sql.types.DataTypes;
 import org.apache.spark.sql.types.StructField;
 import org.apache.spark.sql.types.StructType;
+import org.bouncycastle.crypto.digests.Blake3Digest;
 
 public final class SparkPlanRunner {
     private static final Pattern TEMP_VIEW_NAME = Pattern.compile("[A-Za-z_][A-Za-z0-9_]*");
+    private static final Pattern BLAKE3_HEX = Pattern.compile("[0-9a-f]{64}");
 
     private final SparkSession spark;
 
@@ -87,9 +105,13 @@ public final class SparkPlanRunner {
 
     public Dataset<Row> toSparkDataset(byte[] protobuf) {
         ValidatedPlan validated = validatePlan(protobuf);
+        if (validated.read().hasLocalFiles()) {
+            throw new UnsupportedOperationException(
+                    "LocalFiles are not converted through Spark; use authorized Loom execution");
+        }
         requireAuthorizedTempView(validated.tableName());
         LogicalPlan logical = new ToLogicalPlan(spark)
-                .convert(new ProtoPlanConverter().from(validated.plan()));
+                .convert(new ProtoPlanConverter().from(sparkConversionPlan(validated.plan())));
         if (!(spark instanceof org.apache.spark.sql.classic.SparkSession classic)) {
             throw new UnsupportedOperationException("Spark 4 classic SparkSession is required");
         }
@@ -97,24 +119,142 @@ public final class SparkPlanRunner {
     }
 
     public Dataset<Row> runLoom(byte[] protobuf, RunLimits limits) {
+        return runLoom(protobuf, limits, NativeProgram.Backend.INTERPRETER);
+    }
+
+    public Dataset<Row> runLoom(
+            byte[] protobuf, RunLimits limits, NativeProgram.Backend backend) {
         Objects.requireNonNull(limits, "limits");
+        Objects.requireNonNull(backend, "backend");
         ValidatedPlan validated = validatePlan(protobuf);
-        String tableName = requireAuthorizedTempView(validated.tableName());
+        String tableName = requireNamedTable(validated);
+        requireAuthorizedTempView(tableName);
         byte[] input = packNamedTableInput(validated.read(), tableName, limits);
         byte[] arrowIpc;
         try (NativeProgram program = NativeProgram.load(protobuf)) {
-            arrowIpc = program.run(Optional.of(tableName), input, limits);
+            arrowIpc = program.run(Optional.of(tableName), input, limits, backend);
         }
         return fromArrowIpc(arrowIpc);
     }
 
+    public Dataset<Row> runLoom(
+            byte[] protobuf, RunLimits limits, LocalFilePolicy policy) {
+        return runLoom(protobuf, limits, policy, NativeProgram.Backend.INTERPRETER);
+    }
+
+    public Dataset<Row> runLoom(
+            byte[] protobuf,
+            RunLimits limits,
+            LocalFilePolicy policy,
+            NativeProgram.Backend backend) {
+        Objects.requireNonNull(limits, "limits");
+        Objects.requireNonNull(policy, "policy");
+        Objects.requireNonNull(backend, "backend");
+        ValidatedPlan validated = validatePlan(protobuf);
+        if (!validated.read().hasLocalFiles()) {
+            throw new IllegalArgumentException("LocalFilePolicy requires a LocalFiles plan");
+        }
+        ReadRel.LocalFiles.FileOrFiles file = validated.read().getLocalFiles().getItems(0);
+        if (!policy.uri().equals(file.getUriFile())) {
+            throw new IllegalArgumentException("LocalFiles URI is not authorized by LocalFilePolicy");
+        }
+        try (NativeProgram ignored = NativeProgram.load(protobuf)) {}
+        byte[] input = readAuthorizedFile(policy, limits);
+        Plan anonymous = replaceRootRead(
+                        validated.plan(),
+                        validated.read().toBuilder()
+                                .setExtensionTable(ReadRel.ExtensionTable.newBuilder()
+                                        .setDetail(file.getExtension()))
+                                .build())
+                .toBuilder()
+                .addExpectedTypeUrls(file.getExtension().getTypeUrl())
+                .build();
+        byte[] arrowIpc;
+        try (NativeProgram program = NativeProgram.load(anonymous.toByteArray())) {
+            arrowIpc = program.run(Optional.empty(), input, limits, backend);
+        }
+        return fromArrowIpc(arrowIpc);
+    }
+
+    public NativeArrowBatch runLoomCData(
+            byte[] protobuf, RunLimits limits, BufferAllocator allocator) {
+        Objects.requireNonNull(limits, "limits");
+        Objects.requireNonNull(allocator, "allocator");
+        ValidatedPlan validated = validatePlan(protobuf);
+        String tableName = requireNamedTable(validated);
+        requireAuthorizedTempView(tableName);
+        byte[] input = packNamedTableInput(validated.read(), tableName, limits);
+        try (NativeProgram program = NativeProgram.load(protobuf)) {
+            return program.runCArray(Optional.of(tableName), input, limits, allocator);
+        }
+    }
+
+    public StreamResult runLoomStream(
+            byte[] protobuf, RunLimits limits, NativeStream.Options options) {
+        return runLoomStream(protobuf, limits, options, NativeProgram.Backend.INTERPRETER);
+    }
+
+    public StreamResult runLoomStream(
+            byte[] protobuf,
+            RunLimits limits,
+            NativeStream.Options options,
+            NativeProgram.Backend backend) {
+        Objects.requireNonNull(limits, "limits");
+        Objects.requireNonNull(options, "options");
+        Objects.requireNonNull(backend, "backend");
+        ValidatedPlan validated = validatePlan(protobuf);
+        String tableName = requireNamedTable(validated);
+        requireAuthorizedTempView(tableName);
+        byte[] input = packNamedTableInput(validated.read(), tableName, limits);
+        List<NativeStream.Event> events = new ArrayList<>();
+        try (NativeProgram program = NativeProgram.load(protobuf);
+                NativeStream stream = NativeStream.open(
+                        program, Optional.of(tableName), limits, options, backend)) {
+            events.addAll(stream.push(input));
+            events.addAll(stream.finish());
+        }
+
+        List<StreamWindow> windows = new ArrayList<>();
+        Long windowCount = null;
+        Long sourceRows = null;
+        for (NativeStream.Event event : events) {
+            if (event.kind() == NativeStream.EventKind.WINDOW) {
+                windows.add(new StreamWindow(
+                        event.windowId(),
+                        event.first(),
+                        event.last(),
+                        event.backend(),
+                        event.arrowIpc(),
+                        fromArrowIpc(event.arrowIpc())));
+            } else {
+                if (windowCount != null) {
+                    throw new LoomException("stream", "event", "stream returned multiple END events");
+                }
+                windowCount = event.windowCount();
+                sourceRows = event.sourceRows();
+            }
+        }
+        if (windowCount == null || sourceRows == null || windowCount != windows.size()) {
+            throw new LoomException("stream", "event", "stream returned inconsistent END metadata");
+        }
+        return new StreamResult(windows, windowCount, sourceRows);
+    }
+
     public Execution run(Dataset<Row> query, String namedTable, RunLimits limits) {
+        return run(query, namedTable, limits, NativeProgram.Backend.INTERPRETER);
+    }
+
+    public Execution run(
+            Dataset<Row> query,
+            String namedTable,
+            RunLimits limits,
+            NativeProgram.Backend backend) {
         byte[] protobuf = toProtobuf(query, namedTable);
         ValidatedPlan validated = validatePlan(protobuf);
         byte[] input = packNamedTableInput(validated.read(), validated.tableName(), limits);
         byte[] arrowIpc;
         try (NativeProgram program = NativeProgram.load(protobuf)) {
-            arrowIpc = program.run(Optional.of(validated.tableName()), input, limits);
+            arrowIpc = program.run(Optional.of(validated.tableName()), input, limits, backend);
         }
         return new Execution(protobuf, arrowIpc, fromArrowIpc(arrowIpc), toSparkDataset(protobuf));
     }
@@ -125,24 +265,39 @@ public final class SparkPlanRunner {
                 ArrowStreamReader reader =
                         new ArrowStreamReader(new ByteArrayInputStream(arrowIpc), allocator)) {
             VectorSchemaRoot root = reader.getVectorSchemaRoot();
-            List<FieldVector> vectors = root.getFieldVectors();
-            StructType schema = toSparkSchema(root.getSchema().getFields(), vectors);
             List<Row> rows = new ArrayList<>();
             while (reader.loadNextBatch()) {
-                int rowCount = root.getRowCount();
-                for (int rowIndex = 0; rowIndex < rowCount; rowIndex++) {
-                    Object[] values = new Object[vectors.size()];
-                    for (int column = 0; column < vectors.size(); column++) {
-                        Object value = vectors.get(column).getObject(rowIndex);
-                        values[column] = value instanceof Text text ? text.toString() : value;
-                    }
-                    rows.add(RowFactory.create(values));
-                }
+                appendRows(root, rows);
             }
-            return spark.createDataFrame(rows, schema);
+            return spark.createDataFrame(rows, toSparkSchema(root));
         } catch (IOException e) {
             throw new UncheckedIOException("Cannot decode Loom Arrow IPC output", e);
         }
+    }
+
+    public Dataset<Row> fromArrowCData(NativeArrowBatch batch) {
+        Objects.requireNonNull(batch, "batch");
+        VectorSchemaRoot root = batch.root();
+        List<Row> rows = new ArrayList<>(root.getRowCount());
+        appendRows(root, rows);
+        return spark.createDataFrame(rows, toSparkSchema(root));
+    }
+
+    private static void appendRows(VectorSchemaRoot root, List<Row> rows) {
+        List<FieldVector> vectors = root.getFieldVectors();
+        int rowCount = root.getRowCount();
+        for (int rowIndex = 0; rowIndex < rowCount; rowIndex++) {
+            Object[] values = new Object[vectors.size()];
+            for (int column = 0; column < vectors.size(); column++) {
+                Object value = vectors.get(column).getObject(rowIndex);
+                values[column] = value instanceof Text text ? text.toString() : value;
+            }
+            rows.add(RowFactory.create(values));
+        }
+    }
+
+    private static StructType toSparkSchema(VectorSchemaRoot root) {
+        return toSparkSchema(root.getSchema().getFields(), root.getFieldVectors());
     }
 
     private byte[] packNamedTableInput(ReadRel read, String tableName, RunLimits limits) {
@@ -300,7 +455,8 @@ public final class SparkPlanRunner {
                     builder.setField(
                             field, renumberFunctionReferences((Message) value, functionAnchors));
                 }
-            } else if (message instanceof Expression.ScalarFunction
+            } else if ((message instanceof Expression.ScalarFunction
+                            || message instanceof AggregateFunction)
                     && field.getName().equals("function_reference")) {
                 Integer functionAnchor = functionAnchors.get(value);
                 if (functionAnchor == null) {
@@ -318,10 +474,36 @@ public final class SparkPlanRunner {
             validateSparkRelation(project.child());
         } else if (plan instanceof Filter filter) {
             validateSparkRelation(filter.child());
+        } else if (plan instanceof Aggregate aggregate) {
+            validateSparkRelation(aggregate.child());
+        } else if (plan instanceof Sort sort) {
+            validateSparkRelation(sort.child());
         } else if (!(plan instanceof LocalRelation) && !(plan instanceof LogicalRDD)) {
             throw new UnsupportedOperationException(
                     "Unsupported Spark relation: " + plan.getClass().getSimpleName());
         }
+    }
+
+    private static boolean isIdentityProjection(ProjectRel project) {
+        AggregateRel aggregate = project.getInput().getAggregate();
+        int width = aggregate.getGroupingExpressionsCount() + aggregate.getMeasuresCount();
+        if (project.getExpressionsCount() != width
+                || !project.getCommon().hasEmit()
+                || project.getCommon().getEmit().getOutputMappingCount() != width) {
+            return false;
+        }
+        for (int index = 0; index < width; index++) {
+            Expression.FieldReference selection = project.getExpressions(index).getSelection();
+            if (!selection.hasDirectReference()
+                    || !selection.hasRootReference()
+                    || !selection.getDirectReference().hasStructField()
+                    || selection.getDirectReference().getStructField().hasChild()
+                    || selection.getDirectReference().getStructField().getField() != index
+                    || project.getCommon().getEmit().getOutputMapping(index) != width + index) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static Rel rebindLocalRead(Rel rel, String namedTable) {
@@ -343,6 +525,9 @@ public final class SparkPlanRunner {
         }
         if (rel.hasProject()) {
             ProjectRel project = rel.getProject();
+            if (project.getInput().hasAggregate() && isIdentityProjection(project)) {
+                return rebindLocalRead(project.getInput(), namedTable);
+            }
             return rel.toBuilder()
                     .setProject(project.toBuilder()
                             .setCommon(project.getCommon().toBuilder().clearHint())
@@ -357,8 +542,133 @@ public final class SparkPlanRunner {
                             .setInput(rebindLocalRead(filter.getInput(), namedTable)))
                     .build();
         }
+        if (rel.hasAggregate()) {
+            AggregateRel aggregate = rel.getAggregate();
+            int groupingCount = aggregate.getGroupingExpressionsCount();
+            int outputWidth = groupingCount + aggregate.getMeasuresCount();
+            RelCommon.Emit.Builder emit = RelCommon.Emit.newBuilder();
+            for (int index = 0; index < outputWidth; index++) {
+                emit.addOutputMapping(index);
+            }
+            AggregateRel.Builder normalized = aggregate.toBuilder()
+                    .clearCommon()
+                    .clearAdvancedExtension()
+                    .clearGroupings()
+                    .setCommon(RelCommon.newBuilder().setEmit(emit))
+                    .setInput(rebindLocalRead(aggregate.getInput(), namedTable));
+            if (groupingCount > 0) {
+                AggregateRel.Grouping.Builder grouping = AggregateRel.Grouping.newBuilder();
+                for (int index = 0; index < groupingCount; index++) {
+                    grouping.addExpressionReferences(index);
+                }
+                normalized.addGroupings(grouping);
+            }
+            normalized.clearMeasures();
+            for (AggregateRel.Measure measure : aggregate.getMeasuresList()) {
+                normalized.addMeasures(measure.toBuilder()
+                        .setMeasure(measure.getMeasure().toBuilder().clearInvocation()));
+            }
+            return rel.toBuilder().setAggregate(normalized).build();
+        }
+        if (rel.hasSort()) {
+            SortRel sort = rel.getSort();
+            return rel.toBuilder()
+                    .setSort(sort.toBuilder()
+                            .clearCommon()
+                            .clearAdvancedExtension()
+                            .setInput(rebindLocalRead(sort.getInput(), namedTable)))
+                    .build();
+        }
         throw new UnsupportedOperationException(
                 "Unsupported Substrait relation from Spark: " + rel.getRelTypeCase());
+    }
+
+    private static Plan sparkConversionPlan(Plan plan) {
+        PlanRel relation = plan.getRelations(0);
+        RelRoot root = relation.getRoot();
+        return plan.toBuilder()
+                .setRelations(
+                        0,
+                        relation.toBuilder()
+                                .setRoot(root.toBuilder()
+                                        .setInput(sparkConversionRelation(root.getInput())))
+                                .build())
+                .build();
+    }
+
+    private static Rel sparkConversionRelation(Rel rel) {
+        if (rel.hasProject()) {
+            return rel.toBuilder()
+                    .setProject(rel.getProject().toBuilder()
+                            .setInput(sparkConversionRelation(rel.getProject().getInput())))
+                    .build();
+        }
+        if (rel.hasFilter()) {
+            return rel.toBuilder()
+                    .setFilter(rel.getFilter().toBuilder()
+                            .setInput(sparkConversionRelation(rel.getFilter().getInput())))
+                    .build();
+        }
+        if (rel.hasSort()) {
+            return rel.toBuilder()
+                    .setSort(rel.getSort().toBuilder()
+                            .setInput(sparkConversionRelation(rel.getSort().getInput())))
+                    .build();
+        }
+        if (rel.hasAggregate()) {
+            AggregateRel.Builder aggregate = rel.getAggregate().toBuilder()
+                    .setInput(sparkConversionRelation(rel.getAggregate().getInput()));
+            if (aggregate.getGroupingsCount() == 0) {
+                aggregate.addGroupings(AggregateRel.Grouping.newBuilder());
+            }
+            return rel.toBuilder().setAggregate(aggregate).build();
+        }
+        return rel;
+    }
+
+    private static Plan replaceRootRead(Plan plan, ReadRel read) {
+        PlanRel relation = plan.getRelations(0);
+        RelRoot root = relation.getRoot();
+        Rel input = replaceRead(root.getInput(), read);
+        return plan.toBuilder()
+                .setRelations(
+                        0,
+                        relation.toBuilder()
+                                .setRoot(root.toBuilder().setInput(input))
+                                .build())
+                .build();
+    }
+
+    private static Rel replaceRead(Rel rel, ReadRel read) {
+        if (rel.hasRead()) {
+            return rel.toBuilder().setRead(read).build();
+        }
+        if (rel.hasProject()) {
+            return rel.toBuilder()
+                    .setProject(rel.getProject().toBuilder()
+                            .setInput(replaceRead(rel.getProject().getInput(), read)))
+                    .build();
+        }
+        if (rel.hasFilter()) {
+            return rel.toBuilder()
+                    .setFilter(rel.getFilter().toBuilder()
+                            .setInput(replaceRead(rel.getFilter().getInput(), read)))
+                    .build();
+        }
+        if (rel.hasAggregate()) {
+            return rel.toBuilder()
+                    .setAggregate(rel.getAggregate().toBuilder()
+                            .setInput(replaceRead(rel.getAggregate().getInput(), read)))
+                    .build();
+        }
+        if (rel.hasSort()) {
+            return rel.toBuilder()
+                    .setSort(rel.getSort().toBuilder()
+                            .setInput(replaceRead(rel.getSort().getInput(), read)))
+                    .build();
+        }
+        throw new UnsupportedOperationException(
+                "Unsupported Substrait relation: " + rel.getRelTypeCase());
     }
 
     private static ValidatedPlan validatePlan(byte[] protobuf) {
@@ -379,22 +689,23 @@ public final class SparkPlanRunner {
             throw new UnsupportedOperationException("A single non-detached Substrait root is required");
         }
         ReadRel read = validateSubstraitRelation(planRel.getRoot().getInput());
-        if (read.getReadTypeCase() != ReadRel.ReadTypeCase.NAMED_TABLE) {
-            if (read.getReadTypeCase() == ReadRel.ReadTypeCase.LOCAL_FILES) {
-                throw new UnsupportedOperationException("LocalFiles relations are unsupported");
+        String tableName = null;
+        if (read.getReadTypeCase() == ReadRel.ReadTypeCase.NAMED_TABLE) {
+            if (read.getNamedTable().getNamesCount() != 1) {
+                throw new IllegalArgumentException("A single temporary-view NamedTable name is required");
             }
+            tableName = read.getNamedTable().getNames(0);
+            validateLogicalName(tableName);
+        } else if (read.getReadTypeCase() == ReadRel.ReadTypeCase.LOCAL_FILES) {
+            validateLocalFiles(read.getLocalFiles());
+        } else {
             throw new UnsupportedOperationException(
                     "Unsupported Substrait read type: " + read.getReadTypeCase());
         }
-        if (read.getNamedTable().getNamesCount() != 1) {
-            throw new IllegalArgumentException("A single temporary-view NamedTable name is required");
-        }
-        String tableName = read.getNamedTable().getNames(0);
-        validateLogicalName(tableName);
         if (!read.hasBaseSchema()
                 || read.getBaseSchema().getNamesCount()
                         != read.getBaseSchema().getStruct().getTypesCount()) {
-            throw new UnsupportedOperationException("NamedTable requires a complete base schema");
+            throw new UnsupportedOperationException("Input reads require a complete base schema");
         }
         return new ValidatedPlan(plan, read, tableName);
     }
@@ -406,11 +717,14 @@ public final class SparkPlanRunner {
         if (rel.hasFilter()) {
             return validateSubstraitRelation(rel.getFilter().getInput());
         }
+        if (rel.hasAggregate()) {
+            return validateSubstraitRelation(rel.getAggregate().getInput());
+        }
+        if (rel.hasSort()) {
+            return validateSubstraitRelation(rel.getSort().getInput());
+        }
         if (rel.hasRead()) {
             ReadRel read = rel.getRead();
-            if (read.hasLocalFiles()) {
-                throw new UnsupportedOperationException("LocalFiles relations are unsupported");
-            }
             if (read.hasFilter() || read.hasBestEffortFilter() || read.hasProjection()) {
                 throw new UnsupportedOperationException(
                         "Read filters and projections must use Filter/Project relations");
@@ -419,6 +733,103 @@ public final class SparkPlanRunner {
         }
         throw new UnsupportedOperationException(
                 "Unsupported Substrait relation: " + rel.getRelTypeCase());
+    }
+
+    private static byte[] readAuthorizedFile(LocalFilePolicy policy, RunLimits limits) {
+        if (policy.length() >= Integer.MAX_VALUE) {
+            throw new IllegalArgumentException("Authorized LocalFiles input exceeds the Java buffer limit");
+        }
+        if (limits.maxInputBytes() > 0 && policy.length() > limits.maxInputBytes()) {
+            throw new IllegalArgumentException("Authorized LocalFiles input exceeds maxInputBytes");
+        }
+        try {
+            BasicFileAttributes before = Files.readAttributes(
+                    policy.path(), BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+            requireRegularFile(before, policy.length());
+            byte[] bytes;
+            try (InputStream input = Files.newInputStream(policy.path())) {
+                bytes = input.readNBytes((int) policy.length() + 1);
+            }
+            BasicFileAttributes after = Files.readAttributes(
+                    policy.path(), BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+            requireRegularFile(after, policy.length());
+            if (bytes.length != policy.length()) {
+                throw new IllegalArgumentException("Authorized LocalFiles length changed while reading");
+            }
+            Blake3Digest digest = new Blake3Digest(32);
+            digest.update(bytes, 0, bytes.length);
+            byte[] actual = new byte[32];
+            digest.doFinal(actual, 0);
+            if (!MessageDigest.isEqual(actual, HexFormat.of().parseHex(policy.blake3()))) {
+                throw new IllegalArgumentException("Authorized LocalFiles digest mismatch");
+            }
+            return bytes;
+        } catch (IOException e) {
+            throw new UncheckedIOException("Cannot read authorized LocalFiles input", e);
+        }
+    }
+
+    private static void requireRegularFile(BasicFileAttributes attributes, long expectedLength) {
+        if (!attributes.isRegularFile()) {
+            throw new IllegalArgumentException("Authorized LocalFiles path is not a regular file");
+        }
+        if (attributes.size() != expectedLength) {
+            throw new IllegalArgumentException("Authorized LocalFiles length changed");
+        }
+    }
+
+    private static String requireNamedTable(ValidatedPlan validated) {
+        if (validated.tableName() == null) {
+            throw new IllegalArgumentException("LocalFiles require an explicit LocalFilePolicy");
+        }
+        return validated.tableName();
+    }
+
+    private static void validateLocalFiles(ReadRel.LocalFiles localFiles) {
+        if (localFiles.getItemsCount() != 1) {
+            throw new IllegalArgumentException("LocalFiles requires exactly one authorized file");
+        }
+        ReadRel.LocalFiles.FileOrFiles file = localFiles.getItems(0);
+        if (file.getPathTypeCase() != ReadRel.LocalFiles.FileOrFiles.PathTypeCase.URI_FILE) {
+            throw new IllegalArgumentException(
+                    "LocalFiles glob, directory and scheme-less paths are forbidden: "
+                            + file.getPathTypeCase());
+        }
+        validateFileUri(file.getUriFile());
+        if (!file.hasExtension()) {
+            throw new UnsupportedOperationException(
+                    "Spark LocalFiles requires a typed extension file format");
+        }
+        if (file.getPartitionIndex() != 0 || file.getStart() != 0 || file.getLength() != 0) {
+            throw new IllegalArgumentException("LocalFiles requires one complete file without slices");
+        }
+    }
+
+    private static URI validateFileUri(String value) {
+        Objects.requireNonNull(value, "uri");
+        URI uri;
+        try {
+            uri = new URI(value);
+        } catch (URISyntaxException e) {
+            throw new IllegalArgumentException("Invalid LocalFiles URI", e);
+        }
+        if (!value.startsWith("file://")
+                || !"file".equals(uri.getScheme())
+                || (uri.getRawAuthority() != null && !uri.getRawAuthority().isEmpty())
+                || uri.getRawQuery() != null
+                || uri.getRawFragment() != null
+                || uri.getPath() == null
+                || !uri.getPath().startsWith("/")) {
+            throw new IllegalArgumentException("LocalFiles requires one absolute local file:// URI");
+        }
+        String path = uri.getPath();
+        if (path.indexOf('*') >= 0
+                || path.indexOf('?') >= 0
+                || path.indexOf('[') >= 0
+                || path.indexOf(']') >= 0) {
+            throw new IllegalArgumentException("LocalFiles glob paths are forbidden");
+        }
+        return uri;
     }
 
     private String requireAuthorizedTempView(String tableName) {
@@ -443,7 +854,40 @@ public final class SparkPlanRunner {
         }
     }
 
+    public record LocalFilePolicy(String uri, Path path, long length, String blake3) {
+        public LocalFilePolicy {
+            validateFileUri(uri);
+            Objects.requireNonNull(path, "path");
+            if (!path.isAbsolute()) {
+                throw new IllegalArgumentException("LocalFilePolicy path must be absolute");
+            }
+            path = path.normalize();
+            if (length < 0) {
+                throw new IllegalArgumentException("LocalFilePolicy length must not be negative");
+            }
+            Objects.requireNonNull(blake3, "blake3");
+            if (!BLAKE3_HEX.matcher(blake3).matches()) {
+                throw new IllegalArgumentException(
+                        "LocalFilePolicy blake3 must be 64 lowercase hexadecimal characters");
+            }
+        }
+    }
+
     private record ValidatedPlan(Plan plan, ReadRel read, String tableName) {}
+
+    public record StreamWindow(
+            long windowId,
+            long first,
+            long last,
+            NativeProgram.Backend backend,
+            byte[] arrowIpc,
+            Dataset<Row> loom) {}
+
+    public record StreamResult(List<StreamWindow> windows, long windowCount, long sourceRows) {
+        public StreamResult {
+            windows = List.copyOf(windows);
+        }
+    }
 
     public record Execution(
             byte[] protobuf, byte[] arrowIpc, Dataset<Row> loom, Dataset<Row> sparkNative) {}

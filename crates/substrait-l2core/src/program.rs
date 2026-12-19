@@ -1,8 +1,12 @@
 use crate::{builder::PORTABLE_PRODUCER, Error, Result, Stage};
 use loom_ir_core::execution::StaticBounds;
+pub use loom_sql::distribution::{StreamEnd, StreamOptions};
 use loom_sql::{
-    distribution::{fallibility::Fallibility, Program as PortableProgram, Requirements},
-    Cell, Limits,
+    distribution::{
+        fallibility::Fallibility, HostPolicy, InputStream as PortableInputStream,
+        Program as PortableProgram, Requirements, StreamEvent as PortableStreamEvent,
+    },
+    Backend as PortableBackend, Cell, Limits,
 };
 use loom_substrait_scan::{
     program::{self, Op},
@@ -10,13 +14,71 @@ use loom_substrait_scan::{
     PortableInput,
 };
 use prost::Message;
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, fs::File, io::Read, path::PathBuf};
 use substrait_prost::{
-    plan_rel, r#type::Kind, read_rel::ReadType, rel::RelType, rel_common::EmitKind,
+    plan_rel,
+    r#type::Kind,
+    read_rel::{
+        local_files::file_or_files::{FileFormat, PathType},
+        ExtensionTable, ReadType,
+    },
+    rel::RelType,
+    rel_common::EmitKind,
     ExecutionBehavior, NamedStruct, Plan, Rel, RelRoot, Type, Version,
 };
 
 pub const MAX_PLAN_BYTES: usize = 64 * 1024;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Backend {
+    Interpreter,
+    Jit,
+    Auto,
+}
+
+impl Backend {
+    fn portable(self) -> PortableBackend {
+        match self {
+            Self::Interpreter => PortableBackend::Interpreter,
+            Self::Jit => PortableBackend::Jit,
+            Self::Auto => PortableBackend::Auto,
+        }
+    }
+
+    fn from_portable(backend: PortableBackend) -> Self {
+        match backend {
+            PortableBackend::Interpreter => Self::Interpreter,
+            PortableBackend::Jit => Self::Jit,
+            PortableBackend::Auto => Self::Auto,
+            _ => unreachable!("L2S1 does not select external database backends"),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct Execution {
+    pub rows: Vec<Vec<Cell>>,
+    pub backend: Backend,
+    pub cache_hit: Option<bool>,
+}
+
+#[derive(Debug)]
+pub struct Window {
+    pub window_id: u64,
+    pub first: u64,
+    pub last: u64,
+    pub execution: Execution,
+}
+
+#[derive(Debug)]
+pub enum StreamEvent {
+    Window(Window),
+    End(StreamEnd),
+}
+
+pub struct InputStream<'a> {
+    inner: PortableInputStream<'a>,
+}
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Schema {
@@ -50,9 +112,9 @@ impl RunLimits {
     fn portable(self) -> Limits {
         Limits {
             max_steps: self.max_steps,
-            max_groups: 0,
+            max_groups: self.max_output_cells,
             max_build_rows: 0,
-            max_sort_rows: 0,
+            max_sort_rows: self.max_output_cells,
             max_cells: self.max_output_cells,
             max_bytes: self.max_output_bytes,
         }
@@ -153,10 +215,109 @@ impl PhysicalInput {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct LocalFile {
+    path: PathBuf,
+    len: u64,
+    digest: blake3::Hash,
+    input: PhysicalInput,
+}
+
+impl LocalFile {
+    pub fn new(
+        path: impl Into<PathBuf>,
+        len: u64,
+        digest: blake3::Hash,
+        mut input: PhysicalInput,
+    ) -> Self {
+        input.bytes.clear();
+        Self {
+            path: path.into(),
+            len,
+            digest,
+            input,
+        }
+    }
+
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+
+    pub const fn len(&self) -> u64 {
+        self.len
+    }
+
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub const fn digest(&self) -> &blake3::Hash {
+        &self.digest
+    }
+
+    fn read(&self, max_bytes: usize) -> Result<Vec<u8>> {
+        if self.len > max_bytes as u64 {
+            return Err(input_budget(
+                "authorized local file exceeds the input byte budget",
+            ));
+        }
+        let file = File::open(&self.path).map_err(|error| {
+            Error::bind(
+                "local_file_open",
+                format!("unable to open authorized local file: {error}"),
+            )
+        })?;
+        let metadata = file.metadata().map_err(|error| {
+            Error::bind(
+                "local_file_metadata",
+                format!("unable to inspect authorized local file: {error}"),
+            )
+        })?;
+        if !metadata.is_file() {
+            return Err(Error::bind(
+                "local_file_not_regular",
+                "authorized local path is not a regular file",
+            ));
+        }
+        if metadata.len() != self.len {
+            return Err(Error::bind(
+                "local_file_length",
+                "authorized local file length changed",
+            ));
+        }
+        let mut bytes = Vec::with_capacity(self.len as usize);
+        let mut take = file.take(self.len.saturating_add(1));
+        take.read_to_end(&mut bytes).map_err(|error| {
+            Error::bind(
+                "local_file_read",
+                format!("unable to read authorized local file: {error}"),
+            )
+        })?;
+        if bytes.len() as u64 != self.len {
+            return Err(Error::bind(
+                "local_file_length",
+                "authorized local file length changed while reading",
+            ));
+        }
+        if blake3::hash(&bytes) != self.digest {
+            return Err(Error::bind(
+                "local_file_digest",
+                "authorized local file digest mismatch",
+            ));
+        }
+        Ok(bytes)
+    }
+}
+
+fn input_budget(detail: &'static str) -> Error {
+    Error::new(Stage::ResourceLimit, "input_budget", detail)
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct HostCatalog {
     anonymous: Option<Vec<u8>>,
     tables: BTreeMap<Vec<String>, PhysicalInput>,
+    local_files: BTreeMap<String, LocalFile>,
 }
 
 impl HostCatalog {
@@ -197,6 +358,19 @@ impl HostCatalog {
         self.insert(name, input);
         self
     }
+
+    pub fn insert_local_file(
+        &mut self,
+        uri: impl Into<String>,
+        file: LocalFile,
+    ) -> Option<LocalFile> {
+        self.local_files.insert(uri.into(), file)
+    }
+
+    pub fn with_local_file(mut self, uri: impl Into<String>, file: LocalFile) -> Self {
+        self.insert_local_file(uri, file);
+        self
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -204,6 +378,7 @@ enum Source {
     Values(InputStats),
     Anonymous,
     Named(Vec<String>),
+    LocalFile(String),
 }
 
 pub struct Program {
@@ -285,17 +460,23 @@ impl Program {
                 max_input_bytes: None,
                 max_output_cells: None,
                 max_output_bytes: None,
-                max_scratch_bytes: Some(0),
+                max_scratch_bytes: (!root(&self.plan)
+                    .ok()
+                    .and_then(|root| retained_state(root.input.as_ref()))
+                    .unwrap_or(false))
+                .then_some(0),
             },
             Source::Values(stats) => static_bounds(&self.plan, &self.schema, *stats),
-            Source::Anonymous => portable_stats(&self.plan)
+            Source::Anonymous | Source::LocalFile(_) => portable_plan(&self.plan, None)
+                .ok()
+                .and_then(|plan| portable_stats(&plan))
                 .map(|stats| static_bounds(&self.plan, &self.schema, stats))
                 .unwrap_or_default(),
         }
     }
 
     pub fn bind<'a>(&'a self, catalog: &'a HostCatalog) -> Result<BoundProgram<'a>> {
-        let (plan, input) = match &self.source {
+        let (plan, input, local_file) = match &self.source {
             Source::Values(_) => {
                 if catalog.anonymous.is_some() {
                     return Err(Error::bind(
@@ -303,7 +484,7 @@ impl Program {
                         "VirtualTable does not consume an anonymous input",
                     ));
                 }
-                (portable_plan(&self.plan, None)?, None)
+                (portable_plan(&self.plan, None)?, None, None)
             }
             Source::Anonymous => {
                 let input = catalog.anonymous.as_deref().ok_or_else(|| {
@@ -312,7 +493,7 @@ impl Program {
                         "ExtensionTable requires an anonymous input",
                     )
                 })?;
-                (portable_plan(&self.plan, None)?, Some(input))
+                (portable_plan(&self.plan, None)?, Some(input), None)
             }
             Source::Named(names) => {
                 if catalog.anonymous.is_some() {
@@ -328,19 +509,34 @@ impl Program {
                     )
                 })?;
                 let plan = portable_plan(&self.plan, Some(physical))?;
-                (plan, Some(physical.bytes.as_slice()))
+                (plan, Some(physical.bytes.as_slice()), None)
+            }
+            Source::LocalFile(uri) => {
+                if catalog.anonymous.is_some() {
+                    return Err(Error::bind(
+                        "unexpected_input",
+                        "LocalFiles uses its catalog entry, not an anonymous input",
+                    ));
+                }
+                let file = catalog.local_files.get(uri).ok_or_else(|| {
+                    Error::bind(
+                        "missing_local_file",
+                        format!("local file {uri:?} is not bound"),
+                    )
+                })?;
+                let plan = portable_plan(&self.plan, Some(&file.input))?;
+                (plan, None, Some(file))
             }
         };
         let stats = match self.source {
             Source::Values(stats) => stats,
-            Source::Anonymous | Source::Named(_) => portable_stats(&plan).ok_or_else(|| {
-                Error::bind("invalid_physical_input", "unable to inspect physical input")
-            })?,
+            Source::Anonymous | Source::Named(_) | Source::LocalFile(_) => portable_stats(&plan)
+                .ok_or_else(|| {
+                    Error::bind("invalid_physical_input", "unable to inspect physical input")
+                })?,
         };
         if input.is_some_and(|bytes| bytes.len() > stats.max_bytes) {
-            return Err(Error::new(
-                Stage::ResourceLimit,
-                "input_budget",
+            return Err(input_budget(
                 "input exceeds the physical reader's byte bound",
             ));
         }
@@ -353,6 +549,7 @@ impl Program {
             encoded: bytes,
             runtime,
             input,
+            local_file,
             schema: &self.schema,
             bounds,
         })
@@ -361,6 +558,25 @@ impl Program {
     pub fn run(&self, catalog: &HostCatalog, limits: &RunLimits) -> Result<Vec<Vec<Cell>>> {
         self.bind(catalog)?.run(limits)
     }
+
+    pub fn run_with_backend(
+        &self,
+        catalog: &HostCatalog,
+        backend: Backend,
+        limits: &RunLimits,
+    ) -> Result<Execution> {
+        self.bind(catalog)?.run_with_backend(backend, limits)
+    }
+
+    pub fn run_authorized(
+        &self,
+        catalog: &HostCatalog,
+        backend: Backend,
+        limits: &RunLimits,
+        policy: &HostPolicy,
+    ) -> Result<Execution> {
+        self.bind(catalog)?.run_authorized(backend, limits, policy)
+    }
 }
 
 pub struct BoundProgram<'a> {
@@ -368,6 +584,7 @@ pub struct BoundProgram<'a> {
     encoded: Vec<u8>,
     runtime: PortableProgram,
     input: Option<&'a [u8]>,
+    local_file: Option<&'a LocalFile>,
     schema: &'a Schema,
     bounds: StaticBounds,
 }
@@ -407,19 +624,167 @@ impl BoundProgram<'_> {
     }
 
     pub fn run(&self, limits: &RunLimits) -> Result<Vec<Vec<Cell>>> {
-        if self
-            .input
-            .is_some_and(|bytes| bytes.len() > limits.max_input_bytes)
-        {
+        Ok(self.run_with_backend(Backend::Interpreter, limits)?.rows)
+    }
+
+    pub fn run_with_backend(&self, backend: Backend, limits: &RunLimits) -> Result<Execution> {
+        self.run_authorized(backend, limits, &HostPolicy::portable())
+    }
+
+    pub fn run_authorized(
+        &self,
+        backend: Backend,
+        limits: &RunLimits,
+        policy: &HostPolicy,
+    ) -> Result<Execution> {
+        let prepared = self.runtime.prepare(backend.portable()).map_err(|error| {
+            Error::new(Stage::Execute, "backend_unavailable", format!("{error:#}"))
+        })?;
+        policy
+            .authorize(&self.runtime)
+            .map_err(|error| Error::new(Stage::BindInput, "policy_denied", format!("{error:#}")))?;
+        let max_input_bytes = self
+            .bounds
+            .max_input_bytes
+            .unwrap_or(usize::MAX)
+            .min(limits.max_input_bytes);
+        let local_bytes = self
+            .local_file
+            .map(|file| file.read(max_input_bytes))
+            .transpose()?;
+        let input = local_bytes.as_deref().or(self.input);
+        if input.is_some_and(|bytes| bytes.len() > max_input_bytes) {
+            return Err(input_budget("input exceeds RunLimits.max_input_bytes"));
+        }
+        let execution = prepared
+            .run_authorized(input, &limits.portable(), policy)
+            .map_err(|error| execution_error(&format!("{error:#}")))?;
+        Ok(Execution {
+            rows: execution.rows,
+            backend: Backend::from_portable(execution.backend),
+            cache_hit: execution.cache_hit,
+        })
+    }
+
+    pub fn stream(
+        &self,
+        backend: Backend,
+        limits: &RunLimits,
+        mut options: StreamOptions,
+    ) -> Result<InputStream<'_>> {
+        if self.local_file.is_some() {
             return Err(Error::new(
-                Stage::ResourceLimit,
-                "input_budget",
-                "input exceeds RunLimits.max_input_bytes",
+                Stage::Execute,
+                "unsupported_streaming",
+                "LocalFiles requires buffered execution",
             ));
         }
-        self.runtime
-            .run(self.input, &limits.portable())
-            .map_err(|e| execution_error(&e.to_string()))
+        let to_u64 = |value| u64::try_from(value).unwrap_or(u64::MAX);
+        options.max_input_bytes = options
+            .max_input_bytes
+            .min(to_u64(limits.max_input_bytes))
+            .min(self.bounds.max_input_bytes.map(to_u64).unwrap_or(u64::MAX));
+        let mut inner = self
+            .runtime
+            .stream(
+                backend.portable(),
+                &limits.portable(),
+                &HostPolicy::portable(),
+                options,
+            )
+            .map_err(|error| execution_error(&format!("{error:#}")))?;
+        if let Some(input) = self.input {
+            inner
+                .push(input, |_| Ok(()))
+                .map_err(|error| execution_error(&format!("{error:#}")))?;
+        }
+        Ok(InputStream { inner })
+    }
+
+    pub fn supports_streaming(&self, backend: Backend) -> bool {
+        self.local_file.is_none() && self.runtime.supports_streaming(backend.portable())
+    }
+}
+
+fn stream_event(event: PortableStreamEvent) -> StreamEvent {
+    match event {
+        PortableStreamEvent::Window(window) => StreamEvent::Window(Window {
+            window_id: window.window_id,
+            first: window.first,
+            last: window.last,
+            execution: Execution {
+                rows: window.execution.rows,
+                backend: Backend::from_portable(window.execution.backend),
+                cache_hit: window.execution.cache_hit,
+            },
+        }),
+        PortableStreamEvent::End(end) => StreamEvent::End(end),
+    }
+}
+
+impl InputStream<'_> {
+    pub fn backend(&self) -> Backend {
+        Backend::from_portable(self.inner.backend())
+    }
+
+    pub fn push(
+        &mut self,
+        bytes: &[u8],
+        mut emit: impl FnMut(Execution) -> std::io::Result<()>,
+    ) -> Result<()> {
+        self.push_events(bytes, |event| match event {
+            StreamEvent::Window(window) => emit(window.execution),
+            StreamEvent::End(_) => Ok(()),
+        })
+    }
+
+    pub fn push_events(
+        &mut self,
+        bytes: &[u8],
+        mut emit: impl FnMut(StreamEvent) -> std::io::Result<()>,
+    ) -> Result<()> {
+        self.inner
+            .push_events(bytes, |event| emit(stream_event(event)).map_err(Into::into))
+            .map_err(|error| execution_error(&format!("{error:#}")))
+    }
+
+    pub fn finish(self, mut emit: impl FnMut(Execution) -> std::io::Result<()>) -> Result<()> {
+        self.finish_events(|event| match event {
+            StreamEvent::Window(window) => emit(window.execution),
+            StreamEvent::End(_) => Ok(()),
+        })
+    }
+
+    pub fn finish_events(
+        self,
+        mut emit: impl FnMut(StreamEvent) -> std::io::Result<()>,
+    ) -> Result<()> {
+        self.inner
+            .finish_events(|event| emit(stream_event(event)).map_err(Into::into))
+            .map_err(|error| execution_error(&format!("{error:#}")))
+    }
+
+    pub fn read_from(
+        self,
+        reader: impl Read,
+        mut emit: impl FnMut(Execution) -> std::io::Result<()>,
+    ) -> Result<()> {
+        self.read_from_events(reader, |event| match event {
+            StreamEvent::Window(window) => emit(window.execution),
+            StreamEvent::End(_) => Ok(()),
+        })
+    }
+
+    pub fn read_from_events(
+        self,
+        reader: impl Read,
+        mut emit: impl FnMut(StreamEvent) -> std::io::Result<()>,
+    ) -> Result<()> {
+        self.inner
+            .read_from_events(reader, |event| {
+                emit(stream_event(event)).map_err(Into::into)
+            })
+            .map_err(|error| execution_error(&format!("{error:#}")))
     }
 }
 
@@ -502,12 +867,64 @@ fn inspect_relation(rel: Option<&Rel>) -> Result<Source> {
                             )),
                         }
                     }
-                    Some(ReadType::LocalFiles(_) | ReadType::IcebergTable(_)) => {
-                        Err(Error::validate(
-                            "host_path_forbidden",
-                            "L2S1 plans cannot contain host paths or dataset locations",
-                        ))
+                    Some(ReadType::LocalFiles(files)) => {
+                        if files.advanced_extension.is_some() {
+                            return Err(Error::validate(
+                                "unsupported_read",
+                                "LocalFiles.advanced_extension is not part of L2S1",
+                            ));
+                        }
+                        let [file] = files.items.as_slice() else {
+                            return Err(Error::validate(
+                                "unsupported_read",
+                                "LocalFiles requires exactly one file",
+                            ));
+                        };
+                        if file.start != 0 || file.length != 0 || file.partition_index != 0 {
+                            return Err(Error::validate(
+                                "unsupported_read",
+                                "LocalFiles slices and partitions are not supported",
+                            ));
+                        }
+                        let Some(PathType::UriFile(uri)) = &file.path_type else {
+                            return Err(Error::validate(
+                                "unsupported_read",
+                                "LocalFiles requires one uri_file, not a path, folder or glob",
+                            ));
+                        };
+                        let Some(path) = uri.strip_prefix("file://") else {
+                            return Err(Error::validate(
+                                "unsupported_read",
+                                "LocalFiles accepts only local file:// URIs",
+                            ));
+                        };
+                        if !path.starts_with('/')
+                            || path.len() == 1
+                            || path.ends_with('/')
+                            || path.contains(['\0', '*', '?', '[', ']', '#'])
+                        {
+                            return Err(Error::validate(
+                                "invalid_local_file_uri",
+                                "LocalFiles requires one absolute, non-glob file URI",
+                            ));
+                        }
+                        match file.file_format.as_ref() {
+                            Some(FileFormat::Extension(detail))
+                                if matches!(
+                                    detail.type_url.as_str(),
+                                    program::INPUT_URL | record::URL
+                                ) => {}
+                            _ => return Err(Error::validate(
+                                "unsupported_read",
+                                "LocalFiles requires a RecordInput or DecodeInput extension format",
+                            )),
+                        }
+                        Ok(Source::LocalFile(uri.clone()))
                     }
+                    Some(ReadType::IcebergTable(_)) => Err(Error::validate(
+                        "host_path_forbidden",
+                        "L2S1 plans cannot contain dataset locations",
+                    )),
                     None => Err(Error::validate(
                         "unsupported_read",
                         "missing ReadRel.read_type",
@@ -536,10 +953,32 @@ fn inspect_relation(rel: Option<&Rel>) -> Result<Source> {
                     Error::validate("invalid_relation", "ProjectRel is missing its input")
                 })?;
             }
+            Some(RelType::Aggregate(aggregate)) => {
+                if !matches!(
+                    aggregate
+                        .common
+                        .as_ref()
+                        .and_then(|common| common.emit_kind.as_ref()),
+                    Some(EmitKind::Emit(_))
+                ) {
+                    return Err(Error::validate(
+                        "invalid_emit",
+                        "AggregateRel requires an explicit outputMapping",
+                    ));
+                }
+                current = aggregate.input.as_deref().ok_or_else(|| {
+                    Error::validate("invalid_relation", "AggregateRel is missing its input")
+                })?;
+            }
+            Some(RelType::Sort(sort)) => {
+                current = sort.input.as_deref().ok_or_else(|| {
+                    Error::validate("invalid_relation", "SortRel is missing its input")
+                })?;
+            }
             Some(_) => {
                 return Err(Error::validate(
                     "unsupported_relation",
-                    "L2S1 accepts only ReadRel, ProjectRel and FilterRel",
+                    "L2S1 accepts only ReadRel, ProjectRel, FilterRel, AggregateRel and SortRel",
                 ))
             }
             None => {
@@ -555,30 +994,55 @@ fn inspect_relation(rel: Option<&Rel>) -> Result<Source> {
 fn portable_plan(plan: &Plan, physical: Option<&PhysicalInput>) -> Result<Plan> {
     let mut bound = plan.clone();
     bound.version.as_mut().expect("checked version").producer = PORTABLE_PRODUCER.into();
-    if physical.is_none()
-        && matches!(
-            inspect_relation(root(&bound)?.input.as_ref())?,
-            Source::Named(_)
-        )
-    {
-        if !bound.expected_type_urls.is_empty() {
-            return Err(Error::validate(
-                "unexpected_input_declaration",
-                "NamedTable cannot declare an anonymous physical type",
-            ));
+    if physical.is_none() {
+        match inspect_relation(root(&bound)?.input.as_ref())? {
+            Source::Named(_) => {
+                if !bound.expected_type_urls.is_empty() {
+                    return Err(Error::validate(
+                        "unexpected_input_declaration",
+                        "NamedTable cannot declare an anonymous physical type",
+                    ));
+                }
+                replace_read(root_mut(&mut bound)?.input.as_mut(), |read| {
+                    read.read_type = Some(ReadType::VirtualTable(Default::default()));
+                    Ok(())
+                })?;
+                return Ok(bound);
+            }
+            Source::LocalFile(_) => {
+                if !bound.expected_type_urls.is_empty() {
+                    return Err(Error::validate(
+                        "unexpected_input_declaration",
+                        "LocalFiles cannot declare an anonymous physical type",
+                    ));
+                }
+                let mut url = None;
+                replace_read(root_mut(&mut bound)?.input.as_mut(), |read| {
+                    let Some(ReadType::LocalFiles(files)) = &read.read_type else {
+                        unreachable!("checked LocalFiles read")
+                    };
+                    let Some(FileFormat::Extension(detail)) = files.items[0].file_format.as_ref()
+                    else {
+                        unreachable!("checked local extension format")
+                    };
+                    url = Some(detail.type_url.clone());
+                    read.read_type = Some(ReadType::ExtensionTable(ExtensionTable {
+                        detail: Some(detail.clone()),
+                    }));
+                    Ok(())
+                })?;
+                bound.expected_type_urls = vec![url.expect("checked local extension URL")];
+                return Ok(bound);
+            }
+            _ => {}
         }
-        replace_read(root_mut(&mut bound)?.input.as_mut(), |read| {
-            read.read_type = Some(ReadType::VirtualTable(Default::default()));
-            Ok(())
-        })?;
-        return Ok(bound);
     }
     if let Some(physical) = physical {
         replace_read(root_mut(&mut bound)?.input.as_mut(), |read| {
             if read.base_schema.as_ref() != Some(&physical.schema) {
                 return Err(Error::bind(
                     "schema_mismatch",
-                    "NamedTable schema differs from the physical input schema",
+                    "read schema differs from the physical input schema",
                 ));
             }
             read.read_type = Some(physical.read_type.clone());
@@ -615,6 +1079,16 @@ fn replace_read(
             Some(RelType::Project(project)) => {
                 current = project.input.as_deref_mut().ok_or_else(|| {
                     Error::validate("invalid_relation", "ProjectRel is missing its input")
+                })?;
+            }
+            Some(RelType::Aggregate(aggregate)) => {
+                current = aggregate.input.as_deref_mut().ok_or_else(|| {
+                    Error::validate("invalid_relation", "AggregateRel is missing its input")
+                })?;
+            }
+            Some(RelType::Sort(sort)) => {
+                current = sort.input.as_deref_mut().ok_or_else(|| {
+                    Error::validate("invalid_relation", "SortRel is missing its input")
                 })?;
             }
             _ => {
@@ -701,8 +1175,36 @@ fn virtual_expression_steps(rel: Option<&Rel>) -> Option<usize> {
             }
             RelType::Filter(filter) => current = filter.input.as_deref()?,
             RelType::Project(project) => current = project.input.as_deref()?,
+            RelType::Aggregate(aggregate) => current = aggregate.input.as_deref()?,
+            RelType::Sort(sort) => current = sort.input.as_deref()?,
             _ => return None,
         }
+    }
+}
+
+fn retained_state(rel: Option<&Rel>) -> Option<bool> {
+    let rel = rel?;
+    match rel.rel_type.as_ref()? {
+        RelType::Read(_) => Some(false),
+        RelType::Aggregate(_) | RelType::Sort(_) => Some(true),
+        RelType::Filter(filter) => retained_state(filter.input.as_deref()),
+        RelType::Project(project) => retained_state(project.input.as_deref()),
+        _ => None,
+    }
+}
+
+fn global_aggregate(rel: Option<&Rel>) -> Option<bool> {
+    let rel = rel?;
+    match rel.rel_type.as_ref()? {
+        RelType::Read(_) => Some(false),
+        RelType::Aggregate(aggregate) => Some(
+            aggregate.grouping_expressions.is_empty()
+                || global_aggregate(aggregate.input.as_deref())?,
+        ),
+        RelType::Filter(filter) => global_aggregate(filter.input.as_deref()),
+        RelType::Project(project) => global_aggregate(project.input.as_deref()),
+        RelType::Sort(sort) => global_aggregate(sort.input.as_deref()),
+        _ => None,
     }
 }
 
@@ -721,7 +1223,15 @@ fn static_bounds(plan: &Plan, schema: &Schema, stats: InputStats) -> StaticBound
             .and_then(|steps| steps.checked_add(values)),
         _ => None,
     };
-    let max_output_cells = stats.max_rows.checked_mul(schema.types.len());
+    let output_rows = if root
+        .and_then(|root| global_aggregate(root.input.as_ref()))
+        .unwrap_or(false)
+    {
+        stats.max_rows.max(1)
+    } else {
+        stats.max_rows
+    };
+    let max_output_cells = output_rows.checked_mul(schema.types.len());
     let has_text = schema
         .types
         .iter()
@@ -735,14 +1245,17 @@ fn static_bounds(plan: &Plan, schema: &Schema, stats: InputStats) -> StaticBound
     let max_output_bytes = if has_text {
         None
     } else {
-        stats.max_rows.checked_mul(row_bytes)
+        output_rows.checked_mul(row_bytes)
     };
     StaticBounds {
         max_steps,
         max_input_bytes: Some(stats.max_bytes),
         max_output_cells,
         max_output_bytes,
-        max_scratch_bytes: Some(0),
+        max_scratch_bytes: (!root
+            .and_then(|root| retained_state(root.input.as_ref()))
+            .unwrap_or(false))
+        .then_some(0),
     }
 }
 

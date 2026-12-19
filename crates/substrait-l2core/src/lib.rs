@@ -10,12 +10,13 @@ pub use loom_ir_core::execution::StaticBounds;
 pub use loom_sql::{
     distribution::{
         fallibility::{ErrorPolicy, Fallibility, Output, Risk},
-        Capability, Requirements,
+        Capability, HostPolicy, Requirements,
     },
     Cell,
 };
 pub use loom_substrait_scan::{program, record};
 pub use runtime::{
-    BoundProgram, HostCatalog, PhysicalInput, Program, RunLimits, Schema, MAX_PLAN_BYTES,
+    Backend, BoundProgram, Execution, HostCatalog, InputStream, LocalFile, PhysicalInput, Program,
+    RunLimits, Schema, StreamEnd, StreamEvent, StreamOptions, Window, MAX_PLAN_BYTES,
 };
 pub use substrait_prost as proto;

@@ -82,6 +82,13 @@ required_symbols=(
     loom_l2s1_abi_version
     loom_l2s1_load
     loom_l2s1_run
+    loom_l2s1_run_backend
+    loom_l2s1_run_carray
+    loom_l2s1_free_carray
+    loom_l2s1_stream_open
+    loom_l2s1_stream_push
+    loom_l2s1_stream_finish
+    loom_l2s1_stream_close
     loom_l2s1_close
     loom_l2s1_last_error
     loom_l2s1_free_bytes
