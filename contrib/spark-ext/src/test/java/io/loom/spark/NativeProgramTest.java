@@ -30,20 +30,12 @@ class NativeProgramTest {
     }
 
     @Test
-    void executesQuickstartVirtualTableAndParsesArrowIpc() throws Exception {
+    void quickstartVirtualTableIsRejectedWithoutInterpreterFallback() throws Exception {
         try (NativeProgram program = NativeProgram.load(quickstart())) {
-            IpcResult result = readIpc(program.run(Optional.empty(), new byte[0], LIMITS));
-
-            assertEquals(List.of("flag", "id", "count", "ratio", "score", "name"), result.columns());
-            assertEquals(5, result.rows().size());
-            for (List<Object> row : result.rows()) {
-                assertEquals(true, row.get(0));
-                assertEquals(42, ((Number) row.get(1)).intValue());
-                assertEquals(9999, ((Number) row.get(2)).intValue());
-                assertEquals(3.14f, ((Number) row.get(3)).floatValue());
-                assertEquals(2.718d, ((Number) row.get(4)).doubleValue());
-                assertEquals("hello", row.get(5).toString());
-            }
+            LoomException error = assertThrows(
+                    LoomException.class,
+                    () -> program.run(Optional.empty(), new byte[0], LIMITS));
+            assertTrue(error.getMessage().contains("backend_unavailable"));
         }
     }
 
@@ -117,6 +109,38 @@ class NativeProgramTest {
                 () -> program.run(Optional.empty(), ByteBuffer.allocateDirect(0), LIMITS));
         assertEquals("closed", arrayRun.code());
         assertEquals("closed", directRun.code());
+    }
+
+    @Test
+    void rejectsInterpreterForPreflightRunStreamAndCArray() {
+        try (NativeProgram program = NativeProgram.load(namedRecordPlan());
+                RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
+            List<org.junit.jupiter.api.function.Executable> calls = List.of(
+                    () -> program.preflight(Optional.of(TABLE), NativeProgram.Backend.INTERPRETER),
+                    () -> program.run(
+                            Optional.of(TABLE), ints(1), LIMITS, NativeProgram.Backend.INTERPRETER),
+                    () -> program.run(
+                            Optional.of(TABLE),
+                            ByteBuffer.allocateDirect(0),
+                            LIMITS,
+                            NativeProgram.Backend.INTERPRETER),
+                    () -> program.openStream(
+                            Optional.of(TABLE),
+                            LIMITS,
+                            NativeStream.Options.DEFAULT,
+                            NativeProgram.Backend.INTERPRETER),
+                    () -> program.runCArray(
+                            Optional.of(TABLE),
+                            ints(1),
+                            LIMITS,
+                            allocator,
+                            NativeProgram.Backend.INTERPRETER));
+            for (var call : calls) {
+                LoomException error = assertThrows(LoomException.class, call);
+                assertEquals("backend_unavailable", error.code());
+            }
+            assertEquals(0, allocator.getAllocatedMemory());
+        }
     }
 
     @Test

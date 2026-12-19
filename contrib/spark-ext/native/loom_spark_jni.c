@@ -79,8 +79,12 @@ static int valid_limits(
 }
 
 static int valid_backend(JNIEnv *env, jint backend) {
-    if (backend < LOOM_BACKEND_INTERP || backend > LOOM_BACKEND_AUTO) {
-        throw_loom_message(env, "backend must be INTERP, JIT or AUTO");
+    if (backend == LOOM_BACKEND_INTERP) {
+        throw_loom_message(env, "Loom Interpreter was removed; backend must be JIT or AUTO");
+        return 0;
+    }
+    if (backend != LOOM_BACKEND_JIT && backend != LOOM_BACKEND_AUTO) {
+        throw_loom_message(env, "backend must be JIT or AUTO");
         return 0;
     }
     return 1;
@@ -225,6 +229,7 @@ static int32_t execute_carray_native(
     jstring table,
     const uint8_t *input,
     size_t input_len,
+    jint backend,
     jlong max_steps,
     jlong max_input_bytes,
     jlong max_output_cells,
@@ -240,7 +245,8 @@ static int32_t execute_carray_native(
         throw_loom_message(env, "Arrow C Data output addresses must be non-zero");
         return -1;
     }
-    if (!valid_limits(
+    if (!valid_backend(env, backend) ||
+        !valid_limits(
             env,
             max_steps,
             max_input_bytes,
@@ -259,14 +265,16 @@ static int32_t execute_carray_native(
         max_output_cells,
         max_output_bytes,
         max_scratch_bytes);
-    int32_t status = loom_l2s1_run_carray(
+    int32_t status = loom_l2s1_run_carray_backend(
         (const LoomL2S1Handle *)(intptr_t)raw_handle,
         table_chars,
         input,
         input_len,
+        (LoomBackend)backend,
         &limits,
         (struct ArrowArray *)(intptr_t)array_address,
-        (struct ArrowSchema *)(intptr_t)schema_address);
+        (struct ArrowSchema *)(intptr_t)schema_address,
+        NULL);
     if (table_chars != NULL) {
         (*env)->ReleaseStringUTFChars(env, table, table_chars);
     }
@@ -344,6 +352,44 @@ JNIEXPORT jlong JNICALL Java_io_loom_spark_NativeProgram_nativeLoad(
         return 0;
     }
     return (jlong)(intptr_t)handle;
+}
+
+JNIEXPORT jint JNICALL Java_io_loom_spark_NativeProgram_nativePreflight(
+    JNIEnv *env,
+    jclass program_class,
+    jlong raw_handle,
+    jstring table,
+    jint backend) {
+    (void)program_class;
+    if (raw_handle == 0) {
+        throw_loom_message(env, "program handle is closed");
+        return LOOM_BACKEND_AUTO;
+    }
+    if (!valid_backend(env, backend)) {
+        return LOOM_BACKEND_AUTO;
+    }
+    const char *table_chars = borrow_table(env, table);
+    if (table != NULL && table_chars == NULL) {
+        return LOOM_BACKEND_AUTO;
+    }
+    LoomBackend selected = LOOM_BACKEND_AUTO;
+    int32_t status = loom_l2s1_preflight(
+        (const LoomL2S1Handle *)(intptr_t)raw_handle,
+        table_chars,
+        (LoomBackend)backend,
+        &selected);
+    if (table_chars != NULL) {
+        (*env)->ReleaseStringUTFChars(env, table, table_chars);
+    }
+    if (status != 0) {
+        throw_loom_status(env, "loom_l2s1_preflight", status);
+        return LOOM_BACKEND_AUTO;
+    }
+    if (selected != LOOM_BACKEND_JIT) {
+        throw_loom_message(env, "Loom automatic backend selection did not resolve to JIT");
+        return LOOM_BACKEND_AUTO;
+    }
+    return (jint)selected;
 }
 
 JNIEXPORT jbyteArray JNICALL Java_io_loom_spark_NativeProgram_nativeRun(
@@ -574,6 +620,7 @@ JNIEXPORT void JNICALL Java_io_loom_spark_NativeProgram_nativeRunCArray(
     jbyteArray input,
     jint offset,
     jint length,
+    jint backend,
     jlong max_steps,
     jlong max_input_bytes,
     jlong max_output_cells,
@@ -601,6 +648,7 @@ JNIEXPORT void JNICALL Java_io_loom_spark_NativeProgram_nativeRunCArray(
         table,
         length == 0 ? NULL : (const uint8_t *)input_bytes + offset,
         (size_t)length,
+        backend,
         max_steps,
         max_input_bytes,
         max_output_cells,
@@ -622,6 +670,7 @@ JNIEXPORT void JNICALL Java_io_loom_spark_NativeProgram_nativeRunCArrayDirect(
     jobject input,
     jint position,
     jint length,
+    jint backend,
     jlong max_steps,
     jlong max_input_bytes,
     jlong max_output_cells,
@@ -654,6 +703,7 @@ JNIEXPORT void JNICALL Java_io_loom_spark_NativeProgram_nativeRunCArrayDirect(
         table,
         input_bytes,
         (size_t)length,
+        backend,
         max_steps,
         max_input_bytes,
         max_output_cells,

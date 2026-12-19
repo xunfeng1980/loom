@@ -5,6 +5,20 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import io.substrait.proto.AggregateFunction;
+import io.substrait.proto.AggregateRel;
+import io.substrait.proto.AggregationPhase;
+import io.substrait.proto.Expression;
+import io.substrait.proto.FunctionArgument;
+import io.substrait.proto.Plan;
+import io.substrait.proto.PlanRel;
+import io.substrait.proto.ReadRel;
+import io.substrait.proto.Rel;
+import io.substrait.proto.RelCommon;
+import io.substrait.proto.RelRoot;
+import io.substrait.proto.SimpleExtensionDeclaration;
+import io.substrait.proto.SimpleExtensionURN;
+import io.substrait.proto.Type;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -23,15 +37,15 @@ class NativeStreamTest {
     private static final RunLimits LIMITS = RunLimits.DEFAULT;
 
     @Test
-    void directBufferPushEmitsWindowsAndFinishEmitsEnd() throws Exception {
+    void directBufferPushEmitsAggregateAtFinishThenEnd() throws Exception {
         ByteBuffer input = ByteBuffer.allocateDirect(16).order(ByteOrder.LITTLE_ENDIAN);
         input.putInt(1).putInt(2).putInt(3).putInt(4).flip();
         input.limit(5);
         List<NativeStream.Event> events = new ArrayList<>();
 
-        try (NativeProgram program = NativeProgram.load(namedRecordPlan());
+        try (NativeProgram program = NativeProgram.load(namedAggregatePlan());
                 NativeStream stream = program.openStream(
-                        Optional.of(TABLE), LIMITS, options(1024, 2), NativeProgram.Backend.INTERPRETER)) {
+                        Optional.of(TABLE), LIMITS, options(1024), NativeProgram.Backend.JIT)) {
             int firstPosition = input.position();
             int firstLimit = input.limit();
             assertTrue(stream.push(input).isEmpty());
@@ -39,22 +53,19 @@ class NativeStreamTest {
             assertEquals(firstLimit, input.limit());
 
             input.position(5).limit(16);
-            List<NativeStream.Event> pushed = stream.push(input);
-            events.addAll(pushed);
+            assertTrue(stream.push(input).isEmpty());
             assertEquals(5, input.position());
             assertEquals(16, input.limit());
-            assertEquals(2, pushed.size());
-            assertWindow(pushed.get(0), 0, 0, 2, List.of(1, 2));
-            assertWindow(pushed.get(1), 1, 2, 4, List.of(3, 4));
 
             List<NativeStream.Event> finished = stream.finish();
             events.addAll(finished);
-            assertEquals(1, finished.size());
-            NativeStream.Event end = finished.get(0);
+            assertEquals(2, finished.size());
+            assertWindow(finished.get(0), 0, 0, 4, 10L);
+            NativeStream.Event end = finished.get(1);
             assertEquals(NativeStream.EventKind.END, end.kind());
-            assertEquals(NativeProgram.Backend.INTERPRETER, end.backend());
+            assertEquals(NativeProgram.Backend.JIT, end.backend());
             assertNull(end.arrowIpc());
-            assertEquals(2, end.windowCount());
+            assertEquals(1, end.windowCount());
             assertEquals(4, end.sourceRows());
 
             assertEquals("finished", assertThrows(LoomException.class, () -> stream.push(ints(5))).code());
@@ -64,14 +75,28 @@ class NativeStreamTest {
             assertEquals("closed", assertThrows(LoomException.class, stream::finish).code());
         }
 
-        assertEquals(3, events.size());
+        assertEquals(2, events.size());
     }
 
     @Test
-    void pushFailurePoisonsSessionAndCloseRemainsIdempotent() {
-        try (NativeProgram program = NativeProgram.load(namedRecordPlan());
+    void rowWindowsAreRejectedBeforeStreaming() throws Exception {
+        try (NativeProgram program = NativeProgram.load(namedAggregatePlan())) {
+            LoomException error = assertThrows(
+                    LoomException.class,
+                    () -> program.openStream(
+                            Optional.of(TABLE),
+                            LIMITS,
+                            new NativeStream.Options(3, 1024, 1024, 2),
+                            NativeProgram.Backend.JIT));
+            assertTrue(error.getMessage().contains("without windows"));
+        }
+    }
+
+    @Test
+    void pushFailurePoisonsSessionAndCloseRemainsIdempotent() throws Exception {
+        try (NativeProgram program = NativeProgram.load(namedAggregatePlan());
                 NativeStream stream = program.openStream(
-                        Optional.of(TABLE), LIMITS, options(6, 2))) {
+                        Optional.of(TABLE), LIMITS, options(6))) {
             assertTrue(stream.push(ints(1)).isEmpty());
             assertThrows(LoomException.class, () -> stream.push(ints(2, 3)));
             assertTrue(stream.isPoisoned());
@@ -87,8 +112,8 @@ class NativeStreamTest {
 
     @Test
     void incompleteFinishIsTerminalAndCannotDoubleRelease() throws Exception {
-        NativeProgram program = NativeProgram.load(namedRecordPlan());
-        NativeStream stream = program.openStream(Optional.of(TABLE), LIMITS, options(1024, 2));
+        NativeProgram program = NativeProgram.load(namedAggregatePlan());
+        NativeStream stream = program.openStream(Optional.of(TABLE), LIMITS, options(1024));
         stream.push(new byte[] {1, 0});
         assertThrows(LoomException.class, stream::finish);
         assertTrue(stream.isPoisoned());
@@ -101,8 +126,8 @@ class NativeStreamTest {
 
     @Test
     void closeWithoutFinishPreventsEveryLaterOperation() throws Exception {
-        try (NativeProgram program = NativeProgram.load(namedRecordPlan())) {
-            NativeStream stream = program.openStream(Optional.of(TABLE), LIMITS, options(1024, 2));
+        try (NativeProgram program = NativeProgram.load(namedAggregatePlan())) {
+            NativeStream stream = program.openStream(Optional.of(TABLE), LIMITS, options(1024));
             stream.close();
             stream.close();
             assertEquals("closed", assertThrows(LoomException.class, () -> stream.push(ints(1))).code());
@@ -111,42 +136,72 @@ class NativeStreamTest {
     }
 
     private static void assertWindow(
-            NativeStream.Event event,
-            long windowId,
-            long first,
-            long last,
-            List<Integer> values)
+            NativeStream.Event event, long windowId, long first, long last, long total)
             throws IOException {
         assertEquals(NativeStream.EventKind.WINDOW, event.kind());
-        assertEquals(NativeProgram.Backend.INTERPRETER, event.backend());
+        assertEquals(NativeProgram.Backend.JIT, event.backend());
         assertEquals(windowId, event.windowId());
         assertEquals(first, event.first());
         assertEquals(last, event.last());
-        assertEquals(values, readValues(event.arrowIpc()));
+        assertEquals(total, readTotal(event.arrowIpc()));
     }
 
-    private static NativeStream.Options options(long maxInputBytes, long windowRows) {
-        return new NativeStream.Options(3, 1024, maxInputBytes, windowRows);
+    private static NativeStream.Options options(long maxInputBytes) {
+        return new NativeStream.Options(3, 1024, maxInputBytes, 0);
     }
 
-    private static List<Integer> readValues(byte[] bytes) throws IOException {
+    private static long readTotal(byte[] bytes) throws IOException {
         try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE);
                 ArrowStreamReader reader =
                         new ArrowStreamReader(new ByteArrayInputStream(bytes), allocator)) {
             VectorSchemaRoot root = reader.getVectorSchemaRoot();
-            List<Integer> values = new ArrayList<>();
-            while (reader.loadNextBatch()) {
-                for (int row = 0; row < root.getRowCount(); row++) {
-                    values.add(((Number) root.getVector(0).getObject(row)).intValue());
-                }
-            }
-            return values;
+            assertTrue(reader.loadNextBatch());
+            assertEquals(1, root.getRowCount());
+            return ((Number) root.getVector(0).getObject(0)).longValue();
         }
     }
 
-    private static byte[] namedRecordPlan() {
-        return Base64.getDecoder().decode(
-                "GiMSIQocChoSDQoBbhIICgQqAhACGAI6CQoHbnVtYmVycxIBbjIWEG4qEnN1YnN0cmFpdC1sMmNvcmUvMVICCAE=");
+    private static byte[] namedAggregatePlan() throws IOException {
+        Plan source = Plan.parseFrom(Base64.getDecoder().decode(
+                "GiMSIQocChoSDQoBbhIICgQqAhACGAI6CQoHbnVtYmVycxIBbjIWEG4qEnN1YnN0cmFpdC1sMmNvcmUvMVICCAE="));
+        Rel input = source.getRelations(0).getRoot().getInput();
+        Expression field = Expression.newBuilder()
+                .setSelection(Expression.FieldReference.newBuilder()
+                        .setDirectReference(Expression.ReferenceSegment.newBuilder()
+                                .setStructField(Expression.ReferenceSegment.StructField.newBuilder().setField(0)))
+                        .setRootReference(Expression.FieldReference.RootReference.getDefaultInstance()))
+                .build();
+        AggregateFunction sum = AggregateFunction.newBuilder()
+                .setFunctionReference(0)
+                .addArguments(FunctionArgument.newBuilder().setValue(field))
+                .setPhase(AggregationPhase.AGGREGATION_PHASE_INITIAL_TO_RESULT)
+                .setOutputType(Type.newBuilder()
+                        .setI64(Type.I64.newBuilder()
+                                .setNullability(Type.Nullability.NULLABILITY_NULLABLE)))
+                .build();
+        AggregateRel aggregate = AggregateRel.newBuilder()
+                .setInput(input)
+                .addMeasures(AggregateRel.Measure.newBuilder().setMeasure(sum))
+                .setCommon(RelCommon.newBuilder()
+                        .setEmit(RelCommon.Emit.newBuilder().addOutputMapping(0)))
+                .build();
+        RelRoot root = source.getRelations(0).getRoot().toBuilder()
+                .setInput(Rel.newBuilder().setAggregate(aggregate))
+                .clearNames()
+                .addNames("total")
+                .build();
+        return source.toBuilder()
+                .addExtensionUrns(SimpleExtensionURN.newBuilder()
+                        .setExtensionUrnAnchor(0)
+                        .setUrn("extension:io.substrait:functions_arithmetic"))
+                .addExtensions(SimpleExtensionDeclaration.newBuilder()
+                        .setExtensionFunction(SimpleExtensionDeclaration.ExtensionFunction.newBuilder()
+                                .setExtensionUrnReference(0)
+                                .setFunctionAnchor(0)
+                                .setName("sum:i32")))
+                .setRelations(0, PlanRel.newBuilder().setRoot(root))
+                .build()
+                .toByteArray();
     }
 
     private static byte[] ints(int... values) {

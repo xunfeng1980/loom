@@ -18,7 +18,7 @@ use substrait_l2core::{
         sort_field::SortDirection,
         Plan, ReadRel, Rel, Type,
     },
-    Backend, Cell, HostCatalog, HostPolicy, LocalFile, PhysicalInput, Program, RunLimits, Stage,
+    Backend, Cell, HostCatalog, HostPolicy, LocalFile, PhysicalInput, Program, RunLimits,
     StreamOptions,
 };
 

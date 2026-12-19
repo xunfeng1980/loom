@@ -130,27 +130,31 @@ profiles, and `docs/program-distribution.md` for portable execution and streamin
 `contrib/spark-ext` hosts the Java 17/JNI bridge documented in `docs/spark.md`.
 Its `NativeProgram` API accepts host-owned bytes (with zero-heap-copy direct
 `ByteBuffer` input), returns Arrow IPC or an owned `NativeArrowBatch`, and
-supports explicit interpreter, JIT or automatic L2S1 selection. Explicit JIT
-never falls back. `NativeStream` adds bounded push/finish sessions and explicit
-row windows. Java owns programs, streams and batches through `AutoCloseable`;
-calls on one instance are serialized. Rust panics are contained at the C
-boundary, but native crashes still terminate the executor JVM.
+supports explicit JIT or automatic JIT-only selection. `INTERPRETER` is rejected.
+Whole-plan preflight performs no input execution, and explicit JIT never falls
+back. `NativeStream` adds bounded push/finish sessions for global record
+aggregates without row windows. Java owns programs, streams and batches through
+`AutoCloseable`; calls on one instance are serialized. Rust panics are contained
+at the C boundary, but native crashes still terminate the executor JVM.
 
 `SparkPlanRunner` converts Project/Filter, global and grouped Aggregate, and
-Sort plans. The host must authorize every input and supply fresh `RunLimits` on
-every run. `NamedTable` requires an exact host-supplied logical name plus packed
-input bytes. `LocalFiles` requires one exact `file://` URI, host path, length
-and BLAKE3 grant; globs, directories and other schemes are denied, and trusted
-Java code checks the regular file and digest after authorization. Neither a plan nor
+Sort plans. Automatic execution preflights the complete plan and returns the
+original Spark Dataset on conversion or JIT-support failure; its report
+distinguishes Loom JIT from Spark native. Execution failures never retry on
+Spark. The host must authorize every input and supply fresh `RunLimits` on every
+run. `NamedTable` requires an exact host-supplied logical name plus packed input
+bytes. `LocalFiles` requires one exact `file://` URI, host path, length and
+BLAKE3 grant; globs, directories and other schemes are denied, and trusted Java
+code checks the regular file and digest after authorization. Neither a plan nor
 Spark's ambient catalog grants access. Keep validation, authorization and
 execution separate; no DuckDB fallback is available.
 
-Build and test from the repository root with a Java 17 JDK and LLVM:
+Build and test from the repository root with a Java 17 JDK and LLVM/MLIR 22:
 
 ```sh
 CC=clang bash contrib/spark-ext/build.sh
-CARGO_TARGET_DIR=target/spark-interp-tests cargo build --release --locked -p loom-ffi --no-default-features
-CARGO_TARGET_DIR=target/spark-interp-tests cargo test --release --locked -p loom-ffi --no-default-features
+CARGO_TARGET_DIR=target/spark-no-jit-tests cargo build --release --locked -p loom-ffi --no-default-features
+CARGO_TARGET_DIR=target/spark-no-jit-tests cargo test --release --locked -p loom-ffi --no-default-features
 cargo build --release --locked -p loom-ffi --no-default-features --features jit
 CARGO_TARGET_DIR=target/spark-jit-tests cargo test --release --locked -p substrait-l2core --features jit --test extended
 mvn --batch-mode --no-transfer-progress -f contrib/spark-ext/pom.xml test

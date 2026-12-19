@@ -92,6 +92,23 @@ DuckDB may return different pandas dtypes. Existing eager pandas calls,
 Python UDFs, arbitrary index alignment and general pandas APIs are outside
 the subset.
 
+## Execution routing
+
+The default extension executes these plans with DuckDB. The LLVM provider
+can execute required signed 32-bit integer Filter/Project plans with
+`L2S1_JIT`, but its [normalization entry point](../duckdb-ext/rust/src/jit.rs)
+currently accepts only the `loom-duckdb` plan envelope. This frontend emits
+`loom-pandas-ext` and nullable source fields, so public `execute()` calls
+currently use DuckDB native execution. Join, Group and Sort also use the
+native path.
+
+The tests inspect DuckDB's physical plan, compare native pandas and Loom
+results, and check missing-grant rejection. When
+`contrib/duckdb-ext/build/provider-jit/loom.duckdb_extension` exists, they
+also probe a required-i32 Filter/Project plan using the provider-compatible
+envelope. Set `LOOM_JIT_EXTENSION` to use a different LLVM build; without
+that binary, only this capability probe is skipped.
+
 ## Local comparison
 
 One macOS arm64 run with one DuckDB thread, using the same in-memory

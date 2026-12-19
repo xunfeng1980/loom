@@ -52,6 +52,16 @@ int32_t loom_l2s1_run_carray(
     const LoomRunLimits *limits,
     struct ArrowArray *out_array,
     struct ArrowSchema *out_schema);
+int32_t loom_l2s1_run_carray_backend(
+    const LoomL2S1Handle *handle,
+    const char *table,
+    const uint8_t *input,
+    size_t input_len,
+    LoomBackend backend,
+    const LoomRunLimits *limits,
+    struct ArrowArray *out_array,
+    struct ArrowSchema *out_schema,
+    LoomBackend *out_backend);
 
 /*
  * Release both roots and, through their Arrow callbacks, all descendants.

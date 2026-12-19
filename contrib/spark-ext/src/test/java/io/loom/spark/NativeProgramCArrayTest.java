@@ -30,29 +30,13 @@ class NativeProgramCArrayTest {
     private static final List<String> COLUMNS = List.of("b", "i32", "i64", "f32", "f64", "s");
 
     @Test
-    void nativeRootAndChildrenPreserveAllTypesAndNulls() throws Exception {
+    void unsupportedVirtualTableTypesFailWithoutInterpreterOrAllocation() throws Exception {
         try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE);
-                NativeProgram program = NativeProgram.load(allTypesPlan());
-                NativeArrowBatch batch =
-                        program.runCArray(Optional.empty(), new byte[0], LIMITS, allocator)) {
-            VectorSchemaRoot root = batch.root();
-            assertEquals(COLUMNS, root.getSchema().getFields().stream()
-                    .map(field -> field.getName())
-                    .toList());
-            assertEquals(2, root.getRowCount());
-            assertEquals(true, root.getVector("b").getObject(0));
-            assertEquals(-42, root.getVector("i32").getObject(0));
-            assertEquals(9_000_000_000L, root.getVector("i64").getObject(0));
-            assertEquals(0.25f, root.getVector("f32").getObject(0));
-            assertEquals(-8.5d, root.getVector("f64").getObject(0));
-            assertEquals("loom", root.getVector("s").getObject(0).toString());
-            for (int column = 0; column < COLUMNS.size(); column++) {
-                assertNull(root.getVector(column).getObject(1));
-            }
-
-            batch.close();
-            batch.close();
-            assertEquals("closed", assertThrows(LoomException.class, batch::root).code());
+                NativeProgram program = NativeProgram.load(allTypesPlan())) {
+            LoomException error = assertThrows(
+                    LoomException.class,
+                    () -> program.runCArray(Optional.empty(), new byte[0], LIMITS, allocator));
+            assertTrue(error.getMessage().contains("backend_unavailable"));
             assertEquals(0, allocator.getAllocatedMemory());
         }
     }
@@ -78,21 +62,25 @@ class NativeProgramCArrayTest {
     }
 
     @Test
-    void autoRunsAndCArrayRejectsJitInsteadOfFallingBack() throws Exception {
+    void autoRunsAndCArrayUsesExplicitJit() throws Exception {
         try (NativeProgram program = NativeProgram.load(namedRecordPlan());
                 RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
+            assertEquals(
+                    NativeProgram.Backend.JIT,
+                    program.preflight(Optional.of(TABLE), NativeProgram.Backend.AUTO));
             byte[] ipc = program.run(
                     Optional.of(TABLE), ints(3, 5), LIMITS, NativeProgram.Backend.AUTO);
             assertTrue(ipc.length > 0);
-            LoomException unsupported = assertThrows(
-                    LoomException.class,
-                    () -> program.runCArray(
-                            Optional.of(TABLE),
-                            ints(3, 5),
-                            LIMITS,
-                            allocator,
-                            NativeProgram.Backend.JIT));
-            assertEquals("unsupported_backend", unsupported.code());
+            try (NativeArrowBatch batch = program.runCArray(
+                    Optional.of(TABLE),
+                    ints(3, 5),
+                    LIMITS,
+                    allocator,
+                    NativeProgram.Backend.JIT)) {
+                assertEquals(2, batch.root().getRowCount());
+                assertEquals(3, batch.root().getVector(0).getObject(0));
+                assertEquals(5, batch.root().getVector(0).getObject(1));
+            }
             assertEquals(0, allocator.getAllocatedMemory());
         }
     }

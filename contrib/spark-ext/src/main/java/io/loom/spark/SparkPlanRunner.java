@@ -71,6 +71,11 @@ import org.apache.spark.sql.types.StructType;
 import org.bouncycastle.crypto.digests.Blake3Digest;
 
 public final class SparkPlanRunner {
+    public enum Provider {
+        LOOM_JIT,
+        SPARK_NATIVE
+    }
+
     private static final Pattern TEMP_VIEW_NAME = Pattern.compile("[A-Za-z_][A-Za-z0-9_]*");
     private static final Pattern BLAKE3_HEX = Pattern.compile("[0-9a-f]{64}");
 
@@ -119,27 +124,37 @@ public final class SparkPlanRunner {
     }
 
     public Dataset<Row> runLoom(byte[] protobuf, RunLimits limits) {
-        return runLoom(protobuf, limits, NativeProgram.Backend.INTERPRETER);
+        return runLoom(protobuf, limits, NativeProgram.Backend.AUTO);
     }
 
     public Dataset<Row> runLoom(
             byte[] protobuf, RunLimits limits, NativeProgram.Backend backend) {
         Objects.requireNonNull(limits, "limits");
-        Objects.requireNonNull(backend, "backend");
+        NativeProgram.requireExecutableBackend(backend);
         ValidatedPlan validated = validatePlan(protobuf);
         String tableName = requireNamedTable(validated);
         requireAuthorizedTempView(tableName);
-        byte[] input = packNamedTableInput(validated.read(), tableName, limits);
+        NativeProgram program;
+        try {
+            program = planLoom(protobuf, Optional.of(tableName), backend);
+        } catch (LoomException failure) {
+            if (backend == NativeProgram.Backend.AUTO) {
+                return toSparkDataset(protobuf);
+            }
+            throw failure;
+        }
         byte[] arrowIpc;
-        try (NativeProgram program = NativeProgram.load(protobuf)) {
-            arrowIpc = program.run(Optional.of(tableName), input, limits, backend);
+        try (program) {
+            byte[] input = packNamedTableInput(validated.read(), tableName, limits);
+            arrowIpc = program.run(
+                    Optional.of(tableName), input, limits, NativeProgram.Backend.JIT);
         }
         return fromArrowIpc(arrowIpc);
     }
 
     public Dataset<Row> runLoom(
             byte[] protobuf, RunLimits limits, LocalFilePolicy policy) {
-        return runLoom(protobuf, limits, policy, NativeProgram.Backend.INTERPRETER);
+        return runLoom(protobuf, limits, policy, NativeProgram.Backend.AUTO);
     }
 
     public Dataset<Row> runLoom(
@@ -149,7 +164,7 @@ public final class SparkPlanRunner {
             NativeProgram.Backend backend) {
         Objects.requireNonNull(limits, "limits");
         Objects.requireNonNull(policy, "policy");
-        Objects.requireNonNull(backend, "backend");
+        NativeProgram.requireExecutableBackend(backend);
         ValidatedPlan validated = validatePlan(protobuf);
         if (!validated.read().hasLocalFiles()) {
             throw new IllegalArgumentException("LocalFilePolicy requires a LocalFiles plan");
@@ -158,8 +173,6 @@ public final class SparkPlanRunner {
         if (!policy.uri().equals(file.getUriFile())) {
             throw new IllegalArgumentException("LocalFiles URI is not authorized by LocalFilePolicy");
         }
-        try (NativeProgram ignored = NativeProgram.load(protobuf)) {}
-        byte[] input = readAuthorizedFile(policy, limits);
         Plan anonymous = replaceRootRead(
                         validated.plan(),
                         validated.read().toBuilder()
@@ -169,9 +182,11 @@ public final class SparkPlanRunner {
                 .toBuilder()
                 .addExpectedTypeUrls(file.getExtension().getTypeUrl())
                 .build();
+        byte[] anonymousProtobuf = anonymous.toByteArray();
         byte[] arrowIpc;
-        try (NativeProgram program = NativeProgram.load(anonymous.toByteArray())) {
-            arrowIpc = program.run(Optional.empty(), input, limits, backend);
+        try (NativeProgram program = planLoom(anonymousProtobuf, Optional.empty(), backend)) {
+            byte[] input = readAuthorizedFile(policy, limits);
+            arrowIpc = program.run(Optional.empty(), input, limits, NativeProgram.Backend.JIT);
         }
         return fromArrowIpc(arrowIpc);
     }
@@ -183,15 +198,17 @@ public final class SparkPlanRunner {
         ValidatedPlan validated = validatePlan(protobuf);
         String tableName = requireNamedTable(validated);
         requireAuthorizedTempView(tableName);
-        byte[] input = packNamedTableInput(validated.read(), tableName, limits);
-        try (NativeProgram program = NativeProgram.load(protobuf)) {
-            return program.runCArray(Optional.of(tableName), input, limits, allocator);
+        try (NativeProgram program =
+                planLoom(protobuf, Optional.of(tableName), NativeProgram.Backend.AUTO)) {
+            byte[] input = packNamedTableInput(validated.read(), tableName, limits);
+            return program.runCArray(
+                    Optional.of(tableName), input, limits, allocator, NativeProgram.Backend.JIT);
         }
     }
 
     public StreamResult runLoomStream(
             byte[] protobuf, RunLimits limits, NativeStream.Options options) {
-        return runLoomStream(protobuf, limits, options, NativeProgram.Backend.INTERPRETER);
+        return runLoomStream(protobuf, limits, options, NativeProgram.Backend.AUTO);
     }
 
     public StreamResult runLoomStream(
@@ -201,15 +218,19 @@ public final class SparkPlanRunner {
             NativeProgram.Backend backend) {
         Objects.requireNonNull(limits, "limits");
         Objects.requireNonNull(options, "options");
-        Objects.requireNonNull(backend, "backend");
+        NativeProgram.requireExecutableBackend(backend);
         ValidatedPlan validated = validatePlan(protobuf);
         String tableName = requireNamedTable(validated);
         requireAuthorizedTempView(tableName);
-        byte[] input = packNamedTableInput(validated.read(), tableName, limits);
         List<NativeStream.Event> events = new ArrayList<>();
-        try (NativeProgram program = NativeProgram.load(protobuf);
+        try (NativeProgram program = planLoom(protobuf, Optional.of(tableName), backend);
                 NativeStream stream = NativeStream.open(
-                        program, Optional.of(tableName), limits, options, backend)) {
+                        program,
+                        Optional.of(tableName),
+                        limits,
+                        options,
+                        NativeProgram.Backend.JIT)) {
+            byte[] input = packNamedTableInput(validated.read(), tableName, limits);
             events.addAll(stream.push(input));
             events.addAll(stream.finish());
         }
@@ -241,7 +262,7 @@ public final class SparkPlanRunner {
     }
 
     public Execution run(Dataset<Row> query, String namedTable, RunLimits limits) {
-        return run(query, namedTable, limits, NativeProgram.Backend.INTERPRETER);
+        return run(query, namedTable, limits, NativeProgram.Backend.AUTO);
     }
 
     public Execution run(
@@ -249,14 +270,44 @@ public final class SparkPlanRunner {
             String namedTable,
             RunLimits limits,
             NativeProgram.Backend backend) {
-        byte[] protobuf = toProtobuf(query, namedTable);
-        ValidatedPlan validated = validatePlan(protobuf);
-        byte[] input = packNamedTableInput(validated.read(), validated.tableName(), limits);
-        byte[] arrowIpc;
-        try (NativeProgram program = NativeProgram.load(protobuf)) {
-            arrowIpc = program.run(Optional.of(validated.tableName()), input, limits, backend);
+        Objects.requireNonNull(query, "query");
+        Objects.requireNonNull(limits, "limits");
+        NativeProgram.requireExecutableBackend(backend);
+        requireAuthorizedTempView(namedTable);
+
+        byte[] protobuf;
+        try {
+            protobuf = toProtobuf(query, namedTable);
+        } catch (UnsupportedOperationException failure) {
+            if (backend == NativeProgram.Backend.AUTO) {
+                return sparkNative(query, null, failure);
+            }
+            throw failure;
         }
-        return new Execution(protobuf, arrowIpc, fromArrowIpc(arrowIpc), toSparkDataset(protobuf));
+
+        NativeProgram program;
+        try {
+            program = planLoom(protobuf, Optional.of(namedTable), backend);
+        } catch (LoomException failure) {
+            if (backend == NativeProgram.Backend.AUTO) {
+                return sparkNative(query, protobuf, failure);
+            }
+            throw failure;
+        }
+        try (program) {
+            ValidatedPlan validated = validatePlan(protobuf);
+            byte[] input = packNamedTableInput(validated.read(), namedTable, limits);
+            byte[] arrowIpc = program.run(
+                    Optional.of(namedTable), input, limits, NativeProgram.Backend.JIT);
+            Dataset<Row> loom = fromArrowIpc(arrowIpc);
+            return new Execution(
+                    protobuf,
+                    arrowIpc,
+                    loom,
+                    query,
+                    Provider.LOOM_JIT,
+                    null);
+        }
     }
 
     public Dataset<Row> fromArrowIpc(byte[] arrowIpc) {
@@ -298,6 +349,26 @@ public final class SparkPlanRunner {
 
     private static StructType toSparkSchema(VectorSchemaRoot root) {
         return toSparkSchema(root.getSchema().getFields(), root.getFieldVectors());
+    }
+
+    private static NativeProgram planLoom(
+            byte[] protobuf, Optional<String> tableName, NativeProgram.Backend backend) {
+        NativeProgram program = NativeProgram.load(protobuf);
+        try {
+            program.preflight(tableName, backend);
+            return program;
+        } catch (RuntimeException | Error failure) {
+            program.close();
+            throw failure;
+        }
+    }
+
+    private static Execution sparkNative(
+            Dataset<Row> query, byte[] protobuf, RuntimeException failure) {
+        String reason = failure.getMessage() == null
+                ? failure.getClass().getSimpleName()
+                : failure.getMessage();
+        return new Execution(protobuf, null, null, query, Provider.SPARK_NATIVE, reason);
     }
 
     private byte[] packNamedTableInput(ReadRel read, String tableName, RunLimits limits) {
@@ -890,5 +961,35 @@ public final class SparkPlanRunner {
     }
 
     public record Execution(
-            byte[] protobuf, byte[] arrowIpc, Dataset<Row> loom, Dataset<Row> sparkNative) {}
+            byte[] protobuf,
+            byte[] arrowIpc,
+            Dataset<Row> loom,
+            Dataset<Row> sparkNative,
+            Provider provider,
+            String fallbackReason) {
+        public Execution {
+            Objects.requireNonNull(sparkNative, "sparkNative");
+            Objects.requireNonNull(provider, "provider");
+            if (provider == Provider.LOOM_JIT) {
+                Objects.requireNonNull(protobuf, "protobuf");
+                Objects.requireNonNull(arrowIpc, "arrowIpc");
+                Objects.requireNonNull(loom, "loom");
+                if (fallbackReason != null) {
+                    throw new IllegalArgumentException("Loom JIT execution has no fallback reason");
+                }
+            } else {
+                Objects.requireNonNull(fallbackReason, "fallbackReason");
+            }
+        }
+
+        public Dataset<Row> result() {
+            return provider == Provider.LOOM_JIT ? loom : sparkNative;
+        }
+
+        public String explain() {
+            return provider == Provider.LOOM_JIT
+                    ? "Loom JIT: whole-plan execution"
+                    : "Spark native: " + fallbackReason;
+        }
+    }
 }

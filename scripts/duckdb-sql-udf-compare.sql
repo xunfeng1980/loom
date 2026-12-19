@@ -4,7 +4,7 @@
 LOAD 'target/udf-jit/loom.duckdb_extension';
 SET threads = 1;
 
-CREATE TEMP MACRO native_score(x) AS least(100, greatest(0, x * 3 + 7));
+CREATE TEMP MACRO native_score(x) AS CASE WHEN x IS NULL THEN NULL ELSE least(100, greatest(0, x * 3 + 7)) END;
 CREATE TEMP MACRO loom_score(x) AS loom_apply_jit('assets/udf/clip.substrait', x);
 
 .print Correctness: representative rows and NULL propagation

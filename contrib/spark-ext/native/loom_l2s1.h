@@ -73,6 +73,11 @@ int32_t loom_l2s1_run_backend(
     uint8_t **out_bytes,
     size_t *out_len,
     LoomBackend *out_backend);
+int32_t loom_l2s1_preflight(
+    const LoomL2S1Handle *handle,
+    const char *table,
+    LoomBackend backend,
+    LoomBackend *out_backend);
 int32_t loom_l2s1_stream_open(
     const LoomL2S1Handle *handle,
     const char *table,

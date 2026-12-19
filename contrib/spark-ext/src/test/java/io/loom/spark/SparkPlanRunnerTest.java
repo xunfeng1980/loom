@@ -2,6 +2,9 @@ package io.loom.spark;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -66,20 +69,25 @@ class SparkPlanRunnerTest {
     }
 
     @Test
-    void optimizedProjectFilterRoundTripMatchesSchemaRowsNullAndOrder() throws Exception {
-        Dataset<Row> query = spark.table(VIEW)
+    void optimizedProjectFilterRoundTripMatchesSchemaRowsAndOrder() throws Exception {
+        String jitView = "loom_project_filter_input";
+        integerInput().createOrReplaceTempView(jitView);
+        Dataset<Row> query = spark.table(jitView)
                 .filter(functions.col("id").geq(2))
                 .select(
                         functions.col("id"),
-                        functions.col("amount"),
-                        functions.lit((Object) null).cast(DataTypes.IntegerType).as("missing"));
+                        functions.lit(1).as("one"));
 
-        SparkPlanRunner.Execution execution = runner.run(query, VIEW, RunLimits.defaults());
+        SparkPlanRunner.Execution execution = runner.run(query, jitView, RunLimits.defaults());
 
         Plan plan = Plan.parseFrom(execution.protobuf());
         assertEquals(ReadRel.ReadTypeCase.NAMED_TABLE, leaf(plan).getReadTypeCase());
-        assertEquals(VIEW, leaf(plan).getNamedTable().getNames(0));
+        assertEquals(jitView, leaf(plan).getNamedTable().getNames(0));
+        assertNotNull(execution.arrowIpc(), execution.explain());
         assertTrue(execution.arrowIpc().length > 0);
+        assertEquals(SparkPlanRunner.Provider.LOOM_JIT, execution.provider(), execution.explain());
+        assertSame(execution.loom(), execution.result());
+        assertTrue(execution.explain().contains("Loom JIT"));
 
         assertEquals(query.schema(), execution.sparkNative().schema());
         assertEquals(query.schema(), execution.loom().schema());
@@ -89,16 +97,20 @@ class SparkPlanRunnerTest {
         assertEquals(List.of(2, 3, 4), execution.loom().collectAsList().stream()
                 .map(row -> row.getInt(0))
                 .toList());
-        assertTrue(execution.loom().collectAsList().stream()
-                .allMatch(row -> row.isNullAt(2)));
+        assertEquals(List.of(1, 1, 1), execution.loom().collectAsList().stream()
+                .map(row -> row.getInt(1))
+                .toList());
     }
 
     @Test
     void readOnlyRoundTripPreservesRowsAndOrder() throws Exception {
-        Dataset<Row> query = spark.table(VIEW);
+        String jitView = "loom_read_only_input";
+        integerInput().createOrReplaceTempView(jitView);
+        Dataset<Row> query = spark.table(jitView);
 
-        SparkPlanRunner.Execution execution = runner.run(query, VIEW, RunLimits.defaults());
+        SparkPlanRunner.Execution execution = runner.run(query, jitView, RunLimits.defaults());
 
+        assertEquals(SparkPlanRunner.Provider.LOOM_JIT, execution.provider());
         assertEquals(query.schema(), execution.sparkNative().schema());
         assertEquals(query.schema(), execution.loom().schema());
         assertEquals(query.collectAsList(), execution.sparkNative().collectAsList());
@@ -110,26 +122,33 @@ class SparkPlanRunnerTest {
 
     @Test
     void aggregateAndGroupedAggregateLoomResultsMatchSpark() throws Exception {
-        Dataset<Row> aggregate = spark.table(VIEW).agg(
-                functions.sum("amount").as("total"),
+        String jitView = "loom_aggregate_input";
+        integerInput().createOrReplaceTempView(jitView);
+        Dataset<Row> aggregate = spark.table(jitView).agg(
+                functions.sum("id").as("total"),
                 functions.count("id").as("rows"));
-        Dataset<Row> grouped = spark.table(VIEW)
+        Dataset<Row> grouped = spark.table(jitView)
                 .groupBy("id")
-                .agg(functions.sum("amount").as("total"))
+                .agg(functions.sum("id").as("total"))
                 .sort(functions.col("id"));
 
         for (Dataset<Row> query : List.of(aggregate, grouped)) {
-            SparkPlanRunner.Execution execution = runner.run(query, VIEW, RunLimits.defaults());
+            SparkPlanRunner.Execution execution = runner.run(query, jitView, RunLimits.defaults());
             assertTrue(containsAggregate(Plan.parseFrom(execution.protobuf())));
-            assertEquals(query.schema(), execution.sparkNative().schema());
-            assertEquals(query.schema(), execution.loom().schema());
+            assertEquals(query.schema(), execution.result().schema());
             assertEquals(query.collectAsList(), execution.sparkNative().collectAsList());
-            assertEquals(query.collectAsList(), execution.loom().collectAsList());
+            assertEquals(query.collectAsList(), execution.result().collectAsList());
+            if (query == aggregate) {
+                assertEquals(SparkPlanRunner.Provider.LOOM_JIT, execution.provider());
+                assertEquals(query.collectAsList(), execution.loom().collectAsList());
+            } else {
+                assertNativeFallback(query, execution);
+            }
         }
     }
 
     @Test
-    void sortLoomResultMatchesSparkOrder() throws Exception {
+    void sortFallsBackToSparkNativeAndMatchesOrder() throws Exception {
         Dataset<Row> query = spark.table(VIEW).sort(functions.col("amount").desc());
         SparkPlanRunner.Execution execution = runner.run(query, VIEW, RunLimits.defaults());
 
@@ -138,13 +157,11 @@ class SparkPlanRunnerTest {
                 .getRoot()
                 .getInput()
                 .hasSort());
-        assertEquals(query.schema(), execution.sparkNative().schema());
-        assertEquals(query.schema(), execution.loom().schema());
-        assertEquals(query.collectAsList(), execution.sparkNative().collectAsList());
-        assertEquals(query.collectAsList(), execution.loom().collectAsList());
+        assertNativeFallback(query, execution);
+        assertEquals(query.collectAsList(), execution.result().collectAsList());
         assertEquals(
                 List.of(4, 3, 2, 1),
-                execution.loom().collectAsList().stream().map(row -> row.getInt(0)).toList());
+                execution.result().collectAsList().stream().map(row -> row.getInt(0)).toList());
     }
 
     @Test
@@ -163,34 +180,88 @@ class SparkPlanRunnerTest {
     }
 
     @Test
-    void streamWindowsPublishIndependentAggregatesAndEndMetadata() throws Exception {
-        Dataset<Row> query = spark.table(VIEW).agg(functions.sum("amount").as("total"));
-        byte[] protobuf = runner.toProtobuf(query, VIEW);
-        NativeStream.Options options = new NativeStream.Options(7, 1024, 1024, 3);
+    void jitExecutionFailureIsNotRetriedBySparkNativeFallback() {
+        String jitView = "loom_jit_failure_input";
+        integerInput().createOrReplaceTempView(jitView);
+        Dataset<Row> aggregate = spark.table(jitView).agg(functions.sum("id").as("total"));
+        RunLimits tooFewSteps = new RunLimits(1, 64L << 20, 1L << 20, 128L << 20, 0);
+
+        assertThrows(
+                LoomException.class,
+                () -> runner.run(aggregate, jitView, tooFewSteps, NativeProgram.Backend.JIT));
+        assertThrows(
+                LoomException.class,
+                () -> runner.run(aggregate, jitView, tooFewSteps, NativeProgram.Backend.AUTO));
+    }
+
+    @Test
+    void unsupportedSparkPlanUsesOriginalDatasetWithoutLoomInputCollection() {
+        Dataset<Row> left = spark.table(VIEW).select("id", "amount");
+        Dataset<Row> right = spark.table(VIEW).select(functions.col("id").as("right_id"));
+        Dataset<Row> joined = left.join(right, functions.col("id").equalTo(functions.col("right_id")));
+
+        SparkPlanRunner.Execution execution = runner.run(joined, VIEW, RunLimits.defaults());
+
+        assertNativeFallback(joined, execution);
+        assertNull(execution.protobuf());
+        assertEquals(joined.collectAsList(), execution.result().collectAsList());
+    }
+
+    @Test
+    void emptyInputUsesJitAndMatchesSpark() {
+        String emptyView = "loom_empty_input";
+        integerInput().limit(0).createOrReplaceTempView(emptyView);
+        Dataset<Row> query = spark.table(emptyView).select("id");
+
+        SparkPlanRunner.Execution execution = runner.run(query, emptyView, RunLimits.defaults());
+
+        assertEquals(SparkPlanRunner.Provider.LOOM_JIT, execution.provider());
+        assertTrue(execution.result().collectAsList().isEmpty());
+        assertEquals(query.collectAsList(), execution.result().collectAsList());
+    }
+
+    @Test
+    void autoDoesNotFallbackOnAuthorizationOrInterpreterRequest() {
+        Dataset<Row> query = spark.table(VIEW).select("id");
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> runner.run(query, "unauthorized_view", RunLimits.defaults()));
+        LoomException interpreter = assertThrows(
+                LoomException.class,
+                () -> runner.run(
+                        query, VIEW, RunLimits.defaults(), NativeProgram.Backend.INTERPRETER));
+        assertEquals("backend_unavailable", interpreter.code());
+    }
+
+    @Test
+    void streamPublishesFinalGlobalAggregateAndEndMetadata() throws Exception {
+        String streamView = "loom_stream_input";
+        integerInput().createOrReplaceTempView(streamView);
+        Dataset<Row> query = spark.table(streamView).agg(functions.sum("id").as("total"));
+        byte[] protobuf = runner.toProtobuf(query, streamView);
+        NativeStream.Options options = new NativeStream.Options(7, 1024, 1024, 0);
 
         SparkPlanRunner.StreamResult result = runner.runLoomStream(
                 protobuf, RunLimits.defaults(), options);
 
-        assertEquals(2, result.windowCount());
+        assertEquals(1, result.windowCount());
         assertEquals(4, result.sourceRows());
-        assertEquals(2, result.windows().size());
+        assertEquals(1, result.windows().size());
         assertEquals(0, result.windows().get(0).windowId());
         assertEquals(0, result.windows().get(0).first());
-        assertEquals(3, result.windows().get(0).last());
-        assertEquals(1, result.windows().get(1).windowId());
-        assertEquals(3, result.windows().get(1).first());
-        assertEquals(4, result.windows().get(1).last());
-        assertEquals(60.75, result.windows().get(0).loom().collectAsList().get(0).getDouble(0));
-        assertEquals(40.75, result.windows().get(1).loom().collectAsList().get(0).getDouble(0));
+        assertEquals(4, result.windows().get(0).last());
+        assertEquals(10L, result.windows().get(0).loom().collectAsList().get(0).getLong(0));
         assertTrue(result.windows().stream()
-                .allMatch(window -> window.backend() == NativeProgram.Backend.INTERPRETER
+                .allMatch(window -> window.backend() == NativeProgram.Backend.JIT
                         && window.arrowIpc().length > 0));
     }
 
     @Test
     void cDataResultCanBeReusedAndMatchesSpark() throws Exception {
-        Dataset<Row> query = spark.table(VIEW).filter(functions.col("id").geq(2));
-        byte[] protobuf = runner.toProtobuf(query, VIEW);
+        String jitView = "loom_cdata_input";
+        integerInput().createOrReplaceTempView(jitView);
+        Dataset<Row> query = spark.table(jitView).filter(functions.col("id").geq(2));
+        byte[] protobuf = runner.toProtobuf(query, jitView);
 
         try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE);
                 NativeArrowBatch batch = runner.runLoomCData(protobuf, RunLimits.defaults(), allocator)) {
@@ -376,6 +447,17 @@ class SparkPlanRunnerTest {
         return replaceRootInput(
                 source.toBuilder().clearExpectedTypeUrls().build(),
                 Rel.newBuilder().setRead(local).build());
+    }
+
+    private static void assertNativeFallback(
+            Dataset<Row> query, SparkPlanRunner.Execution execution) {
+        assertEquals(SparkPlanRunner.Provider.SPARK_NATIVE, execution.provider());
+        assertSame(query, execution.sparkNative());
+        assertSame(query, execution.result());
+        assertNull(execution.loom());
+        assertNull(execution.arrowIpc());
+        assertFalse(execution.fallbackReason().isBlank());
+        assertTrue(execution.explain().contains("Spark native"));
     }
 
     private static Dataset<Row> input() {

@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Rattle 是什么？与 Loom 的区别</title>
+<style>
+:root{--bg:#f4f6f8;--paper:#fff;--ink:#17242c;--muted:#5c6c76;--line:#d9e1e6;--blue:#2864d7;--blue-bg:#eaf1ff;--green:#08745e;--green-bg:#e3f4eb;--purple:#7550a6;--purple-bg:#f0e9fa;--orange:#a75a12;--orange-bg:#fff1dc;--red:#b13b43;--red-bg:#fff0f0;--gray-bg:#eaf0f3;--code:ui-monospace,SFMono-Regular,Consolas,monospace}
+@media(prefers-color-scheme:dark){:root{--bg:#10171b;--paper:#182228;--ink:#e5edf1;--muted:#a8b9c2;--line:#344650;--blue:#8eb4ff;--blue-bg:#1b3255;--green:#82dfbd;--green-bg:#173d32;--purple:#cba9f3;--purple-bg:#332645;--orange:#ffc37d;--orange-bg:#49321e;--red:#ffa2aa;--red-bg:#49262b;--gray-bg:#26343c}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.75 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif}main,header,footer{width:min(1180px,92%);margin:auto}a{color:var(--blue);text-decoration:none}code,.num,.eyebrow,.tag,.idx{font-family:var(--code)}code{font-size:.91em;overflow-wrap:anywhere}h1,h2,h3,p,ul{margin:0}h1,h2,h3{line-height:1.28;text-wrap:balance}h1{font-size:clamp(34px,5vw,54px);letter-spacing:-.045em;margin:14px 0 17px}h2{font-size:clamp(24px,3vw,31px)}h3{font-size:18px}ul{padding-left:21px}li+li{margin-top:7px}.muted,small,.sub{color:var(--muted)}small{font-size:13px}header{padding:18px 0;border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;gap:18px;flex-wrap:wrap}.brand{font-size:24px;font-weight:750}.brand span{font-size:13px;color:var(--muted);border-left:1px solid var(--line);padding-left:12px;margin-left:6px}nav{display:flex;gap:18px;flex-wrap:wrap}nav a{font-size:13px;color:var(--muted)}.hero{padding:42px 0 34px}.eyebrow{display:flex;gap:14px;flex-wrap:wrap;color:var(--green);font-size:12px;font-weight:650}.hero>p{max-width:980px;color:var(--muted);font-size:clamp(17px,1.8vw,20px)}strong{font-weight:680}.analogy{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-top:26px}.analogy .box{padding:23px}.analogy h3{font-size:22px;margin-bottom:8px}.metrics{display:grid;grid-template-columns:repeat(4,1fr);margin-top:25px;border-top:1px solid var(--line);padding-top:20px}.metric{padding:0 18px;border-left:1px solid var(--line)}.metric:first-child{border-left:0;padding-left:0}.num{display:block;color:var(--green);font-size:clamp(25px,3vw,35px);line-height:1.2}.metric strong{display:block;font-size:14px;margin:4px 0}.metric small{display:block;line-height:1.45}section{padding:32px 0 38px;border-top:1px solid var(--line);scroll-margin-top:12px}.secthead{display:flex;align-items:baseline;gap:14px;margin-bottom:12px}.idx{color:var(--green);font-weight:700}.sub{max-width:980px;margin-bottom:20px}.grid{display:grid;grid-template-columns:repeat(2,1fr);gap:16px}.grid.three{grid-template-columns:repeat(3,1fr)}.grid.four{grid-template-columns:repeat(4,1fr)}.box,.card,.node{background:var(--paper);border:1px solid var(--line);border-radius:16px;padding:20px}.card h3,.box h3,.node h3{margin:6px 0 9px}.card p,.box p,.node p,.card li,.box li,.node li{font-size:14px}.card p,.box p,.node p{color:var(--muted)}.tag{display:inline-block;padding:2px 8px;border-radius:6px;background:var(--gray-bg);color:var(--muted);font-size:11px;font-weight:650;white-space:nowrap}.tag.blue{background:var(--blue-bg);color:var(--blue)}.tag.green{background:var(--green-bg);color:var(--green)}.tag.purple{background:var(--purple-bg);color:var(--purple)}.tag.orange{background:var(--orange-bg);color:var(--orange)}.tag.red{background:var(--red-bg);color:var(--red)}.callout{margin-top:18px;padding:17px 19px;border-left:4px solid var(--blue);background:var(--blue-bg);border-radius:0 11px 11px 0}.callout.green{border-color:var(--green);background:var(--green-bg)}.callout.warn{border-color:var(--orange);background:var(--orange-bg)}.callout.red{border-color:var(--red);background:var(--red-bg)}.flow{display:flex;align-items:stretch;gap:8px;margin:20px 0}.flow>.node{flex:1;padding:15px;text-align:center}.flow>.node b{display:block}.arrow{align-self:center;color:var(--muted);font:23px var(--code)}.tablewrap{overflow:auto;border:1px solid var(--line);border-radius:13px;background:var(--paper);margin-top:17px}table{border-collapse:collapse;width:100%;min-width:790px;font-size:14px}th,td{text-align:left;vertical-align:top;padding:12px 14px;border-bottom:1px solid var(--line)}th{background:var(--gray-bg)}tr:last-child td{border-bottom:0}.yes{color:var(--green);font-weight:700}.no{color:var(--red);font-weight:700}.formula{font-family:var(--code);background:var(--paper);border:1px solid var(--line);border-radius:12px;padding:18px;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.65}.footer-note{padding:20px 0 32px;border-top:1px solid var(--line);color:var(--muted);font-size:13px;display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap}
+@media(max-width:960px){.metrics{grid-template-columns:repeat(2,1fr);gap:17px}.metric:nth-child(3){border-left:0;padding-left:0}.grid.three,.grid.four{grid-template-columns:repeat(2,1fr)}.flow{flex-wrap:wrap}.flow>.node{flex-basis:40%}}
+@media(max-width:640px){.analogy,.grid,.grid.three,.grid.four{grid-template-columns:1fr}.metrics{grid-template-columns:1fr}.metric{border-left:0;padding-left:0}.flow{display:grid;grid-template-columns:1fr}.arrow{transform:rotate(90deg);margin:auto}.box,.card,.node{padding:16px}}
+@media print{:root{--bg:#fff;--paper:#fff;--ink:#17242c;--muted:#465a65;--line:#ccd8de;--blue:#174ea6;--green:#08745e;--purple:#7450a8;--orange:#9a5717;--red:#b13b43;--blue-bg:#eef3fb;--green-bg:#e9f5ef;--purple-bg:#f2edf7;--orange-bg:#fff3e2;--red-bg:#fff0f0;--gray-bg:#eef1f3;-webkit-print-color-adjust:exact;print-color-adjust:exact}body{font-size:11px}nav{display:none}main,header,footer{width:100%}header,.hero,section{padding:16px 0}.card,.box,.node,tr,.metric{break-inside:avoid}.grid.three,.grid.four{grid-template-columns:repeat(2,1fr)}h1{font-size:30px}.tablewrap{overflow:visible}table{min-width:0;font-size:10px}}
+</style>
+</head>
+<body>
+<header><div class="brand">Rattle × Loom <span>通俗解释与对比</span></div><nav aria-label="章节"><a href="#what">是什么</a><a href="#pipeline">工作方式</a><a href="#trust">信任边界</a><a href="#compare">对比</a><a href="#learn">借鉴</a><a href="#bottom">结论</a></nav></header>
+<main>
+<div class="hero">
+  <div class="eyebrow"><span>通俗版</span><span>Rattle 3237c149</span><span>Loom dbc84e2</span><span>2026-12-19</span></div>
+  <h1>Rattle 不是查询引擎，<br>而是一座“带证明检查员的编译器工厂”</h1>
+  <p>它想把系统软件的代码、内存、并发和最终机器指令都纳入验证。Loom 则更像一个<strong>带门卫的数据处理执行器</strong>：接收 Substrait 描述的计算，检查授权和资源，再用 LLVM JIT 或宿主原生引擎执行。</p>
+  <div class="analogy">
+    <div class="box"><span class="tag purple">Rattle</span><h3>“我怎样证明编译出来的程序是对的？”</h3><p>重点是语言、编译器、证明义务、机器模型和最终 ELF 可执行文件之间的关系。</p></div>
+    <div class="box"><span class="tag green">Loom</span><h3>“我怎样让一份计算安全地在不同宿主里运行？”</h3><p>重点是 Substrait、二进制数据解码、宿主授权、资源预算、JIT 和 DuckDB 原生回退。</p></div>
+  </div>
+  <div class="metrics">
+    <div class="metric"><span class="num">3</span><strong>Rattle 主要组成</strong><small>编译器 / AnTT / x86-model</small></div>
+    <div class="metric"><span class="num">3</span><strong>Rattle 后端</strong><small>quick / O3 / baseline</small></div>
+    <div class="metric"><span class="num">1</span><strong>Loom 公共逻辑表示</strong><small>标准 Substrait + 类型化物理扩展</small></div>
+    <div class="metric"><span class="num">2</span><strong>Loom 当前执行方式</strong><small>Loom JIT / DuckDB 原生</small></div>
+  </div>
+</div>
+
+<section id="what"><div class="secthead"><span class="idx">01</span><h2>Rattle 到底是什么</h2></div>
+<p class="sub">Rattle 是一个 Rust 风格的系统编程语言、自举编译器和形式化验证项目。它不是 Substrait 执行器、数据库、Arrow 工具或 LLVM JIT 插件。</p>
+<div class="grid three">
+  <div class="card"><span class="tag purple">语言与编译器</span><h3>Rattle</h3><p>把类 Rust 源码经过类型检查、borrow check 和 MIR lowering，最终编译成 x86-64 Linux 可执行文件。编译器大量用 Rattle 自己编写，因此强调自举。</p></div>
+  <div class="card"><span class="tag purple">证明助手</span><h3>AnTT</h3><p>把“这段程序为什么正确”变成证明义务并检查证明。它还提供 elaborator、tactics、kernel 和 LSP 等工具。</p></div>
+  <div class="card"><span class="tag purple">机器模型</span><h3>x86-model</h3><p>用 Lean 和 AnTT 描述 x86-64/Linux 指令、内存、系统调用和运行语义，让最终机器行为可以与 MIR 对照。</p></div>
+</div>
+<div class="callout warn"><strong>项目状态必须先说清：</strong>Rattle 是 research preview，停止维护，未做安全审计，只支持 x86-64 Linux。完整自举文档估计需要 4–6 小时和约 32 GiB 内存，不能把它的目标当成已经复现的生产能力。</div>
+</section>
+
+<section id="pipeline"><div class="secthead"><span class="idx">02</span><h2>它怎样工作</h2></div>
+<p class="sub">MIR 是编译和验证共同的中心。编译器不仅生成机器码，还生成“这个转换为什么正确”的证明。</p>
+<div class="flow">
+  <div class="node"><span class="tag purple">Source</span><h3>类 Rust 源码</h3><p>类型、trait、borrow checking</p></div><div class="arrow">→</div>
+  <div class="node"><span class="tag purple">MIR</span><h3>中间表示</h3><p>函数、内存、指针、并发、fault / abort</p></div><div class="arrow">→</div>
+  <div class="node"><span class="tag purple">Proof</span><h3>证明义务</h3><p>程序逻辑生成并交给 AnTT 检查</p></div><div class="arrow">→</div>
+  <div class="node"><span class="tag purple">Backends</span><h3>三种代码生成</h3><p>quick / O3 / baseline</p></div><div class="arrow">→</div>
+  <div class="node"><span class="tag purple">ELF</span><h3>Linux 可执行文件</h3><p>x86-64 指令、链接和运行时</p></div>
+</div>
+<div class="grid three">
+  <div class="box"><span class="tag blue">quick</span><h3>开发速度优先</h3><p>强调低编译延迟，适合快速迭代。</p></div>
+  <div class="box"><span class="tag blue">O3</span><h3>运行性能优先</h3><p>通过更多优化层，目标接近 LLVM O3。</p></div>
+  <div class="box"><span class="tag blue">baseline</span><h3>简单后备</h3><p>结构更直接，也承接其他后端无法处理的函数。</p></div>
+</div>
+<div class="callout"><strong>重点不是“有三个后端”，而是它们试图共享同一个精化合同：</strong>最终可执行文件的运行应该与 MIR 的语义相对应，包括系统调用顺序和终止行为。</div>
+</section>
+
+<section id="trust"><div class="secthead"><span class="idx">03</span><h2>形式化证明了什么，又没有证明什么</h2></div>
+<div class="grid">
+  <div class="box"><span class="tag green">有价值的部分</span><h3>证明检查与差分</h3><ul><li>AnTT 可以检查证明生成器给出的证明，因此证明生成器不必单独被信任。</li><li>MIR interpreter 可用于 lowering 和后端差分。</li><li>后端定理试图连接 MIR 与最终 x86/Linux 行为。</li><li>错误变体必须因正确原因失败，无害变体仍应通过。</li></ul></div>
+  <div class="box"><span class="tag red">仍然属于可信基</span><h3>不能忽略的限制</h3><ul><li>前端、MIR 定义、定理陈述、机器模型和构建缓存。</li><li>最终 Rattle 编译器二进制本身并未全部验证。</li><li>部分 AnTT 规则和证明并未完整公开，且存在已知问题。</li><li>资源耗尽可能使某些合同变空洞，并不等于有界内存或时间保证。</li></ul></div>
+</div>
+<div class="callout red"><strong>不能一句话说“Rattle 已证明编译器完全正确”。</strong>更准确的说法是：它在明确的 MIR、机器模型、合同和可信基内，对部分编译与执行关系提供形式化精化证据。</div>
+</section>
+
+<section id="compare"><div class="secthead"><span class="idx">04</span><h2>Rattle 与 Loom 的核心区别</h2></div>
+<div class="tablewrap"><table><thead><tr><th>维度</th><th>Rattle</th><th>Loom 当前实现</th></tr></thead><tbody>
+<tr><td>核心问题</td><td>如何验证系统程序及其编译结果</td><td>如何分发并受控执行数据处理程序</td></tr>
+<tr><td>公共输入</td><td>Rattle / AnTT 源码、私有编译 artifacts</td><td>标准 Substrait Plan、ExtendedExpression 和注册物理扩展</td></tr>
+<tr><td>中心表示</td><td>MIR：通用系统与并发机器语义</td><td>Substrait：关系计划、表达式和物理读取</td></tr>
+<tr><td>执行方式</td><td>AOT 生成 x86-64 Linux ELF</td><td>Loom LLVM JIT；不支持时 DuckDB 原生执行</td></tr>
+<tr><td>后端</td><td>quick / O3 / baseline</td><td>LLVM JIT / DuckDB 等宿主原生路径</td></tr>
+<tr><td>正确性证据</td><td>部分 MIR→x86 的形式化精化定理</td><td>结构验证、累计预算、跨后端差分与集成测试；当前无 Lean/K</td></tr>
+<tr><td>授权模型</td><td>静态效果合同、foreign function axioms</td><td>宿主每次运行授予表、文件、函数、backend 和 RunLimits</td></tr>
+<tr><td>资源模型</td><td>部分定理在资源耗尽时可能失去意义</td><td>累计 steps/input/cells/bytes，预留—结算，失败 poison</td></tr>
+<tr><td>回退</td><td>同一编译器内部、同一精化合同下的代码生成回退</td><td>计划期选择 DuckDB 原生；执行中的错误不会重新回退执行</td></tr>
+<tr><td>平台</td><td>x86-64 Linux，部分 AVX2/AVX-512</td><td>DuckDB、LLVM JIT；ARM 保留加载/inspect 和不支持拒绝</td></tr>
+<tr><td>项目状态</td><td>Research preview，停止维护</td><td>Experimental，DuckDB execution-provider 已形成垂直切片</td></tr>
+</tbody></table></div>
+<div class="callout green"><strong>一句话区分：</strong>Rattle 关心“程序从源码到机器码是否保持语义”；Loom 关心“同一份数据处理计划能否在受控环境中被正确、限额地执行”。</div>
+</section>
+
+<section id="learn"><div class="secthead"><span class="idx">05</span><h2>Loom 应该借鉴什么</h2></div>
+<div class="grid four">
+  <div class="card"><span class="tag green">01</span><h3>规范化后复核</h3><p>不能只信任 producer 或优化提示。应从原 Plan 和 normalized Plan 分别导出并比较 schema、nullability、字段映射、函数、overflow options、输入要求和授权。</p></div>
+  <div class="card"><span class="tag green">02</span><h3>统一执行合同</h3><p>不同后端不只比较行数，还要比较 schema、NULL、overflow、backend identity、预算错误、窗口发布和 poison 行为。</p></div>
+  <div class="card"><span class="tag green">03</span><h3>测试侧语义 oracle</h3><p>删除生产 Interpreter 后，可以使用 DuckDB 原生结果或测试专用参考实现做差分，不必重新引入第二条生产执行路径。</p></div>
+  <div class="card"><span class="tag green">04</span><h3>变异与 verdict</h3><p>错误变体必须按正确原因失败，无害变体必须通过。一次 prepare/run 可输出 backend、fallback、授权、cache 和 digest 范围。</p></div>
+</div>
+<div class="grid">
+  <div class="box"><span class="tag green">适合借鉴</span><h3>工程方法</h3><ul><li>把规范化前后不变量变成固定检查点。</li><li>把 chunk 切分、空输入、隐藏字段和预算作为变异重点。</li><li>优化级别、缓存和并行度只影响性能，不改变语义。</li><li>明确区分“运行时检查证据”和形式化证明。</li></ul></div>
+  <div class="box"><span class="tag red">不能照搬</span><h3>架构与承诺</h3><ul><li>不能把 Rattle/AnTT 当作现成 Substrait/Arrow provider。</li><li>不能把私有 MIR/artifact 当作公共分发协议。</li><li>不能把 FFI axiom 当成宿主每次运行授权。</li><li>不能采用“资源耗尽也满足合同”的 bounded execution 口径。</li></ul></div>
+</div>
+</section>
+
+<section id="bottom"><div class="secthead"><span class="idx">06</span><h2>最终结论</h2></div>
+<div class="callout"><strong>Rattle 是编译器与形式化验证研究项目；Loom 是数据处理执行与集成项目。</strong>它们都关心中间表示、后端和正确性，但解决的问题不同。对 Loom 最有价值的不是移植 Rattle 代码，而是学习它如何把“表示、转换、后端、证据和信任边界”组织成一套可审查的工程合同。</div>
+<div class="formula">Rattle：Source → MIR → Proofs → x86 ELF
+  重点：程序与编译结果为什么正确
+
+Loom：Substrait → Validation / Authorization → Loom JIT 或 DuckDB Native
+  重点：计算能否在指定宿主、权限和资源限制内执行</div>
+<div class="callout warn"><strong>两者不是替代关系。</strong>Rattle 的形式化精化思路可以成为 Loom 未来验证工作的参考，但当前 Loom 应优先把标准化、宿主授权、累计预算、JIT/Arrow 边界和真实负载测试做好。</div>
+</section>
+</main>
+<footer class="footer-note"><span>Rattle 3237c149 · Loom dbc84e2 · 自包含 HTML，无外部依赖</span><span>只基于源码分析，未复现 Rattle 自举或性能数据</span></footer>
+</body>
+</html>

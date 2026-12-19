@@ -88,22 +88,17 @@ public final class NativeProgram implements AutoCloseable {
         return nativeAbiVersion();
     }
 
-    public synchronized byte[] run(Optional<String> table, byte[] input, RunLimits limits) {
+    /** Resolves whole-plan backend support without executing or collecting input. */
+    public synchronized Backend preflight(Optional<String> table, Backend backend) {
         long currentHandle = openHandle();
         Objects.requireNonNull(table, "table");
-        Objects.requireNonNull(input, "input");
-        Objects.requireNonNull(limits, "limits");
-        return requireResult(nativeRun(
-                currentHandle,
-                table.orElse(null),
-                input,
-                0,
-                input.length,
-                limits.maxSteps(),
-                limits.maxInputBytes(),
-                limits.maxOutputCells(),
-                limits.maxOutputBytes(),
-                limits.maxScratchBytes()));
+        requireExecutableBackend(backend);
+        return Backend.fromNativeCode(nativePreflight(
+                currentHandle, table.orElse(null), backend.nativeCode()));
+    }
+
+    public synchronized byte[] run(Optional<String> table, byte[] input, RunLimits limits) {
+        return run(table, input, limits, Backend.AUTO);
     }
 
     /**
@@ -111,38 +106,7 @@ public final class NativeProgram implements AutoCloseable {
      * Direct buffers are passed to native code without a Java heap copy; other buffers are copied.
      */
     public synchronized byte[] run(Optional<String> table, ByteBuffer input, RunLimits limits) {
-        long currentHandle = openHandle();
-        Objects.requireNonNull(table, "table");
-        Objects.requireNonNull(input, "input");
-        Objects.requireNonNull(limits, "limits");
-
-        if (input.isDirect()) {
-            return requireResult(nativeRunDirect(
-                    currentHandle,
-                    table.orElse(null),
-                    input,
-                    input.position(),
-                    input.remaining(),
-                    limits.maxSteps(),
-                    limits.maxInputBytes(),
-                    limits.maxOutputCells(),
-                    limits.maxOutputBytes(),
-                    limits.maxScratchBytes()));
-        }
-
-        byte[] copy = new byte[input.remaining()];
-        input.duplicate().get(copy);
-        return requireResult(nativeRun(
-                currentHandle,
-                table.orElse(null),
-                copy,
-                0,
-                copy.length,
-                limits.maxSteps(),
-                limits.maxInputBytes(),
-                limits.maxOutputCells(),
-                limits.maxOutputBytes(),
-                limits.maxScratchBytes()));
+        return run(table, input, limits, Backend.AUTO);
     }
 
     public synchronized byte[] run(
@@ -151,7 +115,7 @@ public final class NativeProgram implements AutoCloseable {
         Objects.requireNonNull(table, "table");
         Objects.requireNonNull(input, "input");
         Objects.requireNonNull(limits, "limits");
-        Objects.requireNonNull(backend, "backend");
+        requireExecutableBackend(backend);
         return requireResult(nativeRunBackend(
                 currentHandle,
                 table.orElse(null),
@@ -172,7 +136,7 @@ public final class NativeProgram implements AutoCloseable {
         Objects.requireNonNull(table, "table");
         Objects.requireNonNull(input, "input");
         Objects.requireNonNull(limits, "limits");
-        Objects.requireNonNull(backend, "backend");
+        requireExecutableBackend(backend);
 
         if (input.isDirect()) {
             return requireResult(nativeRunBackendDirect(
@@ -200,7 +164,7 @@ public final class NativeProgram implements AutoCloseable {
 
     public synchronized NativeStream openStream(
             Optional<String> table, RunLimits limits, NativeStream.Options options) {
-        return openStream(table, limits, options, Backend.INTERPRETER);
+        return openStream(table, limits, options, Backend.AUTO);
     }
 
     public synchronized NativeStream openStream(
@@ -208,12 +172,13 @@ public final class NativeProgram implements AutoCloseable {
             RunLimits limits,
             NativeStream.Options options,
             Backend backend) {
+        requireExecutableBackend(backend);
         return NativeStream.open(openHandle(), table, limits, options, backend);
     }
 
     public synchronized NativeArrowBatch runCArray(
             Optional<String> table, byte[] input, RunLimits limits, BufferAllocator allocator) {
-        return runCArray(table, input, limits, allocator, Backend.INTERPRETER);
+        return runCArray(table, input, limits, allocator, Backend.AUTO);
     }
 
     public synchronized NativeArrowBatch runCArray(
@@ -227,8 +192,7 @@ public final class NativeProgram implements AutoCloseable {
         Objects.requireNonNull(input, "input");
         Objects.requireNonNull(limits, "limits");
         Objects.requireNonNull(allocator, "allocator");
-        Objects.requireNonNull(backend, "backend");
-        requireCArrayBackend(backend);
+        requireExecutableBackend(backend);
 
         ArrowArray array = ArrowArray.allocateNew(allocator);
         ArrowSchema schema = null;
@@ -241,6 +205,7 @@ public final class NativeProgram implements AutoCloseable {
                     input,
                     0,
                     input.length,
+                    backend.nativeCode(),
                     limits.maxSteps(),
                     limits.maxInputBytes(),
                     limits.maxOutputCells(),
@@ -262,7 +227,7 @@ public final class NativeProgram implements AutoCloseable {
 
     public synchronized NativeArrowBatch runCArray(
             Optional<String> table, ByteBuffer input, RunLimits limits, BufferAllocator allocator) {
-        return runCArray(table, input, limits, allocator, Backend.INTERPRETER);
+        return runCArray(table, input, limits, allocator, Backend.AUTO);
     }
 
     public synchronized NativeArrowBatch runCArray(
@@ -276,8 +241,7 @@ public final class NativeProgram implements AutoCloseable {
         Objects.requireNonNull(input, "input");
         Objects.requireNonNull(limits, "limits");
         Objects.requireNonNull(allocator, "allocator");
-        Objects.requireNonNull(backend, "backend");
-        requireCArrayBackend(backend);
+        requireExecutableBackend(backend);
 
         if (!input.isDirect()) {
             byte[] copy = new byte[input.remaining()];
@@ -296,6 +260,7 @@ public final class NativeProgram implements AutoCloseable {
                     input,
                     input.position(),
                     input.remaining(),
+                    backend.nativeCode(),
                     limits.maxSteps(),
                     limits.maxInputBytes(),
                     limits.maxOutputCells(),
@@ -332,10 +297,11 @@ public final class NativeProgram implements AutoCloseable {
         return handle;
     }
 
-    private static void requireCArrayBackend(Backend backend) {
-        if (backend == Backend.JIT) {
+    static void requireExecutableBackend(Backend backend) {
+        Objects.requireNonNull(backend, "backend");
+        if (backend == Backend.INTERPRETER) {
             throw new LoomException(
-                    "execute", "unsupported_backend", "Arrow C Data does not expose a JIT entry point");
+                    "execute", "backend_unavailable", "Loom Interpreter was removed; use JIT or AUTO");
         }
     }
 
@@ -349,6 +315,9 @@ public final class NativeProgram implements AutoCloseable {
     private static native int nativeAbiVersion();
 
     private static native long nativeLoad(byte[] plan) throws LoomException;
+
+    private static native int nativePreflight(long handle, String table, int backend)
+            throws LoomException;
 
     private static native byte[] nativeRun(
             long handle,
@@ -410,6 +379,7 @@ public final class NativeProgram implements AutoCloseable {
             byte[] input,
             int offset,
             int length,
+            int backend,
             long maxSteps,
             long maxInputBytes,
             long maxOutputCells,
@@ -425,6 +395,7 @@ public final class NativeProgram implements AutoCloseable {
             ByteBuffer input,
             int position,
             int length,
+            int backend,
             long maxSteps,
             long maxInputBytes,
             long maxOutputCells,

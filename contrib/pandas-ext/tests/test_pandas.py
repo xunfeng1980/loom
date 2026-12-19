@@ -8,14 +8,22 @@ import unittest
 
 import pandas as pd
 from substrait.plan_pb2 import Plan
+from substrait.type_pb2 import Type
 
 import loom.pandas as lp
+from loom import _plan
 
 
 ROOT = Path(__file__).resolve().parents[3]
 CLI = os.environ.get("LOOM_CLI", ROOT / "target/release/loom")
 EXT = os.environ.get(
     "LOOM_EXTENSION", ROOT / "contrib/duckdb-ext/build/loom.duckdb_extension"
+)
+JIT_EXT = Path(
+    os.environ.get(
+        "LOOM_JIT_EXTENSION",
+        ROOT / "contrib/duckdb-ext/build/provider-jit/loom.duckdb_extension",
+    )
 )
 
 
@@ -46,6 +54,15 @@ class Frontend(unittest.TestCase):
         self.addCleanup(self.db.close)
         self.db.execute("LOAD '" + str(EXT).replace("'", "''") + "'")
         self.db.execute("SET threads=1")
+
+    def explain(self, data, tables, connection=None):
+        db = self.db if connection is None else connection
+        with _plan.local_plan(data) as path:
+            rows = db.execute(
+                "EXPLAIN SELECT * FROM loom_plan(?, tables := ?)",
+                [str(path), tables],
+            ).fetchall()
+        return "\n".join(str(row) for row in rows)
 
     def compare(self, orders, customers):
         o = lp.register(self.db, "orders", orders)
@@ -138,6 +155,86 @@ class Frontend(unittest.TestCase):
         self.assertTrue(filtered.head(0).execute(self.db, tables=["numbers"]).empty)
         with self.assertRaisesRegex(self.duckdb.BinderException, "denied"):
             filtered.execute(self.db)
+
+    @unittest.skipUnless(JIT_EXT.exists(), "requires the LLVM execution-provider build")
+    def test_required_i32_filter_project_jit(self):
+        with self.duckdb.connect(config={"allow_unsigned_extensions": "true"}) as db:
+            db.execute("LOAD '" + str(JIT_EXT).replace("'", "''") + "'")
+            db.execute("SET threads=1")
+            numbers = pd.DataFrame(
+                {
+                    "k": pd.array([1, 2, 3], dtype="int32"),
+                    "n": pd.array([5, 15, 25], dtype="int32"),
+                }
+            )
+            frame = lp.register(db, "numbers", numbers)
+            query = frame[frame["n"] > 10][["n", "k"]]
+            self.assertNotIn(
+                "L2S1_JIT", self.explain(query.to_substrait(), ["numbers"], db)
+            )
+
+            plan = Plan.FromString(query.to_substrait())
+            # Probe the provider's supported envelope without claiming that the
+            # public pandas producer currently selects JIT on its own.
+            plan.version.producer = "loom-duckdb"
+            root = plan.relations[0].root.input
+            read = root.project.input.filter.input.read
+            output_type = root.project.input.filter.condition.scalar_function.output_type
+            for wire_type in [*read.base_schema.struct.types, output_type]:
+                kind = wire_type.WhichOneof("kind")
+                getattr(wire_type, kind).nullability = Type.NULLABILITY_REQUIRED
+            data = plan.SerializeToString(deterministic=True)
+
+            self.assertIn("L2S1_JIT", self.explain(data, ["numbers"], db))
+            native = numbers[numbers["n"] > 10][["n", "k"]].reset_index(drop=True)
+            actual = _plan.execute(data, db, ["numbers"])
+            pd.testing.assert_frame_equal(
+                actual, native, check_dtype=False, check_exact=True
+            )
+            with self.assertRaisesRegex(self.duckdb.BinderException, "denied"):
+                _plan.execute(data, db, [])
+
+    def test_join_group_sort_native_fallback(self):
+        prices = pd.DataFrame(
+            {
+                "key": pd.array([1, 2, 3], dtype="int64"),
+                "price": pd.array([5, 10, 15], dtype="int64"),
+            }
+        )
+        areas = pd.DataFrame(
+            {
+                "key": pd.array([1, 3], dtype="int64"),
+                "area": pd.array(["b", "a"], dtype="string"),
+            }
+        )
+
+        def query(left, right):
+            return (
+                left.merge(right, on="key")
+                .groupby("area", as_index=False)
+                .agg(total=("price", "sum"))
+                .sort_values(["total", "area"], ascending=[False, True])
+            )
+
+        left = lp.register(self.db, "prices", prices)
+        right = lp.register(self.db, "areas", areas)
+        lazy = query(left, right)
+        grants = ["prices", "areas"]
+        physical = self.explain(lazy.to_substrait(), grants)
+        self.assertNotIn("L2S1_JIT", physical)
+        for operator in ["HASH_JOIN", "HASH_GROUP_BY", "ORDER_BY"]:
+            self.assertIn(operator, physical)
+
+        native = query(prices, areas).reset_index(drop=True)
+        actual = lazy.execute(self.db, tables=grants)
+        pd.testing.assert_frame_equal(
+            actual, native, check_dtype=False, check_exact=True
+        )
+        for missing in [[], ["prices"], ["areas"]]:
+            with self.subTest(grants=missing), self.assertRaisesRegex(
+                self.duckdb.BinderException, "denied"
+            ):
+                lazy.execute(self.db, tables=missing)
 
     def test_left_merge_and_keep_null_group(self):
         left = pd.DataFrame({"key": [1, 2, 3, 4], "price": [5, 10, 15, 20]})

@@ -70,7 +70,7 @@ public final class NativeStream implements AutoCloseable {
 
     public static NativeStream open(
             NativeProgram program, Optional<String> table, RunLimits limits, Options options) {
-        return open(program, table, limits, options, NativeProgram.Backend.INTERPRETER);
+        return open(program, table, limits, options, NativeProgram.Backend.AUTO);
     }
 
     public static NativeStream open(
@@ -92,7 +92,7 @@ public final class NativeStream implements AutoCloseable {
         Objects.requireNonNull(table, "table");
         Objects.requireNonNull(limits, "limits");
         Objects.requireNonNull(options, "options");
-        Objects.requireNonNull(backend, "backend");
+        NativeProgram.requireExecutableBackend(backend);
         return new NativeStream(nativeStreamOpen(
                 programHandle,
                 table.orElse(null),
