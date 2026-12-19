@@ -1,3 +1,5 @@
+#![cfg(feature = "jit")]
+
 use std::fs;
 use std::io::Write;
 use std::process::{Command, Output, Stdio};
@@ -44,17 +46,9 @@ fn reject(output: Output, message: &str) {
 }
 
 #[test]
-fn quickstart_is_a_virtual_table_with_buffered_json_output() {
+fn quickstart_inspects_without_an_interpreter_fallback() {
     let output = run(QUICKSTART, &[], b"");
-    assert!(output.status.success(), "{output:?}");
-    assert!(output.stderr.is_empty());
-    assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap(),
-        json!({
-            "columns": ["flag", "id", "count", "ratio", "score", "name"],
-            "rows": (0..5).map(|_| json!([true, 42, 9999, 3.140000104904175, 2.718, "hello"])).collect::<Vec<_>>(),
-        })
-    );
+    reject(output, "backend_unavailable");
 
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("quickstart.substrait"), QUICKSTART).unwrap();
@@ -74,32 +68,6 @@ fn quickstart_is_a_virtual_table_with_buffered_json_output() {
     reject(
         run(QUICKSTART, &["--input", "missing"], b""),
         "unexpected_input",
-    );
-}
-
-#[test]
-fn status_record_input_reads_stdin_or_a_host_file() {
-    let output = run(STATUS, &["--input", "-"], b"HTTP/1.1 200");
-    assert!(output.status.success(), "{output:?}");
-    assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap(),
-        json!({"columns": ["status_code"], "rows": [["200"]]})
-    );
-    assert!(output.stderr.is_empty());
-
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path();
-    fs::write(path.join("status.substrait"), STATUS).unwrap();
-    fs::write(path.join("input"), b"HTTP/1.1 404").unwrap();
-    let output = loom()
-        .current_dir(path)
-        .args(["run", "status.substrait", "--input", "input"])
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "{output:?}");
-    assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap(),
-        json!({"columns": ["status_code"], "rows": [["404"]]})
     );
 }
 
@@ -133,24 +101,16 @@ fn pair_record_input_decodes_little_endian_rows() {
 
 #[test]
 fn invalid_inputs_and_limits_never_emit_rows() {
-    reject(run(STATUS, &[], b""), "missing_input");
-    reject(run(STATUS, &["--input", "-"], b"HTTP/1.1 20"), "execution");
-    reject(
-        run(STATUS, &["--input", "-"], b"HTTP/1.1 \xff00"),
-        "execution",
-    );
-    reject(run(STATUS, &["--input", "-"], b"HTTP/1.0 200"), "execution");
+    let input = [1_i32, 2].map(i32::to_le_bytes).concat();
+    reject(run(PAIR, &[], b""), "missing_input");
     reject(run(PAIR, &["--input", "-"], &[1, 2, 3]), "execution");
     for (flag, value, expected) in [
-        ("--max-input-bytes", "11", "input_budget"),
+        ("--max-input-bytes", "7", "input_budget"),
         ("--max-steps", "0", "resource_limit"),
         ("--max-cells", "0", "output_cell_budget"),
         ("--max-bytes", "0", "output_byte_budget"),
     ] {
-        reject(
-            run(STATUS, &["--input", "-", flag, value], b"HTTP/1.1 200"),
-            expected,
-        );
+        reject(run(PAIR, &["--input", "-", flag, value], &input), expected);
     }
 }
 

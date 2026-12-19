@@ -11,9 +11,13 @@ if grep -E '^(vortex|lance|melior|llvm-sys|sqlparser)(-| )' "$work/dependencies"
     echo "Unexpected dependency in the DuckDB extension" >&2
     exit 1
 fi
-cargo build --release --locked --no-default-features -p loom-duckdb
 header=contrib/duckdb-ext/rust/include/loom_duckdb.h
-git diff --exit-code -- "$header"
+cp "$header" "$work/loom_duckdb.h.before"
+cargo build --release --locked --no-default-features -p loom-duckdb
+cmp -s "$work/loom_duckdb.h.before" "$header" || {
+    echo "cbindgen changed $header during the build" >&2
+    exit 1
+}
 nm -g target/release/libloom_duckdb.a > "$work/symbols" 2>"$work/nm.log" || { cat "$work/nm.log" >&2; exit 1; }
 if grep -Eq '[[:space:]][TDB][[:space:]]_?((je_|mi_|tc_)?(malloc|free|calloc|realloc)|jemalloc)$' "$work/symbols"; then
     echo "Unexpected allocator exported by loom-duckdb" >&2

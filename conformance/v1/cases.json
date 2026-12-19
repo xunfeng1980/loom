@@ -53,7 +53,7 @@
           "limits": { "max_steps": 93 },
           "backend_limits": {
             "jit": { "max_steps": 60 },
-            "duckdb-native": { "max_steps": 5 }
+            "duckdb-native": { "max_steps": 60 }
           },
           "expect": { "rows": [[3, 25.0, 31]] },
           "unsupported": ["duckdb"]
@@ -78,7 +78,7 @@
           "limits": { "max_steps": 92 },
           "backend_limits": {
             "jit": { "max_steps": 59 },
-            "duckdb-native": { "max_steps": 4 }
+            "duckdb-native": { "max_steps": 59 }
           },
           "expect": { "error": "step_limit" },
           "unsupported": ["duckdb"]

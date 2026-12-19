@@ -1,8 +1,9 @@
 # JIT differential fuzz
 
-This independent workspace checks the same validated program on the interpreter
-and LLVM JIT. It is excluded from the production workspace and keeps
-`arbitrary`/`libfuzzer-sys` out of production dependencies.
+This independent workspace checks buffered JIT cold/warm equivalence and compares
+buffered JIT with streaming JIT on the same validated program. It is excluded
+from the production workspace and keeps `arbitrary`/`libfuzzer-sys` out of
+production dependencies.
 
 ## Deterministic checks
 

@@ -1,3 +1,5 @@
+#![cfg(feature = "jit")]
+
 use std::ffi::{CStr, CString};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -389,10 +391,10 @@ fn window_values(event: &EventSnapshot) -> Vec<i32> {
 }
 
 #[test]
-fn abi_virtual_arrow_ipc_all_types_and_repeated_release() {
+fn abi_virtual_arrow_ipc_and_repeated_release() {
     assert_eq!(loom_l2s1_abi_version(), LOOM_L2S1_ABI_VERSION);
     assert_eq!(loom_l2s1_abi_version(), 1);
-    let handle = unsafe { load(&all_types_plan()) };
+    let handle = unsafe { load(&virtual_plan()) };
     let mut out = std::ptr::null_mut();
     let mut out_len = 0;
     assert_eq!(
@@ -407,7 +409,9 @@ fn abi_virtual_arrow_ipc_all_types_and_repeated_release() {
                 &mut out_len,
             )
         },
-        LOOM_L2S1_OK
+        LOOM_L2S1_OK,
+        "{}",
+        last_error()
     );
     let ipc = unsafe { std::slice::from_raw_parts(out, out_len) }.to_vec();
     assert_eq!(
@@ -418,59 +422,7 @@ fn abi_virtual_arrow_ipc_all_types_and_repeated_release() {
     assert_eq!(loom_l2s1_free_bytes(out, out_len), LOOM_L2S1_OK);
     assert_eq!(loom_l2s1_free_bytes(out, out_len), LOOM_L2S1_INVALID_BUFFER);
     assert!(last_error().contains("already freed"));
-
-    let batches = decode_ipc(&ipc);
-    assert_eq!(batches.len(), 1);
-    let batch = &batches[0];
-    assert_eq!(batch.num_rows(), 2);
-    assert_eq!(batch.num_columns(), 6);
-    assert!(batch
-        .schema()
-        .fields()
-        .iter()
-        .all(|field| field.is_nullable()));
-    let b = batch
-        .column(0)
-        .as_any()
-        .downcast_ref::<BooleanArray>()
-        .unwrap();
-    assert_eq!(b.value(0), true);
-    assert!(b.is_null(1));
-    let i32s = batch
-        .column(1)
-        .as_any()
-        .downcast_ref::<Int32Array>()
-        .unwrap();
-    assert_eq!(i32s.value(0), -42);
-    assert!(i32s.is_null(1));
-    let i64s = batch
-        .column(2)
-        .as_any()
-        .downcast_ref::<Int64Array>()
-        .unwrap();
-    assert_eq!(i64s.value(0), 9_000_000_000);
-    assert!(i64s.is_null(1));
-    let f32s = batch
-        .column(3)
-        .as_any()
-        .downcast_ref::<Float32Array>()
-        .unwrap();
-    assert_eq!(f32s.value(0), 0.25);
-    assert!(f32s.is_null(1));
-    let f64s = batch
-        .column(4)
-        .as_any()
-        .downcast_ref::<Float64Array>()
-        .unwrap();
-    assert_eq!(f64s.value(0), -8.5);
-    assert!(f64s.is_null(1));
-    let strings = batch
-        .column(5)
-        .as_any()
-        .downcast_ref::<StringArray>()
-        .unwrap();
-    assert_eq!(strings.value(0), "loom");
-    assert!(strings.is_null(1));
+    assert_i32_batches(&decode_ipc(&ipc), &[7, 9]);
 
     loom_l2s1_close(handle);
     assert_eq!(last_error(), "");
@@ -497,42 +449,20 @@ fn anonymous_and_named_direct_inputs_execute() {
 }
 
 #[test]
-fn backend_selection_reports_actual_executor_and_never_retries_explicit_jit() {
+fn backend_selection_rejects_interpreter_and_never_retries_jit() {
     let input = [4_i32, 8].map(|value| value.to_le_bytes()).concat();
     let handle = unsafe { load(&anonymous_plan()) };
-    let (interp, actual) =
-        unsafe { run_selected(handle, &input, LoomBackend::LOOM_BACKEND_INTERP) };
-    assert_eq!(actual, LoomBackend::LOOM_BACKEND_INTERP);
-    assert_i32_batches(&decode_ipc(&interp), &[4, 8]);
-
-    let (automatic, actual) =
-        unsafe { run_selected(handle, &input, LoomBackend::LOOM_BACKEND_AUTO) };
-    assert_i32_batches(&decode_ipc(&automatic), &[4, 8]);
-    #[cfg(feature = "jit")]
-    assert_eq!(actual, LoomBackend::LOOM_BACKEND_JIT);
-    #[cfg(not(feature = "jit"))]
-    assert_eq!(actual, LoomBackend::LOOM_BACKEND_INTERP);
-
-    #[cfg(feature = "jit")]
-    {
-        let (jit, actual) = unsafe { run_selected(handle, &input, LoomBackend::LOOM_BACKEND_JIT) };
-        assert_eq!(actual, LoomBackend::LOOM_BACKEND_JIT);
-        assert_i32_batches(&decode_ipc(&jit), &[4, 8]);
-    }
-    loom_l2s1_close(handle);
-
-    let unsupported = unsafe { load(&grouped_plan()) };
     let mut out = 1_usize as *mut u8;
     let mut out_len = 1;
     let mut actual = LoomBackend::LOOM_BACKEND_AUTO;
     assert_eq!(
         unsafe {
             loom_l2s1_run_backend(
-                unsupported,
+                handle,
                 std::ptr::null(),
-                std::ptr::null(),
-                0,
-                LoomBackend::LOOM_BACKEND_JIT,
+                input.as_ptr(),
+                input.len(),
+                LoomBackend::LOOM_BACKEND_INTERP,
                 &limits(),
                 &mut out,
                 &mut out_len,
@@ -543,47 +473,44 @@ fn backend_selection_reports_actual_executor_and_never_retries_explicit_jit() {
     );
     assert!(out.is_null());
     assert_eq!(out_len, 0);
-    let (automatic, actual) = unsafe {
-        let mut out = std::ptr::null_mut();
-        let mut out_len = 0;
-        let mut actual = LoomBackend::LOOM_BACKEND_AUTO;
+    assert!(last_error().contains("backend_unavailable"));
+
+    let (automatic, actual) =
+        unsafe { run_selected(handle, &input, LoomBackend::LOOM_BACKEND_AUTO) };
+    assert_eq!(actual, LoomBackend::LOOM_BACKEND_JIT);
+    assert_i32_batches(&decode_ipc(&automatic), &[4, 8]);
+    let (jit, actual) = unsafe { run_selected(handle, &input, LoomBackend::LOOM_BACKEND_JIT) };
+    assert_eq!(actual, LoomBackend::LOOM_BACKEND_JIT);
+    assert_i32_batches(&decode_ipc(&jit), &[4, 8]);
+    loom_l2s1_close(handle);
+
+    let unsupported = unsafe { load(&grouped_plan()) };
+    for backend in [
+        LoomBackend::LOOM_BACKEND_JIT,
+        LoomBackend::LOOM_BACKEND_AUTO,
+    ] {
+        let mut out = 1_usize as *mut u8;
+        let mut out_len = 1;
         assert_eq!(
-            loom_l2s1_run_backend(
-                unsupported,
-                std::ptr::null(),
-                std::ptr::null(),
-                0,
-                LoomBackend::LOOM_BACKEND_AUTO,
-                &limits(),
-                &mut out,
-                &mut out_len,
-                &mut actual,
-            ),
-            LOOM_L2S1_OK,
-            "{}",
-            last_error()
+            unsafe {
+                loom_l2s1_run_backend(
+                    unsupported,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    0,
+                    backend,
+                    &limits(),
+                    &mut out,
+                    &mut out_len,
+                    std::ptr::null_mut(),
+                )
+            },
+            LOOM_L2S1_RUN_ERROR
         );
-        let bytes = std::slice::from_raw_parts(out, out_len).to_vec();
-        assert_eq!(loom_l2s1_free_bytes(out, out_len), LOOM_L2S1_OK);
-        (bytes, actual)
-    };
-    assert_eq!(actual, LoomBackend::LOOM_BACKEND_INTERP);
-    let batches = decode_ipc(&automatic);
-    assert_eq!(batches.len(), 1);
-    assert_eq!(batches[0].num_rows(), 2);
-    assert_eq!(batches[0].num_columns(), 2);
-    let groups = batches[0]
-        .column(0)
-        .as_any()
-        .downcast_ref::<Int32Array>()
-        .unwrap();
-    assert_eq!(groups.iter().flatten().collect::<Vec<_>>(), [7, 9]);
-    let counts = batches[0]
-        .column(1)
-        .as_any()
-        .downcast_ref::<Int64Array>()
-        .unwrap();
-    assert_eq!(counts.iter().flatten().collect::<Vec<_>>(), [1, 1]);
+        assert!(out.is_null());
+        assert_eq!(out_len, 0);
+        assert!(last_error().contains("backend_unavailable"));
+    }
     loom_l2s1_close(unsupported);
 }
 
@@ -626,223 +553,31 @@ fn jit_stream_reports_actual_backend_for_explicit_and_auto_selection() {
 }
 
 #[test]
-fn interpreter_stream_emits_ipc_and_exact_window_boundaries() {
-    let handle = unsafe { load(&anonymous_plan()) };
-    let stream = unsafe { open_stream(handle, LoomBackend::LOOM_BACKEND_AUTO, &stream_options(2)) };
-    let input = [1_i32, 2, 3, 4].map(|value| value.to_le_bytes()).concat();
-    let mut events = Vec::new();
-    assert_eq!(
-        unsafe { push_stream(stream, &input[..5], &mut events) },
-        LOOM_L2S1_OK
-    );
-    assert!(events.is_empty());
-    assert_eq!(
-        unsafe { push_stream(stream, &input[5..], &mut events) },
-        LOOM_L2S1_OK
-    );
-    assert_eq!(events.len(), 2);
-    assert_eq!(window_values(&events[0]), [1, 2]);
-    assert_eq!(window_values(&events[1]), [3, 4]);
-    for (index, event) in events.iter().enumerate() {
-        assert_eq!(event.backend, LoomBackend::LOOM_BACKEND_INTERP);
-        assert_eq!(event.window_id, index as u64);
-        assert_eq!(event.first, index as u64 * 2);
-        assert_eq!(event.last, event.first + 2);
-        assert_eq!(event.window_count, 0);
-        assert_eq!(event.source_rows, 0);
+fn interpreter_stream_tag_and_windows_are_rejected() {
+    for (plan, backend, window_rows) in [
+        (aggregate_plan(), LoomBackend::LOOM_BACKEND_INTERP, 0),
+        (aggregate_plan(), LoomBackend::LOOM_BACKEND_AUTO, 2),
+        (anonymous_plan(), LoomBackend::LOOM_BACKEND_JIT, 0),
+    ] {
+        let handle = unsafe { load(&plan) };
+        let mut out = 1_usize as *mut LoomL2S1StreamHandle;
+        assert_eq!(
+            unsafe {
+                loom_l2s1_stream_open(
+                    handle,
+                    std::ptr::null(),
+                    &limits(),
+                    &stream_options(window_rows),
+                    backend,
+                    &mut out,
+                )
+            },
+            LOOM_L2S1_RUN_ERROR
+        );
+        assert!(out.is_null());
+        assert!(last_error().contains("backend_unavailable"));
+        loom_l2s1_close(handle);
     }
-
-    assert_eq!(unsafe { finish_stream(stream, &mut events) }, LOOM_L2S1_OK);
-    assert_eq!(
-        events.len(),
-        3,
-        "exact boundary must not add an empty window"
-    );
-    let end = &events[2];
-    assert_eq!(end.kind, LoomStreamEventKind::LOOM_STREAM_END);
-    assert_eq!(end.backend, LoomBackend::LOOM_BACKEND_INTERP);
-    assert!(end.ipc.is_empty());
-    assert_eq!(end.window_count, 2);
-    assert_eq!(end.source_rows, 4);
-    assert_eq!(
-        unsafe { finish_stream(stream, &mut events) },
-        LOOM_L2S1_INVALID_HANDLE
-    );
-    loom_l2s1_stream_close(stream);
-    assert!(last_error().contains("closed or invalid"));
-    loom_l2s1_close(handle);
-}
-
-#[test]
-fn interpreter_stream_flushes_partial_window() {
-    let handle = unsafe { load(&anonymous_plan()) };
-    let stream =
-        unsafe { open_stream(handle, LoomBackend::LOOM_BACKEND_INTERP, &stream_options(2)) };
-    let input = [5_i32, 6, 7].map(|value| value.to_le_bytes()).concat();
-    let mut events = Vec::new();
-    assert_eq!(
-        unsafe { push_stream(stream, &input, &mut events) },
-        LOOM_L2S1_OK
-    );
-    assert_eq!(
-        unsafe { finish_stream(stream, &mut events) },
-        LOOM_L2S1_OK,
-        "{}",
-        last_error()
-    );
-    assert_eq!(events.len(), 3);
-    assert_eq!(window_values(&events[0]), [5, 6]);
-    assert_eq!(window_values(&events[1]), [7]);
-    let end = &events[2];
-    assert_eq!(end.kind, LoomStreamEventKind::LOOM_STREAM_END);
-    assert_eq!(end.window_count, 2);
-    assert_eq!(end.source_rows, 3);
-    loom_l2s1_close(handle);
-}
-
-#[test]
-fn record_stream_rejects_empty_input_at_eof() {
-    let handle = unsafe { load(&anonymous_plan()) };
-    let stream =
-        unsafe { open_stream(handle, LoomBackend::LOOM_BACKEND_INTERP, &stream_options(2)) };
-    let mut events = Vec::new();
-    assert_eq!(
-        unsafe { push_stream(stream, &[], &mut events) },
-        LOOM_L2S1_OK
-    );
-    assert_eq!(
-        unsafe { finish_stream(stream, &mut events) },
-        LOOM_L2S1_RUN_ERROR
-    );
-    assert!(last_error().contains("incomplete input row"));
-    assert!(events.is_empty());
-    loom_l2s1_close(handle);
-}
-
-#[test]
-fn stream_limits_poison_sessions_and_close_is_idempotent_only_for_null() {
-    let handle = unsafe { load(&anonymous_plan()) };
-    let mut options = stream_options(2);
-    options.max_input_bytes = 6;
-    let stream = unsafe { open_stream(handle, LoomBackend::LOOM_BACKEND_INTERP, &options) };
-    let input = [1_i32, 2, 3].map(|value| value.to_le_bytes()).concat();
-    let mut events = Vec::new();
-    assert_eq!(
-        unsafe { push_stream(stream, &input[..4], &mut events) },
-        LOOM_L2S1_OK
-    );
-    assert_eq!(
-        unsafe { push_stream(stream, &input[4..], &mut events) },
-        LOOM_L2S1_RUN_ERROR
-    );
-    assert!(last_error().contains("input byte limit"));
-    assert_eq!(
-        unsafe { push_stream(stream, &[], &mut events) },
-        LOOM_L2S1_RUN_ERROR
-    );
-    assert!(last_error().contains("poisoned"));
-    loom_l2s1_stream_close(stream);
-    assert_eq!(last_error(), "");
-    loom_l2s1_stream_close(stream);
-    assert!(last_error().contains("closed or invalid"));
-    loom_l2s1_stream_close(std::ptr::null_mut());
-    assert_eq!(last_error(), "");
-
-    let mut run_limits = limits();
-    run_limits.max_input_bytes = 4;
-    let options = stream_options(2);
-    let mut limited = std::ptr::null_mut();
-    assert_eq!(
-        unsafe {
-            loom_l2s1_stream_open(
-                handle,
-                std::ptr::null(),
-                &run_limits,
-                &options,
-                LoomBackend::LOOM_BACKEND_INTERP,
-                &mut limited,
-            )
-        },
-        LOOM_L2S1_OK,
-        "{}",
-        last_error()
-    );
-    assert_eq!(
-        unsafe { push_stream(limited, &input[..4], &mut events) },
-        LOOM_L2S1_OK
-    );
-    assert_eq!(
-        unsafe { push_stream(limited, &input[4..8], &mut events) },
-        LOOM_L2S1_RUN_ERROR
-    );
-    assert!(last_error().contains("input"));
-    loom_l2s1_stream_close(limited);
-
-    let mut out = 1_usize as *mut LoomL2S1StreamHandle;
-    assert_eq!(
-        unsafe {
-            loom_l2s1_stream_open(
-                handle,
-                std::ptr::null(),
-                &limits(),
-                &options,
-                LoomBackend::LOOM_BACKEND_JIT,
-                &mut out,
-            )
-        },
-        LOOM_L2S1_RUN_ERROR
-    );
-    assert!(out.is_null());
-    loom_l2s1_close(handle);
-}
-
-#[test]
-fn incomplete_finish_and_callback_failure_are_terminal() {
-    let handle = unsafe { load(&anonymous_plan()) };
-    let stream =
-        unsafe { open_stream(handle, LoomBackend::LOOM_BACKEND_INTERP, &stream_options(2)) };
-    let mut events = Vec::new();
-    assert_eq!(
-        unsafe { push_stream(stream, &[1, 0], &mut events) },
-        LOOM_L2S1_OK
-    );
-    assert_eq!(
-        unsafe { finish_stream(stream, &mut events) },
-        LOOM_L2S1_RUN_ERROR
-    );
-    assert!(events.is_empty());
-    loom_l2s1_stream_close(stream);
-    assert!(last_error().contains("closed or invalid"));
-
-    unsafe extern "C" fn reject_event(
-        _context: *mut std::ffi::c_void,
-        _event: *const LoomStreamEvent,
-    ) -> i32 {
-        42
-    }
-    let stream =
-        unsafe { open_stream(handle, LoomBackend::LOOM_BACKEND_INTERP, &stream_options(1)) };
-    assert_eq!(
-        unsafe {
-            loom_l2s1_stream_push(
-                stream,
-                1_i32.to_le_bytes().as_ptr(),
-                4,
-                Some(reject_event),
-                std::ptr::null_mut(),
-            )
-        },
-        LOOM_L2S1_RUN_ERROR
-    );
-    assert!(last_error().contains("status 42"));
-    let mut events = Vec::new();
-    assert_eq!(
-        unsafe { push_stream(stream, &[], &mut events) },
-        LOOM_L2S1_RUN_ERROR
-    );
-    assert!(last_error().contains("poisoned"));
-    loom_l2s1_stream_close(stream);
-    loom_l2s1_close(handle);
 }
 
 #[test]
@@ -943,7 +678,7 @@ fn compile_c_smoke(manifest: &Path, target_debug: &Path, output: &Path) {
     command
         .current_dir(&workspace)
         .env("CARGO_TARGET_DIR", target_debug.parent().unwrap())
-        .args(["build", "--locked", "-p", "loom-ffi", "--no-default-features"]);
+        .args(["build", "--locked", "-p", "loom-ffi", "--features", "jit"]);
     if target_debug.ends_with("release") {
         command.arg("--release");
     }

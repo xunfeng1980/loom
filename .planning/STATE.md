@@ -1,15 +1,14 @@
 # Project state
 
 Loom accepts Substrait 0.110.0 Protobuf for read-only relational queries,
-physical reads and scalar expressions.
-Physical plans use typed read extensions. The verified internal Kernel model,
-interpreter, LLVM paths and scoped Lean and K checks remain in place.
+physical reads and scalar expressions. Physical plans use typed read extensions.
+The current execution model is policy-governed and bounded, with host-owned
+grants and limits on every run.
 
-Quick task 261219-l2s1-formal-oracle added a production-subject L2S1 Lean model,
-independent K semantics and 20 shared real-Plan K/Rust/Lean vectors. General
-theorems cover schema/nullability, resource bounds and successful bounded-to-
-reference execution; the Rust end-to-end path remains explicitly unverified.
-See [Summary](quick/261219-l2s1-formal-oracle/SUMMARY.md).
+Current runtime assurance uses executable Rust schema/nullability tests plus
+L2S1, IR, Record, CLI and sensor validation. The former Lean/K models, formal
+parity tests and evidence checkers have been removed. Run
+`bash scripts/runtime-validation-test.sh` for the focused runtime gate.
 
 Quick task 261217-ilf on 2026-12-17 added [bounded streaming and variable
 record JIT](../docs/program-distribution.md#stream-files-and-pipes).

@@ -93,13 +93,22 @@ function projectedRecords(parsed) {
 
 let streamed = 0
 function compare(plan, inputPath, expected) {
-  const result = invoke(['run', plan, '--backend', 'interp', '--input', inputPath])
-  assert.equal(result.status, 0, result.stderr)
-  assert.deepEqual(JSON.parse(result.stdout), expected)
   const inspect = invoke(['inspect', plan])
   assert.equal(inspect.status, 0, inspect.stderr)
-  const streamable = JSON.parse(inspect.stdout).streaming.interp
-  const fragmented = invoke(['run', plan, '--input', inputPath, '--chunk-bytes', '1'])
+  const capabilities = JSON.parse(inspect.stdout)
+  const native = capabilities.backends.jit.status === 'supported'
+  const result = invoke(['run', plan, '--backend', 'auto', '--input', inputPath])
+  if (!native) {
+    assert.equal(result.status, 1, result.stderr)
+    assert.equal(result.stdout, '')
+    assert.match(result.stderr, /backend_unavailable/)
+    return { native, shape: 'No JIT (' + expected.rows.length + ' × ' + expected.columns.length + ')',
+      stream: '—' }
+  }
+  assert.equal(result.status, 0, result.stderr)
+  assert.deepEqual(JSON.parse(result.stdout), expected)
+  const streamable = capabilities.streaming.jit
+  const fragmented = invoke(['run', plan, '--backend', 'auto', '--input', inputPath, '--chunk-bytes', '1'])
   if (streamable) {
     assert.equal(fragmented.status, 0, fragmented.stderr)
     assert.deepEqual(JSON.parse(fragmented.stdout), expected)
@@ -107,10 +116,10 @@ function compare(plan, inputPath, expected) {
   } else {
     assert.equal(fragmented.status, 1)
     assert.equal(fragmented.stdout, '')
-    assert.match(fragmented.stderr, /requires total input length/)
+    assert.match(fragmented.stderr, /backend_unavailable/)
   }
-  return { shape: expected.rows.length + ' × ' + expected.columns.length,
-    stream: streamable ? 'Match' : 'Needs EOF size' }
+  return { native, shape: expected.rows.length + ' × ' + expected.columns.length,
+    stream: streamable ? 'Match' : 'Buffer only' }
 }
 
 async function measure(work, root, name, test) {
@@ -127,15 +136,15 @@ async function measure(work, root, name, test) {
   if (test.full) {
     assert.equal(compile.status, 0, compile.stderr)
     const full = compare(plan, base + '.bin', matrix(test.full(oracle)))
-    direct = 'Matched ' + full.shape
+    direct = full.native ? 'Matched ' + full.shape : full.shape
     stream = full.stream
     // A short tail must not silently drop a record or emit earlier rows.
     const short = input.subarray(0, -1)
     assert.throws(() => parse(short), KaitaiStream.EOFError)
     fs.writeFileSync(base + '.short', short)
-    const failure = invoke(['run', plan, '--backend', 'interp', '--input', base + '.short'])
+    const failure = invoke(['run', plan, '--backend', 'auto', '--input', base + '.short'])
     assert.equal(failure.status, 1, failure.stderr)
-    assert.match(failure.stderr, /truncated|incomplete/)
+    assert.match(failure.stderr, full.native ? /truncated|incomplete/ : /backend_unavailable/)
     assert.equal(failure.stdout, '')
   } else {
     assert.equal(compile.status, 1, 'New upstream support requires a full oracle adapter')

@@ -11,12 +11,10 @@ const TOTAL: &str = "SELECT sum(val) AS total FROM decoded WHERE val > 103;";
 fn compare(sql: &str, bytes: Option<&[u8]>) {
     let q = compile(sql, bytes).unwrap_or_else(|e| panic!("{sql}: {e}"));
     let l = Limits::default();
-    let expected = q.run(Backend::Interpreter, &l).unwrap();
     let actual = q
         .run(Backend::Jit, &l)
         .unwrap_or_else(|e| panic!("{sql}: {e}"));
     assert_eq!(actual.backend, Backend::Jit);
-    assert_eq!(actual.rows, expected.rows, "{sql}");
     let warm = q.run(Backend::Auto, &l).unwrap();
     assert_eq!(warm.cache_hit, Some(true));
     assert_eq!(warm.rows, actual.rows);
@@ -90,7 +88,7 @@ fn signed_decode_and_seed_only() {
 }
 #[test]
 fn overflow_and_resource_limits_do_not_retry() {
-    for b in [Backend::Jit, Backend::Interpreter, Backend::Auto] {
+    for b in [Backend::Jit, Backend::Auto] {
         for sql in [
             "SELECT 2147483647+1",
             "SELECT -2147483648-1",
@@ -131,7 +129,7 @@ fn overflow_and_resource_limits_do_not_retry() {
     }
 }
 #[test]
-fn auto_uses_interpreter_for_other_verified_plans() {
+fn auto_rejects_other_verified_plans_without_fallback() {
     for sql in [
         include_str!("../examples/report.sql"),
         "SELECT 2147483648",
@@ -140,9 +138,10 @@ fn auto_uses_interpreter_for_other_verified_plans() {
     ] {
         let q = compile(sql, None).unwrap();
         assert!(q.run(Backend::Jit, &Limits::default()).is_err());
-        let auto = q.run(Backend::Auto, &Limits::default()).unwrap();
-        assert_eq!(auto.backend, Backend::Interpreter);
-        assert_eq!(auto.rows, q.execute_with(&Limits::default()).unwrap());
+        let error = q.run(Backend::Auto, &Limits::default()).unwrap_err();
+        assert!(error.to_string().contains("backend_unavailable"));
+        let error = q.run(Backend::Interpreter, &Limits::default()).unwrap_err();
+        assert!(error.to_string().contains("backend_unavailable"));
     }
 }
 #[test]

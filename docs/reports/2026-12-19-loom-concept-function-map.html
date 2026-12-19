@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Loom 概念与功能地图 · main 9e1e45d</title>
+<style>
+:root{--bg:#f4f6f8;--paper:#fff;--ink:#17242c;--muted:#5b6b75;--line:#d8e0e5;--blue:#2563eb;--blue-bg:#eaf1ff;--green:#08745e;--green-bg:#e4f4ed;--purple:#7450a8;--purple-bg:#f0eafb;--orange:#a55b13;--orange-bg:#fff1dd;--red:#b13b43;--red-bg:#fff0f0;--gray:#65717a;--gray-bg:#edf0f2;--code:ui-monospace,SFMono-Regular,Consolas,monospace}
+@media(prefers-color-scheme:dark){:root{--bg:#10171b;--paper:#172228;--ink:#e4edf1;--muted:#a8b8c1;--line:#33454f;--blue:#8db4ff;--blue-bg:#1b3154;--green:#83dfbd;--green-bg:#173c32;--purple:#c9a9f3;--purple-bg:#322645;--orange:#ffc37d;--orange-bg:#47321e;--red:#ff9ca4;--red-bg:#48262b;--gray:#b1bdc5;--gray-bg:#263239}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.72 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif}main,header,footer{width:min(1220px,93%);margin:auto}a{color:var(--blue);text-decoration:none}code,.tag,.num,.eyebrow,.idx{font-family:var(--code)}code{font-size:.9em;overflow-wrap:anywhere}h1,h2,h3,h4,p,ul{margin:0}h1,h2,h3{line-height:1.28;text-wrap:balance}h1{font-size:clamp(32px,4.7vw,52px);letter-spacing:-.045em;margin:14px 0 17px}h2{font-size:clamp(23px,2.7vw,30px)}h3{font-size:18px}h4{font-size:15px}ul{padding-left:20px}li+li{margin-top:6px}.muted,small,.sub{color:var(--muted)}small{font-size:13px}header{padding:18px 0;border-bottom:1px solid var(--line);display:flex;justify-content:space-between;gap:18px;align-items:center;flex-wrap:wrap}.brand{font-size:24px;font-weight:750}.brand span{font-size:13px;color:var(--muted);border-left:1px solid var(--line);padding-left:12px;margin-left:6px}nav{display:flex;gap:17px;flex-wrap:wrap}nav a{font-size:13px;color:var(--muted)}.hero{padding:42px 0 34px}.eyebrow{display:flex;gap:14px;flex-wrap:wrap;color:var(--green);font-size:12px;font-weight:650}.hero>p{max-width:990px;color:var(--muted);font-size:clamp(16px,1.8vw,19px)}strong{font-weight:680}.metrics{display:grid;grid-template-columns:repeat(5,1fr);margin-top:26px;border-top:1px solid var(--line);padding-top:20px}.metric{padding:0 18px;border-left:1px solid var(--line)}.metric:first-child{border-left:0;padding-left:0}.num{display:block;color:var(--green);font-size:clamp(24px,3vw,34px);line-height:1.2}.metric strong{display:block;font-size:14px;margin:4px 0}.metric small{display:block;line-height:1.45}section{padding:32px 0 38px;border-top:1px solid var(--line);scroll-margin-top:12px}.secthead{display:flex;align-items:baseline;gap:14px;margin-bottom:12px}.idx{color:var(--green);font-weight:700}.sub{max-width:980px;margin-bottom:20px}.grid{display:grid;grid-template-columns:repeat(2,1fr);gap:16px}.grid.three{grid-template-columns:repeat(3,1fr)}.grid.four{grid-template-columns:repeat(4,1fr)}.card,.box,.node{background:var(--paper);border:1px solid var(--line);border-radius:15px;padding:19px}.card h3,.box h3,.node h3{margin:6px 0 9px}.card p,.box p,.node p,.card li,.box li,.node li{font-size:14px}.card p,.box p,.node p{color:var(--muted)}.tag{display:inline-block;padding:2px 8px;border-radius:6px;background:var(--gray-bg);color:var(--gray);font-size:11px;font-weight:650;white-space:nowrap}.tag.blue{background:var(--blue-bg);color:var(--blue)}.tag.green{background:var(--green-bg);color:var(--green)}.tag.purple{background:var(--purple-bg);color:var(--purple)}.tag.orange{background:var(--orange-bg);color:var(--orange)}.tag.red{background:var(--red-bg);color:var(--red)}.callout{margin-top:18px;padding:16px 18px;border-left:4px solid var(--blue);background:var(--blue-bg);border-radius:0 11px 11px 0}.callout.green{border-color:var(--green);background:var(--green-bg)}.callout.warn{border-color:var(--orange);background:var(--orange-bg)}.callout.red{border-color:var(--red);background:var(--red-bg)}.flow{display:flex;align-items:stretch;gap:8px;margin:20px 0}.flow>.node{flex:1;padding:14px;text-align:center}.flow>.node b{display:block}.arrow{align-self:center;color:var(--muted);font:22px var(--code)}.branches{display:grid;grid-template-columns:repeat(4,1fr);gap:12px}.branch{border-top:4px solid var(--blue)}.branch.greenline{border-top-color:var(--green)}.branch.purpleline{border-top-color:var(--purple)}.branch.orangeline{border-top-color:var(--orange)}.tablewrap{overflow:auto;border:1px solid var(--line);border-radius:13px;background:var(--paper);margin-top:17px}table{border-collapse:collapse;width:100%;min-width:800px;font-size:13.5px}th,td{text-align:left;vertical-align:top;padding:11px 13px;border-bottom:1px solid var(--line)}th{background:var(--gray-bg)}tr:last-child td{border-bottom:0}.legend{display:flex;gap:8px;flex-wrap:wrap;margin:14px 0}.formula{font-family:var(--code);background:var(--paper);border:1px solid var(--line);border-radius:12px;padding:17px;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.65}.glossary{display:grid;grid-template-columns:repeat(2,1fr);gap:0 25px}.term{padding:13px 0;border-bottom:1px solid var(--line)}.term b{display:block;margin-bottom:3px}.term p{font-size:14px;color:var(--muted)}footer{padding:20px 0 32px;border-top:1px solid var(--line);color:var(--muted);font-size:13px;display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap}
+@media(max-width:980px){.metrics{grid-template-columns:repeat(3,1fr);gap:17px}.metric:nth-child(4){border-left:0;padding-left:0}.grid.four,.branches{grid-template-columns:repeat(2,1fr)}.grid.three{grid-template-columns:1fr}.flow{flex-wrap:wrap}.flow>.node{flex-basis:40%}}
+@media(max-width:640px){.metrics{grid-template-columns:1fr 1fr}.metric:nth-child(3){border-left:0;padding-left:0}.grid,.grid.four,.branches,.glossary{grid-template-columns:1fr}.flow{display:grid;grid-template-columns:1fr}.arrow{transform:rotate(90deg);margin:auto}.card,.box,.node{padding:16px}}
+@media print{:root{--bg:#fff;--paper:#fff;--ink:#17242c;--muted:#465a65;--line:#ccd8de;--blue:#174ea6;--green:#08745e;--purple:#7450a8;--orange:#9a5717;--gray:#465a65;--blue-bg:#eef3fb;--green-bg:#e9f5ef;--purple-bg:#f2edf7;--orange-bg:#fff3e2;--red-bg:#fff0f0;--gray-bg:#eef1f3;-webkit-print-color-adjust:exact;print-color-adjust:exact}body{font-size:11px}nav{display:none}main,header,footer{width:100%}header,.hero,section{padding:16px 0}.card,.box,.node,tr,.metric,.term{break-inside:avoid}.metrics{grid-template-columns:repeat(5,1fr)}.grid,.grid.three,.grid.four,.branches{grid-template-columns:repeat(2,1fr)}h1{font-size:30px}.flow{flex-wrap:wrap}.tablewrap{overflow:visible}table{min-width:0;font-size:10px}}
+</style>
+</head>
+<body>
+<header><div class="brand">Loom <span>概念与功能地图</span></div><nav aria-label="章节"><a href="#map">总图</a><a href="#profiles">协议</a><a href="#control">控制面</a><a href="#runtimes">执行</a><a href="#physical">物理层</a><a href="#assurance">验证</a><a href="#glossary">术语</a><a href="#status">边界</a></nav></header>
+<main>
+<div class="hero">
+  <div class="eyebrow"><span>审查版</span><span>main 9e1e45d</span><span>2026-12-19</span><span>不引入差分隐私</span></div>
+  <h1>从计算生产者到可信执行的完整关系图</h1>
+  <p>Loom 当前不是单一 SQL 引擎，而是由多个 <strong>Substrait profile、物理解码扩展、宿主授权模型和执行后端</strong>组成的受限运行时。阅读本图时最重要的原则是：<strong>.substrait 只是文件后缀；不同 Plan profile 和 ExtendedExpression 不能混用。</strong></p>
+  <div class="callout warn"><strong>版本说明：</strong>本图记录 main 9e1e45d 的改造前架构。后续已删除 Lean/K 与通用 Rust Interpreter，并在 DuckDB 中实现“Loom JIT 支持子集 + DuckDB 原生回退”的 execution-provider 垂直切片。最新状态以 <code>.planning/quick/261219-substrait-execution-provider/SUMMARY.md</code> 为准。</div>
+  <div class="metrics">
+    <div class="metric"><span class="num">3+1</span><strong>协议形态</strong><small>3 类 Plan 路径 + ExtendedExpression</small></div>
+    <div class="metric"><span class="num">5</span><strong>类型化物理读取</strong><small>Record / Decode / Indexed / FixedWidth / DecodeScan</small></div>
+    <div class="metric"><span class="num">4</span><strong>后端类别</strong><small>Interpreter / LLVM / DuckDB / Spark</small></div>
+    <div class="metric"><span class="num">4</span><strong>控制阶段</strong><small>验证 → 授权 → 绑定 → 执行与发布</small></div>
+    <div class="metric"><span class="num">0</span><strong>差分隐私</strong><small>当前明确不纳入；形式化仍是 scoped evidence</small></div>
+  </div>
+</div>
+<div class="legend"><span class="tag blue">协议 / 数据表达</span><span class="tag purple">宿主控制</span><span class="tag orange">执行 / 集成</span><span class="tag green">验证证据</span><span class="tag red">限制 / 风险</span><span class="tag">退役 / 外部研究</span></div>
+
+<section id="map"><div class="secthead"><span class="idx">01</span><h2>全局概念关系图</h2></div>
+<p class="sub">纵向是计算从生产到发布的流程，横向是不同协议和后端。MCP 是独立的应用操作网关，不应被理解成通用 SQL/Substrait 执行器。</p>
+<div class="flow">
+  <div class="node"><span class="tag blue">Producers</span><h3>计算生产者</h3><p>loom-sql<br>DuckDB SQL<br>SparkPlanRunner<br>Kaitai / Python / MCP</p></div><div class="arrow">→</div>
+  <div class="node"><span class="tag blue">Wire</span><h3>Substrait 协议</h3><p>Portable Plan<br>L2S1 Plan<br>DuckDB Relational Plan<br>ExtendedExpression</p></div><div class="arrow">→</div>
+  <div class="node"><span class="tag purple">Control</span><h3>宿主控制面</h3><p>结构验证<br>Requirements<br>Host Authorization<br>RunLimits / Binding</p></div><div class="arrow">→</div>
+  <div class="node"><span class="tag orange">Execution</span><h3>受限执行</h3><p>Portable Runtime<br>L2S1 Runtime<br>DuckDB Adapters<br>MCP Gateway</p></div><div class="arrow">→</div>
+  <div class="node"><span class="tag orange">Backends</span><h3>后端与输出</h3><p>Interpreter / LLVM<br>DuckDB / Spark JNI<br>Rows / Arrow IPC<br>Arrow C Data / MCP JSON</p></div>
+</div>
+<div class="callout green"><strong>核心价值：</strong>生产者可以分发小型计算程序，但不能借程序自行获得宿主路径、表、函数、执行器或资源额度。每次执行都重新检查授权与限制。</div>
+<div class="branches">
+  <div class="box branch"><span class="tag blue">Portable</span><h3><code>loom-program/1</code></h3><p>独立 SQL 与 ARM64 分发，支持较广的受限 SELECT、Join、CTE、Record 和 Streaming。</p></div>
+  <div class="box branch greenline"><span class="tag blue">L2S1</span><h3><code>substrait-l2core/1</code></h3><p>统一生产执行 profile，连接 Rust、C ABI、Spark JNI 和宿主 Catalog。</p></div>
+  <div class="box branch orangeline"><span class="tag orange">DuckDB</span><h3>Relational Plan / UDF</h3><p>DuckDB 自己解析并执行 SQL；Loom 负责 Plan 验证、授权、导出、重放或标量 lowering。</p></div>
+  <div class="box branch purpleline"><span class="tag purple">MCP</span><h3>Closed Application IR</h3><p>操作注册、撤销、固定查询和结果发布策略。不是任意 Substrait 或 SQL 的公共入口。</p></div>
+</div>
+</section>
+
+<section id="profiles"><div class="secthead"><span class="idx">02</span><h2>协议与 Profile 地图</h2></div>
+<p class="sub">它们都使用 Substrait 0.110.0 的部分能力，但消息类型、producer、验证器、执行语义和目标环境不同。</p>
+<div class="tablewrap"><table><thead><tr><th>协议 / Profile</th><th>主要生产者</th><th>执行路径</th><th>当前能力</th><th>不能混用</th></tr></thead><tbody>
+<tr><td><code>Plan</code><br><code>loom-program/1</code></td><td><code>loom compile</code><br>独立 loom-sql / Kaitai</td><td>Portable Interpreter、可选 JIT、DuckDB adapter、ARM64</td><td>Project/Filter、INNER/LEFT JOIN、GROUP BY、Sort/LIMIT、受限 CTE 与 recursive sequence、Record/Decode/Streaming</td><td>不是 L2S1；不能直接交给 Spark JNI 或 UDF 入口</td></tr>
+<tr><td><code>Plan</code><br><code>substrait-l2core/1</code></td><td>Rust builder、SparkPlanRunner、其他标准 Plan producer</td><td>L2S1 Interpreter/JIT、C ABI、Spark/JVM</td><td>NamedTable、VirtualTable、ExtensionTable、精确 LocalFiles；Project/Filter、Aggregate、Sort、Streaming 子集</td><td>不是完整 Substrait；Join/Window/Fetch 等按 profile 拒绝</td></tr>
+<tr><td>DuckDB relational <code>Plan</code></td><td>DuckDB bound-plan producer、导出文件、Python bindings</td><td><code>loom_query</code>、<code>loom_compile</code>、<code>loom_plan</code>、<code>loom_plan_bytes</code>、<code>loom_scan</code></td><td>DuckDB SQL 方言：Join、非递归 CTE、子查询、DISTINCT、聚合、Sort/Limit、DATE/DECIMAL 等</td><td>DuckDB 执行，不是 L2S1 解释器；通用 SQL 能力不能外推到其他 profile</td></tr>
+<tr><td><code>ExtendedExpression</code></td><td>Python / 上游 Protobuf expression producer</td><td><code>loom_apply</code>、<code>loom_apply_jit</code>、<code>loom_register</code></td><td>一个 nullable i64 输入输出、i64 算术、least/greatest、受限向量/JIT 执行</td><td><code>loom compile</code> 产生的 Plan 会被拒绝；不是任意 SQL UDF</td></tr>
+</tbody></table></div>
+<div class="callout warn"><strong>审查重点：</strong>当前“协议统一”是统一使用 Substrait 类型系统与部分表达，而不是所有 profile 已共享执行语义。<code>loom compile --target portable/l2s1/udf</code> 这种统一入口目前仍是后续设计，不是现有能力。</div>
+</section>
+
+<section id="control"><div class="secthead"><span class="idx">03</span><h2>宿主控制面与一次执行的生命周期</h2></div>
+<p class="sub">结构合法、宿主授权和执行成功是三个独立决定。验证通过不授予持久权限，BLAKE3 只检测相对变化，不认证生产者。</p>
+<div class="flow">
+  <div class="node"><span class="tag purple">01 Validate</span><h3>结构与语义检查</h3><p>Canonical Protobuf、版本、schema、nullability、关系/表达式、函数 URN/signature、emit、静态大小与深度</p></div><div class="arrow">→</div>
+  <div class="node"><span class="tag purple">02 Authorize</span><h3>宿主授权</h3><p>HostCatalog / HostPolicy、表名、精确文件、函数、backend、MCP operation 与 release policy</p></div><div class="arrow">→</div>
+  <div class="node"><span class="tag purple">03 Bind</span><h3>新鲜输入和预算</h3><p>RunLimits、输入 bytes、digest、LocalFile、StreamOptions、BackendSupport</p></div><div class="arrow">→</div>
+  <div class="node"><span class="tag purple">04 Execute</span><h3>选定后端执行</h3><p>显式 JIT 不静默回退；buffered 失败无部分行；stream 有独立窗口和 poison 语义</p></div><div class="arrow">→</div>
+  <div class="node"><span class="tag purple">05 Release</span><h3>输出与释放</h3><p>Rows、Arrow IPC/C Data、MCP JSON；资源所有权、close、撤销后的结果发布检查</p></div>
+</div>
+<div class="grid three">
+  <div class="box"><span class="tag purple">Host grants</span><h3>宿主拥有</h3><ul><li>表、路径和输入字节</li><li>函数与执行器选择</li><li>steps/input/cells/bytes 等预算</li><li>MCP 操作注册和撤销</li></ul></div>
+  <div class="box"><span class="tag blue">Program carries</span><h3>程序携带</h3><ul><li>关系、表达式和 schema</li><li>物理布局与 typed extension</li><li>逻辑输入名称</li><li>必要的 digest / binding 声明</li></ul></div>
+  <div class="box"><span class="tag red">Not implied</span><h3>不能自行获得</h3><ul><li>任意文件或网络地址</li><li>隐式 catalog / ambient grants</li><li>无限 CPU、内存或输出</li><li>验证后的永久执行权</li></ul></div>
+</div>
+</section>
+
+<section id="runtimes"><div class="secthead"><span class="idx">04</span><h2>执行路径与后端地图</h2></div>
+<div class="tablewrap"><table><thead><tr><th>路径</th><th>解释器 / JIT</th><th>外部集成</th><th>流式与输出</th><th>主要边界</th></tr></thead><tbody>
+<tr><td><strong>Portable Runtime</strong></td><td>有界 Interpreter；可选 LLVM ORC，支持特定记录、投影、过滤和全局聚合</td><td>ARM64 standalone、DuckDB CLI / Native 子集</td><td>增量输入、Interpreter windows、部分 JIT 全局聚合；Rows/JSON</td><td>不是完整 SQL；backend 支持交集不同；显式 backend 失败不能回退</td></tr>
+<tr><td><strong>L2S1 Runtime</strong></td><td>L2S1 Interpreter；JIT 仅支持部分计划，Auto 返回实际 backend</td><td>稳定 C ABI v1、Arrow IPC/C Data、Spark 4 / Java 17 JNI</td><td>Buffered、push/finish、独立 row windows、Arrow batches</td><td>Spark 高层 adapter 会 driver collect；JNI 原生崩溃可终止 JVM；当前不是分布式执行器</td></tr>
+<tr><td><strong>DuckDB relational</strong></td><td>DuckDB 自身执行，Loom 不替代其查询引擎</td><td>SQL inline、Plan export/replay、授权表和物理 scans</td><td>DuckDB result / SQL composition</td><td>SQL 子集之外拒绝；文件授权、extension 和 catalog 属于宿主</td></tr>
+<tr><td><strong>DuckDB scalar UDF</strong></td><td>C++ vector kernels；可选 LLVM JIT</td><td><code>loom_apply</code> / <code>loom_apply_jit</code> / HTTP register</td><td>Nullable i64 vectors、expression cache</td><td>单输入输出、窄表达式集；JIT 与解释器无通用形式化等价证明</td></tr>
+<tr><td><strong>MCP Gateway</strong></td><td>固定 HTTP 或 DuckDB 后端，不是通用计算 profile</td><td>MCP stdio、动态 operation registry、撤销、固定聚合</td><td>MCP JSON / 审核决策</td><td>无通用进程沙箱和身份系统；阈值不能阻止跨版本推断；应用策略不在 Lean 证明内</td></tr>
+</tbody></table></div>
+</section>
+
+<section id="physical"><div class="secthead"><span class="idx">05</span><h2>物理解码与数据格式地图</h2></div>
+<p class="sub">Substrait 负责逻辑计算，typed extensions 负责字节布局。任意游标、变长记录和压缩布局不能仅靠标准 relation 自动获得安全性。</p>
+<div class="flow">
+  <div class="node"><span class="tag blue">Read forms</span><h3>逻辑输入</h3><p>VirtualTable<br>NamedTable<br>ExtensionTable<br>精确 LocalFiles</p></div><div class="arrow">→</div>
+  <div class="node"><span class="tag blue">Typed reads</span><h3>物理扩展</h3><p>RecordInput<br>DecodeInput<br>IndexedScan<br>FixedWidthScan / DecodeScan</p></div><div class="arrow">→</div>
+  <div class="node"><span class="tag purple">Binding</span><h3>宿主绑定</h3><p>输入 bytes / snapshot<br>长度与 BLAKE3<br>span 与 file identity<br>RunLimits</p></div><div class="arrow">→</div>
+  <div class="node"><span class="tag orange">Materialize</span><h3>表格输出</h3><p>Cells / Rows<br>Arrow RecordBatch<br>IPC / C Data<br>DuckDB vectors</p></div>
+</div>
+<div class="tablewrap"><table><thead><tr><th>格式 / 布局</th><th>当前定位</th><th>已有证据</th><th>明确限制</th></tr></thead><tbody>
+<tr><td>RecordInput / Kaitai</td><td>受检记录布局、条件字段、变长和递归结构子集</td><td>官方 Kaitai 对照、有限真实 producer 样本、流式与 native 差分</td><td>不是通用 Kaitai 执行器；兼容率和样本不能外推到全部真实格式</td></tr>
+<tr><td>Parquet / Lance</td><td>物理 span、IndexedScan、DuckDB 查询和 sidecar</td><td>版本 fixture、行/digest/snapshot 对照</td><td>仅限注册的布局与压缩/编码组合；不是任意文件读取</td></tr>
+<tr><td>SafeTensors</td><td>模型 tensor 元数据与 FixedWidth/Indexed 投影</td><td>MiniLM 真实 checkpoint、原生 SDK 对照</td><td>不等于通用模型执行或任意 tensor 运算</td></tr>
+<tr><td>FooZip / DecodeScan</td><td>特定整数 recurrence、delta decoder 和 LLVM</td><td>解释器/JIT/SQL 对照</td><td>专用窄解码器，不是通用压缩格式</td></tr>
+<tr><td>MCAP</td><td>M1 容器与未压缩 chunk 检查</td><td>官方 rosbag2 uncompressed fixture、CRC 与原始记录 hash</td><td>不做 zstd/LZ4、CDR/Twist、完整消息查询或索引剪枝</td></tr>
+<tr><td>Vortex</td><td>隔离的 metadata/native comparison ingress</td><td>有限 metadata 和 reader facts</td><td>没有 DuckDB Vortex producer；不是生产通用 Vortex 执行路径</td></tr>
+</tbody></table></div>
+</section>
+
+<section id="assurance"><div class="secthead"><span class="idx">06</span><h2>验证与证据地图</h2></div>
+<p class="sub">不同证据不能简单叠加成端到端证明。模型定理、Rust 检查、有限差分和外部 oracle 各自有明确边界。</p>
+<div class="grid four">
+  <div class="card"><span class="tag green">Model-proved</span><h3>Lean 4</h3><ul><li>L2S1 normalized VirtualTable / Filter / Project</li><li>整数、Boolean、NULL、schema 和预算</li><li>成功 bounded → reference 的单向蕴含</li><li>Indexed ranges / FSST output bounds</li></ul></div>
+  <div class="card"><span class="tag green">K oracle</span><h3>独立 K semantics</h3><ul><li>L2S1 同一受限语义切片</li><li>20 个真实 Plan 共享向量</li><li>K/Rust values/status/steps</li><li>Rust/Lean rows/steps/cells/schema</li></ul></div>
+  <div class="card"><span class="tag green">Implementation evidence</span><h3>测试与差分</h3><ul><li>Portable backend conformance</li><li>DuckDB SQL 与 TPC-H SF 0.01 22/22</li><li>Kaitai 官方对照与 MCAP oracle</li><li>C ABI / JNI / streaming 生命周期测试</li></ul></div>
+  <div class="card"><span class="tag red">Outside proofs</span><h3>未覆盖</h3><ul><li>Protobuf / Rust 端到端 refinement</li><li>Aggregate/Sort/Streaming 新能力</li><li>LLVM、Arrow ABI、JNI、格式 readers</li><li>MCP 应用策略与所有侧信道</li></ul></div>
+</div>
+<div class="callout red"><strong>准确声明：</strong>Loom 是“具有 scoped formal assurance 的受限运行时”，不是已经证明 K ≡ Lean ≡ Rust ≡ JIT，也不是整个 MCP、Spark 或 DuckDB 系统已经完成形式化验证。</div>
+<div class="grid">
+  <div class="box"><span class="tag">外部研究，未并入 main</span><h3>Noninterference / counts-only</h3><p>本地 Demo 讨论了 SUM + COUNT 恢复 AVG 的权限矛盾及特定抽象模型下的非干扰性。它不属于当前 main 的正式证据基线，也不证明 Rust/DuckDB/MCP 的端到端信息流安全。</p></div>
+  <div class="box"><span class="tag red">明确不引入</span><h3>Differential Privacy</h3><p>当前架构不加入噪声机制、ε 预算、敏感度或 DP 组合账本。精确授权、结构/执行检查与 scoped Noninterference 研究和 DP 是不同问题。</p></div>
+</div>
+</section>
+
+<section id="glossary"><div class="secthead"><span class="idx">07</span><h2>核心概念速查</h2></div>
+<div class="glossary">
+  <div class="term"><b>Substrait</b><p>跨引擎的关系计算与表达式协议。合法 Plan 不代表 Loom 支持执行。</p></div>
+  <div class="term"><b>Profile</b><p>Loom 对某类 Substrait 消息定义的受限接受与执行规则，例如 <code>loom-program/1</code>、<code>substrait-l2core/1</code>。</p></div>
+  <div class="term"><b>L2S1</b><p>新的统一生产执行 profile。不是旧 L2Core 的改名，也不覆盖全部 Substrait。</p></div>
+  <div class="term"><b>Portable Program</b><p>由独立 loom-sql/Kaitai 编译的 <code>loom-program/1</code> 计划，面向本地、ARM 和多后端执行。</p></div>
+  <div class="term"><b>ExtendedExpression</b><p>Substrait 标量表达式消息，服务 DuckDB UDF/JIT；与关系 Plan 是不同 top-level message。</p></div>
+  <div class="term"><b>Typed Physical Extension</b><p>RecordInput、DecodeInput、IndexedScan 等注册消息，负责具体字节布局与解码。</p></div>
+  <div class="term"><b>HostCatalog / HostPolicy</b><p>宿主对表名、输入、函数、backend 和策略的授权入口，每次调用重新生效。</p></div>
+  <div class="term"><b>RunLimits / StreamOptions</b><p>宿主提供的 steps、input、output、scratch 和流式窗口/记录等限制。</p></div>
+  <div class="term"><b>Binding / Sidecar</b><p>把计划身份、输入范围、长度和 BLAKE3 digest 绑定起来；不提供生产者身份认证。</p></div>
+  <div class="term"><b>Buffered execution</b><p>完整成功后才发布结果，失败不返回前缀行。</p></div>
+  <div class="term"><b>Streaming windows</b><p>按独立源行区间发布早期结果；不是默认累计聚合，失败会话会 poison。</p></div>
+  <div class="term"><b>Backend Independence</b><p>明确选择的 backend 必须执行或报错，不能静默换成另一个 backend；Auto 才允许选择。</p></div>
+  <div class="term"><b>Arrow IPC / C Data</b><p>Arrow 的序列化传输与进程内 C ABI 数据接口。C Data 的指针和生命周期不在现有 Lean 证明内。</p></div>
+  <div class="term"><b>Spark JNI</b><p>Java 17 通过 JNI 调用 L2S1 C ABI。当前是嵌入式执行切片，不是通用分布式 Spark 加速器。</p></div>
+  <div class="term"><b>MCP Closed IR</b><p>应用层固定操作描述，例如 sum、order.status；由独立注册、撤销和发布策略控制。</p></div>
+  <div class="term"><b>Noninterference</b><p>公开输入不变时，秘密变化不能改变可观察轨迹的信息流安全概念；当前仅有外部局部 Demo。</p></div>
+  <div class="term"><b>Differential Privacy</b><p>随机化输出分布的隐私框架，涉及敏感度、ε 和组合预算；本图明确不采用。</p></div>
+  <div class="term"><b>Scoped Formal Assurance</b><p>对明确模型和子集提供通用定理，同时保留 Rust、原生代码和外部接口的证明缺口。</p></div>
+</div>
+</section>
+
+<section id="status"><div class="secthead"><span class="idx">08</span><h2>退役边界与当前工程状态</h2></div>
+<div class="grid">
+  <div class="box"><span class="tag">Retired</span><h3>已经退出当前生产路径</h3><ul><li>L2Core statement interpreter、旧 Kernel 和 legacy container</li><li>L2IR、LIX1、自定义 scalar wire format、旧 .loom 容器</li><li>旧 reference-only L2Core Rust/K/Lean 实现和兼容回退</li><li>旧裸/bound Kernel artifact；要求重新生成标准 Substrait</li></ul></div>
+  <div class="box"><span class="tag red">main 9e1e45d</span><h3>当前发布阻塞</h3><ul><li>主 CI：K job 缺少 Lean；Build/Clippy 有 8 个 lint 错误</li><li>Spark JNI CI：安装阶段找不到未版本化的 libmlir-dev</li><li>初版 Spark slice 曾通过 CI，最新 Arrow C Data 扩展尚需完整绿色验证</li><li>当前仍定位 experimental，不能等同生产成熟度</li></ul></div>
+</div>
+<div class="callout warn"><strong>建议审查顺序：</strong>先确认四种协议边界是否接受，再确认宿主授权是否统一，随后决定 L2S1 与 Portable 的收敛方式，最后评估真实 MCAP/PCAP、Spark 分区执行、Arrow/JNI 内存安全及证明扩展。不要把继续增加新后端置于这些基础问题之前。</div>
+</section>
+</main>
+<footer><span>Loom · 概念与功能地图 · 基于 main 9e1e45d</span><span>自包含 HTML · 无外部依赖 · 不引入差分隐私</span></footer>
+</body>
+</html>

@@ -9,20 +9,21 @@ are needed. The expected values are maintained by hand.
 The [Rust adapter](../contrib/sql-ext/tests/conformance.rs) runs the same
 cases against each requested backend. It also checks that preflight support
 agrees with the manifest's expected backend refusals before execution.
-From the repository root, run the
-device interpreter without the SQL or Kaitai frontends.
+From the repository root, run the no-JIT loader and malformed-plan checks
+without the SQL or Kaitai frontends. Execution cases require an explicit native
+backend; unsupported plans return `backend_unavailable`.
 
 ```sh
 cargo test --locked --release -p loom-sql --no-default-features --features portable --test conformance
 ```
 
-For all four executors, install shared LLVM, a trusted DuckDB CLI and the
+For all three native executors, install shared LLVM, a trusted DuckDB CLI and the
 DuckDB 1.5.3 C library. Set `DUCKDB_LIBRARY` to its absolute path.
 Set `LLVM_CONFIG` if the build cannot find `llvm-config`. The DuckDB test
 uses the same opt-in pair of features as the
 [backend parity tests](../contrib/sql-ext/tests/backend_parity.rs). A
 missing CLI fails that test. You can add `--no-default-features` to run
-all four executors without either frontend.
+all three executors without either frontend.
 
 ```sh
 DUCKDB_CLI="$PWD/.tools/duckdb" cargo test --locked --release -p loom-sql --features jit,duckdb,duckdb-native --test conformance
@@ -41,12 +42,12 @@ DUCKDB_CLI="$PWD/.tools/duckdb" cargo test --locked --release -p loom-sql --feat
    The fixed plan reads 16-byte mixed-endian records with a temperature
    range check. Each row costs 12 steps, including the hidden group.
    The variable plan reads a temperature, a length-prefixed payload
-   and a humidity value for 16 steps per row. The interpreter and LLVM
-   also run it with [incremental input](../docs/program-distribution.md#stream-files-and-pipes).
+   and a humidity value for 16 steps per row. LLVM also runs it with
+   [incremental input](../docs/program-distribution.md#stream-files-and-pipes).
    The [Kaitai corpus](kaitai/README.md) tests upstream KSY compatibility separately.
-   The packets plan composes a nested Kaitai layout and SQL. The interpreter
-   decodes mixed-endian, bit-packed, conditional and variable-width fields.
-   Its computed field requires an arithmetic grant even though the SQL only
+   The packets plan composes a nested Kaitai layout and SQL. It validates
+   mixed-endian, bit-packed, conditional and variable-width fields but has no
+   current native execution backend. Its computed field requires an arithmetic grant even though the SQL only
    aggregates temperatures.
    Temperature returns raw readings in input order. Sensor filters and
    aggregates. Delta reads one signed little-endian 32-bit word followed

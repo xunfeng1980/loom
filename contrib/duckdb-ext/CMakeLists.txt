@@ -37,13 +37,18 @@ FetchContent_MakeAvailable(duckdb_headers)
 # Step 1: cargo build trigger — ensures the extension staticlib is fresh before link.
 # D-03: the staticlib must be rebuilt before the C++ extension links against it.
 # ---------------------------------------------------------------------------
+option(LOOM_UDF_JIT "Compile verified scalar expressions, decode programs and L2S1 plans with LLVM" OFF)
+set(LOOM_DUCKDB_FEATURES --no-default-features)
+if(LOOM_UDF_JIT)
+    list(APPEND LOOM_DUCKDB_FEATURES --features loom-ffi/jit)
+endif()
 add_custom_target(loom_duckdb_build ALL
     BYPRODUCTS "${LIBLOOM_DUCKDB}"
-    COMMAND cargo build -p loom-duckdb --release --locked --no-default-features
+    COMMAND cargo build -p loom-duckdb --release --locked ${LOOM_DUCKDB_FEATURES}
             --target-dir "${WORKSPACE_ROOT}/target"
             --manifest-path "${WORKSPACE_CARGO_TOML}"
     WORKING_DIRECTORY "${WORKSPACE_ROOT}"
-    COMMENT "Building libloom_duckdb.a (SQL adapter and shared runtime, Rust JIT excluded)"
+    COMMENT "Building libloom_duckdb.a (SQL adapter and shared runtime)"
 )
 
 # ---------------------------------------------------------------------------
@@ -66,8 +71,7 @@ if(LOOM_UDF_BENCHMARK)
 endif()
 
 # The optional JIT consumes the same verified instruction stream as loom_apply.
-# Keep LLVM headers and linkage out of the Rust staticlib and default build.
-option(LOOM_UDF_JIT "Compile verified scalar expressions and decode programs with LLVM ORC" OFF)
+# Keep LLVM headers and linkage out of the default build.
 if(LOOM_UDF_JIT)
     find_program(LOOM_LLVM_CONFIG NAMES llvm-config-22 llvm-config llvm-config-21 llvm-config-20 REQUIRED)
     execute_process(COMMAND "${LOOM_LLVM_CONFIG}" --includedir
@@ -78,7 +82,11 @@ if(LOOM_UDF_JIT)
         message(FATAL_ERROR "LOOM_UDF_JIT requires the shared libLLVM library from llvm-config")
     endif()
     message(STATUS "Loom scalar JIT: ${llvm_library}")
-    target_sources(loom_loadable_extension PRIVATE loom_udf_jit.cpp loom_decode_jit.cpp)
+    target_sources(loom_loadable_extension PRIVATE
+        loom_udf_jit.cpp
+        loom_decode_jit.cpp
+        loom_execution_provider.cpp
+    )
     target_compile_definitions(loom_loadable_extension PRIVATE LOOM_UDF_JIT)
     target_include_directories(loom_loadable_extension SYSTEM PRIVATE "${llvm_include}")
     target_link_libraries(loom_loadable_extension PRIVATE "${llvm_library}")

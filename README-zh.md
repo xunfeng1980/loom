@@ -3,7 +3,7 @@
   Loom
 </h1>
 
-<p align="center"><a href="docs/runtime.md#what-the-host-must-check">验证</a>并执行 Substrait 查询计划、表达式和解码程序。</p>
+<p align="center"><a href="docs/runtime.md#what-the-host-must-check">策略治理、有界执行</a> Substrait 查询计划、表达式和解码程序。</p>
 
 <p align="center">
   <a href="docs/cli.md">快速上手</a> ·

@@ -5,6 +5,7 @@ use loom_sql::{
 const PLAN: &[u8] = include_bytes!("fixtures/analyze.substrait");
 const DATA: &[u8] = include_bytes!("../../../assets/program-distribution/sensor.bin");
 
+#[cfg(feature = "jit")]
 #[test]
 fn grants_and_exact_overloads_are_host_owned_and_rechecked() {
     let p = Program::load(PLAN).unwrap();

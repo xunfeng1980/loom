@@ -1,32 +1,34 @@
 # Run a Substrait program with the Loom CLI
 
 From the repository root, use the [pinned Rust toolchain](../rust-toolchain.toml).
-The standalone CLI runs without DuckDB or LLVM.
+The standalone CLI validates and inspects plans without DuckDB or LLVM.
+Executing a supported L2S1 plan requires a JIT build.
 
 ```sh
-cargo build --release --locked -p loom-cli
-target/release/loom run assets/quickstart.substrait
+cargo build --release --locked -p loom-cli --features jit
+target/release/loom run assets/int32-pair.substrait --input assets/program-distribution/sensor.bin
 ```
 
-The quickstart is an L2S1 `VirtualTable` plan: its rows are values in the
-Substrait relation, so it needs no input grant. `loom run` validates the
-`substrait-l2core/1` profile, applies host limits and emits buffered JSON rows.
-Validation, authorization and execution failures return a nonzero status.
+`loom run` validates the `substrait-l2core/1` profile, applies host limits and
+emits buffered JSON rows when JIT supports the plan. Without JIT, or for an
+unsupported shape, it returns `backend_unavailable`. Validation, authorization
+and execution failures return a nonzero status and no buffered rows.
 
 Use [`loom compile` and `loom run`](program-distribution.md) to ship a reusable
 query to an ARM64 Linux device without a SQL parser. On a development host,
 [compare the same plan](program-distribution.md#choose-an-executor-on-the-development-machine)
-with `--backend interp|jit|duckdb`. The [native vector example](program-distribution.md#run-fixed-records-on-native-backends)
+with `--backend jit|duckdb`. The [native vector example](program-distribution.md#run-fixed-records-on-native-backends)
 uses `--backend duckdb-native`.
 
 Use [`loom compile analyze.sql --schema sensor.ksy -o analyze.substrait`](kaitai.md)
 to package a Kaitai reader and SQL together. Use [`loom run --input -`](program-distribution.md#stream-files-and-pipes)
-for stdin or `--stream` for incremental file reads. The interpreter can publish
-JSON results before EOF with `--window-rows N`. The default `--output-format
-legacy` preserves the original JSON lines. Streaming callers can opt into
-`--output-format windows-v1` for versioned `window`, `end` and `error` NDJSON
-events with source-row ranges and an explicit terminal state. See the
-[window output contract](program-distribution.md#window-event-output).
+for stdin or `--stream` for incremental file reads on a supported JIT streaming
+plan. JIT publishes one result after successful EOF and does not support row
+windows. `--window-rows N` returns `backend_unavailable`. The default
+`--output-format legacy` preserves the original JSON lines. Streaming callers
+can opt into `--output-format windows-v1` for versioned `window`, `end` and
+`error` NDJSON events with source-row ranges and an explicit terminal state. See
+the [window output contract](program-distribution.md#window-event-output).
 
 Use [`loom inspect`](program-distribution.md#check-host-permissions-and-data-errors)
 on the host or device to list supported backends and input limits along with
@@ -84,4 +86,4 @@ valid field reference can still select the wrong meaning; validate the result
 schema and provenance separately. NamedTable authorization, physical input
 identity, function grants, backend selection and cumulative limits remain
 host-owned on every run. Buffered execution publishes no rows on failure;
-explicit streaming windows follow their separate publication contract.
+JIT streaming publishes its single result only after a successful EOF.

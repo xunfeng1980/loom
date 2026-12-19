@@ -32,5 +32,5 @@ or [build the DuckDB extension](duckdb.md) to query files with SQL.
 
 - [Produce Substrait plans and typed physical reads](substrait.md)
 - [Understand the runtime, C API and trust boundaries](runtime.md)
-- [Reproduce the Lean and K checks](../contrib/kloom/docs/SEMANTICS.md)
+- [Run the runtime validation gate](../scripts/runtime-validation-test.sh)
 - [Run decoder benchmarks](../benchmarks/decoder/README.md)

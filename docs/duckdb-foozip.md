@@ -215,4 +215,4 @@ Use `--before PATH` and `--no-jit PATH` to run those optional controls.
   runtime currently supports fixed numbers of bytes per first and subsequent
   row, little-endian scalar reads, addition, subtraction and XOR. Variable
   length codes and dictionary back-references require more primitives.
-  This new lowering has regression tests and no dedicated formal proof.
+  This lowering has runtime regression tests.

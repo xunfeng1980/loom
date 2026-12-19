@@ -6,16 +6,14 @@
 //! 1. Parses the crate for `#[no_mangle] pub extern "C"` functions.
 //! 2. Emits a C header to `include/loom.h`.
 //!
-//! # What this must NOT do
-//!
-//! No Arrow FFI types cross the sidecar C ABI boundary — sidecar operations
-//! only deal with raw byte pointers.  The generated header needs no forward
-//! declarations or Arrow struct exclusions.
+//! Arrow C Data roots are forward-declared as opaque C structs. Only the L2S1
+//! C Data APIs expose them; sidecar operations use raw byte pointers.
 
 fn main() {
     // Re-run this build script only when the FFI source or config changes.
     println!("cargo:rerun-if-changed=src/ffi.rs");
     println!("cargo:rerun-if-changed=src/l2s1.rs");
+    println!("cargo:rerun-if-changed=src/l2s1_carray.rs");
     println!("cargo:rerun-if-changed=src/plan.rs");
     println!("cargo:rerun-if-changed=src/scan.rs");
     println!("cargo:rerun-if-changed=src/indexed_scan.rs");

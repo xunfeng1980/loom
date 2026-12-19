@@ -174,7 +174,12 @@ fn input<'a>(q: &'a Query, pinned: Option<&program::Program>) -> Result<(&'a [u8
     Ok((data, rows))
 }
 
-fn bind<'a>(q: &'a Query, layout: &Layout, limits: &Limits) -> Result<(Source<'a>, usize)> {
+fn bind<'a>(
+    q: &'a Query,
+    layout: &Layout,
+    limits: &Limits,
+    allow_empty: bool,
+) -> Result<(Source<'a>, usize)> {
     match layout {
         Layout::Values(n) => {
             let n = *n;
@@ -208,9 +213,13 @@ fn bind<'a>(q: &'a Query, layout: &Layout, limits: &Limits) -> Result<(Source<'a
         }
         Layout::Records(layout) => {
             let data = q.input.context("missing record input")?;
-            let rows = layout
-                .rows(data.len(), limits.max_steps)
-                .map_err(anyhow::Error::msg)?;
+            let rows = if data.is_empty() && allow_empty {
+                0
+            } else {
+                layout
+                    .rows(data.len(), limits.max_steps)
+                    .map_err(anyhow::Error::msg)?
+            };
             Ok((Source::Bytes(data), rows))
         }
         Layout::Variable(layout) => {
@@ -415,7 +424,7 @@ pub(crate) fn preflight(q: &Query) -> Result<Kernel> {
             let update = if op == "count" {
                 e.temp(format!("add i64 {acc}, 1"))
             } else if op == "avg" {
-                // Preserve the interpreter's exact order of binary64 additions
+                // Preserve the checked execution order of binary64 additions
                 // across chunks, even after the running sum exceeds 2^53.
                 // Keep the existing ABI by storing the accumulator's bit pattern.
                 let sum = e.temp(format!("bitcast i64 {acc} to double"));
@@ -541,9 +550,12 @@ pub(super) fn run(q: &Query, limits: &Limits) -> Result<Execution> {
             &local
         }
     };
-    let (source, rows) = bind(q, &kernel.layout, limits)?;
+    let (source, rows) = bind(q, &kernel.layout, limits, !kernel.aggregate)?;
     if !matches!(kernel.layout, Layout::Variable(_)) {
-        ensure!(rows > 0 && rows <= limits.max_steps, "step budget exceeded");
+        ensure!(
+            (rows > 0 || matches!(kernel.layout, Layout::Records(_))) && rows <= limits.max_steps,
+            "step budget exceeded"
+        );
     }
     let width = kernel.width;
     let aggregate = kernel.aggregate;
@@ -586,6 +598,8 @@ pub(super) fn run(q: &Query, limits: &Limits) -> Result<Execution> {
             out.truncate(progress.rows * (width + 1));
         }
         progress.hit
+    } else if rows == 0 && matches!(kernel.layout, Layout::Records(_)) {
+        false
     } else {
         engine::invoke(kernel, &source, rows, &mut out, 0)?
     };
@@ -662,13 +676,8 @@ mod tests {
             plan.execution_behavior = template.execution_behavior;
             let program = Program::load(&plan.encode_to_vec())?;
             assert!(program.prepare(Backend::Jit).is_err());
-            let auto = program.prepare(Backend::Auto)?;
-            assert_eq!(auto.backend(), Backend::Interpreter);
-            assert_eq!(
-                auto.run(Some(&7i32.to_le_bytes()), &Limits::default())?
-                    .rows,
-                [[Cell::Int(7)]]
-            );
+            let error = program.prepare(Backend::Auto).unwrap_err();
+            assert!(error.to_string().contains("backend_unavailable"));
         }
         Ok(())
     }

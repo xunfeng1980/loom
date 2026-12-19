@@ -105,19 +105,25 @@ async function check(work) {
         fs.writeFileSync(shortPath, short)
         if (truncation.category.startsWith('valid-empty')) {
           assert.equal(parse(short).records.length, 0)
-          const empty = shared.invoke(['run', plan, '--backend', 'interp', '--input', shortPath])
-          assert.equal(empty.status, truncation.loomStatus, empty.stderr)
-          if (empty.status === 0) assert.deepEqual(JSON.parse(empty.stdout).rows, [])
-          else {
+          const empty = shared.invoke(['run', plan, '--backend', 'auto', '--input', shortPath])
+          if (result.native) {
+            assert.equal(empty.status, truncation.loomStatus, empty.stderr)
+            if (empty.status === 0) assert.deepEqual(JSON.parse(empty.stdout).rows, [])
+            else {
+              assert.equal(empty.stdout, '')
+              assert.match(empty.stderr, /truncated|incomplete/)
+            }
+          } else {
+            assert.equal(empty.status, 1, empty.stderr)
             assert.equal(empty.stdout, '')
-            assert.match(empty.stderr, /truncated|incomplete/)
+            assert.match(empty.stderr, /backend_unavailable/)
           }
         } else {
           assert.throws(() => parse(short), KaitaiStream.EOFError, truncation.label)
-          const failure = shared.invoke(['run', plan, '--backend', 'interp', '--input', shortPath])
-          assert.equal(failure.status, truncation.loomStatus, failure.stderr)
+          const failure = shared.invoke(['run', plan, '--backend', 'auto', '--input', shortPath])
+          assert.equal(failure.status, result.native ? truncation.loomStatus : 1, failure.stderr)
           assert.equal(failure.stdout, '', truncation.label + ' emitted rows')
-          assert.match(failure.stderr, /truncated|incomplete/, truncation.label)
+          assert.match(failure.stderr, result.native ? /truncated|incomplete/ : /backend_unavailable/, truncation.label)
           truncationCount++
         }
       }
@@ -125,7 +131,7 @@ async function check(work) {
       const rejected = expected.truncations.filter(item => item.category === 'unexpected-eof').length
       const validEmpty = expected.truncations.some(item => item.category.startsWith('valid-empty'))
       report.push('| [' + entry.id + '](real/manifest.json) | ' + evidence + ' | ' + input.length +
-        ' | Matched ' + result.shape + ' | Matched | ' + rejected + ' rejected' +
+        (result.native ? ' | Matched ' : ' | ') + result.shape + ' | Matched | ' + rejected + ' rejected' +
         (validEmpty ? '; empty official-valid/Loom rejected' : '') + ' | ' + result.stream + ' |')
     } catch (error) {
       throw new Error(entry.id, { cause: error })

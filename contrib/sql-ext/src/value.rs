@@ -4,9 +4,11 @@ use crate::Query;
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Serialize, Serializer};
 use std::{cmp::Ordering, sync::Arc};
+#[cfg(feature = "jit")]
+use substrait_prost::expression::literal::LiteralType as L;
 use substrait_prost::{
     expression::{
-        field_reference::ReferenceType::DirectReference, literal::LiteralType as L,
+        field_reference::ReferenceType::DirectReference,
         reference_segment::ReferenceType::StructField, RexType,
     },
     extensions::simple_extension_declaration::MappingType,
@@ -93,14 +95,17 @@ impl Cell {
         valid || (matches!(self, Null) && nullability == Nullability::Nullable as i32)
     }
 
+    #[cfg(feature = "jit")]
     pub(crate) fn float(v: f32) -> Result<Self> {
         ensure!(v.is_finite(), "REAL overflow");
         Ok(Float(Real32(if v == 0.0 { 0 } else { v.to_bits() })))
     }
+    #[cfg(any(feature = "jit", feature = "duckdb", feature = "duckdb-native"))]
     pub(crate) fn double(v: f64) -> Result<Self> {
         ensure!(v.is_finite(), "DOUBLE overflow");
         Ok(Double(Real(if v == 0.0 { 0 } else { v.to_bits() })))
     }
+    #[cfg(feature = "jit")]
     fn binary(self, r: Self, sig: &str) -> Result<Self> {
         let op = sig.split_once(':').context("invalid signature")?.0;
         match op {
@@ -167,33 +172,6 @@ pub(crate) fn index(x: &Expression) -> Result<usize> {
     };
     Ok(usize::try_from(f.field)?)
 }
-pub(crate) fn expression_steps(x: &Expression) -> Result<usize> {
-    fn visit(x: &Expression, steps: &mut usize) -> Result<()> {
-        *steps = steps.checked_add(1).context("expression step overflow")?;
-        match x.rex_type.as_ref().context("missing expression")? {
-            RexType::Literal(_) | RexType::Selection(_) => {}
-            RexType::Cast(c) => visit(c.input.as_deref().context("missing cast input")?, steps)?,
-            RexType::IfThen(i) => {
-                for branch in &i.ifs {
-                    visit(branch.r#if.as_ref().context("missing condition")?, steps)?;
-                    visit(branch.then.as_ref().context("missing branch")?, steps)?;
-                }
-                visit(i.r#else.as_deref().context("missing ELSE")?, steps)?;
-            }
-            RexType::ScalarFunction(f) => {
-                for a in &f.arguments {
-                    visit(argument(a)?, steps)?;
-                }
-            }
-            _ => bail!("unsupported expression"),
-        }
-        Ok(())
-    }
-    let mut steps = 0;
-    visit(x, &mut steps)?;
-    Ok(steps)
-}
-
 impl Query<'_> {
     pub(crate) fn signature(&self, anchor: u32) -> Result<&str> {
         let Some(MappingType::ExtensionFunction(f)) = self
@@ -216,6 +194,7 @@ impl Query<'_> {
             .0)
     }
 
+    #[cfg(feature = "jit")]
     pub(crate) fn eval(&self, x: &Expression, row: &[Cell]) -> Result<Cell> {
         match x.rex_type.as_ref().context("missing expression")? {
             RexType::Literal(l) => match &l.literal_type {

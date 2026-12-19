@@ -95,9 +95,7 @@ impl Program {
         self.query.columns()
     }
     pub fn run(&self, input: Option<&[u8]>, limits: &Limits) -> Result<Vec<Vec<Cell>>> {
-        Ok(self
-            .run_with_backend(input, Backend::Interpreter, limits)?
-            .rows)
+        Ok(self.run_with_backend(input, Backend::Auto, limits)?.rows)
     }
 
     pub fn run_with_backend(

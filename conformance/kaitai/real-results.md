@@ -9,7 +9,7 @@ An empty utmp is a valid zero-record input to the official parser; Loom rejects 
 
 | Case | Evidence | Bytes | Original KSY | Independent native reader | Structural truncations | 1-byte stream |
 | --- | --- | ---: | --- | --- | ---: | --- |
-| [udp/isolated-test-net](real/manifest.json) | tool-generated producer | 35 | Matched 1 × 5 | Matched | 5 rejected | Match |
-| [stl/numpy-stl-tetrahedron](real/manifest.json) | tool-generated producer | 284 | Matched 4 × 15 | Matched | 5 rejected | Match |
-| [shapefile_index/natural-earth-110m-countries](real/manifest.json) | real-world | 1516 | Matched 177 × 19 | Matched | 5 rejected | Match |
-| [glibc_utmp/fictional-multi](real/manifest.json) | tool-generated producer | 1152 | Matched 3 × 12 | Matched | 4 rejected; empty official-valid/Loom rejected | Match |
+| [udp/isolated-test-net](real/manifest.json) | tool-generated producer | 35 | No JIT (1 × 5) | Matched | 5 rejected | — |
+| [stl/numpy-stl-tetrahedron](real/manifest.json) | tool-generated producer | 284 | No JIT (4 × 15) | Matched | 5 rejected | — |
+| [shapefile_index/natural-earth-110m-countries](real/manifest.json) | real-world | 1516 | No JIT (177 × 19) | Matched | 5 rejected | — |
+| [glibc_utmp/fictional-multi](real/manifest.json) | tool-generated producer | 1152 | No JIT (3 × 12) | Matched | 4 rejected; empty official-valid/Loom rejected | — |

@@ -507,19 +507,12 @@ mod tests {
     }
 
     #[test]
-    fn rust_and_lean_fsst_windows() {
+    fn fsst_windows_check_validation_and_projection() {
         use arrow_array::BinaryArray;
         use loom_ir_core::indexed::{Field as PlanField, Group};
         use loom_ir_core::sidecar::compute_chunk_hash;
-        use std::{
-            io::Write,
-            process::{Command, Stdio},
-        };
 
-        // Run the real plan validator, binding and Arrow projection. The
-        // Lean process below receives exactly these table positions, row
-        // endpoints, codes and observed results, all numeric test data.
-        let mut checks = String::new();
+        // Run the real plan validator, binding and Arrow projection.
         for (codes, ends, rows, table_at, expected) in [
             (
                 vec![0, 255, 255, 255, 0],
@@ -589,28 +582,10 @@ mod tests {
                 None
             };
             assert_eq!(observed, expected, "codes={codes:?} ends={ends:?}");
-            let run = format!("({{data := ⟨{FSST_TABLE_SIZE}, {width}⟩, table := {table_at}, rows := {rows}, ends := {ends:?}}} : Indexed.Run)");
-            let result = observed.map_or("none".to_owned(), |v| format!("some {v:?}"));
-            checks.push_str(&format!("\n#guard Indexed.Run.valid {run} {size} == {accepted}\n#guard Indexed.decodeRun {run} {size} [[97,98]] {codes:?} 0 == {result}\n"));
         }
         let symbols = Symbols::parse(table()).unwrap();
         let mut full = vec![0; MAX_VECTOR_BYTES as usize - 1];
         assert!(symbols.append(&[0], &mut full).is_err());
         assert_eq!(full.len(), MAX_VECTOR_BYTES as usize - 1);
-        if std::env::var("LOOM_PARITY").as_deref() == Ok("lean") {
-            let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-            let model = fs::read_to_string(root.join("contrib/kloom/formal/Indexed.lean")).unwrap();
-            let mut child = Command::new("lean")
-                .args(["-DwarningAsError=true", "--stdin"])
-                .current_dir(root)
-                .stdin(Stdio::piped())
-                .spawn()
-                .unwrap();
-            write!(child.stdin.take().unwrap(),"{model}\n#guard Indexed.maxBytes == {MAX_VECTOR_BYTES}\n#guard Indexed.tableBytes == {FSST_TABLE_SIZE}\n{checks}").unwrap();
-            assert!(
-                child.wait().unwrap().success(),
-                "Lean indexed model disagrees with Rust"
-            );
-        }
     }
 }

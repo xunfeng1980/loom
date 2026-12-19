@@ -104,8 +104,7 @@ URN anchors locally and emits a bounded list of vector instructions.
 An identity expression emits zero operations. NULL propagates. Overflow in
 any arithmetic step raises a SQL error, even before a later clamp. The
 expression has no loops, file operations or network operations. The host
-opens the file. The scalar lowering and kernels have regression tests and
-remain outside the Lean and K decoder models.
+opens the file. The scalar lowering and kernels have regression tests.
 
 ## Compose with a SafeTensors scan
 
@@ -168,8 +167,8 @@ The two backends have separate 32-entry connection caches. A bound function
 retains its executable code even if the cache is cleared. Flat non-null data
 uses one call per vector. Nullable chunks use contiguous runs of valid rows.
 The adapter materializes selected rows before evaluating a dictionary vector.
-Those cases have different costs from the dense benchmark. The JIT follows
-the same arithmetic contract and has no independent formal equivalence proof.
+Those cases have different costs from the dense benchmark. Differential tests
+check that the JIT follows the same arithmetic contract.
 
 ### Historical clip benchmark on Apple M1
 

@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import random
 import runpy
+import subprocess
 from statistics import median
 import struct
 import sys
@@ -247,6 +248,17 @@ def main():
         for sql in (SQL, SQL.replace("pos + 1", "pos + 2")):
             rejects(db, optimized(sql), "disabled")
         print("PASS DuckDB external access policy on both routes")
+    if args.jit:
+        subprocess.run(
+            [
+                sys.executable,
+                str(ROOT / "contrib/duckdb-ext/tests/execution_provider.py"),
+                "--extension",
+                str(extension),
+            ],
+            cwd=ROOT,
+            check=True,
+        )
 
 
 if __name__ == "__main__":

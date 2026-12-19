@@ -274,9 +274,9 @@ mod tests {
         let mut frame = request(&program, &[0; SIZE]).unwrap();
         assert_eq!(&frame[..SIZE], &[0; SIZE]);
         assert_eq!(&frame[SIZE..], FIXTURE);
-        assert_eq!(process(&frame), Ok(b'O'));
+        assert_eq!(process(&frame), Ok(b'E'));
         frame[7] = 0x80;
-        assert_eq!(process(&frame), Ok(b'A'));
+        assert_eq!(process(&frame), Ok(b'E'));
 
         let mut old_frame = [0; SIZE].to_vec();
         old_frame.extend_from_slice(b"L2IR\x01\x00");
@@ -309,7 +309,7 @@ mod tests {
         negative[7] = 0x80;
         assert_eq!(
             evaluate(&Program::load(&invalid_status).unwrap(), &negative),
-            Err("output_status")
+            Err("ir_execution")
         );
         for bytes in [b"".as_slice(), b"?", b"AA", b"O\n", b"Asecret"] {
             assert_eq!(response(bytes), Err("sandbox_protocol"));

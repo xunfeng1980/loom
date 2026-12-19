@@ -1,21 +1,21 @@
-//! Host-authorized, bounded streams. I/O chunk boundaries have no SQL
-//! meaning. Only an explicitly requested row window publishes results early.
-use super::{Decoder, HostPolicy, Program};
-use crate::{runtime::streaming::Interpreter, Backend, Execution, Limits, Query};
+//! Host-authorized, bounded JIT streams. I/O chunk boundaries have no SQL
+//! meaning and results publish only after a successful EOF.
+use super::{HostPolicy, Program};
+use crate::{Backend, Execution, Limits, Query};
 use anyhow::{bail, ensure, Context, Result};
 use std::io::{ErrorKind, Read};
 
 const MIB: usize = 1 << 20;
 
 /// Independent bounds for I/O, record reassembly and cumulative input.
-/// SQL limits apply across all windows of one session.
+/// SQL limits apply across the session.
 #[derive(Clone, Copy, Debug)]
 pub struct StreamOptions {
     pub chunk_bytes: usize,
     pub max_record_bytes: usize,
     pub max_input_bytes: u64,
-    /// Publish independent SQL results every N decoded source rows. Without
-    /// windows a single result is committed only after a successful EOF.
+    /// Reserved for the versioned stream API. JIT currently supports only
+    /// windowless streams, so setting this option fails during preflight.
     pub window_rows: Option<usize>,
 }
 impl Default for StreamOptions {
@@ -63,26 +63,27 @@ pub enum StreamEvent {
     End(StreamEnd),
 }
 
-enum Engine<'a> {
-    Interpreter(Box<Interpreter<'a>>),
-    #[cfg(feature = "jit")]
-    Jit(Box<crate::jit::Stream<'a>>),
-}
-
 /// A single authorized execution. The reader and returned cells belong to
 /// the host. Dropping the session cancels any pending, unpublished result.
 pub struct InputStream<'a> {
-    engine: Engine<'a>,
+    #[cfg(feature = "jit")]
+    engine: Box<crate::jit::Stream<'a>>,
+    #[cfg(feature = "jit")]
     query: &'a Query<'static>,
-    options: StreamOptions,
+    #[cfg(feature = "jit")]
     limits: Limits,
+    options: StreamOptions,
     left: u64,
+    #[cfg(feature = "jit")]
     failed: bool,
+    #[cfg(not(feature = "jit"))]
+    _unavailable: std::marker::PhantomData<&'a Query<'static>>,
 }
 
 impl Program {
-    /// Validate grants, input binding and execution mode before opening a file
-    /// or polling a reader. The plan has no ability to set transport limits.
+    /// Validate grants, input binding and JIT support before opening a file or
+    /// polling a reader. Auto never falls back to another execution engine.
+    #[cfg(feature = "jit")]
     pub fn stream(
         &self,
         backend: Backend,
@@ -93,38 +94,27 @@ impl Program {
         policy.authorize(self)?;
         self.check_input(true)?;
         options.check()?;
-        let decoder = self
-            .decoder
+        self.decoder
             .as_ref()
             .context("stream requires a portable input")?;
         let engine = match backend {
-            Backend::Interpreter => self.interpreter_stream(decoder, limits, &options)?,
+            Backend::Interpreter => bail!("backend_unavailable: Rust Interpreter was removed"),
             Backend::Auto | Backend::Jit => {
-                let chosen = self.prepare(backend)?.backend();
-                #[cfg(feature = "jit")]
+                self.prepare(backend)?;
                 let kernel = self
                     .checks
                     .kernel()
-                    .filter(|k| k.supports_streaming() && options.window_rows.is_none());
-                #[cfg(feature = "jit")]
-                if let (Backend::Jit, Some(kernel)) = (chosen, kernel) {
-                    Engine::Jit(Box::new(crate::jit::Stream::new(
-                        kernel,
-                        limits,
-                        options.max_record_bytes,
-                    )?))
-                } else {
-                    ensure!(
-                        backend == Backend::Auto,
-                        "JIT streaming requires a supported record aggregate without windows"
-                    );
-                    self.interpreter_stream(decoder, limits, &options)?
-                }
-                #[cfg(not(feature = "jit"))]
-                {
-                    ensure!(chosen == Backend::Interpreter, "LLVM JIT not enabled");
-                    self.interpreter_stream(decoder, limits, &options)?
-                }
+                    .filter(|kernel| {
+                        kernel.supports_streaming() && options.window_rows.is_none()
+                    })
+                    .context(
+                        "backend_unavailable: JIT streaming requires a supported record aggregate without windows",
+                    )?;
+                Box::new(crate::jit::Stream::new(
+                    kernel,
+                    limits,
+                    options.max_record_bytes,
+                )?)
             }
             Backend::DuckDb | Backend::DuckDbNative => {
                 bail!("DuckDB backends require a complete input buffer")
@@ -140,42 +130,52 @@ impl Program {
         })
     }
 
-    fn interpreter_stream<'a>(
-        &'a self,
-        d: &'a Decoder,
-        limits: &Limits,
-        o: &StreamOptions,
-    ) -> Result<Engine<'a>> {
-        Ok(Engine::Interpreter(Box::new(Interpreter::new(
-            &self.query,
-            d,
-            limits,
-            o,
-        )?)))
+    /// Validate grants and input binding before reporting that this build has
+    /// no streaming execution backend.
+    #[cfg(not(feature = "jit"))]
+    pub fn stream(
+        &self,
+        backend: Backend,
+        _limits: &Limits,
+        policy: &HostPolicy,
+        options: StreamOptions,
+    ) -> Result<InputStream<'_>> {
+        policy.authorize(self)?;
+        self.check_input(true)?;
+        options.check()?;
+        self.decoder
+            .as_ref()
+            .context("stream requires a portable input")?;
+        match backend {
+            Backend::Interpreter => bail!("backend_unavailable: Rust Interpreter was removed"),
+            Backend::Auto | Backend::Jit => match self.prepare(backend) {
+                Err(error) => Err(error),
+                Ok(_) => bail!("backend_unavailable: LLVM JIT not enabled"),
+            },
+            Backend::DuckDb | Backend::DuckDbNative => {
+                bail!("DuckDB backends require a complete input buffer")
+            }
+        }
     }
 
-    /// Structural stream support. No grants, input data or runtime limits
-    /// are consulted. The CLI reports this separately from whole buffers.
+    /// Structural stream support. No grants, input data or runtime limits are
+    /// consulted. The CLI reports this separately from whole buffers.
     pub fn supports_streaming(&self, backend: Backend) -> bool {
-        let Some(decoder) = self.decoder.as_ref() else {
+        if self.decoder.is_none() {
             return false;
-        };
+        }
         match backend {
-            Backend::Interpreter => Interpreter::supported(&self.query, decoder),
-            Backend::Jit => {
+            Backend::Interpreter => false,
+            Backend::Jit | Backend::Auto => {
                 #[cfg(feature = "jit")]
                 {
-                    self.prepare(backend).is_ok()
+                    self.prepare(Backend::Jit).is_ok()
                         && self.checks.kernel().is_some_and(|k| k.supports_streaming())
                 }
                 #[cfg(not(feature = "jit"))]
                 {
                     false
                 }
-            }
-            Backend::Auto => {
-                self.supports_streaming(Backend::Jit)
-                    || self.supports_streaming(Backend::Interpreter)
             }
             Backend::DuckDb | Backend::DuckDbNative => false,
         }
@@ -184,11 +184,12 @@ impl Program {
 
 impl InputStream<'_> {
     pub fn backend(&self) -> Backend {
-        match self.engine {
-            Engine::Interpreter(_) => Backend::Interpreter,
-            #[cfg(feature = "jit")]
-            Engine::Jit(_) => Backend::Jit,
+        #[cfg(feature = "jit")]
+        {
+            Backend::Jit
         }
+        #[cfg(not(feature = "jit"))]
+        unreachable!("a stream cannot be constructed without JIT")
     }
 
     /// Accept arbitrary fragments and discard window metadata for legacy callers.
@@ -205,6 +206,7 @@ impl InputStream<'_> {
 
     /// Accept arbitrary fragments. A failing consumer or invalid input makes
     /// the session terminal, including if the caller catches a panic.
+    #[cfg(feature = "jit")]
     pub fn push_events(
         &mut self,
         bytes: &[u8],
@@ -212,32 +214,24 @@ impl InputStream<'_> {
     ) -> Result<()> {
         ensure!(!self.failed, "stream is poisoned");
         self.failed = true;
-        // Commit only complete windows within the grant, independent of
-        // whether the first excess byte shares a read with the last window.
         let allowed = self.left.min(bytes.len() as u64) as usize;
         self.left -= allowed as u64;
+        let _ = &mut emit;
         for chunk in bytes[..allowed].chunks(self.options.chunk_bytes) {
-            match &mut self.engine {
-                Engine::Interpreter(i) => i.push(chunk, &mut |window| {
-                    self.query.check_rows(&window.rows, &self.limits)?;
-                    emit(StreamEvent::Window(Window {
-                        window_id: window.window_id,
-                        first: window.first,
-                        last: window.last,
-                        execution: Execution {
-                            rows: window.rows,
-                            backend: Backend::Interpreter,
-                            cache_hit: None,
-                        },
-                    }))
-                })?,
-                #[cfg(feature = "jit")]
-                Engine::Jit(j) => j.push(chunk)?,
-            }
+            self.engine.push(chunk)?;
         }
         ensure!(allowed == bytes.len(), "stream input byte limit exceeded");
         self.failed = false;
         Ok(())
+    }
+
+    #[cfg(not(feature = "jit"))]
+    pub fn push_events(
+        &mut self,
+        _bytes: &[u8],
+        _emit: impl FnMut(StreamEvent) -> Result<()>,
+    ) -> Result<()> {
+        unreachable!("a stream cannot be constructed without JIT")
     }
 
     /// Require a clean boundary and discard the independent EOF event.
@@ -249,41 +243,28 @@ impl InputStream<'_> {
     }
 
     /// Require a clean boundary. An incomplete final record is always an error.
+    #[cfg(feature = "jit")]
     pub fn finish_events(self, mut emit: impl FnMut(StreamEvent) -> Result<()>) -> Result<()> {
         ensure!(!self.failed, "stream is poisoned");
-        let end = match self.engine {
-            Engine::Interpreter(i) => i.finish(&mut |window| {
-                self.query.check_rows(&window.rows, &self.limits)?;
-                emit(StreamEvent::Window(Window {
-                    window_id: window.window_id,
-                    first: window.first,
-                    last: window.last,
-                    execution: Execution {
-                        rows: window.rows,
-                        backend: Backend::Interpreter,
-                        cache_hit: None,
-                    },
-                }))
-            })?,
-            #[cfg(feature = "jit")]
-            Engine::Jit(j) => {
-                let source_rows = j.source_rows();
-                let result = j.finish()?;
-                ensure!(result.backend == Backend::Jit, "unexpected backend change");
-                self.query.check_rows(&result.rows, &self.limits)?;
-                emit(StreamEvent::Window(Window {
-                    window_id: 0,
-                    first: 0,
-                    last: source_rows,
-                    execution: result,
-                }))?;
-                StreamEnd {
-                    window_count: 1,
-                    source_rows,
-                }
-            }
-        };
-        emit(StreamEvent::End(end))
+        let source_rows = self.engine.source_rows();
+        let result = self.engine.finish()?;
+        ensure!(result.backend == Backend::Jit, "unexpected backend change");
+        self.query.check_rows(&result.rows, &self.limits)?;
+        emit(StreamEvent::Window(Window {
+            window_id: 0,
+            first: 0,
+            last: source_rows,
+            execution: result,
+        }))?;
+        emit(StreamEvent::End(StreamEnd {
+            window_count: 1,
+            source_rows,
+        }))
+    }
+
+    #[cfg(not(feature = "jit"))]
+    pub fn finish_events(self, _emit: impl FnMut(StreamEvent) -> Result<()>) -> Result<()> {
+        unreachable!("a stream cannot be constructed without JIT")
     }
 
     /// Drain a reader and discard window metadata and the EOF event.

@@ -1,6 +1,9 @@
 // Both explicit SQL entry points use the same bound-plan producer as audit.
 #include "loom_sql.hpp"
 #include "sql_preflight.hpp"
+#ifdef LOOM_UDF_JIT
+#include "loom_execution_provider.hpp"
+#endif
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/catalog/catalog_entry/table_function_catalog_entry.hpp"
 
@@ -58,7 +61,7 @@ unique_ptr<TableRef> QueryBind(ClientContext &context, TableFunctionBindInput &i
                                 nullptr, 0, &text);
     std::unique_ptr<char, decltype(&loom_free_cstr)> result(text, &loom_free_cstr);
     if (rc || !text) throw BinderException("Loom rejected SELECT: %s", text ? text : "plan compilation failed");
-    return BindLoomSelect(context, input, text);
+    return BindLoomSelectOrJit(context, input, compiled.bytes.data(), compiled.bytes.size(), text);
 }
 
 struct ExportData : TableFunctionData {
@@ -128,12 +131,24 @@ unique_ptr<TableRef> BindLoomSelect(ClientContext &context, TableFunctionBindInp
     throw BinderException("Loom requires DuckDB's built-in query(VARCHAR) binder");
 }
 
+unique_ptr<TableRef> BindLoomSelectOrJit(ClientContext &context, TableFunctionBindInput &input,
+                                         const uint8_t *plan_bytes, uintptr_t plan_len, const char *native_sql) {
+#ifdef LOOM_UDF_JIT
+    return TryBindLoomJit(context, input, plan_bytes, plan_len, native_sql);
+#else
+    return BindLoomSelect(context, input, native_sql);
+#endif
+}
+
 void RegisterLoomDecodeSql(ExtensionLoader &loader);
 
 void RegisterLoomSql(ExtensionLoader &loader) {
     RegisterLoomDecodeSql(loader);
     TableFunction query("loom_query", {LogicalType::VARCHAR}, nullptr);
     query.named_parameters["tables"] = LogicalType::LIST(LogicalType::VARCHAR);
+#ifdef LOOM_UDF_JIT
+    RegisterLoomJitLimitParameters(query);
+#endif
     query.bind_replace = QueryBind;
     loader.RegisterFunction(query);
 

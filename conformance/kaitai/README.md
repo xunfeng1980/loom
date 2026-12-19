@@ -63,16 +63,17 @@ node conformance/kaitai/check.cjs --offline
 [The harness](check.cjs) generates the [samples](samples.py), compiles
 the unmodified upstream schemas and their imports with the official
 JavaScript compiler, and parses each complete sample. It then invokes
-`loom compile` on the original file. Successful plans run with
-`loom run --backend interp`. The harness compares ordered names and
-values after [flattening](cases.cjs) nested fields, repeating parent
-fields for each row and converting byte arrays to hexadecimal. It also
-removes the last byte of each directly matched sample and requires both
-parsers to fail, with no rows emitted by Loom.
+`loom compile` on the original file. JIT-supported plans run with
+`loom run --backend jit`; unsupported plans must return `backend_unavailable`.
+For native-supported plans the harness compares ordered names and values after
+[flattening](cases.cjs) nested fields, repeating parent fields for each row and
+converting byte arrays to hexadecimal. It also removes the last byte of each
+directly matched sample and requires both parsers to fail, with no rows emitted
+by Loom.
 
 For each projection the harness compares the corresponding fields of
 the original parser with **both** the official parser generated from
-the reduced KSY and Loom's interpreter. A projection uses the exact
+the reduced KSY and Loom JIT when supported. A projection uses the exact
 slice declared in [cases.cjs](cases.cjs). Generated parsers are executed
 locally. Only use trusted schemas and compiler packages.
 

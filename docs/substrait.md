@@ -74,9 +74,9 @@ indexes **all** entries in `Plan.relations`.
   `WITH ORDINALITY` to the result of this replacement binder.
 - `verify-plan` checks the plan and grants offline. It does not open the
   input, consult the live catalog or run the query. DuckDB checks live access,
-  physical file integrity and execution-time conditions. Only the existing
-  physical models have scoped [formal checks](runtime.md). Plan compilation
-  and DuckDB execution remain outside those proofs.
+  physical file integrity and execution-time conditions. Physical readers have
+  executable runtime checks; plan compilation and DuckDB execution have separate
+  integration suites.
 - Limits include a 1 MiB binary plan, 128 PlanRel entries, 48 relation levels,
   1,024 output columns per relation, and 4 MiB of generated SQL. Apply host
   memory, time and result-size limits separately. A small join can produce
@@ -291,12 +291,13 @@ For an anonymous RecordInput or DecodeInput, the host provides authorized
 input bytes and fresh limits at execution. For a file scan, generate Indexed
 bindings from the original data and keep the plan and inputs immutable.
 
-The [formal checks](../contrib/kloom/docs/SEMANTICS.md) include a scoped L2S1
-Lean model for normalized VirtualTable/Filter/Project programs over nullable
-integer and Boolean expressions, an independent K semantics and finite Rust
-differential vectors. General theorems cover the successful bounded-to-reference
-implication, schema/nullability and modeled resource properties. NamedTable,
-RecordInput, DecodeInput, floats, text, the Protobuf parser, Rust implementation
-refinement, host binding, LLVM, Arrow and FFI remain outside those model proofs.
-Indexed theorems and Record implementation checks retain their separate
-boundaries.
+L2S1 schema and nullability behavior has executable Rust regression tests,
+including successful execution and invalid-plan rejection. Run the focused
+suite with:
+
+```sh
+cargo test --release --locked -p substrait-l2core --no-default-features --test schema
+```
+
+RecordInput, DecodeInput, host binding, LLVM, Arrow and FFI are exercised by
+their respective runtime and integration suites.

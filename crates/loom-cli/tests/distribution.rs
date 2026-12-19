@@ -1,3 +1,5 @@
+#![cfg(feature = "jit")]
+
 use std::{fs, process::Command};
 
 #[test]
@@ -42,13 +44,13 @@ fn compile_without_input_then_execute_without_sql() {
         assert_eq!(json["rows"].to_string(), expected);
         assert_eq!(fs::read(path.join("analyze.substrait")).unwrap(), program);
     }
-    for backend in ["interp", "duckdb"] {
+    for backend in ["jit", "duckdb"] {
         let base = ["run", "analyze.substrait", "--backend", backend];
         let denied = run(&base);
         assert!(!denied.status.success() && denied.stdout.is_empty());
         for (flags, reason) in [
             (["--max-steps", "4"], "step budget exceeded"),
-            (["--backend", "interp"], "duplicate option"),
+            (["--backend", "jit"], "duplicate option"),
         ] {
             let args = [&base[..], &["--input", "sensor.bin"], &flags].concat();
             let out = run(&args);

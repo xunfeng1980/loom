@@ -12,34 +12,6 @@
     }                                                                               \
   } while (0)
 
-typedef struct EventCollector {
-  uint64_t windows;
-  uint64_t ends;
-  uint64_t source_rows;
-} EventCollector;
-
-static int32_t collect_event(void *context, const LoomStreamEvent *event) {
-  EventCollector *collector = context;
-  CHECK(event->backend == LOOM_BACKEND_INTERP);
-  if (event->kind == LOOM_STREAM_WINDOW) {
-    CHECK(event->ipc_bytes != NULL);
-    CHECK(event->ipc_len > 0);
-    CHECK(event->window_id == collector->windows);
-    CHECK(event->first == collector->windows * 2);
-    CHECK(event->last == event->first + 2);
-    collector->windows++;
-  } else {
-    CHECK(event->kind == LOOM_STREAM_END);
-    CHECK(event->ipc_bytes == NULL);
-    CHECK(event->ipc_len == 0);
-    CHECK(event->window_count == 1);
-    CHECK(event->source_rows == 2);
-    collector->source_rows = event->source_rows;
-    collector->ends++;
-  }
-  return LOOM_L2S1_OK;
-}
-
 static uint8_t *read_file(const char *path, uintptr_t *len) {
   FILE *file = fopen(path, "rb");
   CHECK(file != NULL);
@@ -92,14 +64,14 @@ int main(int argc, char **argv) {
   if (argc == 2) {
     LoomBackend actual = LOOM_BACKEND_AUTO;
     CHECK(loom_l2s1_run_backend(handle, NULL, NULL, 0, LOOM_BACKEND_JIT, &limits, &ipc,
-                                &ipc_len, &actual) == LOOM_L2S1_RUN_ERROR);
-    CHECK(ipc == NULL);
-    CHECK(ipc_len == 0);
+                                &ipc_len, &actual) == LOOM_L2S1_OK);
+    CHECK(actual == LOOM_BACKEND_JIT);
+    CHECK(loom_l2s1_free_bytes(ipc, ipc_len) == LOOM_L2S1_OK);
   }
   LoomBackend actual = LOOM_BACKEND_AUTO;
   CHECK(loom_l2s1_run_backend(handle, table_name, input, input_len, LOOM_BACKEND_AUTO, &limits,
                               &ipc, &ipc_len, &actual) == LOOM_L2S1_OK);
-  CHECK(actual == LOOM_BACKEND_INTERP);
+  CHECK(actual == LOOM_BACKEND_JIT);
   CHECK(loom_l2s1_free_bytes(ipc, ipc_len) == LOOM_L2S1_OK);
 
   if (argc == 4) {
@@ -109,40 +81,23 @@ int main(int argc, char **argv) {
                                 &unsupported) == LOOM_L2S1_RUN_ERROR);
     CHECK(unsupported == NULL);
 
-    LoomL2S1StreamHandle *stream = NULL;
+    LoomL2S1StreamHandle *stream = (LoomL2S1StreamHandle *)1;
     CHECK(loom_l2s1_stream_open(handle, table_name, &limits, &options, LOOM_BACKEND_AUTO,
-                                &stream) == LOOM_L2S1_OK);
-    CHECK(stream != NULL);
-    EventCollector collector = {0, 0, 0};
-    CHECK(loom_l2s1_stream_push(stream, input, 3, collect_event, &collector) == LOOM_L2S1_OK);
-    CHECK(collector.windows == 0);
-    CHECK(loom_l2s1_stream_push(stream, input + 3, input_len - 3, collect_event, &collector) ==
-          LOOM_L2S1_OK);
-    CHECK(collector.windows == 1);
-    CHECK(loom_l2s1_stream_finish(stream, collect_event, &collector) == LOOM_L2S1_OK);
-    CHECK(collector.ends == 1);
-    CHECK(collector.source_rows == 2);
-    loom_l2s1_stream_close(stream);
-    CHECK(strstr(loom_l2s1_last_error(), "closed or invalid") != NULL);
+                                &stream) == LOOM_L2S1_RUN_ERROR);
+    CHECK(stream == NULL);
+    CHECK(strstr(loom_l2s1_last_error(), "backend_unavailable") != NULL);
+    CHECK(loom_l2s1_stream_open(handle, table_name, &limits, &options, LOOM_BACKEND_INTERP,
+                                &stream) == LOOM_L2S1_RUN_ERROR);
+    CHECK(stream == NULL);
+    CHECK(strstr(loom_l2s1_last_error(), "backend_unavailable") != NULL);
     loom_l2s1_stream_close(NULL);
     CHECK(strcmp(loom_l2s1_last_error(), "") == 0);
   }
-  free(input);
-
   ipc = (uint8_t *)1;
   ipc_len = 1;
-  CHECK(loom_l2s1_run(handle, table_name, NULL, 0, &limits, &ipc, &ipc_len) ==
-        (argc == 4 ? LOOM_L2S1_RUN_ERROR : LOOM_L2S1_OK));
-  if (argc == 2) {
-    CHECK(ipc != NULL);
-  } else {
-    CHECK(ipc == NULL);
-    CHECK(ipc_len == 0);
-    input = read_file(argv[3], &input_len);
-    CHECK(loom_l2s1_run(handle, table_name, input, input_len, &limits, &ipc, &ipc_len) ==
-          LOOM_L2S1_OK);
-    free(input);
-  }
+  CHECK(loom_l2s1_run(handle, table_name, input, input_len, &limits, &ipc, &ipc_len) ==
+        LOOM_L2S1_OK);
+  free(input);
   CHECK(ipc != NULL);
   CHECK(ipc_len > 0);
   CHECK(strcmp(loom_l2s1_last_error(), "") == 0);

@@ -63,7 +63,9 @@ impl LoomBackend {
 
     fn from_core(backend: CoreBackend) -> Result<Self, FfiError> {
         match backend {
-            CoreBackend::Interpreter => Ok(Self::LOOM_BACKEND_INTERP),
+            CoreBackend::Interpreter => Err(FfiError::run(
+                "backend_unavailable: Rust Interpreter was removed",
+            )),
             CoreBackend::Jit => Ok(Self::LOOM_BACKEND_JIT),
             CoreBackend::Auto => Err(FfiError::run("L2S1 did not resolve automatic backend")),
         }
@@ -165,7 +167,6 @@ impl LoomRunLimits {
             max_output_cells: convert("max_output_cells", self.max_output_cells)?,
             max_output_bytes: convert("max_output_bytes", self.max_output_bytes)?,
             max_scratch_bytes: convert("max_scratch_bytes", self.max_scratch_bytes)?,
-            ..RunLimits::default()
         })
     }
 }
@@ -546,28 +547,37 @@ fn arrow_type(ty: &substrait_l2core::proto::Type) -> Result<(DataType, bool), Ff
     Ok((data_type, nullable))
 }
 
-fn column_values<'a>(
-    rows: &'a [Vec<Cell>],
+fn column_values(
+    rows: &[Vec<Cell>],
     column: usize,
     width: usize,
-) -> Result<impl Iterator<Item = &'a Cell>, FfiError> {
+) -> Result<impl Iterator<Item = &Cell>, FfiError> {
     if rows.iter().any(|row| row.len() != width) {
-        return Err(FfiError::run("interpreter returned a ragged result"));
+        return Err(FfiError::run("execution returned a ragged result"));
     }
     Ok(rows.iter().map(move |row| &row[column]))
 }
 
-fn record_batch(program: &Program, rows: &[Vec<Cell>]) -> Result<RecordBatch, FfiError> {
+fn result_schema(program: &Program) -> Result<ArrowSchema, FfiError> {
     let schema = program.schema();
     if schema.names.len() != schema.types.len() {
         return Err(FfiError::run("program result schema is ragged"));
     }
     let mut fields = Vec::with_capacity(schema.types.len());
-    let mut columns: Vec<ArrayRef> = Vec::with_capacity(schema.types.len());
-    for (column, (name, ty)) in schema.names.iter().zip(&schema.types).enumerate() {
+    for (name, ty) in schema.names.iter().zip(&schema.types) {
         let (data_type, nullable) = arrow_type(ty)?;
-        fields.push(Field::new(name, data_type.clone(), nullable));
-        let values = column_values(rows, column, schema.types.len())?;
+        fields.push(Field::new(name, data_type, nullable));
+    }
+    Ok(ArrowSchema::new(fields))
+}
+
+fn record_batch(program: &Program, rows: &[Vec<Cell>]) -> Result<RecordBatch, FfiError> {
+    let schema = result_schema(program)?;
+    let mut columns: Vec<ArrayRef> = Vec::with_capacity(schema.fields().len());
+    for (column, field) in schema.fields().iter().enumerate() {
+        let data_type = field.data_type();
+        let nullable = field.is_nullable();
+        let values = column_values(rows, column, schema.fields().len())?;
         let array: ArrayRef = match data_type {
             DataType::Boolean => Arc::new(BooleanArray::from(
                 values
@@ -629,7 +639,7 @@ fn record_batch(program: &Program, rows: &[Vec<Cell>]) -> Result<RecordBatch, Ff
         };
         columns.push(array);
     }
-    RecordBatch::try_new(Arc::new(ArrowSchema::new(fields)), columns)
+    RecordBatch::try_new(Arc::new(schema), columns)
         .map_err(|error| FfiError::run(format!("Arrow RecordBatch construction failed: {error}")))
 }
 
@@ -677,6 +687,7 @@ fn publish_bytes(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_impl(
     handle: *const LoomL2S1Handle,
     table_name: *const c_char,
@@ -728,7 +739,8 @@ fn run_impl(
     Ok(())
 }
 
-/// Execute with the interpreter and return one complete Arrow IPC stream.
+/// Execute with automatic JIT selection and return one complete Arrow IPC stream.
+/// Plans without JIT support fail with `backend_unavailable`.
 ///
 /// `table_name == NULL` selects anonymous/virtual input. Otherwise it is a
 /// dot-separated logical NamedTable name and `input_bytes` contains packed,
@@ -760,7 +772,7 @@ pub unsafe extern "C" fn loom_l2s1_run(
             table_name,
             input_bytes,
             input_len,
-            LoomBackend::LOOM_BACKEND_INTERP,
+            LoomBackend::LOOM_BACKEND_AUTO,
             limits,
             out_bytes,
             out_len,
@@ -771,8 +783,8 @@ pub unsafe extern "C" fn loom_l2s1_run(
     .unwrap_or_else(|code| code)
 }
 
-/// Execute with an explicit backend or automatic selection. Explicit JIT
-/// failures are returned without interpreter fallback. `out_backend` is
+/// Execute with an explicit backend or automatic JIT selection. Explicit JIT
+/// failures are returned without a backend fallback. `out_backend` is
 /// optional and receives the executor that produced the rows on success.
 ///
 /// # Safety
@@ -802,6 +814,58 @@ pub unsafe extern "C" fn loom_l2s1_run_backend(
             out_len,
             out_backend,
         )
+    })
+    .map(|_| LOOM_L2S1_OK)
+    .unwrap_or_else(|code| code)
+}
+
+/// Check structural backend support without executing input. Auto resolves to
+/// the concrete selected backend. NamedTable input is represented by an empty
+/// buffer because capability checking depends only on its verified layout.
+///
+/// # Safety
+/// Handle must be a live token returned by `loom_l2s1_load`. `table_name` must
+/// be NULL or a valid C string. `out_backend` must be NULL or writable.
+#[no_mangle]
+pub unsafe extern "C" fn loom_l2s1_preflight(
+    handle: *const LoomL2S1Handle,
+    table_name: *const c_char,
+    backend: LoomBackend,
+    out_backend: *mut LoomBackend,
+) -> i32 {
+    entry(|| {
+        if handle.is_null() {
+            return Err(FfiError::new(LOOM_L2S1_INVALID_HANDLE, "handle is NULL"));
+        }
+        let program = lock(programs())
+            .get(&(handle as usize))
+            .cloned()
+            .ok_or_else(|| {
+                FfiError::new(LOOM_L2S1_INVALID_HANDLE, "handle is closed or invalid")
+            })?;
+        let input = if table_name.is_null()
+            && matches!(
+                read_rel(root(program.plan())?.input.as_ref())?.read_type,
+                Some(ReadType::ExtensionTable(_))
+            ) {
+            Some(&[][..])
+        } else {
+            None
+        };
+        let catalog = catalog(
+            &program,
+            table_name,
+            if table_name.is_null() {
+                input
+            } else {
+                Some(&[])
+            },
+        )?;
+        let selected = program.preflight(&catalog, backend.into_core())?;
+        if !out_backend.is_null() {
+            unsafe { out_backend.write(LoomBackend::from_core(selected)?) };
+        }
+        Ok(())
     })
     .map(|_| LOOM_L2S1_OK)
     .unwrap_or_else(|code| code)
@@ -986,9 +1050,8 @@ pub unsafe extern "C" fn loom_l2s1_stream_push(
             .as_mut()
             .expect("stream presence was checked")
             .push_events(input, |event| {
-                emit_stream_event(&program, selected, event, emit, context).map_err(|error| {
-                    std::io::Error::new(std::io::ErrorKind::Other, error.message).into()
-                })
+                emit_stream_event(&program, selected, event, emit, context)
+                    .map_err(|error| std::io::Error::other(error.message))
             });
         match result {
             Ok(()) => {
@@ -1040,9 +1103,8 @@ pub unsafe extern "C" fn loom_l2s1_stream_finish(
         let selected = LoomBackend::from_core(stream.backend())?;
         stream
             .finish_events(|event| {
-                emit_stream_event(&program, selected, event, emit, context).map_err(|error| {
-                    std::io::Error::new(std::io::ErrorKind::Other, error.message).into()
-                })
+                emit_stream_event(&program, selected, event, emit, context)
+                    .map_err(|error| std::io::Error::other(error.message))
             })
             .map_err(|error| FfiError::run(error.to_string()))?;
         Ok(())

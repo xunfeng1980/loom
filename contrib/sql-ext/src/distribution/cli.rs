@@ -6,7 +6,7 @@ use std::{
     io::{Read, Write},
 };
 
-pub const USAGE: &str = "loom run PROGRAM.substrait [--input FILE|-] [--stream] [--chunk-bytes N] [--max-input-bytes N] [--max-record-bytes N] [--window-rows N] [--output-format legacy|windows-v1] [--backend interp|jit|duckdb|duckdb-native] [--allow CAP,...|none] [--allow-functions SIG,...|none] [--on-error abort|reject] [--reject-nullable] [--max-steps N] [--max-cells N] [--max-bytes N]";
+pub const USAGE: &str = "loom run PROGRAM.substrait [--input FILE|-] [--stream] [--chunk-bytes N] [--max-input-bytes N] [--max-record-bytes N] [--window-rows N] [--output-format legacy|windows-v1] [--backend auto|jit|duckdb|duckdb-native] [--allow CAP,...|none] [--allow-functions SIG,...|none] [--on-error abort|reject] [--reject-nullable] [--max-steps N] [--max-cells N] [--max-bytes N]";
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum OutputFormat {
@@ -207,11 +207,10 @@ pub fn inspect_cli(mut args: impl Iterator<Item = String>) -> Result<()> {
         "input": input,
         "backends": program.backend_capabilities(),
         "streaming": {
-            "interp": program.supports_streaming(Backend::Interpreter),
             "jit": program.supports_streaming(Backend::Jit),
             "duckdb": false,
             "duckdb-native": false,
-            "window_rows": program.supports_streaming(Backend::Interpreter),
+            "window_rows": false,
         },
         "requirements": program.requirements(),
         "fallibility": program.fallibility(),
@@ -282,7 +281,7 @@ fn run_cli_inner(
         println!("{USAGE}");
         return Ok(());
     }
-    let (mut backend, mut input) = (Backend::Interpreter, None);
+    let (mut backend, mut input) = (Backend::Auto, None);
     let mut limits = Limits::default();
     let mut stream = StreamOptions::default();
     let (mut allow, mut functions, mut errors, mut reject_null) = (None, None, None, false);
@@ -304,7 +303,7 @@ fn run_cli_inner(
             "--on-error" => errors = Some(value),
             "--backend" => {
                 backend = match value.as_str() {
-                    "interp" | "interpreter" => Backend::Interpreter,
+                    "auto" => Backend::Auto,
                     "jit" => Backend::Jit,
                     "duckdb" => Backend::DuckDb,
                     "duckdb-native" => Backend::DuckDbNative,

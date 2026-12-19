@@ -1,1 +1,0 @@
-l2s1(8388608,1048576,project[sub32(field(0),field(1)),mul32(field(1),i32(3)),add64(cast64(field(0)),i64(2)),lt(field(0),field(1)),le(field(1),field(0)),gt(field(0),field(1)),ge(field(1),field(0)),eq(field(0),i32(20)),ne(bool(true),bool(false)),not(bool(false))](read[row[i32(20),i32(6)]]))

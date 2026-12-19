@@ -44,4 +44,16 @@ int32_t loom_duckdb_decode_plan(const uint8_t *input,
                                 uintptr_t count,
                                 struct LoomSqlResult *out);
 
+/**
+ * Normalize a verified bound plan for the L2S1 JIT execution provider.
+ * Returns 0 for JIT, 1 for NativeFallback and 2 for invalid input or an
+ * internal error. Status 0 returns canonical plan bytes and input source SQL.
+ * Free non-null outputs with loom_free_bytes and loom_free_cstr.
+ *
+ * # Safety
+ * bytes must be readable for len bytes. out must be writable, exclusively
+ * accessible and disjoint from the input.
+ */
+int32_t loom_duckdb_jit_prepare(const uint8_t *bytes, uintptr_t len, struct LoomSqlResult *out);
+
 #endif  /* LOOM_DUCKDB_H */

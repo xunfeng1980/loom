@@ -1,4 +1,4 @@
-#![cfg(feature = "frontend")]
+#![cfg(all(feature = "frontend", feature = "jit"))]
 
 use loom_sql::{
     distribution::{fallibility::Risk, kaitai::compile, Capability, HostPolicy, Program},
@@ -10,10 +10,8 @@ const SENSOR: &[u8] = include_bytes!("../../../assets/program-distribution/senso
 const SECOND: &[u8] = include_bytes!("../../../assets/program-distribution/sensor2.bin");
 
 const ENGINES: &[Backend] = &[
-    Backend::Interpreter,
-    #[cfg(feature = "jit")]
     Backend::Jit,
-    #[cfg(all(feature = "duckdb", feature = "jit"))]
+    #[cfg(feature = "duckdb")]
     Backend::DuckDb,
 ];
 

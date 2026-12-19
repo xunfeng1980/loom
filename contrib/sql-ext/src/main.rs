@@ -9,7 +9,7 @@ use std::{
 };
 
 const USAGE: &str =
-    "loom-sql QUERY.sql|- [--input FILE] [--emit PLAN.substrait] [--explain] [--verify-only] [--backend auto|interp|jit] [--repeat N]\n    [--max-steps N] [--max-groups N] [--max-build-rows N] [--max-sort-rows N] [--max-cells N] [--max-bytes N]";
+    "loom-sql QUERY.sql|- [--input FILE] [--emit PLAN.substrait] [--explain] [--verify-only] [--backend auto|jit] [--repeat N]\n    [--max-steps N] [--max-groups N] [--max-build-rows N] [--max-sort-rows N] [--max-cells N] [--max-bytes N]";
 
 fn read(path: &str, limit: usize) -> Result<Vec<u8>> {
     let source: Box<dyn Read> = if path == "-" {
@@ -46,9 +46,8 @@ fn main() -> Result<()> {
             "--backend" => {
                 backend = match args.next().as_deref() {
                     Some("auto") => Backend::Auto,
-                    Some("interp" | "interpreter") => Backend::Interpreter,
                     Some("jit") => Backend::Jit,
-                    _ => bail!("expected auto, interp or jit"),
+                    _ => bail!("expected auto or jit"),
                 }
             }
             "--repeat" => {

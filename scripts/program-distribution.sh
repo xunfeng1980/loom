@@ -9,7 +9,7 @@ mkdir -p "$out"
 stage=$(mktemp -d "$out/stage.XXXXXXXX")
 trap 'rm -rf "$stage"' EXIT
 
-# Separate Cargo invocations keep development features out of the device build.
+# Separate Cargo invocations keep development features out of the inspect-only device build.
 cargo build --locked --release -p loom-cli
 "$CARGO_TARGET_DIR/release/loom" compile assets/program-distribution/analyze.sql -o "$stage/analyze.substrait"
 cmp "$stage/analyze.substrait" contrib/sql-ext/tests/fixtures/analyze.substrait

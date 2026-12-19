@@ -84,11 +84,9 @@ Contiguous layouts may use FixedWidthScan.
 Each group identifies a file and row count. Its columns contain ordered
 spans and optional page tails or FSST table offsets and row ends.
 `Plan.advanced_extensions.enhancement` carries the input bindings.
-The Rust validator checks input names, version,
-types, counts, bounds, offsets and plan identity. A [separate Lean model](../contrib/kloom/formal/Indexed.lean) checks
-range and resource properties for indexed projections and FSST. The file
-parser, provenance of the plan and the Rust implementation remain outside
-that proof.
+The Rust validator checks input names, version, types, counts, bounds, offsets
+and plan identity. Runtime regression tests exercise indexed projections, FSST,
+invalid ranges and resource limits.
 
 Use trusted producers and keep inputs immutable. At bind the extension
 opens the local inputs and checks their BLAKE3 digests, including the

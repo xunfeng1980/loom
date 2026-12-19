@@ -1,5 +1,5 @@
-//! The common verifier checks Substrait types and schema. The interpreter
-//! only implements a subset of those semantics. Reject any additional
+//! The common verifier checks Substrait types and schema. Native backends
+//! implement only a subset of those semantics. Reject any additional
 //! fields (e.g. offset, post-join filters, distinct aggregates) here.
 use super::{Capability, Decoder, Requirements};
 use crate::{

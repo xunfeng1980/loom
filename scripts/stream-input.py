@@ -39,7 +39,7 @@ def run(tmp):
         check=True,
     )
     info = json.loads(subprocess.check_output([LOOM, "inspect", plan]))
-    assert info["streaming"]["jit"] and info["streaming"]["interp"]
+    assert info["streaming"]["jit"]
     assert info["input"]["row_steps"] == 16
     sample = (SAMPLES / "variable.bin").read_bytes()
     # The chunks deliberately end inside records. Generation uses < 1 MiB.
@@ -59,7 +59,7 @@ def run(tmp):
             )
             assert refusal.returncode == 1 and not refusal.stdout
             assert "byte budget" in refusal.stderr
-        for backend in ("jit", "interp"):
+        for backend in ("jit",):
             cmd = common + [
                 "--stream",
                 "--max-input-bytes",

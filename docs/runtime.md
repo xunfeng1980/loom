@@ -10,7 +10,7 @@ Loom supports a subset of Substrait and is still experimental.
 | Input | Validation and execution |
 | --- | --- |
 | [Relational `Plan`](substrait.md#run-a-complete-query-plan) | Loom checks supported operators, expressions, sources and physical leaves. DuckDB binds and executes the selected root. |
-| [Portable `loom-program/1` Plan](program-distribution.md#choose-an-executor-on-the-development-machine) | Loom checks the input grant and budgets on every run. The interpreter, LLVM JIT and host DuckDB adapter can execute different subsets. An explicit backend must run the requested plan or return an error. |
+| [Portable `loom-program/1` Plan](program-distribution.md#choose-an-executor-on-the-development-machine) | Loom checks the input grant and budgets on every run. LLVM JIT and host DuckDB adapters execute different subsets. Auto accepts only JIT; unsupported automatic execution returns `backend_unavailable`. An explicit backend must run the requested plan or return an error. |
 | [L2S1 `Plan`](substrait.md#l2s1-production-profile) | `substrait-l2core` validates standard relations, expressions, schemas and host requirements. `NamedTable` uses host catalog grants, `VirtualTable` carries rows, and registered `ExtensionTable` messages describe typed physical inputs. |
 | `IndexedScan` | The reader checks the schema, file bindings and byte spans before projecting Arrow columns. |
 | `FixedWidthScan` | The reader checks the input digest, dimensions and contiguous ranges, then uses the indexed reader. |
@@ -56,21 +56,11 @@ changes relative to the supplied plan. Anyone able to replace both artifacts
 can recompute the digest. Authenticate the producer, authorize access to the
 inputs and keep them immutable throughout the query.
 
-A production-subject L2S1 Lean model covers normalized VirtualTable, Filter and
-explicit-emit Project programs over nullable integer and Boolean expressions.
-Its general theorems relate successful bounded execution to a separate
-unbudgeted relation executor that shares the modeled scalar primitives, and
-establish schema, nullability and resource properties inside that model. A separate K definition compares finite value, status and
-step traces with the production Rust entry point. These results do not establish
-a refinement from Substrait parsing or the Rust implementation, and do not cover
-NamedTable, physical inputs, floating point, text, Arrow, FFI, JIT or DuckDB.
-
-The L2S1 Lean model proves scoped relation, expression, schema and budget
-properties for its normalized VirtualTable/Filter/Project integer and Boolean
-fragment. Indexed proofs cover modeled ranges and FSST output bounds; Record
-layout checks remain executable Rust evidence. K compares finite L2S1 value,
-status and step traces with production execution. Parsers, Rust implementations,
-generated native code, Arrow ABI and format readers remain outside these proofs.
+Loom provides policy-governed, bounded execution through separate structural
+validation, host authorization, backend support checks and cumulative limits.
+Rust unit tests, backend differential tests and integration suites exercise
+these mechanisms and their failure behavior. Native lowering, Arrow interop and
+format readers have their own runtime regression coverage.
 
 ## Embed Loom
 
@@ -93,7 +83,7 @@ closed; there is no alternate extraction, verification, routing or decode ABI.
 | Directory | Responsibility |
 | --- | --- |
 | [crates](../crates) | Rust workspace. `substrait-l2core` owns the production L2S1 profile and evaluator. [IR core](../crates/loom-ir-core) and [scan extensions](../crates/loom-substrait-scan) define shared typed reads. [loom-ffi](../crates/loom-ffi) implements vector readers, scalar lowering and the supported C ABI. |
-| [contrib](../contrib) | [DuckDB extension](../contrib/duckdb-ext), [portable relational runtime](../contrib/sql-ext) and [K and Lean models](../contrib/kloom). |
+| [contrib](../contrib) | [DuckDB extension](../contrib/duckdb-ext) and [portable relational runtime](../contrib/sql-ext). |
 | [assets](../assets) | Runnable plans, example inputs and [shared version fixtures](../assets/versions/README.md). |
 | [scripts](../scripts) | Build and integration checks. Crate-specific tests live with each crate. |
 | [benchmarks](../benchmarks/decoder) and [sandbox](../sandbox) | Standalone benchmark and isolation experiments. |
@@ -118,14 +108,9 @@ Run from the repository root. Choose the checks for the components you changed.
 | --- | --- |
 | `cargo test --release --locked --workspace --no-default-features` | Default production workspace, including `substrait-l2core` and the Lance and Vortex SDK adapters. Requires `protoc` and `rg`. |
 | `cargo test --release --locked -p substrait-l2core --no-default-features` | L2S1 profile, NamedTable/VirtualTable/ExtensionTable behavior, evaluator and limits. |
-| `cargo test --manifest-path fuzz/Cargo.toml --locked` | Deterministic interpreter/JIT differential seeds and oracle checks. Coverage-guided runs additionally need nightly and cargo-fuzz; see [fuzz README](../fuzz/README.md). |
+| `cargo test --manifest-path fuzz/Cargo.toml --locked` | Deterministic buffered-JIT cold/warm and buffered/streaming JIT differential seeds and oracle checks. Coverage-guided runs additionally need nightly and cargo-fuzz; see [fuzz README](../fuzz/README.md). |
 | `cargo test --release --locked -p loom-mcap-ingress && python3 conformance/mcap/check.py` | Bounded MCAP M1 container checks and the real rosbag2 sample. |
 | `node conformance/kaitai/real-check.cjs --offline --suite core` | Four original Kaitai layouts against independently sourced real-producer samples. |
-| `python3 conformance/formal/check_coverage.py` | Machine-readable evidence categories, scoped claims and local documentation links. |
-| `bash scripts/e2e-full.sh` | C ABI, workspace tests, Rust JIT with LLVM/MLIR 22, and K when installed. |
-| `bash scripts/duckdb-smoke-test.sh` | [DuckDB build](duckdb.md#build-and-test), SQL, UDF, HTTP and interpreter checks. Requires Python with Substrait bindings or `uv`. |
-| `bash scripts/full-verifier-test.sh` | Production L2S1, scoped Lean/Indexed/Record checks, CLI and sensor tests. |
-| `bash contrib/kloom/scripts/l2s1-diff.sh` | Standalone L2S1 K corpus and strict K/Rust/Lean shared differential vectors. Requires K Framework and Lean. |
-
-The [formal verification guide](../contrib/kloom/docs/SEMANTICS.md) covers the
-required tools and the standalone K check.
+| `bash scripts/e2e-full.sh` | C ABI, workspace tests and Rust JIT with LLVM/MLIR 22. |
+| `bash scripts/duckdb-smoke-test.sh` | [DuckDB build](duckdb.md#build-and-test), SQL, UDF, HTTP and native runtime checks. Requires Python with Substrait bindings or `uv`. |
+| `bash scripts/runtime-validation-test.sh` | Production L2S1, IR, Record, CLI and sensor runtime checks. |

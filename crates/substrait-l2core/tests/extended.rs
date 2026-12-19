@@ -108,33 +108,17 @@ fn global_plan(rows: Vec<Vec<substrait_l2core::proto::Expression>>) -> Plan {
 }
 
 #[test]
-fn standard_global_and_grouped_aggregates_execute_with_nulls() {
+fn grouped_aggregate_loads_but_has_no_execution_backend() {
     let grouped = load(&grouped_plan());
     assert!(grouped
         .requirements()
         .capabilities
         .contains(&substrait_l2core::Capability::Aggregate));
     assert_eq!(grouped.schema().names, ["k", "count", "sum"]);
-    assert_eq!(
-        grouped
-            .run(&HostCatalog::new(), &RunLimits::default())
-            .unwrap(),
-        [
-            [Cell::Int(2), Cell::Int(2), Cell::Int(30)],
-            [Cell::Int(1), Cell::Int(3), Cell::Int(5)],
-        ]
-    );
     let error = grouped
-        .run(
-            &HostCatalog::new(),
-            &RunLimits {
-                max_output_cells: 1,
-                ..RunLimits::default()
-            },
-        )
+        .run(&HostCatalog::new(), &RunLimits::default())
         .unwrap_err();
-    assert_eq!(error.stage(), Stage::ResourceLimit);
-    assert!(error.detail().contains("group budget exceeded"));
+    assert_eq!(error.code(), "backend_unavailable");
 
     let empty = load(&global_plan(vec![]));
     assert_eq!(empty.static_bounds().max_output_cells, Some(2));
@@ -142,13 +126,14 @@ fn standard_global_and_grouped_aggregates_execute_with_nulls() {
     assert_eq!(
         empty
             .run(&HostCatalog::new(), &RunLimits::default())
-            .unwrap(),
-        [[Cell::Int(0), Cell::Null]]
+            .unwrap_err()
+            .code(),
+        "backend_unavailable"
     );
 }
 
 #[test]
-fn sort_honors_direction_null_placement_and_stability() {
+fn sort_loads_but_auto_does_not_fall_back() {
     let input = || {
         values(
             builder::schema(names(&["k", "id"]), vec![integer32(true), integer32(false)]),
@@ -156,33 +141,10 @@ fn sort_honors_direction_null_placement_and_stability() {
                 vec![int(2), int(0)],
                 vec![builder::null(integer32(true)), int(1)],
                 vec![int(1), int(2)],
-                vec![builder::null(integer32(true)), int(3)],
-                vec![int(2), int(4)],
             ],
         )
     };
-    for (direction, expected) in [
-        (
-            SortDirection::AscNullsLast,
-            vec![
-                [Cell::Int(1), Cell::Int(2)],
-                [Cell::Int(2), Cell::Int(0)],
-                [Cell::Int(2), Cell::Int(4)],
-                [Cell::Null, Cell::Int(1)],
-                [Cell::Null, Cell::Int(3)],
-            ],
-        ),
-        (
-            SortDirection::DescNullsFirst,
-            vec![
-                [Cell::Null, Cell::Int(1)],
-                [Cell::Null, Cell::Int(3)],
-                [Cell::Int(2), Cell::Int(0)],
-                [Cell::Int(2), Cell::Int(4)],
-                [Cell::Int(1), Cell::Int(2)],
-            ],
-        ),
-    ] {
+    for direction in [SortDirection::AscNullsLast, SortDirection::DescNullsFirst] {
         let plan = PlanBuilder::new().root(
             sort(input(), vec![(field(0), direction)]),
             names(&["k", "id"]),
@@ -190,23 +152,10 @@ fn sort_honors_direction_null_placement_and_stability() {
         let program = load(&plan);
         assert_eq!(program.schema().names, ["k", "id"]);
         assert_eq!(program.static_bounds().max_scratch_bytes, None);
-        assert_eq!(
-            program
-                .run(&HostCatalog::new(), &RunLimits::default())
-                .unwrap(),
-            expected
-        );
         let error = program
-            .run(
-                &HostCatalog::new(),
-                &RunLimits {
-                    max_output_cells: 4,
-                    ..RunLimits::default()
-                },
-            )
+            .run(&HostCatalog::new(), &RunLimits::default())
             .unwrap_err();
-        assert_eq!(error.stage(), Stage::ResourceLimit);
-        assert!(error.detail().contains("sort row budget exceeded"));
+        assert_eq!(error.code(), "backend_unavailable");
     }
 }
 
@@ -224,36 +173,43 @@ fn jit_plan() -> Plan {
 }
 
 #[test]
-fn bound_program_selects_interpreter_jit_or_auto_without_fallback() {
+fn bound_program_rejects_interpreter_and_auto_is_jit_only() {
     let program = load(&jit_plan());
     let catalog = HostCatalog::new();
     let bound = program.bind(&catalog).unwrap();
-    let interpreted = bound
+    let error = bound.preflight(Backend::Interpreter).unwrap_err();
+    assert_eq!(error.code(), "backend_unavailable");
+    let error = bound
         .run_with_backend(Backend::Interpreter, &RunLimits::default())
-        .unwrap();
-    assert_eq!(interpreted.backend, Backend::Interpreter);
-    assert_eq!(interpreted.rows, [[Cell::Int(6)]]);
+        .unwrap_err();
+    assert_eq!(error.code(), "backend_unavailable");
 
-    let automatic = bound
-        .run_with_backend(Backend::Auto, &RunLimits::default())
-        .unwrap();
-    assert_eq!(automatic.rows, interpreted.rows);
     #[cfg(not(feature = "jit"))]
     {
-        assert_eq!(automatic.backend, Backend::Interpreter);
-        let error = bound
-            .run_with_backend(Backend::Jit, &RunLimits::default())
-            .unwrap_err();
+        assert_eq!(
+            program
+                .preflight(&catalog, Backend::Auto)
+                .unwrap_err()
+                .code(),
+            "backend_unavailable"
+        );
+        assert!(bound.preflight(Backend::Jit).is_err());
+        let error = bound.run(&RunLimits::default()).unwrap_err();
         assert_eq!(error.code(), "backend_unavailable");
     }
     #[cfg(feature = "jit")]
     {
-        assert_eq!(automatic.backend, Backend::Jit);
-        let explicit = bound
-            .run_with_backend(Backend::Jit, &RunLimits::default())
+        assert_eq!(
+            program.preflight(&catalog, Backend::Auto).unwrap(),
+            Backend::Jit
+        );
+        assert_eq!(bound.preflight(Backend::Jit).unwrap(), Backend::Jit);
+        let automatic = bound
+            .run_with_backend(Backend::Auto, &RunLimits::default())
             .unwrap();
-        assert_eq!(explicit.backend, Backend::Jit);
-        assert_eq!(explicit.rows, interpreted.rows);
+        assert_eq!(automatic.backend, Backend::Jit);
+        assert_eq!(automatic.rows, [[Cell::Int(6)]]);
+        assert_eq!(bound.run(&RunLimits::default()).unwrap(), automatic.rows);
 
         let grouped = load(&grouped_plan());
         let bound = grouped.bind(&catalog).unwrap();
@@ -263,9 +219,9 @@ fn bound_program_selects_interpreter_jit_or_auto_without_fallback() {
         assert_eq!(
             bound
                 .run_with_backend(Backend::Auto, &RunLimits::default())
-                .unwrap()
-                .backend,
-            Backend::Interpreter
+                .unwrap_err()
+                .code(),
+            "backend_unavailable"
         );
     }
 }
@@ -329,6 +285,7 @@ fn grant(path: &Path, data: &[u8]) -> LocalFile {
     LocalFile::new(path, data.len() as u64, blake3::hash(data), physical(data))
 }
 
+#[cfg(feature = "jit")]
 #[test]
 fn local_file_binding_defers_io_and_checks_regular_file_length_and_digest() {
     let temp = TempDir::new();
@@ -347,7 +304,7 @@ fn local_file_binding_defers_io_and_checks_regular_file_length_and_digest() {
     let denied = program
         .run_authorized(
             &catalog,
-            Backend::Interpreter,
+            Backend::Jit,
             &RunLimits::default(),
             &HostPolicy::default(),
         )
@@ -375,11 +332,7 @@ fn local_file_binding_defers_io_and_checks_regular_file_length_and_digest() {
     );
     assert_eq!(
         bound
-            .run_authorized(
-                Backend::Interpreter,
-                &RunLimits::default(),
-                &HostPolicy::portable(),
-            )
+            .run_authorized(Backend::Jit, &RunLimits::default(), &HostPolicy::portable(),)
             .unwrap()
             .rows,
         [[Cell::Int(3)], [Cell::Int(1)], [Cell::Int(2)]]
@@ -487,30 +440,16 @@ fn streaming_and_unsupported_relation_boundaries_are_explicit() {
     let program = load(&global);
     let catalog = HostCatalog::new().with_input(1_i32.to_le_bytes());
     let bound = program.bind(&catalog).unwrap();
-    assert!(bound.supports_streaming(Backend::Interpreter));
-    assert_eq!(bound.run(&RunLimits::default()).unwrap(), [[Cell::Int(1)]]);
-
-    let grouped = {
-        let mut builder = PlanBuilder::new();
-        let count = builder.measure("aggregate_generic", "count:", vec![], integer64(false));
-        builder.root(
-            aggregate(physical.clone(), vec![field(0)], vec![count]).unwrap(),
-            names(&["x", "count"]),
-        )
-    };
-    let grouped_program = load(&grouped);
-    let grouped_bound = grouped_program.bind(&catalog).unwrap();
-    assert!(!grouped_bound.supports_streaming(Backend::Interpreter));
-    assert!(grouped_bound
-        .stream(
-            Backend::Interpreter,
-            &RunLimits::default(),
-            StreamOptions::default(),
-        )
-        .is_err());
+    assert!(!bound.supports_streaming(Backend::Interpreter));
+    #[cfg(feature = "jit")]
+    {
+        assert!(bound.supports_streaming(Backend::Jit));
+        assert_eq!(bound.run(&RunLimits::default()).unwrap(), [[Cell::Int(1)]]);
+    }
+    #[cfg(not(feature = "jit"))]
     assert_eq!(
-        grouped_bound.run(&RunLimits::default()).unwrap(),
-        [[Cell::Int(1), Cell::Int(1)]]
+        bound.run(&RunLimits::default()).unwrap_err().code(),
+        "backend_unavailable"
     );
 
     let sort_plan = PlanBuilder::new().root(
@@ -520,14 +459,10 @@ fn streaming_and_unsupported_relation_boundaries_are_explicit() {
     let sort_program = load(&sort_plan);
     let bound = sort_program.bind(&catalog).unwrap();
     assert!(!bound.supports_streaming(Backend::Interpreter));
-    assert!(bound
-        .stream(
-            Backend::Interpreter,
-            &RunLimits::default(),
-            StreamOptions::default(),
-        )
-        .is_err());
-    assert_eq!(bound.run(&RunLimits::default()).unwrap(), [[Cell::Int(1)]]);
+    assert_eq!(
+        bound.run(&RunLimits::default()).unwrap_err().code(),
+        "backend_unavailable"
+    );
 
     for relation in [
         RelType::Join(Default::default()),

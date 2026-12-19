@@ -230,10 +230,11 @@ fn unsupported_plans_are_refused_during_preparation() {
     ] {
         let p = program(FIXED, sql);
         assert!(p.prepare(Backend::Jit).is_err(), "{sql}");
-        assert_eq!(
-            p.prepare(Backend::Auto).unwrap().backend(),
-            Backend::Interpreter
-        );
+        assert!(p
+            .prepare(Backend::Auto)
+            .unwrap_err()
+            .to_string()
+            .contains("backend_unavailable"));
     }
     for schema in [
         FIXED.replace("type: s8le", "type: f8le"),
@@ -242,9 +243,10 @@ fn unsupported_plans_are_refused_during_preparation() {
     ] {
         let p = program(&schema, SQL);
         assert!(p.prepare(Backend::Jit).is_err(), "{schema}");
-        assert_eq!(
-            p.prepare(Backend::Auto).unwrap().backend(),
-            Backend::Interpreter
-        );
+        assert!(p
+            .prepare(Backend::Auto)
+            .unwrap_err()
+            .to_string()
+            .contains("backend_unavailable"));
     }
 }

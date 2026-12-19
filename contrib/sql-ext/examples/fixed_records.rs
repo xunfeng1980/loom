@@ -50,7 +50,6 @@ fn main() -> Result<()> {
     ensure!(expected == (600_000, 25.0, 31));
     let result = json!([expected]);
     let engines = [
-        Backend::Interpreter,
         #[cfg(feature = "jit")]
         Backend::Jit,
         Backend::DuckDbNative,
@@ -83,7 +82,6 @@ fn main() -> Result<()> {
 
     let mut samples = vec![Vec::new(); engines.len() + 1];
     let names = [
-        "Interpreter",
         #[cfg(feature = "jit")]
         "LLVM JIT",
         "DuckDB native",

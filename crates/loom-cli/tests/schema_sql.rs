@@ -1,8 +1,8 @@
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::{fs, process::Command};
 
 #[test]
-fn compile_sql_with_schema_and_run_without_either_source() {
+fn compile_sql_with_schema_and_inspect_without_either_source() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path();
     let loom = |args: &[&str]| {
@@ -73,10 +73,9 @@ fn compile_sql_with_schema_and_run_without_either_source() {
     assert!(String::from_utf8_lossy(&denied.stderr).contains("capability denied: arithmetic"));
     let data = include_bytes!("../../../assets/program-distribution/kaitai/packets.bin");
     fs::write(path.join("packets.bin"), data).unwrap();
-    let good = loom(&args);
-    assert!(good.status.success(), "{good:?}");
-    let output: Value = serde_json::from_slice(&good.stdout).unwrap();
-    assert_eq!(output["rows"], json!([[3, 25.0, 31]]));
+    let unavailable = loom(&args);
+    assert!(!unavailable.status.success() && unavailable.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&unavailable.stderr).contains("backend_unavailable"));
     for flags in [
         ["--max-steps", "5"],
         ["--max-bytes", "1"],

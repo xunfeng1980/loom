@@ -1,6 +1,0 @@
-import SubstraitL2CoreRefinement
-
-#print axioms SubstraitL2Core.verified_program_safe
-#print axioms SubstraitL2Core.successful_static_step_bound
-#print axioms SubstraitL2Core.successful_static_cell_bound
-#print axioms SubstraitL2Core.verified_reference_equivalence

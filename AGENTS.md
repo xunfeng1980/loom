@@ -2,21 +2,22 @@
 
 ## Project
 
-**Loom — verified execution for Substrait queries, expressions and decoders**
+**Loom — policy-governed, bounded execution for Substrait queries, expressions and decoders**
 
 Loom is an experimental, distribution-oriented execution system. A producer can
 ship a small Substrait plan beside its data; the consumer validates the plan,
 checks host-owned grants and limits, and only then opens the input. Supported
-programs can run on the bounded interpreter, optional LLVM JIT, or DuckDB
-adapters, depending on the plan and build features.
+programs can run on optional LLVM JIT or DuckDB adapters, depending on the plan
+and build features. Other plans fail with `backend_unavailable`.
 
 Current public wire format: **Substrait 0.110.0 Protobuf**. The main paths are
 the `substrait-l2core/1` L2S1 profile, read-only relational `Plan`, portable
 `loom-program/1`, typed physical read extensions, scalar `ExtendedExpression`,
 and resumable record decoding. L2S1 accepts host-bound `NamedTable`, embedded
 `VirtualTable`, and registered `ExtensionTable` reads. The standalone ARM64
-Linux runtime needs no SQL parser, YAML parser, DuckDB, LLVM, Python, shared
-libraries, or compiler.
+Linux runtime validates and inspects plans without a SQL parser, YAML parser,
+DuckDB, LLVM, Python, shared libraries, or compiler; relation execution requires
+a native JIT or host adapter.
 
 **Core value:** Ship the decoder with the data without giving the producer
 control of host paths, capabilities, executor selection, or resource limits.
@@ -28,10 +29,10 @@ fall back to another backend.
 
 - The standalone SQL and Kaitai Struct frontends implement documented subsets,
   not complete SQL or Kaitai compatibility.
-- Streaming supports sequential plans. Interpreter windows and JIT global record
-  aggregates have separate, explicitly documented support boundaries.
-- Lean and K cover scoped models and differential traces. Parsers, Rust code,
-  generated native code, Arrow ABI, and format readers remain outside those proofs.
+- Streaming supports sequential JIT global record aggregates without row
+  windows, with explicitly documented support boundaries.
+- Runtime assurance comes from executable validation, host-owned policy,
+  cumulative limits, and differential and integration tests.
 - BLAKE3 digests detect accidental changes; they do not authenticate a producer.
 - Unsupported physical routes and artifacts are rejected without execution or
   fallback. Producers use standard Substrait and the registered typed reads.
@@ -48,8 +49,8 @@ fall back to another backend.
 - **Frontend boundary:** SQL/YAML parsers are optional development features and
   must not enter the portable device runtime.
 - **Native boundary:** Keep `unsafe` confined to FFI/JIT adapters, document every
-  pointer and buffer invariant, and differential-test generated code against the
-  interpreter. Do not claim formal correctness for generated native code.
+  pointer and buffer invariant, and differential-test buffered and streaming JIT
+  or host-native execution. Treat generated native code as runtime-tested execution.
 - **Single production path:** `substrait-l2core` owns L2S1 execution.
   Production source and normal/build dependencies must not contain alternate
   decoders, interpreters or full verifiers.
@@ -64,7 +65,7 @@ fall back to another backend.
 
 | Technology | Version / profile | Purpose |
 | --- | --- | --- |
-| Rust | pinned by `rust-toolchain.toml` | Verified plans, interpreters, readers, JIT and host adapters |
+| Rust | pinned by `rust-toolchain.toml` | Verified plans, readers, JIT and host adapters |
 | Substrait Protobuf | `substrait-prost = 0.110.0`, `prost = 0.14` | Public query, expression, physical-read and portable-program wire format |
 | Arrow family | `58.3.0`, one version across the workspace | Typed arrays and C Data Interface interop |
 | DuckDB | `1.5.3` | C++ extension, host adapter, native result oracle |
@@ -89,7 +90,7 @@ points; see the rationale in `Cargo.toml` and `crates/loom-ffi`.
 - Make minimal changes that preserve the checked-plan and host-authorization
   boundaries. Add regression tests with every semantic or wire-format change.
 - Structural validation, DuckDB capability checks, and host authorization are
-  separate stages; do not treat one as proof of the others.
+  separate stages; do not treat one as evidence of the others.
 - Never discard validation of hidden or unselected fields during native lowering.
 - Budgets are host-owned and cumulative within an execution or stream session.
   A failed session is poisoned and cannot resume.
@@ -98,7 +99,7 @@ points; see the rationale in `Cargo.toml` and `crates/loom-ffi`.
 - Keep compatibility claims precise: projections and synthetic samples are not
   full original-schema or real-world format compatibility.
 - Run focused tests for changed components, then the relevant integration gates.
-  Do not claim CI, formal, DuckDB, or ARM64 coverage unless it actually ran.
+  Do not claim CI, DuckDB, or ARM64 coverage unless it actually ran.
 
 <!-- GSD:conventions-end -->
 
@@ -108,17 +109,16 @@ points; see the rationale in `Cargo.toml` and `crates/loom-ffi`.
 
 | Path | Responsibility |
 | --- | --- |
-| `crates/substrait-l2core` | Production `substrait-l2core/1` L2S1 profile, canonical Substrait validation, NamedTable/VirtualTable/ExtensionTable requirements and bounded evaluator |
+| `crates/substrait-l2core` | Production `substrait-l2core/1` L2S1 profile, canonical Substrait validation, NamedTable/VirtualTable/ExtensionTable requirements and JIT execution |
 | `crates/loom-ir-core` | Shared Substrait relational validation, Indexed types and checks, execution control types and host-neutral runtime ABI; no alternate physical execution |
 | `crates/loom-substrait-scan` | Typed physical scan extensions, checked Record layouts, buffered and resumable decoding |
 | `crates/loom-mcap-ingress` | Host-owned, bounded MCAP container and uncompressed-chunk validation; compressed payloads remain outside M1 |
 | `crates/loom-ffi` | Supported Indexed/Arrow readers, scalar lowering and C ABI without alternate physical fallback |
 | `crates/loom-cli` | Plan generation, validation, inspection and DuckDB-facing CLI |
-| `contrib/sql-ext` | Optional SQL/Kaitai compilers, portable `Program`, policy, interpreter, JIT, streaming/window events and DuckDB adapters |
+| `contrib/sql-ext` | Optional SQL/Kaitai compilers, portable `Program`, policy, JIT, streaming events and DuckDB adapters |
 | `contrib/duckdb-ext` | C++ DuckDB extension and its thin Rust boundary |
-| `contrib/kloom` | Scoped production-subject L2S1 and Indexed K/Lean semantics, refinements and differential checks |
-| `conformance` | Versioned portable fixtures, backend parity, real-producer Kaitai and MCAP samples, and production evidence coverage |
-| `fuzz` | Independent cargo-fuzz workspace for interpreter/JIT differential checks; never a production dependency |
+| `conformance` | Versioned portable fixtures, backend parity, and real-producer Kaitai and MCAP samples |
+| `fuzz` | Independent cargo-fuzz workspace for buffered/streaming JIT differential checks; never a production dependency |
 | `assets` | Runnable plans, example inputs and shared version fixtures |
 | `scripts` | Build, integration, distribution and large-stream checks |
 
@@ -170,13 +170,12 @@ cargo test --manifest-path fuzz/Cargo.toml --locked
 node conformance/kaitai/check.cjs --offline --jit
 node conformance/kaitai/real-check.cjs --offline --suite core
 python3 conformance/mcap/check.py
-python3 conformance/formal/check_coverage.py
 python3 scripts/stream-input.py
 ```
 
 The Kaitai and large-stream commands require their documented dependencies and a
-release CLI. For broader changes, use the workspace, DuckDB, full-verifier and CI
-commands listed in `docs/runtime.md` and `.github/workflows/ci.yml`.
+release CLI. For broader changes, use the workspace, DuckDB, runtime-validation
+and CI commands listed in `docs/runtime.md` and `.github/workflows/ci.yml`.
 
 <!-- GSD:architecture-end -->
 

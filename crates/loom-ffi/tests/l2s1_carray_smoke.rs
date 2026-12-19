@@ -1,17 +1,24 @@
-use std::ffi::{c_void, CStr};
+#![cfg(feature = "jit")]
+
+use std::ffi::{c_char, c_void, CStr, CString};
 
 use arrow_array::ffi::{from_ffi, FFI_ArrowArray, FFI_ArrowSchema};
+
 use arrow_array::{
     Array, BooleanArray, Float32Array, Float64Array, Int32Array, Int64Array, RecordBatch,
     StringArray, StructArray,
 };
-use loom_ffi::l2s1::l2s1_carray::{loom_l2s1_free_carray, loom_l2s1_run_carray};
+use loom_ffi::l2s1::l2s1_carray::{
+    loom_l2s1_export_schema, loom_l2s1_free_carray, loom_l2s1_run_carray,
+    loom_l2s1_run_carray_backend,
+};
 use loom_ffi::l2s1::{
-    loom_l2s1_close, loom_l2s1_last_error, loom_l2s1_load, LoomL2S1Handle, LoomRunLimits,
-    LOOM_L2S1_INVALID_ARGUMENT, LOOM_L2S1_INVALID_HANDLE, LOOM_L2S1_OK, LOOM_L2S1_RUN_ERROR,
+    loom_l2s1_close, loom_l2s1_last_error, loom_l2s1_load, loom_l2s1_preflight, LoomBackend,
+    LoomL2S1Handle, LoomRunLimits, LOOM_L2S1_INVALID_ARGUMENT, LOOM_L2S1_INVALID_HANDLE,
+    LOOM_L2S1_OK, LOOM_L2S1_RUN_ERROR,
 };
 use prost::Message;
-use substrait_l2core::builder::{self, literal, PlanBuilder};
+use substrait_l2core::builder::{self, field, literal, named, project, PlanBuilder};
 use substrait_l2core::proto::expression::literal::LiteralType;
 use substrait_l2core::proto::r#type::{self as ty, Nullability};
 use substrait_l2core::proto::Type;
@@ -250,89 +257,6 @@ fn assert_values(batch: &RecordBatch) {
 }
 
 #[test]
-fn nullable_types_roundtrip_without_copy_and_release_is_idempotent() {
-    let handle = unsafe { load(&all_types_plan(true)) };
-
-    let (mut array, mut schema) = unsafe { run(handle) };
-    unsafe { assert_root(&array, &schema) };
-    for column in 0..6 {
-        let child = unsafe { child_array(&array, column) };
-        let child_schema = unsafe { child_schema(&schema, column) };
-        assert_eq!(child.null_count, 1);
-        assert!(!unsafe { buffer(child, 0) }.is_null());
-        assert_eq!(
-            child_schema.flags & ARROW_FLAG_NULLABLE,
-            ARROW_FLAG_NULLABLE
-        );
-    }
-    assert_eq!(
-        unsafe { loom_l2s1_free_carray(&mut array, &mut schema) },
-        LOOM_L2S1_OK
-    );
-    assert!(array.release.is_none());
-    assert!(schema.release.is_none());
-    assert_eq!(
-        unsafe { loom_l2s1_free_carray(&mut array, &mut schema) },
-        LOOM_L2S1_OK
-    );
-    assert_eq!(
-        unsafe { loom_l2s1_free_carray(std::ptr::null_mut(), std::ptr::null_mut()) },
-        LOOM_L2S1_OK
-    );
-
-    let (mut array, mut schema) = unsafe { run(handle) };
-    let pointers = unsafe { value_pointers(&array) };
-    let string_offsets = unsafe { buffer(child_array(&array, 5), 1) };
-    let owned_array = unsafe { FFI_ArrowArray::from_raw(&mut array) };
-    let owned_schema = unsafe { FFI_ArrowSchema::from_raw(&mut schema) };
-    assert!(array.release.is_none());
-    assert!(schema.release.is_none());
-    assert_eq!(
-        unsafe { loom_l2s1_free_carray(&mut array, &mut schema) },
-        LOOM_L2S1_OK
-    );
-
-    let data = unsafe { from_ffi(owned_array, &owned_schema) }.unwrap();
-    let root = StructArray::from(data);
-    for (column, expected) in pointers.into_iter().enumerate() {
-        let data = root.column(column).to_data();
-        let actual = if column == 5 {
-            data.buffers()[1].as_ptr()
-        } else {
-            data.buffers()[0].as_ptr()
-        };
-        assert_eq!(actual as *const c_void, expected);
-    }
-    assert_eq!(
-        root.column(5).to_data().buffers()[0].as_ptr() as *const c_void,
-        string_offsets
-    );
-    assert_values(&RecordBatch::from(root));
-    drop(owned_schema);
-
-    loom_l2s1_close(handle);
-}
-
-#[test]
-fn required_types_have_no_nullability_flag_or_validity_buffer() {
-    let handle = unsafe { load(&all_types_plan(false)) };
-    let (mut array, mut schema) = unsafe { run(handle) };
-    unsafe { assert_root(&array, &schema) };
-    for column in 0..6 {
-        let child = unsafe { child_array(&array, column) };
-        let child_schema = unsafe { child_schema(&schema, column) };
-        assert_eq!(child.null_count, 0);
-        assert!(unsafe { buffer(child, 0) }.is_null());
-        assert_eq!(child_schema.flags & ARROW_FLAG_NULLABLE, 0);
-    }
-    assert_eq!(
-        unsafe { loom_l2s1_free_carray(&mut array, &mut schema) },
-        LOOM_L2S1_OK
-    );
-    loom_l2s1_close(handle);
-}
-
-#[test]
 fn failures_publish_released_empty_outputs() {
     let handle = unsafe { load(&all_types_plan(true)) };
     let mut array = FFI_ArrowArray::empty();
@@ -409,4 +333,245 @@ fn failures_publish_released_empty_outputs() {
         unsafe { loom_l2s1_free_carray(&mut array, &mut schema) },
         LOOM_L2S1_OK
     );
+}
+
+fn integer_plan() -> Vec<u8> {
+    let schema = builder::schema(
+        names(&["n"]),
+        vec![Type {
+            kind: Some(ty::Kind::I32(ty::I32 {
+                nullability: Nullability::Required as i32,
+                ..Default::default()
+            })),
+        }],
+    );
+    PlanBuilder::new()
+        .root(
+            builder::values(
+                schema,
+                vec![
+                    vec![literal(LiteralType::I32(7))],
+                    vec![literal(LiteralType::I32(9))],
+                ],
+            ),
+            names(&["n"]),
+        )
+        .encode_to_vec()
+}
+
+fn named_project_plan() -> Vec<u8> {
+    let schema = builder::schema(
+        names(&["n"]),
+        vec![Type {
+            kind: Some(ty::Kind::I32(ty::I32 {
+                nullability: Nullability::Required as i32,
+                ..Default::default()
+            })),
+        }],
+    );
+    PlanBuilder::new()
+        .root(
+            project(named(names(&["sensor"]), schema), vec![field(0)]).unwrap(),
+            names(&["n"]),
+        )
+        .encode_to_vec()
+}
+
+unsafe fn run_backend(
+    handle: *const LoomL2S1Handle,
+    table_name: *const c_char,
+    input: &[u8],
+    backend: LoomBackend,
+) -> (FFI_ArrowArray, FFI_ArrowSchema, LoomBackend) {
+    let mut array = FFI_ArrowArray::empty();
+    let mut schema = FFI_ArrowSchema::empty();
+    let mut actual = LoomBackend::LOOM_BACKEND_AUTO;
+    let status = unsafe {
+        loom_l2s1_run_carray_backend(
+            handle,
+            table_name,
+            if input.is_empty() && table_name.is_null() {
+                std::ptr::null()
+            } else {
+                input.as_ptr()
+            },
+            input.len(),
+            backend,
+            &limits(),
+            &mut array,
+            &mut schema,
+            &mut actual,
+        )
+    };
+    assert_eq!(status, LOOM_L2S1_OK, "{}", last_error());
+    (array, schema, actual)
+}
+
+#[test]
+fn result_schema_exports_without_execution() {
+    let handle = unsafe { load(&all_types_plan(true)) };
+    let mut schema = FFI_ArrowSchema::empty();
+    assert_eq!(
+        unsafe { loom_l2s1_export_schema(handle, &mut schema) },
+        LOOM_L2S1_OK
+    );
+    assert!(schema.release.is_some());
+    assert_eq!(format(&schema), "+s");
+    assert_eq!(schema.n_children, 6);
+    for column in 0..6 {
+        let child = unsafe { child_schema(&schema, column) };
+        assert_eq!(format(child), FORMATS[column]);
+        assert_eq!(child.flags & ARROW_FLAG_NULLABLE, ARROW_FLAG_NULLABLE);
+    }
+    assert_eq!(
+        unsafe { loom_l2s1_free_carray(std::ptr::null_mut(), &mut schema) },
+        LOOM_L2S1_OK
+    );
+    assert!(schema.release.is_none());
+    assert_eq!(
+        unsafe { loom_l2s1_export_schema(handle, std::ptr::null_mut()) },
+        LOOM_L2S1_INVALID_ARGUMENT
+    );
+    loom_l2s1_close(handle);
+}
+
+#[test]
+fn explicit_carray_backend_reports_the_actual_executor() {
+    let handle = unsafe { load(&integer_plan()) };
+    let mut selected = LoomBackend::LOOM_BACKEND_AUTO;
+    assert_eq!(
+        unsafe {
+            loom_l2s1_preflight(
+                handle,
+                std::ptr::null(),
+                LoomBackend::LOOM_BACKEND_INTERP,
+                &mut selected,
+            )
+        },
+        LOOM_L2S1_RUN_ERROR
+    );
+    assert!(last_error().contains("backend_unavailable"));
+
+    assert_eq!(
+        unsafe {
+            loom_l2s1_preflight(
+                handle,
+                std::ptr::null(),
+                LoomBackend::LOOM_BACKEND_AUTO,
+                &mut selected,
+            )
+        },
+        LOOM_L2S1_OK,
+        "{}",
+        last_error()
+    );
+    assert_eq!(selected, LoomBackend::LOOM_BACKEND_JIT);
+    let (mut array, mut schema, actual) = unsafe {
+        run_backend(
+            handle,
+            std::ptr::null(),
+            &[],
+            LoomBackend::LOOM_BACKEND_AUTO,
+        )
+    };
+    assert_eq!(actual, LoomBackend::LOOM_BACKEND_JIT);
+    assert_eq!(array.length, 2);
+    assert_eq!(
+        unsafe { loom_l2s1_free_carray(&mut array, &mut schema) },
+        LOOM_L2S1_OK
+    );
+    loom_l2s1_close(handle);
+}
+
+#[test]
+fn explicit_carray_jit_never_falls_back_for_an_unsupported_plan() {
+    let handle = unsafe { load(&all_types_plan(true)) };
+    let mut array = FFI_ArrowArray::empty();
+    let mut schema = FFI_ArrowSchema::empty();
+    let mut actual = LoomBackend::LOOM_BACKEND_AUTO;
+    assert_eq!(
+        unsafe {
+            loom_l2s1_run_carray_backend(
+                handle,
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                LoomBackend::LOOM_BACKEND_JIT,
+                &limits(),
+                &mut array,
+                &mut schema,
+                &mut actual,
+            )
+        },
+        LOOM_L2S1_RUN_ERROR
+    );
+    assert!(array.release.is_none());
+    assert!(schema.release.is_none());
+    assert_eq!(actual, LoomBackend::LOOM_BACKEND_AUTO);
+    loom_l2s1_close(handle);
+}
+
+#[test]
+fn named_fixed_record_empty_project_returns_zero_rows() {
+    let handle = unsafe { load(&named_project_plan()) };
+    let table = CString::new("sensor").unwrap();
+    let empty = [0_u8];
+    let (mut array, mut schema) = (FFI_ArrowArray::empty(), FFI_ArrowSchema::empty());
+    assert_eq!(
+        unsafe {
+            loom_l2s1_run_carray(
+                handle,
+                table.as_ptr(),
+                empty.as_ptr(),
+                0,
+                &limits(),
+                &mut array,
+                &mut schema,
+            )
+        },
+        LOOM_L2S1_OK,
+        "{}",
+        last_error()
+    );
+    assert_eq!(array.length, 0);
+    assert_eq!(schema.n_children, 1);
+    assert_eq!(
+        unsafe { loom_l2s1_free_carray(&mut array, &mut schema) },
+        LOOM_L2S1_OK
+    );
+
+    #[cfg(feature = "jit")]
+    {
+        let mut selected = LoomBackend::LOOM_BACKEND_AUTO;
+        assert_eq!(
+            unsafe {
+                loom_l2s1_preflight(
+                    handle,
+                    table.as_ptr(),
+                    LoomBackend::LOOM_BACKEND_JIT,
+                    &mut selected,
+                )
+            },
+            LOOM_L2S1_OK,
+            "{}",
+            last_error()
+        );
+        assert_eq!(selected, LoomBackend::LOOM_BACKEND_JIT);
+        let (mut array, mut schema, actual) = unsafe {
+            run_backend(
+                handle,
+                table.as_ptr(),
+                &empty[..0],
+                LoomBackend::LOOM_BACKEND_JIT,
+            )
+        };
+        assert_eq!(actual, LoomBackend::LOOM_BACKEND_JIT);
+        assert_eq!(array.length, 0);
+        assert_eq!(schema.n_children, 1);
+        assert_eq!(
+            unsafe { loom_l2s1_free_carray(&mut array, &mut schema) },
+            LOOM_L2S1_OK
+        );
+    }
+    loom_l2s1_close(handle);
 }

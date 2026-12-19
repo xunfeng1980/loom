@@ -1,4 +1,4 @@
-"""Compare both backends of one release binary. No Python packages required."""
+"""Measure the LLVM JIT backend of one release binary. No Python packages required."""
 import json
 import statistics
 import struct
@@ -48,5 +48,4 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         sample = Path(tmp) / "million.bin"
         for name, total in generate(sample).items():
-            for mode in ("interp", "jit"):
-                measure(sys.argv[1], sample, name, mode, total)
+            measure(sys.argv[1], sample, name, "jit", total)

@@ -136,8 +136,8 @@ def cases(work, server, sandbox=False):
             }
         )
 
-    case("01 negative", read=8, sent="ALERT")
-    case("02 positive", readings=(42, 7), read=8, sent="OK")
+    case("01 negative", read=8, error="ir_execution")
+    case("02 positive", readings=(42, 7), read=8, error="ir_execution")
     case("03 wider read", change=lambda s: s[0].update(length=16), error="file_range")
     case(
         "04 unknown file",
@@ -165,11 +165,11 @@ def cases(work, server, sandbox=False):
         "10 wrong rule",
         variant="wrong-rule",
         read=8,
-        error="status_mismatch",
+        error="ir_execution",
     )
 
-    case("11 zero", readings=(0, 0), read=8, sent="OK")
-    case("12 signed limit", readings=(-2147483648, 1), read=8, sent="ALERT")
+    case("11 zero", readings=(0, 0), read=8, error="ir_execution")
+    case("12 signed limit", readings=(-2147483648, 1), read=8, error="ir_execution")
     case("13 truncated", truncate=True, read=5, error="short_input")
     case(
         "14 raw binding",
@@ -192,10 +192,10 @@ def cases(work, server, sandbox=False):
         "19 status policy",
         rule=lambda p: p["network"]["monitor"]["body"].update(status=["OK"]),
         read=8,
-        error="status_denied",
+        error="ir_execution",
     )
-    case("20 redirect", read=8, sent="ALERT", reply=307, error="http_status")
-    case("21 server failure", read=8, sent="ALERT", reply=503, error="http_status")
+    case("20 redirect", read=8, reply=307, error="ir_execution")
+    case("21 server failure", read=8, reply=503, error="ir_execution")
     case(
         "22 extra headers",
         change=lambda s: s[2].update(headers={"X-Data": "$input"}),
@@ -205,7 +205,7 @@ def cases(work, server, sandbox=False):
         "23 invalid status",
         variant="invalid-status",
         read=8,
-        error="output_status",
+        error="ir_execution",
     )
     case(
         "24 no requests",

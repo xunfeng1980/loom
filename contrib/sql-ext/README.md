@@ -1,9 +1,9 @@
 # loom-sql
 
 Write one read-only SQL statement, turn it into a Substrait 0.110.0 plan,
-then validate, authorize and execute it locally. The default Rust binary
-needs no database or LLVM. An optional LLVM ORC backend compiles integer
-pipelines. Both paths execute the same verified plan.
+then validate and authorize it locally. The default Rust binary can compile,
+inspect and export plans without a database or LLVM. Executing a supported plan
+requires the optional LLVM ORC backend or an explicit host adapter.
 
 Use [`loom compile` and `loom run`](../../docs/program-distribution.md) to ship a reusable query to an ARM64 Linux device without a SQL parser.
 
@@ -11,26 +11,20 @@ Use [`loom compile` and `loom run`](../../docs/program-distribution.md) to ship 
 
 ```sh
 cargo build --release --locked -p loom-sql
-target/release/loom-sql contrib/sql-ext/examples/report.sql --explain
+target/release/loom-sql contrib/sql-ext/examples/report.sql --verify-only --explain
 ```
 
-[report.sql](examples/report.sql) joins customers to orders and keeps
-customers without a matching order. It groups by region, sorts by revenue
-and displays the top three regions. In the north, `COUNT(*)` includes the
-unmatched row, `COUNT(o.price)` returns zero and `SUM` returns NULL.
+[report.sql](examples/report.sql) joins customers to orders, groups by region,
+sorts by revenue and applies a limit. The validated plan shape is:
 
 ```text
 HashJoin[Left](Values, Values) -> Filter -> GroupBy -> Sort -> Limit
 ```
 
-| region | lines | priced | revenue | low | high | mean_price |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| east | 3 | 2 | 56 | 5 | 12 | 8.5 |
-| west | 1 | 1 | 15 | 15 | 15 | 15.0 |
-| north | 1 | 0 | NULL | NULL | NULL | NULL |
-
-Stdout contains one JSON object with `columns` and `rows`. Explanations
-and timings go to stderr. Pass `-` for SQL or `--input -` for binary stdin.
+This shape currently returns `backend_unavailable` because JIT does not support
+its grouped join/sort pipeline. JIT-supported examples emit one JSON object
+with `columns` and `rows`. Explanations and timings go to stderr. Pass `-` for
+SQL or `--input -` for binary stdin.
 
 | Example | Computation | Result |
 | --- | --- | --- |
@@ -74,7 +68,6 @@ target/release/loom-sql contrib/sql-ext/examples/fused.sql \
     --input assets/foozip/sample.bin --backend jit --repeat 12 --explain
 ```
 
-- `--backend interp` always uses the interpreter.
 - `--backend jit` (or `--jit`) requires native execution. The [emitter](src/jit)
   fuses an INTEGER/BOOLEAN VALUES scan, a fixed-width integer decoder,
   a supported [record layout](../../docs/kaitai.md#runtime-and-limits)
@@ -82,22 +75,23 @@ target/release/loom-sql contrib/sql-ext/examples/fused.sql \
   global SUM, COUNT, MIN, MAX and AVG. AVG accepts i32 converted to DOUBLE.
   A fused aggregate keeps state in the loop and writes only the final
   measures. An unsupported plan fails in this mode.
-- `--backend auto` is the CLI default. It uses native execution when built
-  and supported. The interpreter handles joins, grouping, sorting, LIMIT,
-  wider arithmetic, text and other AVG inputs. A failed check, compilation
-  error, overflow or exhausted budget terminates execution.
+- `--backend auto` is the CLI default. It uses JIT when built and supported;
+  otherwise it returns `backend_unavailable`. Joins, grouping, sorting, LIMIT,
+  wider arithmetic, text and other unsupported shapes have no execution
+  fallback. A failed check, compilation error, overflow or exhausted budget
+  terminates execution.
 - The thread-local LRU holds up to 16 compiled modules keyed by exact
   generated LLVM IR. Different inputs can share code. Each run verifies
   the decoder and its byte binding, including on a cache hit. The cache
   ends with the thread. Running the CLI again starts a fresh process.
 
 The Rust API exposes `compile(sql, input)?.run(backend, &limits)` for typed
-rows, actual backend and cache status. `execute_with(&limits)` uses the
-interpreter. `execute()` retains the original integer-only interface.
+rows, actual backend and cache status. `execute_with(&limits)` uses automatic
+JIT selection. `execute()` retains the original integer-only interface.
 
 For a distributed program, [loom run](../../docs/program-distribution.md#choose-an-executor-on-the-development-machine)
-defaults to the interpreter. The developer CLI also supports an explicit
-LLVM JIT, a bounded DuckDB CLI adapter and an optional
+defaults to automatic JIT selection and reports `backend_unavailable` for other
+plans. The developer CLI also supports an explicit bounded DuckDB CLI adapter and an optional
 [in-process DuckDB vector path](../../docs/program-distribution.md#run-fixed-records-on-native-backends)
 for fixed integer records and global aggregates. Each invocation checks the
 input grant and limits again, including when the plan is reused.

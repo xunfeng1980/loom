@@ -157,8 +157,8 @@ impl Query<'_> {
             })
             .collect()
     }
-    /// Automatic selection falls back only for unsupported plan shapes.
-    /// Verification, compilation and execution errors are never retried.
+    /// Automatic selection accepts only a supported JIT plan. Interpreter
+    /// requests and unsupported automatic execution fail without a fallback.
     pub fn run(&self, backend: Backend, limits: &Limits) -> Result<Execution> {
         self.checked
             .authorize_buffer(self.input.is_some())
@@ -188,39 +188,38 @@ impl Query<'_> {
     }
 
     fn dispatch(&self, backend: Backend, limits: &Limits) -> Result<Execution> {
-        if backend == Backend::DuckDbNative {
-            #[cfg(feature = "duckdb-native")]
-            return duckdb_native::run(self, limits);
-            #[cfg(not(feature = "duckdb-native"))]
-            bail!("DuckDB native adapter not enabled");
-        }
-        if backend == Backend::DuckDb {
-            #[cfg(feature = "duckdb")]
-            return duckdb::run(self, limits);
-            #[cfg(not(feature = "duckdb"))]
-            bail!("DuckDB adapter not enabled");
+        match backend {
+            Backend::Interpreter => bail!("backend_unavailable: Rust Interpreter was removed"),
+            Backend::DuckDbNative => {
+                #[cfg(feature = "duckdb-native")]
+                return duckdb_native::run(self, limits);
+                #[cfg(not(feature = "duckdb-native"))]
+                bail!("DuckDB native adapter not enabled");
+            }
+            Backend::DuckDb => {
+                #[cfg(feature = "duckdb")]
+                return duckdb::run(self, limits);
+                #[cfg(not(feature = "duckdb"))]
+                bail!("DuckDB adapter not enabled");
+            }
+            Backend::Jit | Backend::Auto => {}
         }
         #[cfg(feature = "jit")]
-        if backend != Backend::Interpreter {
-            match jit::run(self, limits) {
-                Err(e) if backend == Backend::Auto && e.is::<jit::Unsupported>() => {}
-                result => return result,
+        match jit::run(self, limits) {
+            Err(error) if backend == Backend::Auto && error.is::<jit::Unsupported>() => {
+                bail!("backend_unavailable: {error:#}")
             }
+            result => result,
         }
         #[cfg(not(feature = "jit"))]
-        ensure!(
-            backend != Backend::Jit,
-            "rebuild loom-sql with --features jit"
-        );
-        Ok(Execution {
-            rows: self.interpret(limits)?,
-            backend: Backend::Interpreter,
-            cache_hit: None,
-        })
+        {
+            let _ = limits;
+            bail!("backend_unavailable: rebuild loom-sql with --features jit")
+        }
     }
 
     pub fn execute_with(&self, limits: &Limits) -> Result<Vec<Vec<Cell>>> {
-        Ok(self.run(Backend::Interpreter, limits)?.rows)
+        Ok(self.run(Backend::Auto, limits)?.rows)
     }
 }
 

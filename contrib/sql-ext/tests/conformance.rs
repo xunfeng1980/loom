@@ -165,7 +165,7 @@ impl Expected {
             }
             Self::Error(reason) => {
                 let message = error.to_string();
-                // The interpreter includes the enclosing structural group.
+                // Checked Rust record reads include the enclosing structural group.
                 let message = message
                     .strip_prefix("record 0 field _group_0: ")
                     .unwrap_or(&message);
@@ -301,12 +301,11 @@ fn run_suite(backend: Backend) -> Result<()> {
         });
         let support = program.backend_capabilities();
         let status = match backend {
-            Backend::Interpreter => support.interp,
             Backend::Jit => support.jit,
             Backend::DuckDb => support.duckdb,
             Backend::DuckDbNative => support.duckdb_native,
-            Backend::Auto => {
-                anyhow::bail!("conformance requires an explicit backend")
+            Backend::Interpreter | Backend::Auto => {
+                anyhow::bail!("conformance requires an explicit native backend")
             }
         };
         ensure!(
@@ -335,11 +334,6 @@ fn run_suite(backend: Backend) -> Result<()> {
 #[cfg(feature = "duckdb-native")]
 fn duckdb_native() -> Result<()> {
     run_suite(Backend::DuckDbNative)
-}
-
-#[test]
-fn interpreter() -> Result<()> {
-    run_suite(Backend::Interpreter)
 }
 
 #[test]

@@ -1,1 +1,0 @@
-l2s1(8388608,1048576,project[add32(field(0),i32(1)),cast64(field(0)),mul64(field(1),i64(2))](read[row[null(i32),null(i64)]]))

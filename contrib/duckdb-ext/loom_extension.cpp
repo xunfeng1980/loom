@@ -6,18 +6,21 @@
 // Verified Indexed plans stream projected windows into DuckDB vectors.
 // Bounded DecodeScan programs use the typed decoder path.
 //
-// Failed binds raise SQL errors. Unsupported physical plans and execution
-// fallback are rejected before any rows become visible.
+// Failed binds raise SQL errors. Unsupported physical plans are rejected before
+// scans. The execution provider publishes independent input-chunk windows and
+// never retries native SQL after an execution error.
 // The optional scalar JIT links LLVM separately from the Rust scan runtime.
 //
 // Scans own their bind and global state. Scalar UDF plans are immutable.
 
 #define DUCKDB_EXTENSION_MAIN
 #include "duckdb.hpp"
+#include "loom_arrow.hpp"
 #include "loom_sql.hpp"
 #include "audit/bound.hpp"
 #ifdef LOOM_UDF_JIT
 #include "loom_decode_jit.hpp"
+#include "loom_execution_provider.hpp"
 #endif
 
 extern "C" {
@@ -103,7 +106,7 @@ static unique_ptr<TableRef> PlanBindReplace(ClientContext &context, TableFunctio
         throw BinderException("loom_plan rejected the plan (code %d): %s", rc, CStringOrEmpty(text));
     }
 
-    return BindLoomSelect(context, input, text);
+    return BindLoomSelectOrJit(context, input, data, size, text);
 }
 
 // Typed scans own an Arrow C schema and immutable Indexed reader.
@@ -126,7 +129,7 @@ struct ScanSource {
 
 // Map an Arrow C Data Interface format string to a DuckDB LogicalType.
 // Covers the types the Loom interpreter currently emits.
-static bool ArrowFormatToLogicalType(const ArrowSchema &schema, LogicalType &out) {
+bool ArrowFormatToLogicalType(const ArrowSchema &schema, LogicalType &out) {
     auto format = schema.format;
     if (format == nullptr) {
         return false;
@@ -198,8 +201,8 @@ static inline bool ArrowBitSet(const uint8_t *bitmap, int64_t index) {
 
 // Materialize `n` rows starting at `src_row` from one Arrow child array into a
 // DuckDB output vector of the given logical type.
-static void FillVector(Vector &vec, const LogicalType &type, const ArrowArray *child,
-                       int64_t src_row, idx_t n) {
+void FillVector(Vector &vec, const LogicalType &type, const ArrowArray *child,
+                int64_t src_row, idx_t n) {
     const int64_t base = child->offset + src_row;
     const uint8_t *validity =
         child->n_buffers > 0 ? static_cast<const uint8_t *>(child->buffers[0]) : nullptr;
@@ -565,15 +568,24 @@ static void LoadInternal(ExtensionLoader &loader) {
     RegisterLoomService(loader);
     RegisterLoomSql(loader);
     RegisterLoomAudit(loader);
+#ifdef LOOM_UDF_JIT
+    RegisterLoomExecutionProvider(loader);
+#endif
     TableFunction plan("loom_plan", {LogicalType::VARCHAR}, nullptr);
     plan.named_parameters["tables"] = LogicalType::LIST(LogicalType::VARCHAR);
     plan.named_parameters["input"] = LogicalType::VARCHAR;
     plan.named_parameters["root"] = LogicalType::UBIGINT;
+#ifdef LOOM_UDF_JIT
+    RegisterLoomJitLimitParameters(plan);
+#endif
     plan.bind_replace = PlanBindReplace;
     loader.RegisterFunction(plan);
     // A plan-only host need not enable filesystem access or grant an input path.
     TableFunction plan_bytes("loom_plan_bytes", {LogicalType::BLOB}, nullptr);
     plan_bytes.named_parameters["tables"] = LogicalType::LIST(LogicalType::VARCHAR);
+#ifdef LOOM_UDF_JIT
+    RegisterLoomJitLimitParameters(plan_bytes);
+#endif
     plan_bytes.bind_replace = PlanBindReplace;
     loader.RegisterFunction(plan_bytes);
     TableFunction fn("loom_scan", {LogicalType::VARCHAR}, SidecarScan, SidecarBind,

@@ -24,14 +24,16 @@ fn checked_artifact_reports_risks_without_a_frontend_or_input() {
             ]
         })
     );
-    let limits = Limits::default();
-    assert!(p.run(Some(&[0; 3]), &limits).is_err());
-    assert!(p.run(Some(&[0; 5]), &limits).is_err());
-    // A complete input with no qualifying rows returns legitimate NULLs.
-    assert_eq!(
-        p.run(Some(&[0; 4]), &limits).unwrap(),
-        [[Cell::Int(0), Cell::Null, Cell::Null, Cell::Null, Cell::Null]]
-    );
+    #[cfg(feature = "jit")]
+    {
+        let limits = Limits::default();
+        assert!(p.run(Some(&[0; 3]), &limits).is_err());
+        assert!(p.run(Some(&[0; 5]), &limits).is_err());
+        assert_eq!(
+            p.run(Some(&[0; 4]), &limits).unwrap(),
+            [[Cell::Int(0), Cell::Null, Cell::Null, Cell::Null, Cell::Null]]
+        );
+    }
 }
 
 #[cfg(feature = "frontend")]
@@ -59,10 +61,7 @@ mod compiler {
                 .collect::<Vec<_>>(),
             [("k", false), ("v", true), ("missing", false)]
         );
-        assert_eq!(
-            p.run(None, &Limits::default()).unwrap(),
-            [[Cell::Int(1), Cell::Null, Cell::Bool(true)]]
-        );
+        assert!(p.prepare(loom_sql::Backend::Auto).is_err());
     }
 
     #[test]
@@ -77,10 +76,7 @@ mod compiler {
         let report = p.fallibility();
         assert_eq!(report.risks, [IntegerOverflow, NonFiniteFloat].into());
         assert!(report.require_infallible().is_err());
-        assert_eq!(
-            json!(p.run(None, &Limits::default()).unwrap()),
-            json!([[2.0]])
-        );
+        assert!(p.prepare(loom_sql::Backend::Auto).is_err());
         let report = program(include_str!("../examples/report.sql")).fallibility();
         assert_eq!(
             report.risks,
@@ -89,44 +85,35 @@ mod compiler {
     }
 
     #[test]
-    fn checked_errors_abort_even_after_valid_rows() {
-        for (sql, risk, reason) in [
+    fn checked_errors_are_reported_before_backend_selection() {
+        for (sql, risk) in [
             (
                 "SELECT x+1 FROM (VALUES (1),(2147483647)) AS t(x)",
                 IntegerOverflow,
-                "INTEGER overflow",
             ),
-            (
-                "SELECT 9223372036854775807 + 1",
-                IntegerOverflow,
-                "BIGINT overflow",
-            ),
-            ("SELECT 1.0e308 * 10.0", NonFiniteFloat, "DOUBLE overflow"),
+            ("SELECT 9223372036854775807 + 1", IntegerOverflow),
+            ("SELECT 1.0e308 * 10.0", NonFiniteFloat),
             (
                 "SELECT sum(x) FROM (VALUES (9223372036854775807),(1)) AS t(x)",
                 AggregateOverflow,
-                "BIGINT overflow",
             ),
             (
                 "SELECT sum(x) FROM (VALUES (1.0e308),(1.0e308)) AS t(x)",
                 NonFiniteAggregate,
-                "DOUBLE overflow",
             ),
             (
                 "SELECT avg(x) FROM (VALUES (1.0e308),(1.0e308)) AS t(x)",
                 NonFiniteAggregate,
-                "DOUBLE overflow",
             ),
         ] {
             let p = program(sql);
             let report = p.fallibility();
             assert_eq!(report.risks, [risk].into(), "{sql}");
             assert!(report.require_infallible().is_err());
-            let err = p.run(None, &Limits::default()).unwrap_err();
-            assert!(err.to_string().contains(reason), "{sql}: {err}");
         }
     }
 
+    #[cfg(feature = "jit")]
     #[test]
     fn decoder_arithmetic_and_input_layout_are_distinct_risks() {
         let p = program(include_str!("../examples/foozip.sql"));
@@ -137,7 +124,7 @@ mod compiler {
         let limits = Limits::default();
         let data = [255, 255, 255, 127, 1];
         let err = p.run(Some(&data), &limits).unwrap_err();
-        assert!(err.to_string().contains("decoder INTEGER overflow"));
+        assert!(err.to_string().contains("INTEGER overflow"));
         assert_eq!(p.run(Some(&[0; 4]), &limits).unwrap(), [[Cell::Null]]);
     }
 }

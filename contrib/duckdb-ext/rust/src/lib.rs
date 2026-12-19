@@ -2,6 +2,7 @@
 
 mod audit;
 mod decode;
+mod jit;
 mod sql;
 
 use std::ffi::c_char;

@@ -11,6 +11,7 @@ const PLAN: &[u8] = include_bytes!("fixtures/analyze.substrait");
 const A: &[u8] = include_bytes!("../../../assets/program-distribution/sensor.bin");
 const B: &[u8] = include_bytes!("../../../assets/program-distribution/sensor2.bin");
 
+#[cfg(feature = "jit")]
 #[test]
 fn load_once_bind_many_inputs() {
     let p = Program::load(PLAN).unwrap();
@@ -104,7 +105,7 @@ fn runtime_binary_can_inspect_and_run_but_never_compile() {
     let info = run(&["inspect", "tests/fixtures/analyze.substrait"]);
     assert!(info.status.success(), "{info:?}");
     let info: serde_json::Value = serde_json::from_slice(&info.stdout).unwrap();
-    assert_eq!(info["backends"]["interp"]["status"], "supported");
+    assert!(info["backends"].get("interp").is_none());
     assert_eq!(info["input"]["min_rows"], 1);
     assert_eq!(info["input"]["row_steps"], 1);
     #[cfg(not(feature = "jit"))]
@@ -117,9 +118,17 @@ fn runtime_binary_can_inspect_and_run_but_never_compile() {
         "--input",
         "../../assets/program-distribution/sensor2.bin",
     ]);
-    assert!(output.status.success(), "{output:?}");
-    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(result["rows"], json!([[4, 21, 50, 132, 33.0]]));
+    #[cfg(feature = "jit")]
+    {
+        assert!(output.status.success(), "{output:?}");
+        let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(result["rows"], json!([[4, 21, 50, 132, 33.0]]));
+    }
+    #[cfg(not(feature = "jit"))]
+    {
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("backend_unavailable"));
+    }
     for args in [
         &["compile", "a.sql", "-o", "a.substrait"][..],
         &["run", "tests/fixtures/analyze.substrait", "--op", "stdin"],
@@ -149,6 +158,7 @@ mod compiler {
         }
     }
 
+    #[cfg(feature = "jit")]
     #[test]
     fn stateful_decoder_is_reusable_and_checked() {
         let sql = include_str!("../examples/foozip.sql");
@@ -168,12 +178,11 @@ mod compiler {
         assert!(Program::load(&forged.encode_to_vec()).is_err());
     }
 
+    #[cfg(feature = "jit")]
     #[test]
-    fn distributed_results_match_in_process_interpreter() {
+    fn distributed_results_match_standalone_jit() {
         for sql in [
-            include_str!("../examples/report.sql"),
             include_str!("../examples/orders.sql"),
-            include_str!("../examples/accumulator.sql"),
             include_str!("../examples/sequence.sql"),
             include_str!("../examples/clip.sql"),
             "SELECT TRUE AS ok",

@@ -19,7 +19,7 @@ dependencies loom-ir-core > "$work/ir"
 dependencies loom-ffi > "$work/ffi"
 if grep -E '^(arrow|parquet|vortex|lance|sqlparser)(-| )' "$work/ir" ||
    grep -E '^(vortex|lance|melior|llvm-sys|sqlparser)(-| )' "$work/ffi"; then
-    echo "Unexpected dependency in IR or interpreter-only FFI" >&2
+    echo "Unexpected dependency in IR or no-JIT FFI" >&2
     exit 1
 fi
 awk '/^arrow(-| )/ && seen[$1]++ {print "Conflicting Arrow versions for", $1; bad=1} END {exit bad}' "$work/ffi"

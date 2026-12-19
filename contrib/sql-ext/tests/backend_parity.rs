@@ -12,7 +12,7 @@ use substrait_prost::{plan_rel, rel::RelType, rel_common::EmitKind, Plan};
 const PLAN: &[u8] = include_bytes!("fixtures/analyze.substrait");
 const DATA: &[u8] = include_bytes!("../../../assets/program-distribution/sensor.bin");
 const DATA2: &[u8] = include_bytes!("../../../assets/program-distribution/sensor2.bin");
-const ENGINES: [Backend; 3] = [Backend::Interpreter, Backend::Jit, Backend::DuckDb];
+const ENGINES: [Backend; 2] = [Backend::Jit, Backend::DuckDb];
 
 fn compare(p: &Program, input: Option<&[u8]>, expected: serde_json::Value) {
     let mut first = None;
@@ -30,7 +30,7 @@ fn compare(p: &Program, input: Option<&[u8]>, expected: serde_json::Value) {
 }
 
 #[test]
-fn one_checked_tree_three_actual_backends() {
+fn one_checked_tree_matches_jit_and_duckdb() {
     let p = Program::load(PLAN).unwrap();
     compare(&p, Some(DATA), json!([[3, 20, 31, 75, 25.0]]));
     compare(&p, Some(DATA2), json!([[4, 21, 50, 132, 33.0]]));
@@ -98,7 +98,8 @@ fn cached_execution_never_carries_grants_or_overrides_limits() {
 #[test]
 fn explicitly_requested_backends_never_silently_retry() {
     let p = Program::load(&compile(include_str!("../examples/report.sql")).unwrap()).unwrap();
-    assert!(p.run(None, &Limits::default()).is_ok());
+    let error = p.run(None, &Limits::default()).unwrap_err();
+    assert!(error.to_string().contains("backend_unavailable"));
     for b in [Backend::DuckDb, Backend::Jit] {
         assert!(p.run_with_backend(None, b, &Limits::default()).is_err());
     }
@@ -124,12 +125,10 @@ fn non_identity_emit_is_respected_or_refused() {
     };
     map.output_mapping.swap(1, 2);
     let p = Program::load(&tree.encode_to_vec()).unwrap();
-    for b in [Backend::Interpreter, Backend::DuckDb] {
-        let r = p
-            .run_with_backend(Some(DATA), b, &Limits::default())
-            .unwrap();
-        assert_eq!(json!(r.rows), json!([[3, 31, 20, 75, 25.0]]));
-    }
+    let r = p
+        .run_with_backend(Some(DATA), Backend::DuckDb, &Limits::default())
+        .unwrap();
+    assert_eq!(json!(r.rows), json!([[3, 31, 20, 75, 25.0]]));
     assert!(p
         .run_with_backend(Some(DATA), Backend::Jit, &Limits::default())
         .is_err());

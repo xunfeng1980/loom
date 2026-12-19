@@ -234,10 +234,11 @@ fn unsupported_byte_uses_and_unlowered_constraints_fail_at_preflight() {
     ] {
         let p = program(VARIABLE, sql);
         assert!(p.prepare(Backend::Jit).is_err(), "{sql}");
-        assert_eq!(
-            p.prepare(Backend::Auto).unwrap().backend(),
-            Backend::Interpreter
-        );
+        assert!(p
+            .prepare(Backend::Auto)
+            .unwrap_err()
+            .to_string()
+            .contains("backend_unavailable"));
     }
     for schema in [
         VARIABLE.replace(
@@ -261,10 +262,11 @@ fn unsupported_byte_uses_and_unlowered_constraints_fail_at_preflight() {
     ] {
         let p = program(&schema, SQL);
         assert!(p.prepare(Backend::Jit).is_err(), "{schema}");
-        assert_eq!(
-            p.prepare(Backend::Auto).unwrap().backend(),
-            Backend::Interpreter
-        );
+        assert!(p
+            .prepare(Backend::Auto)
+            .unwrap_err()
+            .to_string()
+            .contains("backend_unavailable"));
     }
 }
 
@@ -289,8 +291,8 @@ fn streaming_avg_preserves_order_beyond_the_exact_integer_domain() -> anyhow::Re
         &HostPolicy::portable(),
         StreamOptions::default(),
     )?;
-    // The exact integer sum and the sum after ordered floating-point casts
-    // give distinguishable answers. The interpreter uses the latter.
+    // The exact integer sum and the ordered floating-point accumulation are
+    // deliberately distinguishable; streaming preserves the latter.
     let v = i32::MAX;
     let sample = [v.to_le_bytes().as_slice(), &[0, 0, 0]].concat();
     let block = sample.repeat(4096);

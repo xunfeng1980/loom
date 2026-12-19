@@ -12,7 +12,7 @@ use substrait_l2core::{
         Expression, Plan, ReadRel, Rel, Type,
     },
     record::{record_field::Kind, record_input::Repeat, RecordField, RecordInput},
-    Capability, Cell, Error, HostCatalog, PhysicalInput, Program, Risk, RunLimits, Stage,
+    Backend, Capability, Cell, Error, HostCatalog, PhysicalInput, Program, Risk, RunLimits, Stage,
 };
 
 fn integer32(nullable: bool) -> Type {
@@ -142,11 +142,20 @@ fn canonical_virtual_table_roundtrip_metadata_and_execution() {
     assert_eq!(bounds.max_input_bytes, Some(0));
     assert_eq!(bounds.max_output_cells, Some(2));
     assert_eq!(bounds.max_scratch_bytes, Some(0));
+    #[cfg(feature = "jit")]
     assert_eq!(
         program
             .run(&HostCatalog::new(), &RunLimits::default())
             .unwrap(),
         [[Cell::Int(7)], [Cell::Int(9)]]
+    );
+    #[cfg(not(feature = "jit"))]
+    assert_eq!(
+        program
+            .run(&HostCatalog::new(), &RunLimits::default())
+            .unwrap_err()
+            .code(),
+        "backend_unavailable"
     );
     assert_eq!(Plan::decode(program.encoded()).unwrap(), plan);
 
@@ -178,7 +187,7 @@ fn canonical_virtual_table_roundtrip_metadata_and_execution() {
 }
 
 #[test]
-fn project_emit_filter_functions_case_cast_and_reordering_execute() {
+fn project_emit_filter_functions_case_cast_and_reordering_validate() {
     let input = values(
         builder::schema(names(&["a", "b"]), vec![integer32(false), integer32(false)]),
         vec![
@@ -211,11 +220,9 @@ fn project_emit_filter_functions_case_cast_and_reordering_execute() {
     assert_eq!(
         program
             .run(&HostCatalog::new(), &RunLimits::default())
-            .unwrap(),
-        [
-            [Cell::Int(20), Cell::Int(2), Cell::Int(12), Cell::Int(12)],
-            [Cell::Int(10), Cell::Int(3), Cell::Int(13), Cell::Int(13)],
-        ]
+            .unwrap_err()
+            .code(),
+        "backend_unavailable"
     );
     assert_eq!(
         program.requirements().capabilities,
@@ -258,9 +265,18 @@ fn record_input_executes_through_portable_reader() {
     assert_eq!(program.static_bounds().max_input_bytes, Some(64 << 20));
     let data = [1_i32, 2].map(|n| n.to_le_bytes()).concat();
     let catalog = HostCatalog::new().with_input(data);
+    #[cfg(feature = "jit")]
     assert_eq!(
         program.run(&catalog, &RunLimits::default()).unwrap(),
         [[Cell::Int(1)], [Cell::Int(2)]]
+    );
+    #[cfg(not(feature = "jit"))]
+    assert_eq!(
+        program
+            .run(&catalog, &RunLimits::default())
+            .unwrap_err()
+            .code(),
+        "backend_unavailable"
     );
     let err = program
         .run(&HostCatalog::new(), &RunLimits::default())
@@ -271,6 +287,74 @@ fn record_input_executes_through_portable_reader() {
     );
 }
 
+#[test]
+fn fixed_record_empty_input_uses_jit_or_reports_unavailable() {
+    let read = builder::record(&record_layout()).unwrap();
+    let projected = project(read.clone(), vec![field(0)]).unwrap();
+    let mut builder = PlanBuilder::new();
+    let condition = builder.function(
+        "comparison",
+        "gt:any_any",
+        vec![field(0), int(1)],
+        boolean(),
+    );
+    let filtered = builder.root(filter(read, condition), names(&["n"]));
+    let projected = PlanBuilder::new().root(projected, names(&["n"]));
+    let data = [1_i32, 2].map(|n| n.to_le_bytes()).concat();
+
+    for (plan, expected) in [
+        (projected, vec![vec![Cell::Int(1)], vec![Cell::Int(2)]]),
+        (filtered, vec![vec![Cell::Int(2)]]),
+    ] {
+        let program = Program::load(&encoded(&plan)).unwrap();
+        let empty = HostCatalog::new().with_input([]);
+        assert_eq!(
+            program
+                .preflight(&empty, Backend::Interpreter)
+                .unwrap_err()
+                .code(),
+            "backend_unavailable"
+        );
+        #[cfg(feature = "jit")]
+        {
+            assert_eq!(
+                program.preflight(&empty, Backend::Auto).unwrap(),
+                Backend::Jit
+            );
+            assert!(program
+                .run(&empty, &RunLimits::default())
+                .unwrap()
+                .is_empty());
+        }
+        #[cfg(not(feature = "jit"))]
+        assert_eq!(
+            program
+                .run(&empty, &RunLimits::default())
+                .unwrap_err()
+                .code(),
+            "backend_unavailable"
+        );
+
+        let truncated = HostCatalog::new().with_input([0, 0, 0]);
+        assert!(program.run(&truncated, &RunLimits::default()).is_err());
+        let nonempty = HostCatalog::new().with_input(data.clone());
+        #[cfg(feature = "jit")]
+        assert_eq!(
+            program.run(&nonempty, &RunLimits::default()).unwrap(),
+            expected
+        );
+        #[cfg(not(feature = "jit"))]
+        assert_eq!(
+            program
+                .run(&nonempty, &RunLimits::default())
+                .unwrap_err()
+                .code(),
+            "backend_unavailable"
+        );
+    }
+}
+
+#[cfg(feature = "jit")]
 #[test]
 fn decode_input_executes_stateful_rows() {
     use Op::*;
@@ -317,9 +401,15 @@ fn named_table_binding_replaces_only_physical_read_type() {
         .contains(&Capability::Decode));
     assert!(bound.fallibility().risks.contains(&Risk::InvalidInput));
     assert_eq!(bound.static_bounds().max_input_bytes, Some(64 << 20));
+    #[cfg(feature = "jit")]
     assert_eq!(
         bound.run(&RunLimits::default()).unwrap(),
         [[Cell::Int(4)], [Cell::Int(8)]]
+    );
+    #[cfg(not(feature = "jit"))]
+    assert_eq!(
+        bound.run(&RunLimits::default()).unwrap_err().code(),
+        "backend_unavailable"
     );
 
     let original_read_type = read(root_rel(program.plan())).read_type.clone();
@@ -404,7 +494,7 @@ fn unsupported_relations_and_sources_are_rejected() {
 }
 
 #[test]
-fn fp32_stays_single_precision_when_runtime_support_is_enabled() {
+fn fp32_loads_but_auto_has_no_interpreter_fallback() {
     let mut builder = PlanBuilder::new();
     let sum = builder.function(
         "arithmetic",
@@ -423,18 +513,13 @@ fn fp32_stays_single_precision_when_runtime_support_is_enabled() {
         names(&["x"]),
     );
     let program = Program::load(&encoded(&fp32)).unwrap();
-    let rows = program
+    let error = program
         .run(&HostCatalog::new(), &RunLimits::default())
-        .unwrap();
-    let [row] = rows.as_slice() else {
-        panic!("expected one row")
-    };
-    match row[0] {
-        Cell::Float(value) => assert_eq!(value.get(), 1.25),
-        ref other => panic!("fp32 changed representation: {other:?}"),
-    }
+        .unwrap_err();
+    assert_eq!(error.code(), "backend_unavailable");
 }
 
+#[cfg(feature = "jit")]
 #[test]
 fn errors_and_budgets_have_stable_stage_and_code_golden_values() {
     let program = Program::load(&encoded(&simple_values())).unwrap();

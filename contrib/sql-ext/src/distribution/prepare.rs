@@ -48,7 +48,8 @@ fn auto_backend(support: &BackendCapability) -> Result<Backend> {
     match support {
         BackendCapability::Supported { .. } => Ok(Backend::Jit),
         BackendCapability::Disabled { .. } | BackendCapability::Unsupported { .. } => {
-            Ok(Backend::Interpreter)
+            let error = support.require().expect_err("unsupported JIT must fail");
+            Err(error.context("backend_unavailable"))
         }
         BackendCapability::Error { reason } => Err(preflight_error(reason).into()),
     }
@@ -56,7 +57,6 @@ fn auto_backend(support: &BackendCapability) -> Result<Backend> {
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct BackendCapabilities {
-    pub interp: BackendCapability,
     pub jit: BackendCapability,
     pub duckdb: BackendCapability,
     #[serde(rename = "duckdb-native")]
@@ -97,6 +97,7 @@ impl Checks {
 }
 
 impl Program {
+    #[cfg(any(feature = "jit", feature = "duckdb", feature = "duckdb-native"))]
     fn supported(&self, backend: Backend) -> BackendCapability {
         BackendCapability::Supported {
             max_input_rows: self.decoder.as_ref().map(|d| row_limit(d, backend)),
@@ -194,18 +195,19 @@ impl Program {
     /// look up the DuckDB executable, compile LLVM or grant access to data.
     pub fn backend_capabilities(&self) -> BackendCapabilities {
         BackendCapabilities {
-            interp: self.supported(Backend::Interpreter),
             jit: self.jit().clone(),
             duckdb: self.duckdb().clone(),
             duckdb_native: self.duckdb_native().clone(),
         }
     }
 
-    /// Pin a supported backend before binding input. Only Auto can substitute
-    /// the interpreter, and only before execution starts.
+    /// Pin a supported backend before binding input. Auto accepts only JIT;
+    /// unsupported plans and the compatibility Interpreter tag fail closed.
     pub fn prepare(&self, requested: Backend) -> Result<PreparedProgram<'_>> {
         let backend = match requested {
-            Backend::Interpreter => Backend::Interpreter,
+            Backend::Interpreter => {
+                anyhow::bail!("backend_unavailable: Rust Interpreter was removed")
+            }
             Backend::Jit => {
                 self.jit().require()?;
                 Backend::Jit

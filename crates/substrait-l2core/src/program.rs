@@ -62,6 +62,13 @@ pub struct Execution {
     pub cache_hit: Option<bool>,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ExecutionUsage {
+    pub steps: usize,
+    pub output_cells: usize,
+    pub output_bytes: usize,
+}
+
 #[derive(Debug)]
 pub struct Window {
     pub window_id: u64,
@@ -568,6 +575,12 @@ impl Program {
         self.bind(catalog)?.run_with_backend(backend, limits)
     }
 
+    /// Resolve backend support without executing input or reading local files.
+    /// Auto returns the concrete backend that execution would select.
+    pub fn preflight(&self, catalog: &HostCatalog, backend: Backend) -> Result<Backend> {
+        self.bind(catalog)?.preflight(backend)
+    }
+
     pub fn run_authorized(
         &self,
         catalog: &HostCatalog,
@@ -623,8 +636,124 @@ impl BoundProgram<'_> {
         &self.bounds
     }
 
+    fn budget_usage(&self, accepted: Option<usize>, backend: Backend) -> Result<ExecutionUsage> {
+        if backend != Backend::Jit {
+            return Err(Error::new(
+                Stage::Execute,
+                "usage_unavailable",
+                "execution usage is currently available for explicit JIT only",
+            ));
+        }
+        let root = root(&self.plan)?;
+        if retained_state(root.input.as_ref()) != Some(false) {
+            return Err(Error::new(
+                Stage::Execute,
+                "usage_unavailable",
+                "execution usage requires a fixed RecordInput Filter/Project",
+            ));
+        }
+        let (_, physical) = loom_substrait_scan::validate_portable_plan(&self.encoded)
+            .map_err(|error| Error::new(Stage::Execute, "usage_unavailable", error))?;
+        let Some(PortableInput::Record(record)) = physical else {
+            return Err(Error::new(
+                Stage::Execute,
+                "usage_unavailable",
+                "execution usage requires a fixed RecordInput Filter/Project",
+            ));
+        };
+        let layout = record.fixed_layout().ok_or_else(|| {
+            Error::new(
+                Stage::Execute,
+                "usage_unavailable",
+                "execution usage requires a fixed RecordInput Filter/Project",
+            )
+        })?;
+        let input = self.input.ok_or_else(|| {
+            Error::new(
+                Stage::BindInput,
+                "missing_input",
+                "missing RecordInput bytes",
+            )
+        })?;
+        let rows = if input.is_empty() {
+            0
+        } else {
+            layout
+                .rows(input.len(), usize::MAX)
+                .map_err(|error| Error::new(Stage::Execute, "usage_unavailable", error))?
+        };
+        let accepted = accepted.unwrap_or(rows);
+        if accepted > rows {
+            return Err(Error::new(
+                Stage::Execute,
+                "invalid_usage",
+                "Filter/Project produced more rows than its input",
+            ));
+        }
+        let width = self.schema.types.len();
+        let steps = rows
+            .checked_mul(record.step_cost().1)
+            .ok_or_else(|| Error::new(Stage::Execute, "usage_overflow", "step usage overflow"))?;
+        let output_cells = accepted.checked_mul(width).ok_or_else(|| {
+            Error::new(
+                Stage::Execute,
+                "usage_overflow",
+                "output cell usage overflow",
+            )
+        })?;
+        // Match the fixed-record JIT allocation and finish() budget charge.
+        let intermediate = rows
+            .checked_mul(width + 1)
+            .and_then(|size| size.max(1).checked_mul(8))
+            .ok_or_else(|| {
+                Error::new(
+                    Stage::Execute,
+                    "usage_overflow",
+                    "output byte usage overflow",
+                )
+            })?;
+        let row_bytes = 64 + width * std::mem::size_of::<Cell>();
+        let output_bytes = accepted
+            .checked_mul(row_bytes)
+            .and_then(|bytes| bytes.checked_add(intermediate))
+            .ok_or_else(|| {
+                Error::new(
+                    Stage::Execute,
+                    "usage_overflow",
+                    "output byte usage overflow",
+                )
+            })?;
+        Ok(ExecutionUsage {
+            steps,
+            output_cells,
+            output_bytes,
+        })
+    }
+
+    /// Steps are the exact fixed-record JIT input charge. Pure Filter/Project
+    /// emits at most one row per input row, so accepting every input row is a
+    /// safe output-cell and output-byte upper bound.
+    pub fn usage_upper(&self, backend: Backend) -> Result<ExecutionUsage> {
+        self.budget_usage(None, backend)
+    }
+
+    /// Return the same budget charges applied by the JIT to this execution,
+    /// including its intermediate i64 buffer and the accepted output rows.
+    pub fn execution_usage(&self, execution: &Execution) -> Result<ExecutionUsage> {
+        self.budget_usage(Some(execution.rows.len()), execution.backend)
+    }
+
+    /// Resolve backend support without executing input or reading local files.
+    /// Auto returns the concrete backend that execution would select.
+    pub fn preflight(&self, backend: Backend) -> Result<Backend> {
+        let prepared = self.runtime.prepare(backend.portable()).map_err(|error| {
+            Error::new(Stage::Execute, "backend_unavailable", format!("{error:#}"))
+        })?;
+        Ok(Backend::from_portable(prepared.backend()))
+    }
+
     pub fn run(&self, limits: &RunLimits) -> Result<Vec<Vec<Cell>>> {
-        Ok(self.run_with_backend(Backend::Interpreter, limits)?.rows)
+        Ok(self.run_with_backend(Backend::Auto, limits)?.rows)
     }
 
     pub fn run_with_backend(&self, backend: Backend, limits: &RunLimits) -> Result<Execution> {
@@ -692,7 +821,9 @@ impl BoundProgram<'_> {
                 &HostPolicy::portable(),
                 options,
             )
-            .map_err(|error| execution_error(&format!("{error:#}")))?;
+            .map_err(|error| {
+                Error::new(Stage::Execute, "backend_unavailable", format!("{error:#}"))
+            })?;
         if let Some(input) = self.input {
             inner
                 .push(input, |_| Ok(()))

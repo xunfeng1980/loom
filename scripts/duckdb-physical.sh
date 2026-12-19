@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Rebuild the interpreter extension, generate real Parquet and compare every row.
+# Rebuild the extension, generate real Parquet and compare every row.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 duckdb=${DUCKDB_CLI:-duckdb}

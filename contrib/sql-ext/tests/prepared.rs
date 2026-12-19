@@ -1,4 +1,4 @@
-//! Exercise the same frozen programs with and without producer features.
+//! Exercise frozen programs with and without producer features.
 use loom_ir_core::execution::{BackendSupport, StageError};
 use loom_sql::{
     distribution::{BackendCapability, HostPolicy, PolicyDenial, Program},
@@ -78,23 +78,38 @@ fn preflight_errors_have_a_shared_stage_without_changing_text() {
 }
 
 #[test]
+fn interpreter_and_unsupported_auto_are_unavailable() {
+    for plan in [SENSOR, PACKETS] {
+        let p = Program::load(plan).unwrap();
+        let error = p.prepare(Backend::Interpreter).unwrap_err();
+        assert!(error.to_string().contains("backend_unavailable"));
+    }
+    let p = Program::load(SENSOR).unwrap();
+    assert!(p
+        .run_with_backend(Some(A), Backend::Interpreter, &Limits::default())
+        .unwrap_err()
+        .to_string()
+        .contains("backend_unavailable"));
+    let p = Program::load(PACKETS).unwrap();
+    let error = p.prepare(Backend::Auto).unwrap_err();
+    assert!(error.to_string().contains("backend_unavailable"));
+    let error = p.run(Some(DATA), &Limits::default()).unwrap_err();
+    assert!(error.to_string().contains("backend_unavailable"));
+}
+
+#[cfg(feature = "jit")]
+#[test]
 fn prepared_views_rebind_without_carrying_authority_or_limits() {
     let p = Program::load(SENSOR).unwrap();
     let report = p.backend_capabilities();
-    assert!(report.interp.supported());
-    assert_eq!(report.jit.supported(), cfg!(feature = "jit"));
+    assert!(report.jit.supported());
     assert_eq!(report.duckdb.supported(), cfg!(feature = "duckdb"));
-    let backend = if cfg!(feature = "jit") {
-        Backend::Jit
-    } else {
-        Backend::Interpreter
-    };
     let q = p.prepare(Backend::Auto).unwrap();
-    assert_eq!(q.backend(), backend);
+    assert_eq!(q.backend(), Backend::Jit);
     let limits = Limits::default();
     let grants = HostPolicy::only(&["decode", "compare", "aggregate"]).unwrap();
     let first = q.run_authorized(Some(A), &limits, &grants).unwrap();
-    assert_eq!(first.backend, backend);
+    assert_eq!(first.backend, Backend::Jit);
     assert_eq!(json!(first.rows), json!([[3, 20, 31, 75, 25.0]]));
     let denied = q
         .run_authorized(Some(&[]), &limits, &HostPolicy::default())
@@ -112,57 +127,18 @@ fn prepared_views_rebind_without_carrying_authority_or_limits() {
         )
         .is_err());
     let second = q.run_authorized(Some(B), &limits, &grants).unwrap();
-    assert_eq!(second.backend, backend);
+    assert_eq!(second.backend, Backend::Jit);
     assert_eq!(json!(second.rows), json!([[4, 21, 50, 132, 33.0]]));
     assert_eq!(report, p.backend_capabilities());
 }
 
+#[cfg(not(feature = "jit"))]
 #[test]
-fn records_have_one_supported_backend_and_grants_precede_capability_checks() {
-    let p = Program::load(PACKETS).unwrap();
-    let support = p.backend_capabilities();
-    for (backend, enabled, status) in [
-        (Backend::Jit, cfg!(feature = "jit"), support.jit),
-        (Backend::DuckDb, cfg!(feature = "duckdb"), support.duckdb),
-    ] {
-        if enabled {
-            assert!(matches!(
-                status,
-                BackendCapability::Unsupported {
-                    detail: Some(_),
-                    ..
-                }
-            ));
-        } else {
-            assert!(matches!(status, BackendCapability::Disabled { .. }));
-        }
-        assert!(p.prepare(backend).is_err());
-        let denied = p
-            .run_authorized(None, backend, &Limits::default(), &HostPolicy::default())
-            .unwrap_err();
-        assert!(denied.is::<PolicyDenial>());
-    }
-    let q = p.prepare(Backend::Auto).unwrap();
-    assert_eq!(q.backend(), Backend::Interpreter);
-    let limits = Limits {
-        max_steps: 139,
-        ..Limits::default()
-    };
-    let short = Limits {
-        max_steps: 138,
-        ..limits
-    };
-    for _ in 0..2 {
-        assert!(q.run(Some(&DATA[..DATA.len() - 1]), &limits).is_err());
-        assert!(q.run(Some(DATA), &short).is_err());
-        let denied = HostPolicy::only(&["decode", "compare", "boolean", "aggregate"]).unwrap();
-        assert!(q
-            .run_authorized(Some(DATA), &limits, &denied)
-            .unwrap_err()
-            .is::<PolicyDenial>());
-        let out = q.run(Some(DATA), &limits).unwrap();
-        assert_eq!(json!(out.rows), json!([[3, 25.0, 31]]));
-    }
+fn automatic_sensor_execution_reports_missing_jit() {
+    let p = Program::load(SENSOR).unwrap();
+    let error = p.prepare(Backend::Auto).unwrap_err();
+    assert!(error.to_string().contains("backend_unavailable"));
+    assert!(format!("{error:#}").contains("LLVM JIT not enabled"));
 }
 
 #[test]
@@ -179,6 +155,7 @@ fn preflight_never_opens_an_input_or_starts_an_unsupported_backend() {
     let inspect = call(&["inspect", plan]);
     assert!(inspect.status.success(), "{inspect:?}");
     let info: serde_json::Value = serde_json::from_slice(&inspect.stdout).unwrap();
+    assert!(info["backends"].get("interp").is_none());
     for (name, enabled) in [
         ("jit", cfg!(feature = "jit")),
         ("duckdb", cfg!(feature = "duckdb")),
@@ -227,17 +204,12 @@ fn duckdb_dynamic_limit_is_distinct_from_static_support() {
     let error = q.run(Some(&data), &Limits::default()).unwrap_err();
     assert_eq!(error.to_string(), "DuckDB decoded input row limit exceeded");
     assert_eq!(p.backend_capabilities(), cap);
-    let result = p
-        .prepare(Backend::Interpreter)
-        .unwrap()
-        .run(Some(&data), &Limits::default())
-        .unwrap();
-    assert_eq!(json!(result.rows), json!([[0, null, null, null, null]]));
 }
 
+#[cfg(feature = "jit")]
 #[test]
 fn concurrent_runs_never_share_cursors_or_policies() {
-    let p = Program::load(PACKETS).unwrap();
+    let p = Program::load(SENSOR).unwrap();
     std::thread::scope(|scope| {
         for i in 0..8 {
             let p = &p;
@@ -245,11 +217,11 @@ fn concurrent_runs_never_share_cursors_or_policies() {
                 let q = p.prepare(Backend::Auto).unwrap();
                 let limits = Limits::default();
                 if i % 2 == 0 {
-                    let r = q.run(Some(DATA), &limits).unwrap();
-                    assert_eq!(json!(r.rows), json!([[3, 25.0, 31]]));
+                    let r = q.run(Some(A), &limits).unwrap();
+                    assert_eq!(json!(r.rows), json!([[3, 20, 31, 75, 25.0]]));
                 } else {
                     assert!(q
-                        .run_authorized(Some(DATA), &limits, &HostPolicy::default())
+                        .run_authorized(Some(A), &limits, &HostPolicy::default())
                         .unwrap_err()
                         .is::<PolicyDenial>());
                 }

@@ -267,6 +267,7 @@ pub fn check_production_lowering_support(
     support
 }
 
+#[allow(clippy::result_large_err)]
 pub fn lower_to_decode_dialect_text(
     report: &ArtifactVerificationReport,
 ) -> Result<DecodeDialectTextArtifact, ProductionLoweringSupportReport> {

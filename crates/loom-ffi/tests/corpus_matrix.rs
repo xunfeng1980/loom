@@ -1,13 +1,7 @@
-//! P2-2: kloom / Lean / Rust interp / native JIT corpus matrix.
+//! Rust interpreter and native JIT corpus matrix.
 //!
-//! Runs a fixed RecordBatch corpus through every available execution backend
-//! and asserts cross-backend equivalence.
-//!
-//! Backend availability is auto-detected:
-//!   - Rust interp: always available (ground truth)
-//!   - JIT (melior/LLVM): available if local toolchain is detected
-//!   - kloom (K trace): skipped unless `--ignored` (requires K framework)
-//!   - Lean proof: skipped (requires Lean theorem prover)
+//! Runs a fixed RecordBatch corpus through both execution backends and asserts
+//! cross-backend equivalence when JIT support is enabled.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -116,8 +110,6 @@ fn run_jit(_batch: &RecordBatch) -> BackendResult {
 struct MatrixRow {
     interp: Option<String>,
     jit: Option<String>,
-    kloom: Option<String>,
-    lean: Option<String>,
 }
 
 #[test]
@@ -167,30 +159,19 @@ fn corpus_matrix_all_backends() {
             }
         }
 
-        // kloom (requires K framework — skipped in default test run).
-        row.kloom = Some("skip (requires K framework)".to_string());
-
-        // Lean proof (requires Lean — skipped in default test run).
-        row.lean = Some("skip (requires Lean theorem prover)".to_string());
-
         report.insert(case.name, row);
     }
 
     // Emit matrix report.
-    println!(
-        "{:<30} {:<15} {:<30} {:<30} {:<30}",
-        "corpus_case", "interp", "jit", "kloom", "lean"
-    );
-    println!("{}", "-".repeat(140));
+    println!("{:<30} {:<15} {:<30}", "corpus_case", "interp", "jit");
+    println!("{}", "-".repeat(80));
     for case in &cases {
         let row = report.get(case.name).unwrap();
         println!(
-            "{:<30} {:<15} {:<30} {:<30} {:<30}",
+            "{:<30} {:<15} {:<30}",
             case.name,
             row.interp.as_deref().unwrap_or("n/a"),
             row.jit.as_deref().unwrap_or("n/a"),
-            row.kloom.as_deref().unwrap_or("n/a"),
-            row.lean.as_deref().unwrap_or("n/a"),
         );
     }
 

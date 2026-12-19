@@ -85,7 +85,7 @@ pub(super) fn scan(input: &Input, e: &mut Emitter) -> Result<(Layout, Vec<Slot>)
         record::guard(e, &negative, BAD_SIZE + index);
         pos = advance(e, &pos, &len, index);
         if !f.hidden {
-            // Bytes is exposed as lower-case hex by the interpreter. The
+            // Bytes is exposed as lower-case hex by the checked reader. The
             // guarded span is <= 64 MiB, so doubling its size cannot wrap.
             let charge = e.temp(format!("mul i64 {len}, 2"));
             let over = e.test("ugt", &charge, &text);

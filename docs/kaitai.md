@@ -93,8 +93,8 @@ This profile excludes imports, recursive or parameterized types, computed
 endianness, arbitrary seeks and positioned instances, custom processing,
 dynamic nested arrays, and string or floating-point arithmetic in KSY.
 Use SQL for calculations on decoded floating-point columns. The
-[layout tests](../contrib/sql-ext/tests/kaitai_layout.rs) show supported
-forms and rejected combinations.
+[fixed and variable JIT tests](../contrib/sql-ext/tests/record_jit.rs) show
+native-supported forms; frontend and loader tests cover rejected combinations.
 
 ## Runtime and limits
 
@@ -103,10 +103,11 @@ Single-column `repeat: eos` reads of `s1`, `u1`, `s2le` and `s4le` use
 `if: true` or `valid: {expr: true}` to a plain read produces identical plan
 bytes. Compound expressions and range checks retain their grants and step
 costs. Loading an existing record plan preserves its encoding.
-The example aggregate on the simple layout runs on the interpreter, LLVM
-JIT and the host DuckDB adapter. Other layouts use the
-[`RecordInput` extension](../crates/loom-substrait-scan/scan.proto).
-The interpreter implements the full supported layout profile. Generic
+The example aggregate on the simple layout runs on LLVM JIT and the host
+DuckDB adapter. Other layouts use the
+[`RecordInput` extension](../crates/loom-substrait-scan/scan.proto). Loading
+and structural validation accept the full documented layout profile; execution
+requires a backend that supports the concrete layout and query. Generic
 Substrait consumers need the same extension to decode the data.
 
 The [fixed sensor example](../assets/program-distribution/kaitai/fixed.ksy)
@@ -122,15 +123,15 @@ LLVM also handles [variable records](../assets/program-distribution/kaitai/varia
 with raw byte fields sized by a literal or an earlier integer field. It
 checks the length, remaining bytes and text budget even if the SQL skips
 the payload. The SQL can use the integer fields. Queries reading the
-payload, more complex sizes, conditional fields and computed fields
-require the interpreter. See [streaming examples](program-distribution.md#stream-files-and-pipes)
+payload, more complex sizes, conditional fields and computed fields currently
+return `backend_unavailable`. See [streaming examples](program-distribution.md#stream-files-and-pipes)
 and the [20-format compatibility report](../conformance/kaitai/results.md)
 for the layouts tested.
 
 The buffered fixed path checks the entire byte count and step budget before a
 native loop. Even hidden fields and records dropped by a SQL filter must
 pass validation. The [host commands](program-distribution.md#run-fixed-records-on-native-backends)
-show how to inspect support and compare the same plan on all three paths.
+show how to inspect support and compare the same plan on JIT and DuckDB native.
 
 The [runtime](../crates/loom-substrait-scan/src/record.rs) rechecks field
 types, child spans, dependencies, nullability, expressions and the declared
