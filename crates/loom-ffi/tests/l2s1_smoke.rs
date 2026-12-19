@@ -939,17 +939,15 @@ fn failures_clear_outputs_and_errors_are_thread_local() {
 #[cfg(unix)]
 fn compile_c_smoke(manifest: &Path, target_debug: &Path, output: &Path) {
     let workspace = manifest.join("../..");
-    let status = Command::new(env!("CARGO"))
+    let mut command = Command::new(env!("CARGO"));
+    command
         .current_dir(&workspace)
-        .args([
-            "build",
-            "--locked",
-            "-p",
-            "loom-ffi",
-            "--no-default-features",
-        ])
-        .status()
-        .unwrap();
+        .env("CARGO_TARGET_DIR", target_debug.parent().unwrap())
+        .args(["build", "--locked", "-p", "loom-ffi", "--no-default-features"]);
+    if target_debug.ends_with("release") {
+        command.arg("--release");
+    }
+    let status = command.status().unwrap();
     assert!(status.success());
     let dylib = target_debug.join(format!(
         "{}loom_ffi{}",
@@ -1002,11 +1000,19 @@ fn generated_header_and_cdylib_pass_c_smoke() {
     let target_debug = current_exe.parent().and_then(Path::parent).unwrap();
     let temp = tempfile::tempdir().unwrap();
     let executable = temp.path().join("l2s1_c_smoke");
-    compile_c_smoke(&manifest, target_debug, &executable);
+    // Do not replace the workspace's rlib/cdylib while later doctests still use them.
+    let target_root = target_debug.parent().unwrap();
+    let profile = if target_debug.ends_with("release") {
+        "release"
+    } else {
+        "debug"
+    };
+    let smoke_target = target_root.join("l2s1-c-smoke").join(profile);
+    compile_c_smoke(&manifest, &smoke_target, &executable);
 
     let virtual_file = temp.path().join("virtual.substrait");
     std::fs::write(&virtual_file, virtual_plan()).unwrap();
-    run_c_smoke(&executable, target_debug, &virtual_file, None);
+    run_c_smoke(&executable, &smoke_target, &virtual_file, None);
 
     let named_file = temp.path().join("named.substrait");
     let input_file = temp.path().join("named.bin");
@@ -1018,7 +1024,7 @@ fn generated_header_and_cdylib_pass_c_smoke() {
     .unwrap();
     run_c_smoke(
         &executable,
-        target_debug,
+        &smoke_target,
         &named_file,
         Some(("db.sensor", &input_file)),
     );
