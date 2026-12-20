@@ -29,6 +29,7 @@ FROM loom_scan(
 
 ## 继续探索
 
+- [在 Python、DuckDB 和 CLI 中执行同一份计划](contrib/pandas-ext/README.md)。Python 可独立返回 pandas 或 Arrow 结果，无需安装 DuckDB。
 - [独立运行编译好的计划](docs/program-distribution.md#standalone-runtime)，或[提交给本机数据节点](docs/compute-node.md)。
 - [用 Kaitai 描述二进制记录，再用 SQL 查询](docs/kaitai.md)。
 - [把 SQL 编译成唯一的 `substrait-l2core/1` 计划](docs/program-distribution.md)，由同一个 Loom JIT Runtime 执行支持的完整计划。

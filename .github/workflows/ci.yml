@@ -101,7 +101,7 @@ jobs:
           echo "DUCKDB_EXTENSION_DIRECTORY=$RUNNER_TEMP/duckdb-extensions" >> "$GITHUB_ENV"
 
       - name: Install Substrait test dependencies
-        run: python -m pip install substrait-protobuf==0.110.0 blake3==1.0.12 duckdb==1.5.3 ./contrib/pandas-ext
+        run: python -m pip install substrait-protobuf==0.110.0 blake3==1.0.12 './contrib/pandas-ext[duckdb]'
 
       - name: Run runtime tests and DuckDB SQL regression checks
         run: bash scripts/duckdb-smoke-test.sh
@@ -114,9 +114,6 @@ jobs:
           python contrib/duckdb-ext/tests/audit.py --tpch
           python contrib/duckdb-ext/tests/connections.py
           python contrib/duckdb-ext/host/test_host.py
-
-      - name: Compare pandas and Loom plans on DuckDB
-        run: python -m unittest discover -s contrib/pandas-ext/tests -v
 
       - name: Compare the same plans on LLVM and DuckDB
         run: |
@@ -189,6 +186,24 @@ jobs:
           cmake --build target/udf-jit --parallel 2
           python scripts/duckdb-udf.py --jit --bench --rows 100000 --rounds 2
           python scripts/duckdb-serve.py --jit
+
+      - name: Check native Python without DuckDB
+        run: |
+          cargo build --release --locked -p loom-ffi --features jit
+          export LOOM_FFI_LIBRARY="$PWD/target/release/libloom_ffi.so"
+          python -m venv "$RUNNER_TEMP/loom-python"
+          host="$RUNNER_TEMP/loom-python/bin/python"
+          "$host" -m pip install ./contrib/pandas-ext
+          "$host" -c "import importlib.util; assert importlib.util.find_spec('duckdb') is None"
+          "$host" -m unittest discover -s contrib/pandas-ext/tests -p test_runtime.py -v
+
+      - name: Compare pandas, DuckDB and CLI execution
+        run: |
+          export LOOM_FFI_LIBRARY="$PWD/target/release/libloom_ffi.so"
+          export LOOM_JIT_EXTENSION="$PWD/target/udf-jit/loom.duckdb_extension"
+          python -m unittest discover -s contrib/pandas-ext/tests -p test_pandas.py -v
+          python contrib/duckdb-ext/tests/run.py -v
+          python scripts/arrow-hosts.py
 
       - name: Check whole plans on the LLVM build
         run: |

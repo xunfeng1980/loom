@@ -1,19 +1,88 @@
-# pandas-ext
+# Loom for Python
 
-Write a deferred dataframe query in Python, export a binary Substrait
-0.110.0 Plan, and execute it with Loom in DuckDB. The Python producer
-builds Protobuf nodes directly. Its only execution statement is a
-parameterized call to `loom_plan`.
+Run a compiled L2S1 plan directly on the Rust LLVM JIT. Python receives an
+Arrow C Data batch in process. DuckDB and the Loom CLI are optional.
 
-## Run the orders example
+## Run a binary plan
+
+From the repository root with the [LLVM prerequisites](../../docs/program-distribution.md)
+installed, build the native library and install the Python package. The
+`loom-python` package imports as `loom`. Its wheel excludes the library and LLVM.
+
+```sh
+cargo build --release --locked -p loom-ffi --features jit
+python -m pip install ./contrib/pandas-ext
+export LOOM_FFI_LIBRARY="$PWD/target/release/libloom_ffi.so"  # macOS uses .dylib
+```
+
+```python
+import loom
+
+plan = "conformance/v1/plans/packets.substrait"
+data = "assets/program-distribution/kaitai/packets.bin"
+df = loom.run(plan, data)  # Arrow-backed pandas DataFrame
+table = loom.run_arrow(plan, data, limits=loom.Limits(max_input_bytes=1024))
+assert df.iloc[0].tolist() == [3, 25.0, 31]
+```
+
+Use paths or immutable bytes. Omit the input for virtual tables. An empty
+buffer counts as a supplied input. The host checks the plan and input binding
+before opening the input file. Both file adapters buffer the input, with a
+64 KiB plan cap and an input cap of at most 64 MiB. Each call has fresh
+limits for steps, input bytes, output cells, output bytes and scratch bytes.
+A JIT rejection stops execution without a retry on another backend.
+
+Run the same files in DuckDB with the [JIT extension](../duckdb-ext/README.md#run-a-precompiled-l2s1-file)
+loaded, or with the JIT CLI.
+
+```sql
+SELECT * FROM loom_run('conformance/v1/plans/packets.substrait',
+                       'assets/program-distribution/kaitai/packets.bin');
+```
+
+```sh
+target/release/loom run conformance/v1/plans/packets.substrait --input assets/program-distribution/kaitai/packets.bin
+```
+
+## Bind a pandas DataFrame
+
+```python
+import pandas as pd
+import loom.pandas as lp
+
+data = pd.DataFrame({"k": [2, 1, 2], "v": [11, 8, 20]}, dtype="int32")
+t = lp.read_table("n", {"k": "i32", "v": "i32"})
+query = t[t["v"] > 10][["v", "k"]]
+result = query.execute(tables={"n": data})  # defaults to JIT without a connection
+assert result.values.tolist() == [[11, 2], [20, 2]]
+```
+
+The JIT adapter binds one named table with a positional index and non-null
+signed i32/i64 columns in the declared order. It copies the input into packed
+little-endian rows. Supported plans include integer projections, i32 filters,
+grouped sum and size, sort and head. JIT coverage depends on types and the
+combination of operators. Unsupported plans fail explicitly.
+
+`query.to_substrait(backend="jit")` emits an L2S1 plan requiring a named
+binding. The file examples above use anonymous input. For compatibility,
+`query.to_substrait()` and `query.verify()` use the relational DuckDB envelope.
+
+## Optional DuckDB backend
+
+Install `python -m pip install './contrib/pandas-ext[duckdb]'` for joins,
+nullable columns and other supported relational queries. Supply a connection
+and explicit table grants. Passing a connection without a backend keeps the
+original DuckDB behavior. JIT-specific limits are rejected in this mode.
+
+### Run the orders example
 
 [Build Loom and its DuckDB extension](../../docs/duckdb.md#build-and-test).
 Run the following from the repository root with uv. The demo uses
 pandas 2.3.3 and DuckDB 1.5.3.
 
 ```sh
-uv run --python 3.13 --with-editable ./contrib/pandas-ext python contrib/pandas-ext/demo.py
-uv run --python 3.13 --with-editable ./contrib/pandas-ext python -m unittest discover -s contrib/pandas-ext/tests -v
+uv run --python 3.13 --with-editable './contrib/pandas-ext[duckdb]' python contrib/pandas-ext/demo.py
+uv run --python 3.13 --with-editable './contrib/pandas-ext[duckdb]' python -m unittest discover -s contrib/pandas-ext/tests -v
 ```
 
 [The example](demo.py) evaluates one Python function on both ordinary
@@ -27,7 +96,7 @@ Pass `--output path/to/new-directory` to retain both plans, or
 `--rows 1000000` to repeat the order rows for a larger run. Set
 `LOOM_CLI` and `LOOM_EXTENSION` to override the demo and test binaries.
 
-## Use the frontend
+### Delegate a query
 
 The host supplies `db`, a DuckDB connection with Loom loaded, two
 trusted pandas DataFrames and a list of table grants. The demo shows
@@ -52,7 +121,7 @@ print(query.explain())
 plan_bytes = query.to_substrait()
 grants = ["orders", "customers"]
 print(query.verify(cli="target/release/loom", tables=grants))
-result = query.execute(db, tables=grants)
+result = query.execute(db, tables=grants, backend="duckdb")
 ```
 
 For a fully offline producer, declare source names and types explicitly.
@@ -76,7 +145,7 @@ plan = orders[orders["amount"] > 10][["customer", "amount"]].to_substrait()
   Python code with direct access to a connection can issue its own queries.
   The frontend provides no sandbox for Python or arbitrary callbacks.
 
-## Supported subset
+### DuckDB frontend subset
 
 | Operation | Behavior |
 | --- | --- |
@@ -92,24 +161,22 @@ DuckDB may return different pandas dtypes. Existing eager pandas calls,
 Python UDFs, arbitrary index alignment and general pandas APIs are outside
 the subset.
 
-## Execution routing
+## Cross-host tests
 
-The default extension executes these plans with DuckDB. The LLVM provider
-can execute required signed 32-bit integer Filter/Project plans with
-`L2S1_JIT`, but its [normalization entry point](../duckdb-ext/rust/src/jit.rs)
-currently accepts only the `loom-duckdb` plan envelope. This frontend emits
-`loom-pandas-ext` and nullable source fields, so public `execute()` calls
-currently use DuckDB native execution. Join, Group and Sort also use the
-native path.
+With the JIT library configured, run the standalone tests in an environment
+without DuckDB. For the second command, install the DuckDB extra, build the
+JIT CLI and set `LOOM_JIT_EXTENSION` to the JIT extension path.
 
-The tests inspect DuckDB's physical plan, compare native pandas and Loom
-results, and check missing-grant rejection. When
-`contrib/duckdb-ext/build/provider-jit/loom.duckdb_extension` exists, they
-also probe a required-i32 Filter/Project plan using the provider-compatible
-envelope. Set `LOOM_JIT_EXTENSION` to use a different LLVM build; without
-that binary, only this capability probe is skipped.
+```sh
+python -m unittest discover -s contrib/pandas-ext/tests -p test_runtime.py -v
+python scripts/arrow-hosts.py
+```
 
-## Local comparison
+The replay checks the frozen [corpus](../../conformance/v1/cases.json)
+against Python, DuckDB and CLI results, including expected failures. It also
+compares Arrow column types between the two in-process hosts.
+
+## Local comparison with DuckDB delegation
 
 One macOS arm64 run with one DuckDB thread, using the same in-memory
 pandas inputs for all three paths. Each number is a median in milliseconds
