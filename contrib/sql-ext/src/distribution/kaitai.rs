@@ -155,6 +155,7 @@ struct Lower<'a> {
     out: Vec<RecordField>,
     active: BTreeSet<&'a str>,
     evaluating: BTreeSet<String>,
+    explicit_eof: bool,
 }
 
 impl<'a> Lower<'a> {
@@ -165,6 +166,7 @@ impl<'a> Lower<'a> {
             out: Vec::new(),
             active: BTreeSet::new(),
             evaluating: BTreeSet::new(),
+            explicit_eof: false,
         }
     }
 
@@ -246,6 +248,16 @@ impl<'a> Lower<'a> {
         } else {
             layout.row = self.out;
         }
+        // Kaitai's isEof also checks for bits held by the bit reader.
+        ensure!(
+            !self.explicit_eof
+                || layout
+                    .prefix
+                    .iter()
+                    .chain(&layout.row)
+                    .all(|field| field.bits.is_multiple_of(8)),
+            "_io.eof requires byte-aligned fields"
+        );
         Ok(layout)
     }
 

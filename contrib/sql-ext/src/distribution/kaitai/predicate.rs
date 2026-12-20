@@ -94,6 +94,7 @@ impl Lower<'_> {
 
     pub fn expr(&mut self, scope: &Scope<'_>, node: &Yaml, usage: Usage<'_>) -> Result<RecordExpr> {
         let text = node.scalar()?;
+        self.explicit_eof |= text.contains("_io.eof");
         if scope.class.instances.present() {
             for name in expression::names(&text)? {
                 if scope.class.instances[name].present() {

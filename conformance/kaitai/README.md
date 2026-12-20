@@ -1,8 +1,10 @@
 # Compatibility with 19 upstream Kaitai schemas
 
-**Four unmodified schemas matched the official parser on their samples.**
-They cover UDP datagrams, binary STL triangles, Shapefile index records
-and Linux glibc utmp records. The other 15 failed during compilation.
+**Six of 19 unmodified schemas matched the official parser on their synthetic samples.**
+They cover UDP datagrams, TCP segments, gzip archives, binary STL triangles,
+Shapefile index records and Linux glibc utmp records. Twelve failed to
+compile. The AU schema compiled and left four audio bytes unread, which
+Loom rejected during JIT execution under its exact EOF rule.
 [Per-format results](results.md) include the first diagnostic, input sizes,
 row counts and column counts.
 
@@ -21,6 +23,12 @@ The synthetic inputs include one datagram, one triangle, two null shapes
 and one login. In particular the null-shape example exercises offsets
 but has only zero bounding coordinates.
 
+The TCP sample has no options, so its conditional options column is NULL
+and its empty body is an empty byte string. The gzip parser reports the
+compressed body as bytes. Neither parser inflates it or verifies its CRC.
+The gzip sample has no extra subfields. Loom reserves nullable columns for
+up to four such subfields and rejects a fifth.
+
 The [projections](projections/) illustrate narrower uses. Each link in the
 [results](results.md) opens the exact schema tested.
 
@@ -31,10 +39,12 @@ The [projections](projections/) illustrate narrower uses. Each link in the
 | DNS, gzip, ZIP, SQLite, ELF, BMP, GIF, AU and GGUF prefixes | Counts, metadata or a single ZIP local file | See the byte lengths in the report. ZIP uses zero flags and an ASCII name. ELF is 64-bit little-endian. GGUF is little-endian. |
 | BSON and MessagePack | Official parsers verify a one-entry map | Loom refused both original schemas. No projections were tested. |
 
-Five originals hit the CLI source-size budget first. Three others stopped
-at imports. The remaining first failures cover unsupported keys, nested
-dynamic repeats and expression references. Removing a first obstacle
-could expose further ones. This deliberately varied set is a regression
+The first compiler failures involve positioned reads or custom streams
+(DNS, ZIP, SQLite, WAV and GGUF), type parameters (PCAP and ELF),
+computed endianness in Exif (PNG), an empty bitmap class (BMP), the
+128-field expansion limit (GIF) and recursive types (BSON and MessagePack).
+Further unsupported features can follow the first failure.
+This deliberately varied set is a regression
 suite. One synthetic sample per schema cannot establish compatibility
 with every variant or estimate general format coverage.
 
@@ -45,9 +55,9 @@ newer, curl, tar and the Rust build prerequisites. Run from the repository
 root. Set `LOOM` to use another frontend-enabled executable.
 
 ```sh
-cargo build --locked --release -p loom-cli
+cargo build --locked --release -p loom-cli --features jit
 npm ci --ignore-scripts --prefix conformance/kaitai
-node conformance/kaitai/check.cjs
+node conformance/kaitai/check.cjs --jit
 ```
 
 The first run downloads a pinned tarball into
@@ -56,19 +66,22 @@ extracting into a fresh temporary directory. With the dependencies
 installed and the archive cached, rerun without network access.
 
 ```sh
-node conformance/kaitai/check.cjs --offline
+node conformance/kaitai/check.cjs --offline --jit
 ```
 
 [The harness](check.cjs) generates the [samples](samples.py), compiles
 the unmodified upstream schemas and their imports with the official
 JavaScript compiler, and parses each complete sample. It then invokes
-`loom compile` on the original file. Supported plans run directly through
-`substrait-l2core` with `loom run`; unsupported plans must return
-`backend_unavailable`. For supported plans the harness compares ordered names and values after
+`loom compile` on the original file with [explicit import grants](../../docs/kaitai.md#granting-imports-at-compilation)
+from that same archive. Supported plans run directly through
+`substrait-l2core` with `loom run`. The harness compares ordered names and values after
 [flattening](cases.cjs) nested fields, repeating parent fields for each row and
-converting byte arrays to hexadecimal. It also removes the last byte of each
-directly matched sample and requires both parsers to fail, with no rows emitted
-by Loom.
+converting byte arrays to hexadecimal. It also requires both parsers to fail
+on a structural truncation of each directly matched sample, with no rows
+emitted by Loom. The gzip test cuts inside the ten-byte fixed header because
+removing only the last byte shortens the opaque compressed span. The other
+matched samples lose their last byte. The AU test independently checks the
+official parser's unread byte count and the exact JIT rejection reason.
 
 For each projection the harness compares the corresponding fields of
 the original parser with **both** the official parser generated from

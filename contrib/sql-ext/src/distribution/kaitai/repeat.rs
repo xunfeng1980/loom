@@ -20,6 +20,7 @@ impl<'a> Lower<'a> {
         slot: Slot,
     ) -> Result<()> {
         let mode = node["repeat"].string()?;
+        let first = self.out.len();
         let mut limit = DYNAMIC_LIMIT;
         let mut dynamic_count = None;
         if mode == "expr" {
@@ -91,6 +92,15 @@ impl<'a> Lower<'a> {
             }
         }
         if mode == "eos" {
+            ensure!(
+                self.out[..first]
+                    .iter()
+                    .rev()
+                    .find(|f| f.kind() != Kind::Value)
+                    .is_none_or(|f| f.bits.is_multiple_of(8))
+                    && self.out[first..].iter().all(|f| f.bits.is_multiple_of(8)),
+                "nested repeat: eos requires byte-aligned fields"
+            );
             self.checked_capture(
                 position_test(RecordOp::Eq)?,
                 slot.when,
