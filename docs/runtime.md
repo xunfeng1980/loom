@@ -40,9 +40,23 @@ and execution apply fresh input and limits.
 | Scalar `ExtendedExpression` UDF | Validate functions, types and expression-specific limits, then normalize to L2S1. | Check host file authorization on every bind and compile only a supported Plan through L2S1 JIT. | Bind constant, dictionary and valid NULL runs to the shared JIT, then release compiled code and output buffers. |
 | MCP operation | Validate the closed operation and registration revision. | Authenticate and authorize the application operation, then preflight its application budgets. | Bind authorized application resources, execute, apply publication rules, then release operation state. |
 
-`loom_ir_core::execution` defines the host-neutral `BackendSupport` and
-`StageError` types plus minimal `StaticBounds` and `RunLimits`. L2S1 uses these
-shared types directly; there is no portable backend-capability export.
+`loom_ir_core::execution` provides `StaticBounds`. The L2S1 runtime owns
+`HostPolicy`, `RunLimits` and backend selection. A host binds its policy via
+`HostCatalog::with_policy` or the C handle constructor `loom_l2s1_load_with_policy`.
+The default portable profile is permissive within L2S1. Explicit capability
+and function lists restrict that profile. Column grants apply to the full
+declared named-table schema. A host must still authorize the dataset, the
+specific decoder and any release of sensitive results.
+
+The [JIT](../crates/loom-jit) builds independently of the SQL and Kaitai
+producers. The [DuckDB plan adapter](../contrib/duckdb-ext/plan) owns database
+capability checks, source binding and final executable SQL. `ValidatedPlan`
+retains the plan and validation facts. Some expression and relation helpers
+still build temporary SQL fragments during the shared walk.
+
+[MCP and compute workers](compute-node.md) use host-approved plan hashes and
+dataset scopes. MCP HTTP operations and order-specific publication rules
+remain separate host responsibilities.
 
 ### Publication and structured support
 

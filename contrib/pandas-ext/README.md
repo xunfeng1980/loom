@@ -27,10 +27,22 @@ assert list(df.itertuples(index=False, name=None)) == [(3, 25.0, 31)]
 
 Use paths or immutable bytes. Omit the input for virtual tables. An empty
 buffer counts as a supplied input. The host checks the plan and input binding
-before opening the input file. Both file adapters buffer the input, with a
-64 KiB plan cap and an input cap of at most 64 MiB. Each call has fresh
+before opening the input file. Plans are capped at 64 KiB. Buffered file
+input is capped at 64 MiB. Each call has fresh
 limits for steps, input bytes, output cells, output bytes and scratch bytes.
 A JIT rejection stops execution without a retry on another backend.
+
+For sequential global record aggregates, stream the input and return one Arrow
+batch after successful EOF. Increase total input and step limits explicitly for
+larger files. DuckDB accepts the same plan with `stream := true`. A stream
+does not support arbitrary row output or random access.
+
+```python
+table = loom.run_arrow(
+    plan, data, stream=loom.Stream(chunk_bytes=65533),
+    limits=loom.Limits(max_input_bytes=128 << 20, max_steps=200_000_000),
+)
+```
 
 Run the same files in DuckDB with the [JIT extension](../duckdb-ext/README.md#run-a-precompiled-l2s1-file)
 loaded, or with the JIT CLI.
@@ -63,9 +75,22 @@ little-endian rows. Supported plans include integer projections, i32 filters,
 grouped sum and size, sort and head. JIT coverage depends on types and the
 combination of operators. Unsupported plans fail explicitly.
 
-`query.to_substrait(backend="jit")` emits an L2S1 plan requiring a named
-binding. The file examples above use anonymous input. For compatibility,
-`query.to_substrait()` and `query.verify()` use the relational DuckDB envelope.
+Export, verification and execution without a connection share the same immutable
+JIT bytes. Named bindings check the full declared column list, including columns
+later projected away. Omitted allowlists use the portable profile. An empty
+list grants no entries in that category.
+
+```python
+import loom
+
+policy = loom.Policy(columns=("k", "v"))
+plan_bytes = query.to_substrait()
+query.verify(tables=["n"], policy=policy)
+result = query.execute(tables={"n": data}, policy=policy)
+```
+
+For the relational DuckDB envelope, request `backend="duckdb"` explicitly when
+exporting or verifying. JIT policies cannot be delegated to a SQL connection.
 
 ## Optional DuckDB backend
 
@@ -118,9 +143,9 @@ query = (
 )
 
 print(query.explain())
-plan_bytes = query.to_substrait()
+plan_bytes = query.to_substrait(backend="duckdb")
 grants = ["orders", "customers"]
-print(query.verify(cli="target/release/loom", tables=grants))
+print(query.verify(backend="duckdb", cli="target/release/loom", tables=grants))
 result = query.execute(db, tables=grants, backend="duckdb")
 ```
 

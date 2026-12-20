@@ -123,7 +123,9 @@ points; see the rationale in `Cargo.toml` and `crates/loom-ffi`.
 | `crates/loom-cli` | Plan generation, validation, inspection, submission and DuckDB-facing CLI |
 | `crates/loom-runtime` | Standalone L2S1 run and inspect host, built without the frontend |
 | `contrib/compute-node` | Authenticated loopback supervisor for per-request runtime workers |
-| `contrib/sql-ext` | SQL/Kaitai L2S1 producers, common JIT lowering, execution and streaming |
+| `contrib/sql-ext` | SQL/Kaitai L2S1 producers |
+| `crates/loom-jit` | Parser-free LLVM lowering, execution and streaming |
+| `contrib/duckdb-ext/plan` | DuckDB relational capabilities, source binding and final SQL |
 | `contrib/duckdb-ext` | C++ DuckDB extension and its thin Rust boundary |
 | `conformance` | Versioned L2S1 fixtures, JIT differential checks and real-producer Kaitai samples |
 | `fuzz` | Independent cargo-fuzz workspace for buffered/streaming JIT differential checks; never a production dependency |
@@ -177,7 +179,7 @@ The Ubuntu gate is `.github/workflows/spark-jni.yml`.
 cargo test --release --locked -p substrait-l2core --no-default-features
 cargo test --release --locked -p loom-substrait-scan
 cargo test --release --locked -p loom-sql --no-default-features
-cargo test --release --locked -p loom-sql --features jit
+cargo test --release --locked -p loom-jit -p loom-sql --features jit
 cargo test --manifest-path fuzz/Cargo.toml --locked
 node conformance/kaitai/check.cjs --offline --jit
 node conformance/kaitai/real-check.cjs --offline --suite core --jit
