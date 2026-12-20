@@ -3,16 +3,14 @@
 import argparse
 import importlib
 import os
-from pathlib import Path
-from statistics import median
 import sys
 import tempfile
+from pathlib import Path
+from statistics import median
 from time import perf_counter_ns
 
-import pandas as pd
-
 import loom.pandas as lp
-
+import pandas as pd
 
 ROOT = Path(__file__).resolve().parents[2]
 GRANTS = ["orders", "customers"]

@@ -7,13 +7,13 @@ execution and transfer-size test, not a storage bandwidth benchmark.
 import argparse
 import json
 import os
-from pathlib import Path
 import secrets
 import select
 import struct
 import subprocess
 import tempfile
 import time
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 BIN = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")).resolve() / "release"
@@ -54,9 +54,9 @@ def run(work, size):
         elapsed = time.monotonic() - start
         rows = json.loads(result)["rows"]
         assert rows == [[3, 25.0, 31]], rows
-        print(json.dumps(dict(logical_bytes=size, records=size // 4, sparse=True,
-                              plan_bytes=plan.stat().st_size, response_bytes=len(result),
-                              seconds=round(elapsed, 3), rows=rows)))
+        print(json.dumps({"logical_bytes": size, "records": size // 4, "sparse": True,
+                              "plan_bytes": plan.stat().st_size, "response_bytes": len(result),
+                              "seconds": round(elapsed, 3), "rows": rows}))
     finally:
         if node.poll() is None:
             node.terminate()

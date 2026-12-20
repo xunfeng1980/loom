@@ -1,16 +1,15 @@
 """Direct L2S1 file execution by the JIT-enabled DuckDB extension."""
 
 import os
-from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 
 if sys.platform == "darwin":
     sys.setdlopenflags(sys.getdlopenflags() | os.RTLD_GLOBAL)
 import duckdb
-
 
 ROOT = Path(__file__).resolve().parents[3]
 EXT = Path(os.environ.get("LOOM_JIT_EXTENSION", ROOT / "target/udf-jit/loom.duckdb_extension"))

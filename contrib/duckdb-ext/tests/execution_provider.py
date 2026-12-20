@@ -12,9 +12,9 @@ Execution errors never retry through native SQL. Use --tpch for backend coverage
 import argparse
 import importlib
 import os
-from pathlib import Path
 import sys
 import tempfile
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
 SUPPORTED = "SELECT customer FROM orders WHERE customer > 1"
@@ -78,9 +78,11 @@ class Suite:
         self.backends["L2S1_JIT" if jit else "NATIVE"] += 1
 
     def rejected(self, statement, *fragments):
+        from duckdb import Error as DuckDBError
+
         try:
             self.con.execute(statement).fetchall()
-        except Exception as error:
+        except DuckDBError as error:
             message = str(error).lower()
             for fragment in fragments:
                 assert fragment.lower() in message, (statement, message)
@@ -341,12 +343,15 @@ def tpch(suite, scale, query_ids=None, require_jit=False):
         item for item in queries if query_ids is None or item["query_nr"] in query_ids
     ]
     assert query_ids is None or len(selected_queries) == len(query_ids)
+    # The focused suite may already have exported provider-N.substrait.
+    tpch_work = suite.work / "tpch"
+    tpch_work.mkdir()
     for item in selected_queries:
         nr = item["query_nr"]
         sql = item["query"].strip().rstrip(";")
         tables = expected_reads[nr].split()
         with suite.con.cursor() as isolated:
-            query_suite = Suite(isolated, suite.work)
+            query_suite = Suite(isolated, tpch_work)
             query_suite.plans = nr
             query_suite.con.execute("SET threads=1")
             path = query_suite.export(sql)
@@ -402,15 +407,17 @@ if __name__ == "__main__":
         sys.setdlopenflags(sys.getdlopenflags() | os.RTLD_GLOBAL)
     duckdb = importlib.import_module("duckdb")
     assert duckdb.__version__ == "1.5.3"
-    with tempfile.TemporaryDirectory(prefix="loom-execution-provider-") as directory:
-        with duckdb.connect(config={"allow_unsigned_extensions": "true"}) as connection:
-            connection.execute("LOAD " + quote(args.extension.resolve()))
-            connection.execute((ROOT / "assets/plans/orders.sql").read_text())
-            suite = Suite(connection, Path(directory))
-            if not args.tpch_only:
-                suite.run()
-            if args.tpch or args.tpch_only:
-                tpch(suite, args.scale, args.query, args.require_jit)
+    with (
+        tempfile.TemporaryDirectory(prefix="loom-execution-provider-") as directory,
+        duckdb.connect(config={"allow_unsigned_extensions": "true"}) as connection,
+    ):
+        connection.execute("LOAD " + quote(args.extension.resolve()))
+        connection.execute((ROOT / "assets/plans/orders.sql").read_text())
+        suite = Suite(connection, Path(directory))
+        if not args.tpch_only:
+            suite.run()
+        if args.tpch or args.tpch_only:
+            tpch(suite, args.scale, args.query, args.require_jit)
     print(
         f"PASS {suite.comparisons} native/loom_query/loom_plan execution-provider comparisons; "
         f"L2S1_JIT={suite.backends['L2S1_JIT']} NATIVE={suite.backends['NATIVE']}"
