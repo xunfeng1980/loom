@@ -65,8 +65,13 @@ function shapefileIndex(input) {
     z: actualBounds(68), m: actualBounds(84),
   }
   assert(Object.values(geographic).every(axis => Number.isFinite(axis.min) && Number.isFinite(axis.max)))
-  assert.equal(geographic.x.min, -180)
-  assert(geographic.x.max > 180 && geographic.y.min === -90 && geographic.y.max > 80)
+  if (input.length === 1516) {
+    assert.equal(geographic.x.min, -180)
+    assert(geographic.x.max > 180 && geographic.y.min === -90 && geographic.y.max > 80)
+  } else {
+    const xy = [geographic.x.min, geographic.y.min, geographic.x.max, geographic.y.max]
+    assert.deepEqual(xy, input.length === 108 ? [-2, -2, -1, -1] : [-4, -8, 2, 3])
+  }
   const records = []
   for (let at = 100; at < input.length; at += 8) {
     const offset = input.readInt32BE(at)
@@ -123,4 +128,21 @@ module.exports = {
     truncations: [[0, 'empty', 'valid-empty-loom-rejects'], [3, 'record-type-minus-1'],
       [383, 'first-record-minus-1'], [767, 'second-record-minus-1'], [1151, 'last-record-minus-1']],
   },
+}
+
+// Additional independently exported inputs. The last byte of a complete
+// packet or row is deliberately missing in each final truncation.
+for (const [id, parent, size] of [
+  ['udp/dpkt-single-byte', 'udp/isolated-test-net', 9],
+  ['udp/dpkt-all-octets', 'udp/isolated-test-net', 264],
+  ['stl/fractional', 'stl/numpy-stl-tetrahedron', 134],
+  ['stl/flat-pair', 'stl/numpy-stl-tetrahedron', 184],
+  ['shapefile_index/single-square', 'shapefile_index/natural-earth-110m-countries', 108],
+  ['shapefile_index/three-squares', 'shapefile_index/natural-earth-110m-countries', 124],
+]) {
+  const sample = module.exports[parent]
+  module.exports[id] = {
+    ...sample,
+    truncations: [[0, 'empty'], [1, 'partial-header'], [size - 1, 'last-byte-missing']],
+  }
 }

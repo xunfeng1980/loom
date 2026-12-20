@@ -147,6 +147,268 @@
       },
       "native": { "reader": "real-cases.cjs:glibcUtmp", "checks": "384-byte ABI records, enums, NUL-preserving strings, exit/session/time/address/reserved fields" },
       "tags": ["real-producer", "tool-generated", "multi-record", "fictional-identities", "glibc-2.36", "linux-amd64"]
+    },
+    {
+      "id": "udp/dpkt-single-byte",
+      "layout": "original:network/udp_datagram",
+      "source": {
+        "url": "https://pypi.org/project/dpkt/1.9.8/",
+        "version": "dpkt 1.9.8",
+        "producer": "dpkt UDP",
+        "producerSource": "producers/boundaries.py",
+        "producerSha256": "b81b6756c0ce28baf9830f7378e0a311179a38ad2c1512eda03cbe14780da8f6",
+        "command": "python3 conformance/kaitai/real/producers/boundaries.py"
+      },
+      "storage": "repo",
+      "file": "files/dpkt-single-byte.udp",
+      "bytes": 9,
+      "sha256": "4e4a08f40bcd9a913246dc27ba070285776189ec224cad0a9fc9a09b822a45cc",
+      "license": {
+        "id": "CC0-1.0",
+        "evidence": "licenses/CC0-1.0.txt",
+        "evidenceSha256": "a2010f343487d3f7618affe54f789f5487602331c0a8d03f49e9a7c547cf0499",
+        "attribution": "Loom contributors. Original fictional boundary fixture."
+      },
+      "input": {
+        "slice": "whole-file",
+        "bytes": 9,
+        "sha256": "4e4a08f40bcd9a913246dc27ba070285776189ec224cad0a9fc9a09b822a45cc"
+      },
+      "oracle": {
+        "ksy": "network/udp_datagram",
+        "ksySha256": "ed599e447a760b85a154e2f9b0e00f7433977e75ea4f29dca4f814ae2bd1b8a2",
+        "adapter": "real-cases.cjs:udp/dpkt-single-byte",
+        "expected": "expected/udp-dpkt-single-byte.json"
+      },
+      "native": {
+        "reader": "real-cases.cjs:udp",
+        "checks": "UDP length, ports, checksum field and payload bytes"
+      },
+      "tags": [
+        "real-producer",
+        "tool-generated",
+        "boundary"
+      ]
+    },
+    {
+      "id": "udp/dpkt-all-octets",
+      "layout": "original:network/udp_datagram",
+      "source": {
+        "url": "https://pypi.org/project/dpkt/1.9.8/",
+        "version": "dpkt 1.9.8",
+        "producer": "dpkt UDP",
+        "producerSource": "producers/boundaries.py",
+        "producerSha256": "b81b6756c0ce28baf9830f7378e0a311179a38ad2c1512eda03cbe14780da8f6",
+        "command": "python3 conformance/kaitai/real/producers/boundaries.py"
+      },
+      "storage": "repo",
+      "file": "files/dpkt-all-octets.udp",
+      "bytes": 264,
+      "sha256": "c0c3ca72cb6a00982e7948b4a8c3c9da8e34b342f732a2ea0d426144902f7baa",
+      "license": {
+        "id": "CC0-1.0",
+        "evidence": "licenses/CC0-1.0.txt",
+        "evidenceSha256": "a2010f343487d3f7618affe54f789f5487602331c0a8d03f49e9a7c547cf0499",
+        "attribution": "Loom contributors. Original fictional boundary fixture."
+      },
+      "input": {
+        "slice": "whole-file",
+        "bytes": 264,
+        "sha256": "c0c3ca72cb6a00982e7948b4a8c3c9da8e34b342f732a2ea0d426144902f7baa"
+      },
+      "oracle": {
+        "ksy": "network/udp_datagram",
+        "ksySha256": "ed599e447a760b85a154e2f9b0e00f7433977e75ea4f29dca4f814ae2bd1b8a2",
+        "adapter": "real-cases.cjs:udp/dpkt-all-octets",
+        "expected": "expected/udp-dpkt-all-octets.json"
+      },
+      "native": {
+        "reader": "real-cases.cjs:udp",
+        "checks": "UDP length, ports, checksum field and payload bytes"
+      },
+      "tags": [
+        "real-producer",
+        "tool-generated",
+        "boundary"
+      ]
+    },
+    {
+      "id": "stl/fractional",
+      "layout": "original:media/stl",
+      "source": {
+        "url": "https://pypi.org/project/numpy-stl/3.2.0/",
+        "version": "numpy-stl 3.2.0",
+        "producer": "numpy-stl Mesh.save",
+        "producerSource": "producers/boundaries.py",
+        "producerSha256": "b81b6756c0ce28baf9830f7378e0a311179a38ad2c1512eda03cbe14780da8f6",
+        "command": "python3 conformance/kaitai/real/producers/boundaries.py"
+      },
+      "storage": "repo",
+      "file": "files/fractional.stl",
+      "bytes": 134,
+      "sha256": "85fab338b62f1e295c9f91324959020675a41cb0149d6ed9848cb7a7b2df8ffb",
+      "license": {
+        "id": "CC0-1.0",
+        "evidence": "licenses/CC0-1.0.txt",
+        "evidenceSha256": "a2010f343487d3f7618affe54f789f5487602331c0a8d03f49e9a7c547cf0499",
+        "attribution": "Loom contributors. Original fictional boundary fixture."
+      },
+      "producerLicense": {
+        "id": "BSD-3-Clause",
+        "evidence": "licenses/numpy-stl-BSD.txt",
+        "evidenceSha256": "5efff88799d180a757b4db4528d1292922dcd0c27667c885460f9f0e45f88f8c"
+      },
+      "input": {
+        "slice": "whole-file",
+        "bytes": 134,
+        "sha256": "85fab338b62f1e295c9f91324959020675a41cb0149d6ed9848cb7a7b2df8ffb"
+      },
+      "oracle": {
+        "ksy": "media/stl",
+        "ksySha256": "bf9fac93edff1b49e795a15a4abb311d690166fe7b38b6400f6958cd72ae67cd",
+        "adapter": "real-cases.cjs:stl/fractional",
+        "expected": "expected/stl-fractional.json"
+      },
+      "native": {
+        "reader": "real-cases.cjs:stl",
+        "checks": "80-byte exporter header, triangle count, all float32 vectors and attribute fields"
+      },
+      "tags": [
+        "real-producer",
+        "tool-generated",
+        "boundary"
+      ]
+    },
+    {
+      "id": "stl/flat-pair",
+      "layout": "original:media/stl",
+      "source": {
+        "url": "https://pypi.org/project/numpy-stl/3.2.0/",
+        "version": "numpy-stl 3.2.0",
+        "producer": "numpy-stl Mesh.save",
+        "producerSource": "producers/boundaries.py",
+        "producerSha256": "b81b6756c0ce28baf9830f7378e0a311179a38ad2c1512eda03cbe14780da8f6",
+        "command": "python3 conformance/kaitai/real/producers/boundaries.py"
+      },
+      "storage": "repo",
+      "file": "files/flat-pair.stl",
+      "bytes": 184,
+      "sha256": "e526a8d68581ae32fb03b34921aae94837710873f1ac446463cda69adff5bd9d",
+      "license": {
+        "id": "CC0-1.0",
+        "evidence": "licenses/CC0-1.0.txt",
+        "evidenceSha256": "a2010f343487d3f7618affe54f789f5487602331c0a8d03f49e9a7c547cf0499",
+        "attribution": "Loom contributors. Original fictional boundary fixture."
+      },
+      "producerLicense": {
+        "id": "BSD-3-Clause",
+        "evidence": "licenses/numpy-stl-BSD.txt",
+        "evidenceSha256": "5efff88799d180a757b4db4528d1292922dcd0c27667c885460f9f0e45f88f8c"
+      },
+      "input": {
+        "slice": "whole-file",
+        "bytes": 184,
+        "sha256": "e526a8d68581ae32fb03b34921aae94837710873f1ac446463cda69adff5bd9d"
+      },
+      "oracle": {
+        "ksy": "media/stl",
+        "ksySha256": "bf9fac93edff1b49e795a15a4abb311d690166fe7b38b6400f6958cd72ae67cd",
+        "adapter": "real-cases.cjs:stl/flat-pair",
+        "expected": "expected/stl-flat-pair.json"
+      },
+      "native": {
+        "reader": "real-cases.cjs:stl",
+        "checks": "80-byte exporter header, triangle count, all float32 vectors and attribute fields"
+      },
+      "tags": [
+        "real-producer",
+        "tool-generated",
+        "boundary"
+      ]
+    },
+    {
+      "id": "shapefile_index/single-square",
+      "layout": "original:geospatial/shapefile_index",
+      "source": {
+        "url": "https://pypi.org/project/pyshp/2.3.1/",
+        "version": "pyshp 2.3.1",
+        "producer": "pyshp Writer.poly",
+        "producerSource": "producers/boundaries.py",
+        "producerSha256": "b81b6756c0ce28baf9830f7378e0a311179a38ad2c1512eda03cbe14780da8f6",
+        "command": "python3 conformance/kaitai/real/producers/boundaries.py"
+      },
+      "storage": "repo",
+      "file": "files/single-square.shx",
+      "bytes": 108,
+      "sha256": "049f0a2fe3ce6d9293b6ea9c00b9236cf1551f1df512d5b7dc1786d1f32e3002",
+      "license": {
+        "id": "CC0-1.0",
+        "evidence": "licenses/CC0-1.0.txt",
+        "evidenceSha256": "a2010f343487d3f7618affe54f789f5487602331c0a8d03f49e9a7c547cf0499",
+        "attribution": "Loom contributors. Original fictional boundary fixture."
+      },
+      "input": {
+        "slice": "whole-file",
+        "bytes": 108,
+        "sha256": "049f0a2fe3ce6d9293b6ea9c00b9236cf1551f1df512d5b7dc1786d1f32e3002"
+      },
+      "oracle": {
+        "ksy": "geospatial/shapefile_index",
+        "ksySha256": "6b9067e7e76e4166ddbd66d7f06c33c39d1019f021dbbd62d9a7356855035f75",
+        "adapter": "real-cases.cjs:shapefile_index/single-square",
+        "expected": "expected/shapefile_index-single-square.json"
+      },
+      "native": {
+        "reader": "real-cases.cjs:shapefileIndex",
+        "checks": "Polygon index spans and actual little-endian coordinate bounds"
+      },
+      "tags": [
+        "real-producer",
+        "tool-generated",
+        "boundary"
+      ]
+    },
+    {
+      "id": "shapefile_index/three-squares",
+      "layout": "original:geospatial/shapefile_index",
+      "source": {
+        "url": "https://pypi.org/project/pyshp/2.3.1/",
+        "version": "pyshp 2.3.1",
+        "producer": "pyshp Writer.poly",
+        "producerSource": "producers/boundaries.py",
+        "producerSha256": "b81b6756c0ce28baf9830f7378e0a311179a38ad2c1512eda03cbe14780da8f6",
+        "command": "python3 conformance/kaitai/real/producers/boundaries.py"
+      },
+      "storage": "repo",
+      "file": "files/three-squares.shx",
+      "bytes": 124,
+      "sha256": "dce1c9650525f50a4057f0087e95a28301cd29c159a3bdfae94cf2143804c1f6",
+      "license": {
+        "id": "CC0-1.0",
+        "evidence": "licenses/CC0-1.0.txt",
+        "evidenceSha256": "a2010f343487d3f7618affe54f789f5487602331c0a8d03f49e9a7c547cf0499",
+        "attribution": "Loom contributors. Original fictional boundary fixture."
+      },
+      "input": {
+        "slice": "whole-file",
+        "bytes": 124,
+        "sha256": "dce1c9650525f50a4057f0087e95a28301cd29c159a3bdfae94cf2143804c1f6"
+      },
+      "oracle": {
+        "ksy": "geospatial/shapefile_index",
+        "ksySha256": "6b9067e7e76e4166ddbd66d7f06c33c39d1019f021dbbd62d9a7356855035f75",
+        "adapter": "real-cases.cjs:shapefile_index/three-squares",
+        "expected": "expected/shapefile_index-three-squares.json"
+      },
+      "native": {
+        "reader": "real-cases.cjs:shapefileIndex",
+        "checks": "Polygon index spans and actual little-endian coordinate bounds"
+      },
+      "tags": [
+        "real-producer",
+        "tool-generated",
+        "boundary"
+      ]
     }
   ]
 }

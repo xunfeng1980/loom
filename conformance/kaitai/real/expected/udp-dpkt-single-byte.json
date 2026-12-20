@@ -1,0 +1,44 @@
+{
+  "format": "loom-kaitai-real-expected/1",
+  "case": "udp/dpkt-single-byte",
+  "consumedBytes": 9,
+  "columns": [
+    "src_port",
+    "dst_port",
+    "length",
+    "checksum",
+    "body"
+  ],
+  "rows": [
+    [
+      0,
+      65535,
+      9,
+      0,
+      "ff"
+    ]
+  ],
+  "truncations": [
+    {
+      "bytes": 0,
+      "label": "empty",
+      "category": "unexpected-eof",
+      "loomStatus": 1,
+      "emittedRows": 0
+    },
+    {
+      "bytes": 1,
+      "label": "partial-header",
+      "category": "unexpected-eof",
+      "loomStatus": 1,
+      "emittedRows": 0
+    },
+    {
+      "bytes": 8,
+      "label": "last-byte-missing",
+      "category": "unexpected-eof",
+      "loomStatus": 1,
+      "emittedRows": 0
+    }
+  ]
+}
