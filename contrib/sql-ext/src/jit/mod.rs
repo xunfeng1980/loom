@@ -57,9 +57,11 @@ enum Source<'a> {
 // A portable kernel owns only the layout. A local DecodeScan also
 // carries its pinned size and digest, checked anew on every invocation.
 enum Layout {
-    Values(usize),
+    Values { columns: usize, stride: usize },
+    Words(usize),
     Indexed(usize),
     Records(FixedLayout),
+    TypedRecords(record::TypedLayout),
     Variable(variable::Cursor),
     Decode(decode::Layout, Option<program::Program>),
 }
@@ -69,7 +71,7 @@ fn scan(q: &Query, rel: &Rel, e: &mut Emitter) -> Result<(Layout, Vec<Slot>)> {
         return Err(Unsupported.into());
     };
     match &r.read_type {
-        Some(ReadType::VirtualTable(_)) => {
+        Some(ReadType::VirtualTable(table)) => {
             let types = &r
                 .base_schema
                 .as_ref()
@@ -77,18 +79,96 @@ fn scan(q: &Query, rel: &Rel, e: &mut Emitter) -> Result<(Layout, Vec<Slot>)> {
                 .context("missing schema")?
                 .types;
             let n = types.len();
-            let mut fields = vec![];
-            let base = e.temp(format!("mul i64 %i, {n}"));
-            for (i, ty) in types.iter().enumerate() {
-                let idx = e.temp(format!("add i64 {base}, {i}"));
-                let p = e.temp(format!("getelementptr i64, ptr %data, i64 {idx}"));
-                fields.push(Slot {
-                    value: e.temp(format!("load i64, ptr {p}, align 8")),
-                    ty: e.narrow_type(ty)?,
-                    required: e.required_type(ty),
-                });
+            if e.word_values {
+                let mut fields = vec![];
+                let base = e.temp(format!("mul i64 %i, {n}"));
+                for (i, ty) in types.iter().enumerate() {
+                    let idx = e.temp(format!("add i64 {base}, {i}"));
+                    let p = e.temp(format!("getelementptr i64, ptr %data, i64 {idx}"));
+                    fields.push(Slot {
+                        value: e.temp(format!("load i64, ptr {p}, align 8")),
+                        ty: e.narrow_type(ty)?,
+                        required: e.required_type(ty),
+                    });
+                }
+                return Ok((Layout::Words(n), fields));
             }
-            Ok((Layout::Values(n), fields))
+            let stride = types.iter().try_fold(0usize, |total, ty| {
+                total
+                    .checked_add(if matches!(ty.kind, Some(Kind::String(_))) {
+                        3
+                    } else {
+                        2
+                    })
+                    .context("VALUES stride overflow")
+            })?;
+            let mut text_costs = Vec::with_capacity(n);
+            for column in 0..n {
+                let mut cost = 0usize;
+                for row in &table.expressions {
+                    let expression = row.fields.get(column).context("VALUES width mismatch")?;
+                    let Some(substrait_prost::expression::RexType::Literal(literal)) =
+                        expression.rex_type.as_ref()
+                    else {
+                        return Err(Unsupported.into());
+                    };
+                    let len = match &literal.literal_type {
+                        Some(substrait_prost::expression::literal::LiteralType::String(text)) => {
+                            text.len()
+                        }
+                        Some(substrait_prost::expression::literal::LiteralType::Null(_)) => 0,
+                        _ if !matches!(types[column].kind, Some(Kind::String(_))) => 0,
+                        _ => return Err(Unsupported.into()),
+                    };
+                    cost = cost.max(len);
+                }
+                text_costs.push(cost);
+            }
+            let mut fields = vec![];
+            let row_base = e.temp(format!("mul i64 %i, {stride}"));
+            let base = e.temp(format!("add i64 {row_base}, 1"));
+            let source_bytes = e.temp("load i64, ptr %data, align 8".into());
+            let mut column_offset = 0usize;
+            for (i, ty) in types.iter().enumerate() {
+                let idx = e.temp(format!("add i64 {base}, {column_offset}"));
+                let p = e.temp(format!("getelementptr i64, ptr %data, i64 {idx}"));
+                let value = e.temp(format!("load i64, ptr {p}, align 8"));
+                let valid_index = e.temp(format!("add i64 {idx}, 1"));
+                let valid_ptr = e.temp(format!("getelementptr i64, ptr %data, i64 {valid_index}"));
+                let valid_word = e.temp(format!("load i64, ptr {valid_ptr}, align 8"));
+                let valid = e.test("ne", &valid_word, "0");
+                let required = e.required_type(ty);
+                let slot_ty = e.narrow_type(ty)?;
+                let mut slot = if slot_ty == SlotType::Text {
+                    let len_index = e.temp(format!("add i64 {idx}, 2"));
+                    let len_ptr = e.temp(format!("getelementptr i64, ptr %data, i64 {len_index}"));
+                    let len = e.temp(format!("load i64, ptr {len_ptr}, align 8"));
+                    let left = e.temp(format!("sub i64 {source_bytes}, {value}"));
+                    let bad_offset = e.test("ugt", &value, &source_bytes);
+                    record::guard(e, &bad_offset, record::TEXT_INVALID);
+                    let bad_len = e.test("ugt", &len, &left);
+                    record::guard(e, &bad_len, record::TEXT_INVALID);
+                    let address = e.temp(format!("getelementptr i8, ptr %data, i64 {value}"));
+                    e.text(
+                        address,
+                        len,
+                        emit::TextEncoding::Utf8,
+                        text_costs[i],
+                        slot_ty,
+                    )
+                } else {
+                    Slot {
+                        value,
+                        ty: slot_ty,
+                        required,
+                    }
+                };
+                slot.required = required;
+                e.set_valid(&mut slot, valid);
+                fields.push(slot);
+                column_offset += if slot_ty == SlotType::Text { 3 } else { 2 };
+            }
+            Ok((Layout::Values { columns: n, stride }, fields))
         }
         Some(ReadType::ExtensionTable(_)) => {
             if let Some(indexed) = q.indexed {
@@ -97,11 +177,15 @@ fn scan(q: &Query, rel: &Rel, e: &mut Emitter) -> Result<(Layout, Vec<Slot>)> {
                 return Ok((Layout::Indexed(stride), fields));
             }
             if let Some(Decoder::Record(input)) = q.decoder {
-                let Some(layout) = input.fixed_layout() else {
-                    return variable::scan(input, e);
-                };
-                let fields = record::scan(&layout, e)?;
-                return Ok((Layout::Records(layout), fields));
+                if let Some(layout) = input.fixed_layout() {
+                    let fields = record::scan(&layout, e)?;
+                    return Ok((Layout::Records(layout), fields));
+                }
+                if let Some(layout) = record::typed_layout(input) {
+                    let fields = record::scan_typed(&layout, e)?;
+                    return Ok((Layout::TypedRecords(layout), fields));
+                }
+                return variable::scan(input, e);
             }
             let pinned = match q.decoder {
                 Some(_) => None,
@@ -141,8 +225,8 @@ fn bind<'a>(
     allow_empty: bool,
 ) -> Result<(Source<'a>, usize)> {
     match layout {
-        Layout::Values(n) => {
-            let n = *n;
+        Layout::Values { columns, stride } => {
+            let (n, stride) = (*columns, *stride);
             // Borrow VALUES from the checked tree without cloning the table
             // or evaluating expressions during preflight.
             let (_, _, _, _, rel) = pipeline(q, |_| {})?;
@@ -159,11 +243,100 @@ fn bind<'a>(
                 .and_then(|s| s.r#struct.as_ref())
                 .context("missing schema")?
                 .types;
+            ensure!(types.len() == n, "VALUES schema width mismatch");
+            let descriptor_words = rows
+                .checked_mul(stride)
+                .and_then(|words| words.checked_add(1))
+                .context("VALUES size overflow")?;
+            let text_base = descriptor_words
+                .checked_mul(8)
+                .context("VALUES text offset overflow")?;
+            let mut data = vec![0_i64; descriptor_words];
+            let mut text = Vec::new();
+            let mut position = 1usize;
+            for row in &t.expressions {
+                ensure!(row.fields.len() == n, "VALUES width mismatch");
+                for (expr, ty) in row.fields.iter().zip(types) {
+                    let string = matches!(ty.kind, Some(Kind::String(_)));
+                    let (payload, valid, len) = match q.eval(expr, &[])? {
+                        Cell::Null => (0, 0, 0),
+                        Cell::Int(i) if matches!(ty.kind, Some(Kind::I64(_))) => (i, 1, 0),
+                        Cell::Int(i) if matches!(ty.kind, Some(Kind::I32(_))) => {
+                            (i32::try_from(i)? as i64, 1, 0)
+                        }
+                        Cell::Bool(b) if matches!(ty.kind, Some(Kind::Bool(_))) => {
+                            (i64::from(b), 1, 0)
+                        }
+                        Cell::Float(v) if matches!(ty.kind, Some(Kind::Fp32(_))) => {
+                            (i64::from(v.get().to_bits()), 1, 0)
+                        }
+                        Cell::Double(v) if matches!(ty.kind, Some(Kind::Fp64(_))) => {
+                            (v.get().to_bits() as i64, 1, 0)
+                        }
+                        Cell::Text(value) if string => {
+                            let offset = text_base
+                                .checked_add(text.len())
+                                .context("VALUES text offset overflow")?;
+                            let len = value.len();
+                            text.extend_from_slice(value.as_bytes());
+                            (i64::try_from(offset)?, 1, i64::try_from(len)?)
+                        }
+                        _ => return Err(Unsupported.into()),
+                    };
+                    data[position] = payload;
+                    data[position + 1] = valid;
+                    if string {
+                        data[position + 2] = len;
+                        position += 3;
+                    } else {
+                        position += 2;
+                    }
+                }
+            }
+            ensure!(position == descriptor_words, "VALUES layout mismatch");
+            let padding = text.len().checked_add(7).context("VALUES size overflow")? / 8;
+            let old_words = data.len();
+            data.resize(old_words + padding, 0);
+            if !text.is_empty() {
+                // SAFETY: the trailing allocation has ceil(text.len()/8) words.
+                // Only those newly allocated bytes are initialized here.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        text.as_ptr(),
+                        data.as_mut_ptr().add(old_words).cast::<u8>(),
+                        text.len(),
+                    );
+                }
+            }
+            data[0] = i64::try_from(data.len().checked_mul(8).context("VALUES size overflow")?)?;
             ensure!(
-                rows * n * 8 <= limits.max_bytes,
+                data.len() * 8 <= limits.max_bytes,
                 "materialization byte budget exceeded"
             );
-            let mut data = Vec::with_capacity(rows * n);
+            Ok((Source::Values(data), rows))
+        }
+        Layout::Words(n) => {
+            let n = *n;
+            let (_, _, _, _, rel) = pipeline(q, |_| {})?;
+            let Some(R::Read(r)) = &rel.rel_type else {
+                bail!("missing VALUES input")
+            };
+            let Some(ReadType::VirtualTable(t)) = &r.read_type else {
+                bail!("missing VALUES table")
+            };
+            let rows = t.expressions.len();
+            let types = &r
+                .base_schema
+                .as_ref()
+                .and_then(|s| s.r#struct.as_ref())
+                .context("missing schema")?
+                .types;
+            let words = rows.checked_mul(n).context("VALUES size overflow")?;
+            ensure!(
+                words * 8 <= limits.max_bytes,
+                "materialization byte budget exceeded"
+            );
+            let mut data = Vec::with_capacity(words);
             for row in &t.expressions {
                 ensure!(row.fields.len() == n, "VALUES width mismatch");
                 for (expr, ty) in row.fields.iter().zip(types) {
@@ -197,6 +370,17 @@ fn bind<'a>(
             };
             Ok((Source::Bytes(data), rows))
         }
+        Layout::TypedRecords(layout) => {
+            let data = q.input.context("missing record input")?;
+            let rows = if data.is_empty() && allow_empty {
+                0
+            } else {
+                layout
+                    .rows(data.len(), limits.max_steps)
+                    .map_err(anyhow::Error::msg)?
+            };
+            Ok((Source::Bytes(data), rows))
+        }
         Layout::Variable(layout) => {
             let data = q.input.context("missing record input")?;
             ensure!(!data.is_empty(), "incomplete input row");
@@ -205,7 +389,8 @@ fn bind<'a>(
                 "record input exceeds byte budget"
             );
             let capacity = (data.len() / layout.min_stride)
-                .min(limits.max_steps / layout.row_steps)
+                .checked_add(1)
+                .context("record row capacity overflow")?
                 .min(program::MAX_ROWS as usize);
             Ok((Source::Bytes(data), capacity))
         }
@@ -220,14 +405,54 @@ fn bind<'a>(
     }
 }
 
-fn cell(v: i64, ty: SlotType) -> Cell {
+#[derive(Clone, Copy)]
+struct FieldLayout {
+    value: usize,
+    valid: Option<usize>,
+    len: Option<usize>,
+}
+
+fn cell(v: i64, valid: bool, ty: SlotType) -> Result<Cell> {
+    if !valid {
+        return Ok(Cell::Null);
+    }
+    Ok(match ty {
+        SlotType::BigInt | SlotType::RequiredBigInt | SlotType::Integer => Cell::Int(v),
+        SlotType::Boolean => Cell::Bool(v != 0),
+        SlotType::Float32 => Cell::float(f32::from_bits(v as u32))?,
+        SlotType::Float64 => Cell::double(f64::from_bits(v as u64))?,
+        SlotType::Text | SlotType::Bytes | SlotType::SkippedBytes => {
+            bail!("invalid scalar result type")
+        }
+    })
+}
+
+fn legacy_cell(v: i64, ty: SlotType) -> Cell {
     match ty {
         SlotType::BigInt | SlotType::RequiredBigInt => Cell::Int(v),
         _ if v == i64::MIN => Cell::Null,
         SlotType::Boolean => Cell::Bool(v != 0),
         SlotType::Integer => Cell::Int(v),
-        SlotType::SkippedBytes => unreachable!("preflight rejects bytes outputs"),
+        _ => unreachable!("extended values use explicit validity"),
     }
+}
+
+fn text_cell(bytes: &[u8], row: &[i64], field: FieldLayout) -> Result<Cell> {
+    let valid = field.valid.is_none_or(|index| row[index] != 0);
+    if !valid {
+        return Ok(Cell::Null);
+    }
+    let offset = usize::try_from(row[field.value]).context("invalid text result offset")?;
+    let len = usize::try_from(row[field.len.context("missing text result length")?])
+        .context("invalid text result length")?;
+    let end = offset
+        .checked_add(len)
+        .context("text result extent overflow")?;
+    let value = bytes
+        .get(offset..end)
+        .context("text result exceeds native arena")?;
+    let value = std::str::from_utf8(value).context("native result is not UTF-8")?;
+    Ok(Cell::Text(value.into()))
 }
 
 pub struct DirectKernel {
@@ -255,6 +480,12 @@ pub(crate) struct Kernel {
     averages: Vec<usize>,
     initial: Vec<i64>,
     output_mapping: Option<Vec<usize>>,
+    field_layout: Vec<FieldLayout>,
+    row_stride: usize,
+    text_per_row: usize,
+    row_text_factor: usize,
+    prefix_text_factor: usize,
+    present: Vec<Option<usize>>,
 }
 
 /// A reusable one-column BIGINT projection over host-owned values.
@@ -274,9 +505,17 @@ impl ScalarKernel {
             native: None,
             input: None,
         };
-        let kernel = preflight_with(&query, true)?;
         ensure!(
-            matches!(kernel.layout, Layout::Values(1))
+            matches!(
+                query.checked.output_types(),
+                [Type { kind: Some(Kind::I64(ty)), .. }]
+                    if ty.nullability == Nullability::Required as i32
+            ),
+            "expected required BIGINT scalar input"
+        );
+        let kernel = preflight_with(&query, true, true)?;
+        ensure!(
+            matches!(kernel.layout, Layout::Words(1))
                 && !kernel.aggregate
                 && !kernel.post
                 && kernel.width == 1
@@ -293,7 +532,7 @@ impl ScalarKernel {
         );
         let size = input
             .len()
-            .checked_mul(2)
+            .checked_mul(3)
             .context("scalar output size overflow")?;
         let byte_len = input
             .len()
@@ -310,8 +549,11 @@ impl ScalarKernel {
             &mut scratch,
             0,
         )?;
-        for (row, out) in scratch.chunks_exact(2).zip(output) {
-            ensure!(row[0] == 1, "scalar projection filtered an input row");
+        for (row, out) in scratch.chunks_exact(3).zip(output) {
+            ensure!(
+                row[0] == 1 && row[2] != 0,
+                "scalar projection filtered an input row"
+            );
             *out = row[1];
         }
         Ok(hit)
@@ -467,10 +709,10 @@ fn post_mapping(
 
 /// Run the emitter once, without binding a buffer or entering LLVM.
 pub(crate) fn preflight(q: &Query) -> Result<Kernel> {
-    preflight_with(q, q.indexed.is_some())
+    preflight_with(q, true, false)
 }
 
-fn preflight_with(q: &Query, allow_bigint: bool) -> Result<Kernel> {
+fn preflight_with(q: &Query, allow_bigint: bool, word_values: bool) -> Result<Kernel> {
     let mut stages = vec![];
     let (post_project, aggregate, sort, fetch, rel) = pipeline(q, |stage| stages.push(stage))?;
     if q.indexed.is_some()
@@ -519,10 +761,8 @@ fn preflight_with(q: &Query, allow_bigint: bool) -> Result<Kernel> {
 
     let mut e = Emitter::default();
     e.allow_bigint = allow_bigint;
+    e.word_values = word_values || post;
     let (layout, mut fields) = scan(q, rel, &mut e)?;
-    if aggregate.is_some() && fields.iter().any(|field| field.ty == SlotType::BigInt) {
-        return Err(Unsupported.into());
-    }
     let mut start = String::new();
     let mut phis = String::new();
     if let Layout::Decode(decode, _) = &layout {
@@ -538,7 +778,9 @@ fn preflight_with(q: &Query, allow_bigint: bool) -> Result<Kernel> {
                     &fields,
                     &live,
                 )?;
+                let valid = e.valid(&test);
                 let passed = e.test("eq", &test.value, "1");
+                let passed = e.both(&valid, &passed);
                 live = e.both(&live, &passed);
             }
             R::Project(p) => {
@@ -565,13 +807,20 @@ fn preflight_with(q: &Query, allow_bigint: bool) -> Result<Kernel> {
     let grouping = aggregate.map_or(&[][..], |a| a.grouping_expressions.as_slice());
     let aggregate = !measures.is_empty();
     let mut averages = Vec::new();
+    let mut present = Vec::new();
     let mut initial = Vec::new();
     let mut key_types = Vec::new();
+    let mut field_layout = Vec::new();
+    let mut row_stride = 0usize;
+    let mut text_per_row = 0usize;
+    let mut row_text_factor = 0usize;
+    let mut prefix_text_factor = 0usize;
     let cursor = matches!(layout, Layout::Variable(_));
     if (post && cursor) || sort_keys.iter().any(|key| key.column >= width) {
         return Err(Unsupported.into());
     }
     let measure_ops = measures.iter().map(|(op, _)| *op).collect::<Vec<_>>();
+    let mut cursor_arena_used = "%arena_used".to_owned();
     if !grouping.is_empty() {
         if cursor {
             return Err(Unsupported.into());
@@ -596,29 +845,30 @@ fn preflight_with(q: &Query, allow_bigint: bool) -> Result<Kernel> {
         averages = emitted.averages;
     } else if aggregate {
         ensure!(measures.len() == width, "aggregate width mismatch");
+        present.resize(width, None);
+        let mut auxiliary = width;
         for (i, (op, arg)) in measures.into_iter().enumerate() {
             initial.push(if matches!(op, "count" | "avg") {
                 0
             } else {
                 i64::MIN
             });
-            let v = if let Some(x) = arg {
+            let (v, valid) = if let Some(x) = arg {
                 let field = e.project(q, x, &fields, &live)?;
-                match (op, field.ty) {
-                    ("count", SlotType::RequiredBigInt) => "1".into(),
-                    (_, SlotType::RequiredBigInt) | ("avg", SlotType::Boolean) => {
-                        return Err(Unsupported.into());
-                    }
-                    _ => field.value,
+                if op != "count" && field.ty != SlotType::Integer {
+                    return Err(Unsupported.into());
                 }
+                let valid = e.valid(&field);
+                (field.value, valid)
             } else {
-                "1".into()
+                ensure!(op == "count", "aggregate operand required");
+                ("1".into(), "true".into())
             };
-            let valid = e.test("ne", &v, NULL);
             let include = e.both(&live, &valid);
             if op == "avg" {
                 // Count only active non-null operands, independently per AVG.
-                let index = width + averages.len();
+                let index = auxiliary;
+                auxiliary += 1;
                 averages.push(i);
                 let n = e.temp(format!("zext i1 {include} to i64"));
                 let count = e.temp(format!("add i64 %count{i}, {n}"));
@@ -638,14 +888,26 @@ fn preflight_with(q: &Query, allow_bigint: bool) -> Result<Kernel> {
             } else if op == "avg" {
                 // Preserve the checked execution order of binary64 additions
                 // across chunks, even after the running sum exceeds 2^53.
-                // Keep the existing ABI by storing the accumulator's bit pattern.
                 let sum = e.temp(format!("bitcast i64 {acc} to double"));
                 let operand = e.temp(format!("sitofp i64 {v} to double"));
                 let next = e.temp(format!("fadd double {sum}, {operand}"));
                 e.temp(format!("bitcast double {next} to i64"))
             } else {
-                // The verified row ceiling times any INTEGER fits in i64.
-                let empty = e.test("eq", &acc, NULL);
+                let seen_index = auxiliary;
+                auxiliary += 1;
+                present[i] = Some(seen_index);
+                let seen = format!("%present{i}");
+                let next_seen = e.choose(&include, "1", seen.as_str());
+                accumulator(
+                    &mut start,
+                    &mut phis,
+                    &mut end,
+                    &format!("present{i}"),
+                    &next_seen,
+                    seen_index,
+                    cursor,
+                );
+                let empty = e.test("eq", seen.as_str(), "0");
                 let next = if op == "sum" {
                     e.temp(format!("add i64 {acc}, {v}"))
                 } else {
@@ -665,25 +927,200 @@ fn preflight_with(q: &Query, allow_bigint: bool) -> Result<Kernel> {
                 cursor,
             );
         }
-        initial.resize(width + averages.len(), 0);
+        initial.resize(auxiliary, 0);
     } else {
         if fields.iter().any(|f| f.ty == SlotType::SkippedBytes) {
             return Err(Unsupported.into());
         }
         ensure!(fields.len() == width, "output width mismatch");
-        // One live bit (stored as a word) followed by the projected fields.
-        let stride = width + 1;
-        let base = e.temp(format!("mul i64 %i, {stride}"));
-        let keep = e.temp(format!("zext i1 {live} to i64"));
-        for (i, v) in std::iter::once(&keep)
-            .chain(fields.iter().map(|f| &f.value))
-            .enumerate()
-        {
-            let idx = e.temp(format!("add i64 {base}, {i}"));
-            let p = e.temp(format!("getelementptr i64, ptr %out, i64 {idx}"));
+        let legacy_cursor = cursor
+            && fields.iter().all(|field| {
+                matches!(
+                    field.ty,
+                    SlotType::Integer
+                        | SlotType::Boolean
+                        | SlotType::RequiredBigInt
+                        | SlotType::BigInt
+                ) && (field.ty != SlotType::BigInt || field.required)
+            });
+        if post || legacy_cursor {
+            for field in &fields {
+                if !matches!(
+                    field.ty,
+                    SlotType::Integer
+                        | SlotType::Boolean
+                        | SlotType::RequiredBigInt
+                        | SlotType::BigInt
+                ) || (field.ty == SlotType::BigInt && !field.required)
+                {
+                    return Err(Unsupported.into());
+                }
+            }
+            row_stride = width + 1;
+            let base = e.temp(format!("mul i64 %i, {row_stride}"));
+            let keep = e.temp(format!("zext i1 {live} to i64"));
+            let keep_ptr = e.temp(format!("getelementptr i64, ptr %out, i64 {base}"));
             e.body
-                .push_str(&format!("  store i64 {v}, ptr {p}, align 8\n"));
+                .push_str(&format!("  store i64 {keep}, ptr {keep_ptr}, align 8\n"));
+            for (i, field) in fields.iter().enumerate() {
+                let value = if field.required {
+                    field.value.clone()
+                } else {
+                    let valid = e.valid(field);
+                    e.choose(&valid, &field.value, NULL)
+                };
+                let index = e.temp(format!("add i64 {base}, {}", i + 1));
+                let pointer = e.temp(format!("getelementptr i64, ptr %out, i64 {index}"));
+                e.body
+                    .push_str(&format!("  store i64 {value}, ptr {pointer}, align 8\n"));
+            }
+        } else {
+            row_stride = fields.iter().try_fold(1usize, |stride, field| {
+                stride
+                    .checked_add(if matches!(field.ty, SlotType::Text | SlotType::Bytes) {
+                        3
+                    } else {
+                        2
+                    })
+                    .context("output stride overflow")
+            })?;
+            for field in &fields {
+                if matches!(field.ty, SlotType::Text | SlotType::Bytes) {
+                    let text = e.text_of(field)?;
+                    match text.cost {
+                        variable::DYNAMIC_ROW_TEXT if cursor => {
+                            row_text_factor = row_text_factor
+                                .checked_add(text.encoding.cost(1).context("text encoding overflow")?)
+                                .context("text output size overflow")?;
+                        }
+                        variable::DYNAMIC_PREFIX_TEXT if cursor => {
+                            prefix_text_factor = prefix_text_factor
+                                .checked_add(text.encoding.cost(1).context("text encoding overflow")?)
+                                .context("text output size overflow")?;
+                        }
+                        cost => {
+                            text_per_row = text_per_row
+                                .checked_add(cost)
+                                .context("text output size overflow")?;
+                        }
+                    }
+                }
+            }
+            let base = e.temp(format!("mul i64 %i, {row_stride}"));
+            let keep = e.temp(format!("zext i1 {live} to i64"));
+            let keep_ptr = e.temp(format!("getelementptr i64, ptr %out, i64 {base}"));
+            e.body
+                .push_str(&format!("  store i64 {keep}, ptr {keep_ptr}, align 8\n"));
+            let has_text = text_per_row != 0
+                || (cursor && (row_text_factor != 0 || prefix_text_factor != 0));
+            let heap_base = if !has_text {
+                "0".to_owned()
+            } else if cursor {
+                let words = e.temp(format!("mul i64 %rowlimit, {row_stride}"));
+                e.temp(format!("mul i64 {words}, 8"))
+            } else {
+                let words = e.temp(format!("mul i64 %n, {row_stride}"));
+                e.temp(format!("mul i64 {words}, 8"))
+            };
+            let row_text = if cursor {
+                "%arena_used".to_owned()
+            } else if has_text {
+                e.temp(format!("mul i64 %i, {text_per_row}"))
+            } else {
+                "0".to_owned()
+            };
+            let text_capacity = if cursor {
+                "%arena".to_owned()
+            } else if has_text {
+                e.temp(format!("mul i64 %n, {text_per_row}"))
+            } else {
+                "0".to_owned()
+            };
+            let mut field_offset = 1usize;
+            let mut text_offset = 0usize;
+            for field in &fields {
+                let valid = e.valid(field);
+                let valid_word = e.temp(format!("zext i1 {valid} to i64"));
+                if matches!(field.ty, SlotType::Text | SlotType::Bytes) {
+                    let text = e.text_of(field)?;
+                    let relative = if cursor {
+                        e.temp(format!("add i64 {cursor_arena_used}, 0"))
+                    } else {
+                        e.temp(format!("add i64 {row_text}, {text_offset}"))
+                    };
+                    let offset = e.temp(format!("add i64 {heap_base}, {relative}"));
+                    let end = if cursor {
+                        relative.clone()
+                    } else {
+                        e.temp(format!("add i64 {relative}, {}", text.cost))
+                    };
+                    let beyond = e.test("ugt", &end, &text_capacity);
+                    record::guard(&mut e, &beyond, record::TEXT_LIMIT);
+                    let destination_capacity = if cursor {
+                        e.temp(format!("sub i64 {text_capacity}, {relative}"))
+                    } else {
+                        text.cost.to_string()
+                    };
+                    let destination = e.temp(format!("getelementptr i8, ptr %out, i64 {offset}"));
+                    let copied = e.temp(format!(
+                        "call i64 @loom_sql_text_copy(ptr {destination}, i64 {destination_capacity}, ptr {}, i64 {}, i64 {})",
+                        text.address, text.len, text.encoding.code()
+                    ));
+                    let invalid = e.temp(format!("icmp eq i64 {copied}, -1"));
+                    record::guard(&mut e, &invalid, record::TEXT_INVALID);
+                    let limited = e.temp(format!("icmp slt i64 {copied}, 0"));
+                    record::guard(&mut e, &limited, record::TEXT_LIMIT);
+                    for (column, value) in [
+                        (field_offset, offset.clone()),
+                        (field_offset + 1, copied.clone()),
+                        (field_offset + 2, valid_word.clone()),
+                    ] {
+                        let index = e.temp(format!("add i64 {base}, {column}"));
+                        let pointer = e.temp(format!("getelementptr i64, ptr %out, i64 {index}"));
+                        e.body
+                            .push_str(&format!("  store i64 {value}, ptr {pointer}, align 8\n"));
+                    }
+                    field_layout.push(FieldLayout {
+                        value: field_offset,
+                        valid: Some(field_offset + 2),
+                        len: Some(field_offset + 1),
+                    });
+                    field_offset += 3;
+                    if cursor {
+                        cursor_arena_used = e.temp(format!("add i64 {relative}, {copied}"));
+                    } else {
+                        text_offset = text_offset
+                            .checked_add(text.cost)
+                            .context("text output size overflow")?;
+                    }
+                } else {
+                    for (column, value) in [
+                        (field_offset, field.value.clone()),
+                        (field_offset + 1, valid_word.clone()),
+                    ] {
+                        let index = e.temp(format!("add i64 {base}, {column}"));
+                        let pointer = e.temp(format!("getelementptr i64, ptr %out, i64 {index}"));
+                        e.body
+                            .push_str(&format!("  store i64 {value}, ptr {pointer}, align 8\n"));
+                    }
+                    field_layout.push(FieldLayout {
+                        value: field_offset,
+                        valid: Some(field_offset + 1),
+                        len: None,
+                    });
+                    field_offset += 2;
+                }
+            }
+            ensure!(
+                field_offset == row_stride && (cursor || text_offset == text_per_row),
+                "output layout mismatch"
+            );
         }
+    }
+    if cursor {
+        e.body.push_str(&format!(
+            "  %arena_used_next = add i64 {cursor_arena_used}, 0\n"
+        ));
     }
     let types = if aggregate {
         key_types
@@ -708,16 +1145,13 @@ fn preflight_with(q: &Query, allow_bigint: bool) -> Result<Kernel> {
         ));
     }
     let body = e.body;
-    let intrinsics = if matches!(layout, Layout::Records(_) | Layout::Indexed(_)) {
-        record::INTRINSICS
-    } else {
-        ""
-    };
+    let globals = e.globals;
     let ir = if cursor {
         variable::loop_ir(&start, &phis, &body, &end)
     } else {
-        loop_ir(intrinsics, &start, &phis, &body, &end)
+        loop_ir(record::INTRINSICS, &start, &phis, &body, &end)
     };
+    let ir = format!("{globals}{ir}");
     Ok(Kernel {
         layout,
         ir,
@@ -732,6 +1166,12 @@ fn preflight_with(q: &Query, allow_bigint: bool) -> Result<Kernel> {
         averages,
         initial,
         output_mapping,
+        field_layout,
+        row_stride,
+        text_per_row,
+        row_text_factor,
+        prefix_text_factor,
+        present,
     })
 }
 
@@ -762,7 +1202,8 @@ fn accumulator(
 
 fn loop_ir(intrinsics: &str, start: &str, phis: &str, body: &str, end: &str) -> String {
     format!(
-        r#"{intrinsics}define i32 @loom_sql_loop(ptr %data, i64 %n, ptr %out) {{
+        r#"; loom-sql-loop ABI 2: independent validity bits and owned text arena
+{intrinsics}define i32 @loom_sql_loop(ptr %data, i64 %n, ptr %out) {{
 entry:
 {start}  br label %loop
 loop:
@@ -779,6 +1220,25 @@ overflow:
 }}
 "#
     )
+}
+
+fn variable_arena(kernel: &Kernel, data: &[u8], rows: usize, limits: &Limits) -> Result<usize> {
+    let row = data
+        .len()
+        .checked_mul(kernel.row_text_factor)
+        .context("variable text output size overflow")?;
+    let prefix = rows
+        .checked_mul(data.len())
+        .and_then(|size| size.checked_mul(kernel.prefix_text_factor))
+        .context("prefix text output size overflow")?;
+    let literals = rows
+        .checked_mul(kernel.text_per_row)
+        .context("literal text output size overflow")?;
+    let upper = row
+        .checked_add(prefix)
+        .and_then(|size| size.checked_add(literals))
+        .context("variable text output size overflow")?;
+    Ok(upper.min(limits.max_bytes))
 }
 
 pub(super) fn run(q: &Query, limits: &Limits) -> Result<Execution> {
@@ -813,7 +1273,11 @@ pub(super) fn run(q: &Query, limits: &Limits) -> Result<Execution> {
                 || kernel.aggregate
                 || matches!(
                     kernel.layout,
-                    Layout::Records(_) | Layout::Values(_) | Layout::Indexed(_)
+                    Layout::Records(_)
+                        | Layout::TypedRecords(_)
+                        | Layout::Values { .. }
+                        | Layout::Words(_)
+                        | Layout::Indexed(_)
                 ))
                 && rows <= limits.max_steps,
             "step budget exceeded"
@@ -857,6 +1321,11 @@ pub(super) fn run(q: &Query, limits: &Limits) -> Result<Execution> {
         );
         capacity = capacity.min(scratch_capacity);
     }
+    let variable_arena = if let (Layout::Variable(_), Source::Bytes(data)) = (&kernel.layout, &source) {
+        variable_arena(kernel, data, rows, limits)?
+    } else {
+        0
+    };
     let size = if grouped {
         let stride = width + kernel.averages.len();
         group::scratch_words(capacity, stride)
@@ -869,9 +1338,13 @@ pub(super) fn run(q: &Query, limits: &Limits) -> Result<Execution> {
             })
             .context("output size overflow")?
     } else if aggregate {
-        width + kernel.averages.len()
+        kernel.initial.len()
     } else {
-        let stride = width + 1;
+        let stride = if kernel.post {
+            width + 1
+        } else {
+            kernel.row_stride
+        };
         let size = rows.checked_mul(stride).context("output size overflow")?;
         let size = if kernel.sorted {
             let auxiliary = sort::auxiliary_words(rows, stride).context("output size overflow")?;
@@ -880,12 +1353,25 @@ pub(super) fn run(q: &Query, limits: &Limits) -> Result<Execution> {
         } else {
             size
         };
-        if kernel.post {
+        let size = if kernel.post {
             size.checked_add(sort::ROW_METADATA)
                 .context("output size overflow")?
         } else {
-            size.max(1)
-        }
+            let text_bytes = if matches!(kernel.layout, Layout::Variable(_)) {
+                variable_arena
+            } else {
+                rows.checked_mul(kernel.text_per_row)
+                    .context("text output size overflow")?
+            };
+            let text_words = text_bytes
+                .checked_add(7)
+                .context("text output size overflow")?
+                / 8;
+            size.checked_add(text_words)
+                .context("output size overflow")?
+                .max(1)
+        };
+        size
     };
     let scratch = size
         .checked_mul(8)
@@ -932,13 +1418,14 @@ pub(super) fn run(q: &Query, limits: &Limits) -> Result<Execution> {
             .context("output metadata offset overflow")?;
         out[metadata] = (limits.max_steps - rows).min(i64::MAX as usize) as i64;
     }
+    let mut native_rows = None;
     let hit = if let (Layout::Variable(layout), Source::Bytes(data)) = (&kernel.layout, &source) {
         let mut budget = variable::Budget {
             rows: (program::MAX_ROWS as usize).min(limits.max_steps / layout.row_steps),
             cap: layout.max_bytes,
             text: layout.max_bytes.min(limits.max_bytes),
         };
-        let progress = kernel.consume(data, &mut out, 0, &mut budget)?;
+        let progress = kernel.consume_buffered(data, &mut out, &mut budget, rows, variable_arena)?;
         if progress.need != 0 {
             return Err(layout.truncated(progress.rows, progress.field));
         }
@@ -946,23 +1433,26 @@ pub(super) fn run(q: &Query, limits: &Limits) -> Result<Execution> {
             progress.used == data.len(),
             "trailing bytes after last record"
         );
-        if !aggregate {
-            out.truncate(progress.rows * (width + 1));
-        }
+        native_rows = Some(progress.rows);
         progress.hit
     } else if rows == 0
         && matches!(
             kernel.layout,
-            Layout::Records(_) | Layout::Values(_) | Layout::Indexed(_)
+            Layout::Records(_)
+                | Layout::TypedRecords(_)
+                | Layout::Values { .. }
+                | Layout::Words(_)
+                | Layout::Indexed(_)
         )
     {
         false
     } else {
         engine::invoke(kernel, &source, rows, &mut out, 0)?
     };
-    finish(kernel, limits, scratch, &out, hit)
+    finish_with_rows(kernel, limits, scratch, &out, hit, native_rows)
 }
 
+#[cfg(test)]
 fn finish(
     kernel: &Kernel,
     limits: &Limits,
@@ -970,15 +1460,26 @@ fn finish(
     out: &[i64],
     hit: bool,
 ) -> Result<Execution> {
+    finish_with_rows(kernel, limits, scratch, out, hit, None)
+}
+
+fn finish_with_rows(
+    kernel: &Kernel,
+    limits: &Limits,
+    scratch: usize,
+    out: &[i64],
+    hit: bool,
+    native_rows: Option<usize>,
+) -> Result<Execution> {
     let width = kernel.width;
     let aggregate = kernel.aggregate;
     let grouped = kernel.group_keys != 0;
-    let stride = width + kernel.averages.len();
+    let group_stride = width + kernel.averages.len();
     let groups = if grouped {
         let groups = usize::try_from(out[2]).context("invalid native group count")?;
         let capacity = usize::try_from(out[0]).context("invalid native group capacity")?;
         let data_end =
-            group::index_offset(capacity, stride).context("invalid native group layout")?;
+            group::index_offset(capacity, group_stride).context("invalid native group layout")?;
         ensure!(
             groups <= capacity && data_end <= out.len(),
             "invalid native group count"
@@ -1000,14 +1501,21 @@ fn finish(
         ensure!(count <= storage_rows, "invalid native row count");
         count
     } else {
-        usize::MAX
+        native_rows.unwrap_or(usize::MAX)
+    };
+    let legacy_rows = kernel.post
+        || (matches!(kernel.layout, Layout::Variable(_)) && kernel.field_layout.is_empty());
+    let row_stride = if legacy_rows {
+        width + 1
+    } else {
+        kernel.row_stride
     };
     let accepted = if grouped {
         groups
     } else if aggregate {
         global_count
     } else {
-        out.chunks_exact(width + 1)
+        out.chunks_exact(row_stride)
             .take(row_count)
             .filter(|r| r[0] != 0)
             .count()
@@ -1017,15 +1525,15 @@ fn finish(
     let rows = if grouped {
         (0..groups)
             .map(|group| {
-                let base = group::METADATA + group * stride;
+                let base = group::METADATA + group * group_stride;
                 let mut row = out[base..base + kernel.group_keys]
                     .iter()
                     .zip(&kernel.key_types)
-                    .map(|(&v, &ty)| cell(v, ty))
+                    .map(|(&v, &ty)| legacy_cell(v, ty))
                     .chain(
                         out[base + kernel.group_keys..base + width]
                             .iter()
-                            .map(|&v| cell(v, SlotType::Integer)),
+                            .map(|&v| legacy_cell(v, SlotType::Integer)),
                     )
                     .collect::<Vec<_>>();
                 for (j, &i) in kernel.averages.iter().enumerate() {
@@ -1044,10 +1552,15 @@ fn finish(
     } else if aggregate {
         let mut row = out[..width]
             .iter()
-            .map(|&v| cell(v, SlotType::Integer))
-            .collect::<Vec<_>>();
+            .enumerate()
+            .map(|(i, &v)| {
+                let valid = kernel.present[i].map_or(true, |slot| out[slot] != 0);
+                cell(v, valid, SlotType::Integer)
+            })
+            .collect::<Result<Vec<_>>>()?;
         for (j, &i) in kernel.averages.iter().enumerate() {
-            let count = out[width + j];
+            let count_slot = width + j + kernel.present[..i].iter().flatten().count();
+            let count = out[count_slot];
             row[i] = if count == 0 {
                 Cell::Null
             } else {
@@ -1060,24 +1573,48 @@ fn finish(
             vec![row]
         }
     } else {
-        out.chunks_exact(width + 1)
+        let byte_len = out
+            .len()
+            .checked_mul(8)
+            .context("native result size overflow")?;
+        // SAFETY: `out` is contiguous initialized i64 storage. The byte view is
+        // immutable and cloned into owned Cells before this function returns.
+        let bytes = unsafe { std::slice::from_raw_parts(out.as_ptr().cast::<u8>(), byte_len) };
+        out.chunks_exact(row_stride)
             .take(row_count)
             .filter(|r| r[0] != 0)
             .map(|r| {
                 if let Some(mapping) = &kernel.output_mapping {
-                    mapping
+                    Ok(mapping
                         .iter()
-                        .map(|&index| cell(r[index + 1], kernel.types[index]))
-                        .collect()
-                } else {
-                    r[1..]
+                        .map(|&index| legacy_cell(r[index + 1], kernel.types[index]))
+                        .collect::<Vec<_>>())
+                } else if legacy_rows {
+                    Ok(r[1..]
                         .iter()
                         .zip(&kernel.types)
-                        .map(|(&v, &ty)| cell(v, ty))
+                        .map(|(&v, &ty)| legacy_cell(v, ty))
+                        .collect::<Vec<_>>())
+                } else {
+                    kernel
+                        .types
+                        .iter()
+                        .zip(&kernel.field_layout)
+                        .map(|(&ty, &layout)| {
+                            if matches!(ty, SlotType::Text | SlotType::Bytes) {
+                                text_cell(bytes, r, layout)
+                            } else {
+                                cell(
+                                    r[layout.value],
+                                    layout.valid.is_none_or(|index| r[index] != 0),
+                                    ty,
+                                )
+                            }
+                        })
                         .collect()
                 }
             })
-            .collect()
+            .collect::<Result<Vec<_>>>()?
     };
     Ok(Execution {
         rows,

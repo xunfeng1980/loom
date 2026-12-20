@@ -1,4 +1,6 @@
 use prost::Message;
+#[cfg(feature = "jit")]
+use substrait_l2core::record::{record_term::Kind as Term, RecordExpr, RecordTerm};
 use substrait_l2core::{
     builder::{self, PlanBuilder},
     proto::{
@@ -30,18 +32,17 @@ fn record_layout() -> RecordInput {
     }
 }
 
-fn global_plan() -> Plan {
+fn global_plan_for(layout: &RecordInput) -> Plan {
     let mut builder = PlanBuilder::new();
     let count = builder.measure("aggregate_generic", "count:", vec![], integer64());
     builder.root(
-        builder::aggregate(
-            builder::record(&record_layout()).unwrap(),
-            vec![],
-            vec![count],
-        )
-        .unwrap(),
+        builder::aggregate(builder::record(layout).unwrap(), vec![], vec![count]).unwrap(),
         vec!["count".into()],
     )
+}
+
+fn global_plan() -> Plan {
+    global_plan_for(&record_layout())
 }
 
 fn options() -> StreamOptions {
@@ -51,6 +52,59 @@ fn options() -> StreamOptions {
         max_input_bytes: 64,
         window_rows: None,
     }
+}
+
+#[cfg(feature = "jit")]
+fn record_expr(terms: &[Term]) -> Option<RecordExpr> {
+    Some(RecordExpr {
+        terms: terms
+            .iter()
+            .map(|&kind| RecordTerm { kind: Some(kind) })
+            .collect(),
+    })
+}
+
+#[cfg(feature = "jit")]
+fn counted_layout(prefixed: bool) -> RecordInput {
+    RecordInput {
+        prefix: prefixed
+            .then(|| RecordField {
+                name: "magic".into(),
+                kind: Kind::Bytes.into(),
+                hidden: true,
+                contents: vec![7],
+                ..Default::default()
+            })
+            .into_iter()
+            .collect(),
+        row: vec![
+            RecordField {
+                name: "x".into(),
+                kind: Kind::S4le.into(),
+                ..Default::default()
+            },
+            RecordField {
+                name: "tag".into(),
+                kind: Kind::Bytes.into(),
+                hidden: true,
+                size: record_expr(&[Term::Integer(1)]),
+                ..Default::default()
+            },
+        ],
+        repeat: Repeat::Count.into(),
+        count: record_expr(&[Term::Integer(3)]),
+        ..Default::default()
+    }
+}
+
+#[cfg(feature = "jit")]
+fn counted_input(prefixed: bool) -> Vec<u8> {
+    let mut input = prefixed.then_some(7).into_iter().collect::<Vec<_>>();
+    for value in [1_i32, 2, 3] {
+        input.extend(value.to_le_bytes());
+        input.push(0);
+    }
+    input
 }
 
 #[test]
@@ -187,4 +241,180 @@ fn truncated_eof_fails_and_exceeded_input_poisons_the_session() {
         .is_err());
     let error = stream.push_events(&[], |_| Ok(())).err().unwrap();
     assert!(error.detail().contains("stream is poisoned"));
+}
+
+#[cfg(feature = "jit")]
+#[test]
+fn chunk_sizes_bound_retained_fragments_and_track_their_peak() {
+    let program = Program::load(&global_plan().encode_to_vec()).unwrap();
+    let catalog = HostCatalog::new().with_input([]);
+    let bound = program.bind(&catalog).unwrap();
+    let input = 16_385_i32.to_le_bytes().repeat(16_385);
+    for (chunk_bytes, expected_peak) in [(1, 4), (3, 4), (65_533, 4), (65_536, 0)] {
+        let mut stream = bound
+            .stream(
+                Backend::Jit,
+                &RunLimits::default(),
+                StreamOptions {
+                    chunk_bytes,
+                    max_input_bytes: input.len() as u64,
+                    ..options()
+                },
+            )
+            .unwrap();
+        stream.push(&input, |_| panic!("premature result")).unwrap();
+        assert_eq!(stream.retained_bytes(), 0);
+        assert_eq!(stream.peak_retained_bytes(), expected_peak);
+        let mut emissions = 0;
+        stream
+            .finish(|execution| {
+                emissions += 1;
+                assert_eq!(execution.rows, [[Cell::Int(16_385)]]);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(emissions, 1);
+    }
+}
+
+#[cfg(feature = "jit")]
+#[test]
+fn exact_cumulative_step_and_input_limits_reject_one_less_without_output() {
+    let program = Program::load(&global_plan().encode_to_vec()).unwrap();
+    let catalog = HostCatalog::new().with_input([]);
+    let bound = program.bind(&catalog).unwrap();
+    let input = [1_i32, 2, 3].map(i32::to_le_bytes).concat();
+    for max_steps in [2, 3] {
+        let mut stream = bound
+            .stream(
+                Backend::Jit,
+                &RunLimits {
+                    max_steps,
+                    ..RunLimits::default()
+                },
+                options(),
+            )
+            .unwrap();
+        let result = stream.push(&input, |_| panic!("premature result"));
+        if max_steps == 2 {
+            assert!(result.unwrap_err().detail().contains("step budget"));
+            assert!(stream.push(&[], |_| Ok(())).is_err());
+        } else {
+            result.unwrap();
+            stream.finish(|_| Ok(())).unwrap();
+        }
+    }
+
+    let mut stream = bound
+        .stream(
+            Backend::Jit,
+            &RunLimits {
+                max_input_bytes: input.len() - 1,
+                ..RunLimits::default()
+            },
+            options(),
+        )
+        .unwrap();
+    assert!(stream.push(&input, |_| panic!("premature result")).is_err());
+    assert!(stream.push(&[], |_| Ok(())).is_err());
+}
+
+#[cfg(feature = "jit")]
+#[test]
+fn count_header_is_charged_once_across_chunks_with_exact_step_budget() {
+    let program = Program::load(&global_plan_for(&counted_layout(false)).encode_to_vec()).unwrap();
+    let input = counted_input(false);
+    let exact = RunLimits {
+        max_steps: 10,
+        ..RunLimits::default()
+    };
+    assert_eq!(
+        program
+            .run(&HostCatalog::new().with_input(input.clone()), &exact)
+            .unwrap(),
+        [[Cell::Int(3)]]
+    );
+    let catalog = HostCatalog::new().with_input([]);
+    let bound = program.bind(&catalog).unwrap();
+    for chunk_bytes in [1, 3, 5, 16] {
+        let mut emissions = 0;
+        bound
+            .stream(
+                Backend::Jit,
+                &exact,
+                StreamOptions {
+                    chunk_bytes,
+                    max_record_bytes: 5,
+                    max_input_bytes: input.len() as u64,
+                    window_rows: None,
+                },
+            )
+            .unwrap()
+            .read_from(input.as_slice(), |execution| {
+                emissions += 1;
+                assert_eq!(execution.rows, [[Cell::Int(3)]]);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(emissions, 1);
+    }
+
+    let mut stream = bound
+        .stream(
+            Backend::Jit,
+            &RunLimits {
+                max_steps: 9,
+                ..RunLimits::default()
+            },
+            StreamOptions {
+                chunk_bytes: 1,
+                max_record_bytes: 5,
+                max_input_bytes: input.len() as u64,
+                window_rows: None,
+            },
+        )
+        .unwrap();
+    let error = stream
+        .push(&input, |_| panic!("premature result"))
+        .unwrap_err();
+    assert!(error.detail().contains("step budget"), "{error}");
+    assert!(stream.push(&[], |_| Ok(())).is_err());
+}
+
+#[cfg(feature = "jit")]
+#[test]
+fn header_prefix_is_buffered_only_and_stream_preflight_fails_closed() {
+    let program = Program::load(&global_plan_for(&counted_layout(true)).encode_to_vec()).unwrap();
+    let input = counted_input(true);
+    assert_eq!(
+        program
+            .run(
+                &HostCatalog::new().with_input(input.clone()),
+                &RunLimits::default(),
+            )
+            .unwrap(),
+        [[Cell::Int(3)]]
+    );
+    let catalog = HostCatalog::new().with_input([]);
+    let bound = program.bind(&catalog).unwrap();
+    bound.preflight(Backend::Jit).unwrap();
+    assert!(!bound.supports_streaming(Backend::Jit));
+    let error = bound
+        .stream(
+            Backend::Jit,
+            &RunLimits::default(),
+            StreamOptions {
+                chunk_bytes: 1,
+                max_record_bytes: 5,
+                max_input_bytes: input.len() as u64,
+                window_rows: None,
+            },
+        )
+        .err()
+        .unwrap();
+    assert_eq!(error.code(), "backend_unavailable");
+    assert!(
+        error.detail().contains("header prefixes require buffered"),
+        "{error}"
+    );
 }

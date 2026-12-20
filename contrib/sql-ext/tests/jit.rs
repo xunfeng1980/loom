@@ -20,6 +20,16 @@ fn compare(sql: &str, bytes: Option<&[u8]>) {
     assert_eq!(warm.rows, actual.rows);
 }
 
+fn rows(sql: &str) -> serde_json::Value {
+    json!(
+        compile(sql, None)
+            .unwrap_or_else(|e| panic!("{sql}: {e}"))
+            .run(Backend::Jit, &Limits::default())
+            .unwrap_or_else(|e| panic!("{sql}: {e}"))
+            .rows
+    )
+}
+
 #[test]
 fn standalone_pipelines_match() {
     for sql in [
@@ -157,7 +167,6 @@ fn native_sort_has_an_independent_row_budget() {
 fn auto_rejects_other_verified_plans_without_fallback() {
     for sql in [
         include_str!("../examples/report.sql"),
-        "SELECT 2147483648",
         "SELECT avg(x) FROM (VALUES(1.5),(2.5)) AS t(x)",
     ] {
         let q = compile(sql, None).unwrap();
@@ -184,4 +193,150 @@ fn bounded_native_cache_evicts_oldest_entry() {
     assert_eq!(hit(17), Some(false));
     assert_eq!(hit(2), Some(false));
     assert_eq!(hit(1), Some(true));
+}
+
+#[test]
+fn independent_validity_covers_i64_min_and_count() {
+    assert_eq!(
+        rows("SELECT x, x IS NULL, x IS NOT NULL, x = -9223372036854775808 FROM (VALUES (-9223372036854775808),(NULL)) AS t(x)"),
+        json!([[-9223372036854775808i64, false, true, true], [null, true, false, null]])
+    );
+    assert_eq!(
+        rows("SELECT count(*), count(x) FROM (VALUES (-9223372036854775808),(NULL)) AS t(x)"),
+        json!([[2, 1]])
+    );
+    assert_eq!(
+        rows("SELECT count(*), count(x) FROM (VALUES (NULL)) AS t(x)"),
+        json!([[1, 0]])
+    );
+}
+
+#[test]
+fn finite_double_projection_comparison_filter_and_count_match_sql() {
+    assert_eq!(
+        rows("SELECT d, d = 1.5, d < 0.0, d IS NULL FROM (VALUES (1.5),(-2.25),(0.0),(NULL)) AS t(d)"),
+        json!([[1.5, true, false, false], [-2.25, false, true, false], [0.0, false, false, false], [null, null, null, true]])
+    );
+    assert_eq!(
+        rows("SELECT d FROM (VALUES (1.5),(-2.25),(0.0),(NULL)) AS t(d) WHERE d >= 0.0"),
+        json!([[1.5], [0.0]])
+    );
+    assert_eq!(
+        rows("SELECT count(*), count(d) FROM (VALUES (1.5),(NULL)) AS t(d)"),
+        json!([[2, 1]])
+    );
+}
+
+#[test]
+fn utf8_projection_equality_null_and_three_valued_logic_match_sql() {
+    assert_eq!(
+        rows("SELECT s, s = 'loom', s <> '', s IS NULL FROM (VALUES ('loom'),(''),(NULL)) AS t(s)"),
+        json!([
+            ["loom", true, true, false],
+            ["", false, false, false],
+            [null, null, null, true]
+        ])
+    );
+    assert_eq!(
+        rows("SELECT s FROM (VALUES ('loom'),(''),(NULL)) AS t(s) WHERE s = 'loom'"),
+        json!([["loom"]])
+    );
+    assert_eq!(
+        rows("SELECT count(*), count(s) FROM (VALUES ('loom'),(''),(NULL)) AS t(s)"),
+        json!([[3, 2]])
+    );
+    assert_eq!(
+        rows("SELECT CASE WHEN s IS NULL THEN 'missing' ELSE s END FROM (VALUES ('loom'),(NULL)) AS t(s)"),
+        json!([["loom"], ["missing"]])
+    );
+    for (a, b, and, or) in [
+        ("TRUE", "TRUE", json!(true), json!(true)),
+        ("TRUE", "FALSE", json!(false), json!(true)),
+        ("TRUE", "NULL", json!(null), json!(true)),
+        ("FALSE", "TRUE", json!(false), json!(true)),
+        ("FALSE", "FALSE", json!(false), json!(false)),
+        ("FALSE", "NULL", json!(false), json!(null)),
+        ("NULL", "TRUE", json!(null), json!(true)),
+        ("NULL", "FALSE", json!(false), json!(null)),
+        ("NULL", "NULL", json!(null), json!(null)),
+    ] {
+        assert_eq!(
+            rows(&format!("SELECT {a} AND {b}, {a} OR {b}, NOT {a}")),
+            json!([[
+                and,
+                or,
+                match a {
+                    "TRUE" => json!(false),
+                    "FALSE" => json!(true),
+                    _ => json!(null),
+                }
+            ]])
+        );
+    }
+}
+
+#[test]
+fn duckdb_differential_when_host_cli_is_configured() {
+    let Some(bin) = std::env::var_os("DUCKDB_CLI") else {
+        return;
+    };
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+    for (sql, columns) in [
+        ("SELECT x, x IS NULL AS is_null, x = -9223372036854775808 AS equals_min FROM (VALUES (-9223372036854775808),(NULL)) AS t(x)", &["x", "is_null", "equals_min"][..]),
+        ("SELECT d, d = 1.5 AS equal_value, d < 0.0 AS negative FROM (VALUES (1.5),(-2.25),(0.0),(NULL)) AS t(d)", &["d", "equal_value", "negative"][..]),
+        ("SELECT s, s = 'loom' AS is_loom, s <> '' AS not_empty FROM (VALUES ('loom'),(''),(NULL)) AS t(s)", &["s", "is_loom", "not_empty"][..]),
+        ("SELECT count(*) AS count_star, count(s) AS count_value FROM (VALUES ('loom'),(''),(NULL)) AS t(s)", &["count_star", "count_value"][..]),
+    ] {
+        let mut child = Command::new(&bin)
+            .args(["-no-init", "-safe", "-batch", "-bail", "-json", ":memory:"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(child.stdin.take().unwrap(), "{sql};").unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let expected: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let actual = rows(sql);
+        let normalized = expected
+            .as_array()
+            .unwrap()
+            .iter()
+            .zip(actual.as_array().unwrap())
+            .map(|(expected, actual)| {
+                expected
+                    .as_object()
+                    .unwrap()
+                    .iter()
+                    .map(|(name, expected)| {
+                        let position = columns.iter().position(|column| column == name).unwrap();
+                        let actual = &actual.as_array().unwrap()[position];
+                        let expected = if actual.is_number() {
+                            expected
+                                .as_str()
+                                .and_then(|value| value.parse::<f64>().ok())
+                                .map_or_else(|| expected.clone(), |value| json!(value))
+                        } else {
+                            expected.clone()
+                        };
+                        (name.clone(), expected)
+                    })
+                    .collect::<serde_json::Map<_, _>>()
+            })
+            .collect::<Vec<_>>();
+        let actual = actual
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                columns
+                    .iter()
+                    .map(|name| (*name).to_owned())
+                    .zip(row.as_array().unwrap().iter().cloned())
+                    .collect::<serde_json::Map<_, _>>()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(json!(actual), json!(normalized), "{sql}");
+    }
 }

@@ -8,11 +8,24 @@ use loom_ir_core::{
     indexed::{Kind, Plan},
     sidecar::{compute_chunk_hash, SidecarOverlay},
 };
+use loom_sql::distribution::compile_with_schema;
 use serde_json::json;
 
 const STATUS: &[u8] = include_bytes!("../../../assets/http-status.substrait");
 const PAIR: &[u8] = include_bytes!("../../../assets/int32-pair.substrait");
 const QUICKSTART: &[u8] = include_bytes!("../../../assets/quickstart.substrait");
+const VARIABLE_SAMPLE: &[u8] =
+    include_bytes!("../../../assets/program-distribution/kaitai/variable.bin");
+const VARIABLE_SCHEMA: &str =
+    include_str!("../../../assets/program-distribution/kaitai/variable.ksy");
+
+fn aggregate_program() -> Vec<u8> {
+    compile_with_schema(
+        "SELECT count(*), sum(temperature), avg(temperature), max(humidity) FROM sensor WHERE temperature >= 20",
+        VARIABLE_SCHEMA,
+    )
+    .unwrap()
+}
 
 fn loom() -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_loom"));
@@ -97,6 +110,76 @@ fn pair_record_input_decodes_little_endian_rows() {
         serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap(),
         json!({"columns": ["value"], "rows": [[1], [2]]})
     );
+}
+
+#[test]
+fn streaming_file_and_stdin_match_across_chunk_sizes() {
+    let input = VARIABLE_SAMPLE.repeat(3);
+    for chunk in [1, 3, 65_533, 65_536] {
+        let chunk = chunk.to_string();
+        let max_input = input.len().to_string();
+        let output = run(
+            &aggregate_program(),
+            &[
+                "--input",
+                "-",
+                "--stream",
+                "--chunk-bytes",
+                &chunk,
+                "--max-record-bytes",
+                "35",
+                "--max-input-bytes",
+                &max_input,
+            ],
+            &input,
+        );
+        assert!(output.status.success(), "{output:?}");
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["rows"], json!([[9, 603, 67.0, 100]]));
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("aggregate.substrait"), aggregate_program()).unwrap();
+    fs::write(dir.path().join("input.bin"), &input).unwrap();
+    let output = loom()
+        .current_dir(dir.path())
+        .args([
+            "run",
+            "aggregate.substrait",
+            "--input",
+            "input.bin",
+            "--stream",
+            "--chunk-bytes",
+            "65533",
+            "--max-record-bytes",
+            "35",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["rows"], json!([[9, 603, 67.0, 100]]));
+}
+
+#[test]
+fn stream_preflight_rejects_unsupported_plans_before_opening_input() {
+    let output = run(PAIR, &["--input", "missing", "--stream"], b"");
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("open missing"));
+    reject(output, "backend_unavailable");
+    reject(
+        run(PAIR, &["--input", "-", "--chunk-bytes", "1"], b""),
+        "loom run PROGRAM.substrait",
+    );
+    reject(run(PAIR, &["--stream"], b""), "requires --input");
+
+    let prefixed = compile_with_schema(
+        "SELECT count(*), avg(temperature), max(temperature) FROM sensor WHERE temperature >= 20",
+        include_str!("../../../assets/program-distribution/kaitai/sensor.ksy"),
+    )
+    .unwrap();
+    let output = run(&prefixed, &["--input", "missing", "--stream"], b"");
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("open missing"));
+    reject(output, "header prefixes");
 }
 
 #[test]

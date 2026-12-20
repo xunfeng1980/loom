@@ -502,7 +502,13 @@ pub struct StreamShape {
 
 impl StreamShape {
     pub fn internal_chunk_bytes(&self) -> usize {
-        usize::from(self.chunk_bytes % 255) + 1
+        match self.chunk_bytes {
+            0 => 1,
+            1 => 3,
+            2 => 65_533,
+            3 => 65_536,
+            value => usize::from(value % 255) + 1,
+        }
     }
 
     pub fn partitions<'a>(&self, input: &'a [u8]) -> Vec<&'a [u8]> {
@@ -558,6 +564,18 @@ mod tests {
         );
         assert_eq!(parts.concat(), [1, 2, 3]);
         assert_eq!(shape.internal_chunk_bytes(), 1);
+    }
+
+    #[test]
+    fn required_internal_chunk_sizes_are_reachable() {
+        let sizes: Vec<_> = (0..4)
+            .map(|chunk_bytes| StreamShape {
+                chunk_bytes,
+                ..StreamShape::default()
+            })
+            .map(|shape| shape.internal_chunk_bytes())
+            .collect();
+        assert_eq!(sizes, [1, 3, 65_533, 65_536]);
     }
 
     #[test]

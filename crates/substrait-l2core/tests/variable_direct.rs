@@ -154,6 +154,34 @@ fn run(program: &Program, data: &[u8], limits: &RunLimits) -> Vec<Vec<Cell>> {
         .unwrap()
 }
 
+fn reference(
+    layout: &RecordInput,
+    data: &[u8],
+    columns: &[usize],
+) -> Result<Vec<Vec<Cell>>, String> {
+    use loom_substrait_scan::record::Value;
+    let input = loom_substrait_scan::record::verify_input(
+        &loom_substrait_scan::record::encode(layout)?,
+    )?;
+    let mut rows = Vec::new();
+    input.visit(data, 128, 1 << 20, |values| {
+        rows.push(
+            columns
+                .iter()
+                .map(|&column| match &values[column] {
+                    Value::Null => Cell::Null,
+                    Value::Int(value) => Cell::Int(*value),
+                    Value::Text(value) => Cell::Text(value.as_str().into()),
+                    Value::Bool(value) => Cell::Bool(*value),
+                    Value::Float(_) | Value::Double(_) => unreachable!(),
+                })
+                .collect(),
+        );
+        Ok(())
+    })?;
+    Ok(rows)
+}
+
 #[test]
 fn cursor_aggregates_after_variable_spans_and_checks_complete_rows() {
     let program = load(&aggregate_plan());
@@ -351,9 +379,10 @@ fn hidden_variable_fields_remain_checked() {
 }
 
 #[test]
-fn unsupported_variable_uses_fail_without_auto_fallback() {
+fn variable_full_text_and_computed_sizes_match_independent_reader() {
+    let exposed_layout = variable_layout();
     let exposed = PlanBuilder::new().root(
-        builder::record(&variable_layout()).unwrap(),
+        builder::record(&exposed_layout).unwrap(),
         vec![
             "temperature".into(),
             "len_payload".into(),
@@ -361,11 +390,11 @@ fn unsupported_variable_uses_fail_without_auto_fallback() {
             "humidity".into(),
         ],
     );
-    let mut layout = variable_layout();
-    layout.row[3].size = expr(&[Term::Field(2), Term::Integer(1), op(RecordOp::Add)]);
+    let mut computed_layout = variable_layout();
+    computed_layout.row[3].size = expr(&[Term::Field(2), Term::Integer(1), op(RecordOp::Add)]);
     let computed_size = PlanBuilder::new().root(
         project(
-            builder::record(&layout).unwrap(),
+            builder::record(&computed_layout).unwrap(),
             vec![field(0), field(1), field(3)],
         )
         .unwrap(),
@@ -375,17 +404,25 @@ fn unsupported_variable_uses_fail_without_auto_fallback() {
             "humidity".into(),
         ],
     );
-    for plan in [exposed, computed_size] {
+    for (plan, layout, columns) in [
+        (exposed, exposed_layout, &[0, 1, 2, 3][..]),
+        (computed_size, computed_layout, &[0, 1, 3][..]),
+    ] {
         let program = load(&plan);
-        for backend in [Backend::Jit, Backend::Auto, Backend::Interpreter] {
-            let error = program
-                .run_with_backend(
-                    &HostCatalog::new().with_input(DATA),
-                    backend,
-                    &RunLimits::default(),
-                )
-                .unwrap_err();
-            assert_eq!(error.code(), "backend_unavailable", "{backend:?}: {error}");
+        let expected = reference(&layout, DATA, columns);
+        for backend in [Backend::Jit, Backend::Auto] {
+            let actual = program.run_with_backend(
+                &HostCatalog::new().with_input(DATA),
+                backend,
+                &RunLimits::default(),
+            );
+            match (&expected, actual) {
+                (Ok(expected), Ok(actual)) => assert_eq!(&actual.rows, expected, "{backend:?}"),
+                (Err(_), Err(error)) => {
+                    assert_ne!(error.code(), "backend_unavailable", "{backend:?}: {error}")
+                }
+                (expected, actual) => panic!("{backend:?}: expected {expected:?}, got {actual:?}"),
+            }
         }
     }
 }

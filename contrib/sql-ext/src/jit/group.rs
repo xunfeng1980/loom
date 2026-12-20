@@ -45,22 +45,18 @@ pub(super) fn emit(
     let mut values = Vec::with_capacity(measure_count);
     let mut averages = Vec::new();
     for (i, (op, arg)) in measures.iter().enumerate() {
-        let v = if let Some(x) = arg {
-            let field = e.project(q, x, fields, live)?;
-            match (*op, field.ty) {
-                ("count", SlotType::RequiredBigInt) => "1".into(),
-                (_, SlotType::RequiredBigInt) | ("avg", SlotType::Boolean) => {
-                    return Err(Unsupported.into());
-                }
-                _ => field.value,
-            }
+        let field = if let Some(x) = arg {
+            e.project(q, x, fields, live)?
         } else {
-            "1".into()
+            Slot::int("1".into())
         };
+        if *op != "count" && field.ty != SlotType::Integer {
+            return Err(Unsupported.into());
+        }
         if *op == "avg" {
             averages.push(i);
         }
-        values.push(v);
+        values.push(field);
     }
     let stride = stride + averages.len();
     let start = String::from(
@@ -169,7 +165,7 @@ pub(super) fn emit(
          group_update:\n  %group_base = phi i64 [ {new_base}, %group_create ], [ {base}, %group_found ]\n"
     ));
     for (i, ((op, _), v)) in measures.iter().zip(values).enumerate() {
-        let valid = e.test("ne", &v, NULL);
+        let valid = e.valid(&v);
         let include = e.both(live, &valid);
         let offset = keys.len() + i;
         let acc = load(e, "%group_base", offset);
@@ -184,18 +180,18 @@ pub(super) fn emit(
             e.temp(format!("add i64 {acc}, 1"))
         } else if *op == "avg" {
             let sum = e.temp(format!("bitcast i64 {acc} to double"));
-            let operand = e.temp(format!("sitofp i64 {v} to double"));
+            let operand = e.temp(format!("sitofp i64 {} to double", v.value));
             let next = e.temp(format!("fadd double {sum}, {operand}"));
             e.temp(format!("bitcast double {next} to i64"))
         } else {
             let empty = e.test("eq", &acc, NULL);
             let next = if *op == "sum" {
-                e.temp(format!("add i64 {acc}, {v}"))
+                e.temp(format!("add i64 {acc}, {}", v.value))
             } else {
-                let take = e.test(if *op == "min" { "slt" } else { "sgt" }, &v, &acc);
-                e.choose(&take, &v, &acc)
+                let take = e.test(if *op == "min" { "slt" } else { "sgt" }, &v.value, &acc);
+                e.choose(&take, &v.value, &acc)
             };
-            e.choose(&empty, &v, &next)
+            e.choose(&empty, &v.value, &next)
         };
         let result = e.choose(&include, &update, &acc);
         store(e, "%group_base", offset, &result);

@@ -85,7 +85,7 @@ fn all_types_plan(nullable: bool) -> Vec<u8> {
     let first = vec![
         literal(LiteralType::Boolean(true)),
         literal(LiteralType::I32(-42)),
-        literal(LiteralType::I64(9_000_000_000)),
+        literal(LiteralType::I64(i64::MIN)),
         literal(LiteralType::Fp32(0.25)),
         literal(LiteralType::Fp64(-8.5)),
         literal(LiteralType::String("loom".into())),
@@ -233,7 +233,7 @@ fn assert_values(batch: &RecordBatch) {
         .as_any()
         .downcast_ref::<Int64Array>()
         .unwrap();
-    assert_eq!(int64s.value(0), 9_000_000_000);
+    assert_eq!(int64s.value(0), i64::MIN);
     assert!(int64s.is_null(1));
     let float32s = batch
         .column(3)
@@ -512,30 +512,18 @@ fn explicit_carray_backend_reports_the_actual_executor() {
 }
 
 #[test]
-fn explicit_carray_jit_never_falls_back_for_an_unsupported_plan() {
+fn explicit_carray_jit_exports_all_supported_scalar_types() {
     let handle = unsafe { load(&all_types_plan(true)) };
-    let mut array = FFI_ArrowArray::empty();
-    let mut schema = FFI_ArrowSchema::empty();
-    let mut actual = LoomBackend::LOOM_BACKEND_AUTO;
+    let (array, mut schema, actual) =
+        unsafe { run_backend(handle, std::ptr::null(), &[], LoomBackend::LOOM_BACKEND_JIT) };
+    assert_eq!(actual, LoomBackend::LOOM_BACKEND_JIT);
+    let data = unsafe { from_ffi(array, &schema) }.unwrap();
+    let batch = RecordBatch::from(StructArray::from(data));
+    assert_values(&batch);
     assert_eq!(
-        unsafe {
-            loom_l2s1_run_carray_backend(
-                handle,
-                std::ptr::null(),
-                std::ptr::null(),
-                0,
-                LoomBackend::LOOM_BACKEND_JIT,
-                &limits(),
-                &mut array,
-                &mut schema,
-                &mut actual,
-            )
-        },
-        LOOM_L2S1_RUN_ERROR
+        unsafe { loom_l2s1_free_carray(std::ptr::null_mut(), &mut schema) },
+        LOOM_L2S1_OK
     );
-    assert!(array.release.is_none());
-    assert!(schema.release.is_none());
-    assert_eq!(actual, LoomBackend::LOOM_BACKEND_AUTO);
     loom_l2s1_close(handle);
 }
 

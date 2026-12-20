@@ -2,9 +2,11 @@ use std::collections::HashSet;
 use std::fs::File;
 use std::io::{self, Read, Write};
 
-use substrait_l2core::{HostCatalog, Program, RunLimits, MAX_PLAN_BYTES};
+use substrait_l2core::{
+    Backend, HostCatalog, InputStream, Program, RunLimits, StreamOptions, MAX_PLAN_BYTES,
+};
 
-pub const USAGE: &str = "loom run PROGRAM.substrait [--input FILE|-] [--max-input-bytes N] [--max-steps N] [--max-cells N] [--max-bytes N]";
+pub const USAGE: &str = "loom run PROGRAM.substrait [--input FILE|-] [--stream] [--chunk-bytes N] [--max-record-bytes N] [--max-input-bytes N] [--max-steps N] [--max-cells N] [--max-bytes N]";
 pub const INSPECT_USAGE: &str = "loom inspect PROGRAM.substrait";
 
 pub fn run(args: Vec<String>) -> Result<(), String> {
@@ -58,15 +60,30 @@ pub fn inspect(args: Vec<String>) -> Result<(), String> {
 fn run_l2core(program: Program, args: &[String]) -> Result<(), String> {
     let mut input = None;
     let mut limits = RunLimits::default();
+    let mut options = StreamOptions::default();
+    let mut streaming = false;
+    let mut stream_option = false;
     let mut seen = HashSet::new();
     let mut args = args.iter();
     while let Some(flag) = args.next() {
         if !seen.insert(flag) {
             return Err(format!("duplicate option {flag}"));
         }
+        if flag == "--stream" {
+            streaming = true;
+            continue;
+        }
         let value = args.next().ok_or(USAGE)?;
         match flag.as_str() {
             "--input" => input = Some(value),
+            "--chunk-bytes" => {
+                stream_option = true;
+                options.chunk_bytes = value.parse().map_err(|_| USAGE)?;
+            }
+            "--max-record-bytes" => {
+                stream_option = true;
+                options.max_record_bytes = value.parse().map_err(|_| USAGE)?;
+            }
             "--max-input-bytes" => limits.max_input_bytes = value.parse().map_err(|_| USAGE)?,
             "--max-steps" => limits.max_steps = value.parse().map_err(|_| USAGE)?,
             "--max-cells" => limits.max_output_cells = value.parse().map_err(|_| USAGE)?,
@@ -74,17 +91,64 @@ fn run_l2core(program: Program, args: &[String]) -> Result<(), String> {
             _ => return Err(USAGE.into()),
         }
     }
+    if stream_option && !streaming {
+        return Err(USAGE.into());
+    }
+    options.max_input_bytes = u64::try_from(limits.max_input_bytes).map_err(|_| USAGE)?;
+    if streaming && input.is_none() {
+        return Err("execute/unsupported_streaming: --stream requires --input FILE|-".into());
+    }
 
-    if input.is_some() {
-        program
-            .bind(&HostCatalog::new().with_input(Vec::new()))
+    if let Some(path) = input.as_deref() {
+        let empty = HostCatalog::new().with_input(Vec::new());
+        let preflight = program.bind(&empty).map_err(|e| e.to_string())?;
+        preflight
+            .preflight(Backend::Jit)
             .map_err(|e| e.to_string())?;
+        if streaming {
+            if !preflight.supports_streaming(Backend::Jit) {
+                return Err(
+                    "execute/backend_unavailable: JIT streaming requires a supported global RecordInput aggregate without windows or header prefixes"
+                        .into(),
+                );
+            }
+            let stream = preflight
+                .stream(Backend::Jit, &limits, options)
+                .map_err(|e| e.to_string())?;
+            let reader = open_input(path)?;
+            return run_stream(&program, stream, reader);
+        }
     }
     let catalog = match input {
         Some(path) => HostCatalog::new().with_input(read_input(path, limits.max_input_bytes)?),
         None => HostCatalog::new(),
     };
     let rows = program.run(&catalog, &limits).map_err(|e| e.to_string())?;
+    write_rows(&program, rows)
+}
+
+fn run_stream(
+    program: &Program,
+    stream: InputStream<'_>,
+    reader: InputReader,
+) -> Result<(), String> {
+    let mut rows = None;
+    stream
+        .read_from(reader, |execution| {
+            if rows.replace(execution.rows).is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "windowless stream emitted more than one result",
+                ));
+            }
+            Ok(())
+        })
+        .map_err(|e| e.to_string())?;
+    let rows = rows.ok_or("windowless stream ended without a result")?;
+    write_rows(program, rows)
+}
+
+fn write_rows(program: &Program, rows: Vec<Vec<substrait_l2core::Cell>>) -> Result<(), String> {
     let mut output = io::stdout().lock();
     serde_json::to_writer(
         &mut output,
@@ -92,6 +156,35 @@ fn run_l2core(program: Program, args: &[String]) -> Result<(), String> {
     )
     .map_err(|e| e.to_string())?;
     writeln!(output).map_err(|e| e.to_string())
+}
+
+enum InputReader {
+    File(File),
+    Stdin(io::Stdin),
+}
+
+impl Read for InputReader {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::File(file) => file.read(buffer),
+            Self::Stdin(stdin) => stdin.read(buffer),
+        }
+    }
+}
+
+fn open_input(path: &str) -> Result<InputReader, String> {
+    if path == "-" {
+        return Ok(InputReader::Stdin(io::stdin()));
+    }
+    let file = File::open(path).map_err(|e| format!("open {path}: {e}"))?;
+    if !file
+        .metadata()
+        .map_err(|e| format!("metadata {path}: {e}"))?
+        .is_file()
+    {
+        return Err("expected regular file".into());
+    }
+    Ok(InputReader::File(file))
 }
 
 fn read_plan(path: &str) -> Result<Vec<u8>, String> {

@@ -124,7 +124,7 @@ fn all_types_plan() -> Vec<u8> {
         vec![
             literal(LiteralType::Boolean(true)),
             literal(LiteralType::I32(-42)),
-            literal(LiteralType::I64(9_000_000_000)),
+            literal(LiteralType::I64(i64::MIN)),
             literal(LiteralType::Fp32(0.25)),
             literal(LiteralType::Fp64(-8.5)),
             literal(LiteralType::String("loom".into())),
@@ -485,34 +485,51 @@ fn backend_selection_rejects_interpreter_and_never_retries_jit() {
     assert_i32_batches(&decode_ipc(&jit), &[4, 8]);
     loom_l2s1_close(handle);
 
-    let unsupported = unsafe { load(&all_types_plan()) };
-    for backend in [
-        LoomBackend::LOOM_BACKEND_JIT,
-        LoomBackend::LOOM_BACKEND_AUTO,
-    ] {
-        let mut out = 1_usize as *mut u8;
-        let mut out_len = 1;
-        assert_eq!(
-            unsafe {
-                loom_l2s1_run_backend(
-                    unsupported,
-                    std::ptr::null(),
-                    std::ptr::null(),
-                    0,
-                    backend,
-                    &limits(),
-                    &mut out,
-                    &mut out_len,
-                    std::ptr::null_mut(),
-                )
-            },
-            LOOM_L2S1_RUN_ERROR
-        );
-        assert!(out.is_null());
-        assert_eq!(out_len, 0);
-        assert!(last_error().contains("backend_unavailable"));
-    }
-    loom_l2s1_close(unsupported);
+    let all_types = unsafe { load(&all_types_plan()) };
+    let batches = decode_ipc(&unsafe { run(all_types, None, None) });
+    assert_eq!(batches.len(), 1);
+    let batch = &batches[0];
+    assert_eq!(batch.num_rows(), 2);
+    assert!(batch
+        .column(2)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap()
+        .is_null(1));
+    assert!(batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<BooleanArray>()
+        .unwrap()
+        .value(0));
+    assert_eq!(
+        batch
+            .column(3)
+            .as_any()
+            .downcast_ref::<Float32Array>()
+            .unwrap()
+            .value(0),
+        0.25
+    );
+    assert_eq!(
+        batch
+            .column(4)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap()
+            .value(0),
+        -8.5
+    );
+    assert_eq!(
+        batch
+            .column(5)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap()
+            .value(0),
+        "loom"
+    );
+    loom_l2s1_close(all_types);
 }
 
 #[cfg(feature = "jit")]
@@ -579,29 +596,29 @@ fn structured_support_distinguishes_core_and_physical_input() {
     );
     loom_l2s1_close(supported);
 
-    let unsupported = unsafe { load(&all_types_plan()) };
+    let all_types = unsafe { load(&all_types_plan()) };
     assert_eq!(
         unsafe {
             loom_l2s1_support(
-                unsupported,
+                all_types,
                 std::ptr::null(),
                 LoomBackend::LOOM_BACKEND_AUTO,
                 &mut result,
             )
         },
-        LOOM_L2S1_RUN_ERROR
+        LOOM_L2S1_OK
     );
     assert_eq!(
         result.status,
-        LoomL2S1SupportStatus::LOOM_L2S1_SUPPORT_UNSUPPORTED
+        LoomL2S1SupportStatus::LOOM_L2S1_SUPPORT_SUPPORTED
     );
-    assert_eq!(result.backend, LoomBackend::LOOM_BACKEND_AUTO);
+    assert_eq!(result.backend, LoomBackend::LOOM_BACKEND_JIT);
     assert_eq!(
         result.limitation,
-        LoomL2S1SupportComponent::LOOM_L2S1_SUPPORT_CORE
+        LoomL2S1SupportComponent::LOOM_L2S1_SUPPORT_NONE
     );
-    assert!(last_error().contains("core/backend_unavailable"));
-    loom_l2s1_close(unsupported);
+    assert_eq!(last_error(), "");
+    loom_l2s1_close(all_types);
 
     let missing_table = unsafe { load(&named_plan()) };
     assert_eq!(
@@ -932,4 +949,17 @@ fn generated_header_and_cdylib_pass_c_smoke() {
         &named_file,
         Some(("db.sensor", &input_file)),
     );
+}
+
+#[test]
+fn embedded_nul_string_literal_is_rejected_before_execution() {
+    let plan = encode(
+        builder::values(
+            builder::schema(names(&["s"]), vec![string_type(false)]),
+            vec![vec![literal(LiteralType::String("lo\0om".into()))]],
+        ),
+        &["s"],
+    );
+    assert!(unsafe { loom_l2s1_load(plan.as_ptr(), plan.len()) }.is_null());
+    assert!(last_error().contains("NUL in string"), "{}", last_error());
 }

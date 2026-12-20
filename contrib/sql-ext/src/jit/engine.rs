@@ -78,6 +78,9 @@ pub(super) fn invoke(
         (_, Layout::Records(layout)) => {
             record::failure(layout, code, offset + usize::try_from(out[0])?)?
         }
+        (_, Layout::TypedRecords(layout)) => {
+            layout.failure(code, offset + usize::try_from(out[0])?)?
+        }
         _ => bail!("invalid JIT status"),
     }
     Ok(hit)
@@ -220,7 +223,9 @@ impl FixedSum {
                         &fields,
                         &live,
                     )?;
+                    let valid = emitter.valid(&condition);
                     let passed = emitter.test("eq", &condition.value, "1");
+                    let passed = emitter.both(&valid, &passed);
                     live = emitter.both(&live, &passed);
                 }
                 R::Project(project) => {
@@ -258,14 +263,12 @@ impl FixedSum {
             } else {
                 value
             };
-            if matches!(value.ty, SlotType::Boolean | SlotType::SkippedBytes) {
+            if matches!(value.ty, SlotType::Boolean | SlotType::SkippedBytes)
+                || (value.ty == SlotType::BigInt && !value.required)
+            {
                 return Err(Unsupported.into());
             }
-            let valid = if value.ty == SlotType::BigInt {
-                "true".to_owned()
-            } else {
-                emitter.test("ne", &value.value, NULL)
-            };
+            let valid = emitter.valid(&value);
             let include = emitter.both(&live, &valid);
             let sum = format!("%sum{index}");
             let seen = format!("%seen{index}");

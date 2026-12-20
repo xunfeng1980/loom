@@ -3,7 +3,7 @@
 use prost::Message;
 use substrait_l2core::{
     builder::{self, field, sort, PlanBuilder},
-    proto::{sort_field::SortDirection, Plan},
+    proto::{sort_field::SortDirection, Plan, Type},
     record::{
         record_field::Kind, record_input::Repeat, record_term::Kind as Term, RecordExpr,
         RecordField, RecordInput, RecordOp, RecordTerm,
@@ -246,23 +246,447 @@ fn required_bigint_sort_uses_the_full_signed_domain() {
 }
 
 #[test]
-fn unsupported_record_outputs_fail_without_auto_fallback() {
+fn generic_float_aggregate_is_rejected_without_auto_fallback() {
     let layout = RecordInput {
         row: vec![RecordField {
             name: "x".into(),
-            kind: Kind::F4le.into(),
+            kind: Kind::F8le.into(),
             ..Default::default()
         }],
         repeat: Repeat::Eos.into(),
         ..Default::default()
     };
-    let plan: Plan = PlanBuilder::new().root(builder::record(&layout).unwrap(), vec!["x".into()]);
+    let mut builder = PlanBuilder::new();
+    let output = Type {
+        kind: Some(substrait_l2core::proto::r#type::Kind::Fp64(
+            substrait_l2core::proto::r#type::Fp64 {
+                nullability: substrait_l2core::proto::r#type::Nullability::Nullable as i32,
+                ..Default::default()
+            },
+        )),
+    };
+    let sum = builder.measure("arithmetic", "sum:fp64", vec![field(0)], output);
+    let aggregate =
+        builder::aggregate(builder::record(&layout).unwrap(), vec![], vec![sum]).unwrap();
+    let plan: Plan = builder.root(aggregate, vec!["x".into()]);
     let program = Program::load(&plan.encode_to_vec()).unwrap();
-    let catalog = HostCatalog::new().with_input(1.0f32.to_le_bytes());
+    let catalog = HostCatalog::new().with_input(1.0f64.to_le_bytes());
     for backend in [Backend::Jit, Backend::Auto, Backend::Interpreter] {
         let error = program
             .run_with_backend(&catalog, backend, &RunLimits::default())
             .unwrap_err();
         assert_eq!(error.code(), "backend_unavailable", "{backend:?}: {error}");
     }
+}
+
+fn fixed_text(name: &str, kind: Kind, len: i64) -> RecordField {
+    RecordField {
+        name: name.into(),
+        kind: kind.into(),
+        size: expr(&[Term::Integer(len)]),
+        ..Default::default()
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum PlainCell {
+    Null,
+    Int(i64),
+    Float(f32),
+    Double(f64),
+    Text(String),
+    Bool(bool),
+}
+
+fn plain_rows(rows: Vec<Vec<Cell>>) -> Vec<Vec<PlainCell>> {
+    rows.into_iter()
+        .map(|row| {
+            row.into_iter()
+                .map(|cell| match cell {
+                    Cell::Null => PlainCell::Null,
+                    Cell::Int(value) => PlainCell::Int(value),
+                    Cell::Float(value) => PlainCell::Float(value.get()),
+                    Cell::Double(value) => PlainCell::Double(value.get()),
+                    Cell::Text(value) => PlainCell::Text(value.to_string()),
+                    Cell::Bool(value) => PlainCell::Bool(value),
+                })
+                .collect()
+        })
+        .collect()
+}
+
+fn reference_rows(layout: &RecordInput, data: &[u8]) -> Vec<Vec<PlainCell>> {
+    use loom_substrait_scan::record::Value;
+    let bytes = loom_substrait_scan::record::encode(layout).unwrap();
+    let input = loom_substrait_scan::record::verify_input(&bytes).unwrap();
+    let mut rows = Vec::new();
+    input
+        .visit(data, 128, 1 << 20, |values| {
+            rows.push(
+                values
+                    .iter()
+                    .map(|value| match value {
+                        Value::Null => PlainCell::Null,
+                        Value::Int(value) => PlainCell::Int(*value),
+                        Value::Float(value) => PlainCell::Float(*value),
+                        Value::Double(value) => PlainCell::Double(*value),
+                        Value::Text(value) => PlainCell::Text(value.clone()),
+                        Value::Bool(value) => PlainCell::Bool(*value),
+                    })
+                    .collect::<Vec<_>>(),
+            );
+            Ok(())
+        })
+        .unwrap();
+    rows
+}
+
+#[test]
+fn fixed_float_utf8_and_bytes_match_independent_reader() {
+    let layout = RecordInput {
+        row: vec![
+            RecordField {
+                name: "i64".into(),
+                kind: Kind::S8le.into(),
+                ..Default::default()
+            },
+            RecordField {
+                name: "f32le".into(),
+                kind: Kind::F4le.into(),
+                ..Default::default()
+            },
+            RecordField {
+                name: "f32be".into(),
+                kind: Kind::F4be.into(),
+                ..Default::default()
+            },
+            RecordField {
+                name: "f64le".into(),
+                kind: Kind::F8le.into(),
+                ..Default::default()
+            },
+            RecordField {
+                name: "f64be".into(),
+                kind: Kind::F8be.into(),
+                ..Default::default()
+            },
+            fixed_text("utf8", Kind::Utf8, 3),
+            fixed_text("raw", Kind::Bytes, 2),
+            fixed_text("ascii", Kind::Ascii, 2),
+        ],
+        repeat: Repeat::Eos.into(),
+        ..Default::default()
+    };
+    let mut data = i64::MIN.to_le_bytes().to_vec();
+    data.extend(1.25f32.to_le_bytes());
+    data.extend((-2.5f32).to_be_bytes());
+    data.extend(3.75f64.to_le_bytes());
+    data.extend((-0.0f64).to_be_bytes());
+    data.extend(b"a\0b");
+    data.extend([0x00, 0xff]);
+    data.extend(b"hi");
+    assert_eq!(
+        plain_rows(run(&program(&layout), &data)),
+        reference_rows(&layout, &data)
+    );
+}
+
+#[test]
+fn fixed_text_and_float_filter_projection_and_count_execute_in_llvm() {
+    let layout = RecordInput {
+        row: vec![
+            fixed_text("text", Kind::Utf8, 3),
+            fixed_text("raw", Kind::Bytes, 2),
+            RecordField {
+                name: "value".into(),
+                kind: Kind::F8be.into(),
+                ..Default::default()
+            },
+        ],
+        repeat: Repeat::Eos.into(),
+        ..Default::default()
+    };
+    let data = [
+        b"abc".as_slice(),
+        &[0x00, 0xff],
+        &1.5f64.to_be_bytes(),
+        b"xyz",
+        &[0x00, 0xff],
+        &(-2.0f64).to_be_bytes(),
+    ]
+    .concat();
+    let mut builder = PlanBuilder::new();
+    let predicate = builder.function(
+        "comparison",
+        "equal:any_any",
+        vec![
+            field(1),
+            builder::literal(
+                substrait_l2core::proto::expression::literal::LiteralType::String("00ff".into()),
+            ),
+        ],
+        Type {
+            kind: Some(substrait_l2core::proto::r#type::Kind::Bool(
+                substrait_l2core::proto::r#type::Boolean {
+                    nullability: substrait_l2core::proto::r#type::Nullability::Required as i32,
+                    ..Default::default()
+                },
+            )),
+        },
+    );
+    let projected = builder::project(
+        builder::filter(builder::record(&layout).unwrap(), predicate),
+        vec![field(0), field(1), field(2)],
+    )
+    .unwrap();
+    let plan = builder.root(projected, names(&layout.row));
+    let program = Program::load(&plan.encode_to_vec()).unwrap();
+    assert_eq!(
+        plain_rows(run(&program, &data)),
+        vec![
+            vec![
+                PlainCell::Text("abc".into()),
+                PlainCell::Text("00ff".into()),
+                PlainCell::Double(1.5),
+            ],
+            vec![
+                PlainCell::Text("xyz".into()),
+                PlainCell::Text("00ff".into()),
+                PlainCell::Double(-2.0),
+            ],
+        ]
+    );
+}
+
+#[test]
+fn fixed_typed_rejects_non_finite_invalid_text_and_truncation() {
+    for (kind, bytes) in [
+        (Kind::F4le, f32::NAN.to_le_bytes().to_vec()),
+        (Kind::F4be, f32::INFINITY.to_be_bytes().to_vec()),
+        (Kind::F8le, f64::NEG_INFINITY.to_le_bytes().to_vec()),
+        (Kind::F8be, f64::NAN.to_be_bytes().to_vec()),
+    ] {
+        let layout = RecordInput {
+            row: vec![RecordField {
+                name: "number".into(),
+                kind: kind.into(),
+                ..Default::default()
+            }],
+            repeat: Repeat::Eos.into(),
+            ..Default::default()
+        };
+        let error = program(&layout)
+            .run(&HostCatalog::new().with_input(bytes), &RunLimits::default())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("non-finite floating-point"), "{error}");
+    }
+    for (kind, bytes, label) in [
+        (Kind::Utf8, vec![0xf0, 0x80, 0x80, 0x80], "text"),
+        (Kind::Ascii, vec![0x80, b'a'], "ascii"),
+    ] {
+        let len = bytes.len() as i64;
+        let mut hidden = fixed_text(label, kind, len);
+        hidden.hidden = true;
+        let layout = RecordInput {
+            row: vec![
+                hidden,
+                RecordField {
+                    name: "n".into(),
+                    kind: Kind::U1.into(),
+                    ..Default::default()
+                },
+            ],
+            repeat: Repeat::Eos.into(),
+            ..Default::default()
+        };
+        let error = program(&layout)
+            .run(
+                &HostCatalog::new().with_input([bytes, vec![1]].concat()),
+                &RunLimits::default(),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(label), "{error}");
+        let error = program(&layout)
+            .run(
+                &HostCatalog::new().with_input(vec![0; len as usize]),
+                &RunLimits::default(),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("truncated record"), "{error}");
+    }
+}
+
+#[test]
+fn raw_hex_expansion_is_charged_before_publication() {
+    let raw = RecordInput {
+        row: vec![fixed_text("raw", Kind::Bytes, 9)],
+        repeat: Repeat::Eos.into(),
+        ..Default::default()
+    };
+    let utf8 = RecordInput {
+        row: vec![fixed_text("text", Kind::Utf8, 9)],
+        repeat: Repeat::Eos.into(),
+        ..Default::default()
+    };
+    let bytes = b"abcdefghi";
+    let utf8_program = program(&utf8);
+    let raw_program = program(&raw);
+    let budget = (0..1024)
+        .find(|&max_output_bytes| {
+            utf8_program
+                .run(
+                    &HostCatalog::new().with_input(bytes),
+                    &RunLimits {
+                        max_output_bytes,
+                        ..RunLimits::default()
+                    },
+                )
+                .is_ok()
+        })
+        .expect("UTF-8 must fit the default output budget");
+    let error = raw_program
+        .run(
+            &HostCatalog::new().with_input(bytes),
+            &RunLimits {
+                max_output_bytes: budget,
+                ..RunLimits::default()
+            },
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("budget"), "{error}");
+    assert_eq!(
+        plain_rows(run(&raw_program, bytes)),
+        vec![vec![PlainCell::Text("616263646566676869".into())]]
+    );
+}
+
+#[test]
+fn utf8_validator_matches_standard_library_on_boundaries() {
+    for bytes in [
+        b"a\0b".as_slice(),
+        "é".as_bytes(),
+        "北".as_bytes(),
+        "😀".as_bytes(),
+        &[0x80],
+        &[0xc0, 0xaf],
+        &[0xe2, 0x82],
+        &[0xed, 0xa0, 0x80],
+        &[0xf0, 0x80, 0x80, 0x80],
+        &[0xf4, 0x90, 0x80, 0x80],
+        &[0xf5, 0x80, 0x80, 0x80],
+    ] {
+        let layout = RecordInput {
+            row: vec![fixed_text("text", Kind::Utf8, bytes.len() as i64)],
+            repeat: Repeat::Eos.into(),
+            ..Default::default()
+        };
+        let result =
+            program(&layout).run(&HostCatalog::new().with_input(bytes), &RunLimits::default());
+        if let Ok(text) = std::str::from_utf8(bytes) {
+            assert_eq!(
+                plain_rows(result.unwrap()),
+                vec![vec![PlainCell::Text(text.into())]],
+                "{bytes:?}"
+            );
+        } else {
+            assert!(result.is_err(), "accepted invalid UTF-8 {bytes:?}");
+        }
+    }
+}
+
+#[test]
+fn bigint_sum_of_i64_min_is_not_null() {
+    let layout = RecordInput {
+        row: vec![RecordField {
+            name: "x".into(),
+            kind: Kind::S8le.into(),
+            ..Default::default()
+        }],
+        repeat: Repeat::Eos.into(),
+        ..Default::default()
+    };
+    let mut builder = PlanBuilder::new();
+    let output = Type {
+        kind: Some(substrait_l2core::proto::r#type::Kind::I64(
+            substrait_l2core::proto::r#type::I64 {
+                nullability: substrait_l2core::proto::r#type::Nullability::Nullable as i32,
+                ..Default::default()
+            },
+        )),
+    };
+    let sum = builder.measure("arithmetic", "sum:i64", vec![field(0)], output);
+    let aggregate =
+        builder::aggregate(builder::record(&layout).unwrap(), vec![], vec![sum]).unwrap();
+    let program = Program::load(
+        &builder
+            .root(aggregate, vec!["total".into()])
+            .encode_to_vec(),
+    )
+    .unwrap();
+    let data = [i64::MIN.to_le_bytes(), 0i64.to_le_bytes()].concat();
+    assert_eq!(run(&program, &data), [[Cell::Int(i64::MIN)]]);
+}
+
+#[test]
+fn unaligned_float_loads_and_fp32_comparison_match_reference() {
+    let layout = RecordInput {
+        row: vec![
+            RecordField {
+                name: "tag".into(),
+                kind: Kind::U1.into(),
+                ..Default::default()
+            },
+            RecordField {
+                name: "single".into(),
+                kind: Kind::F4be.into(),
+                ..Default::default()
+            },
+            RecordField {
+                name: "double".into(),
+                kind: Kind::F8le.into(),
+                ..Default::default()
+            },
+        ],
+        repeat: Repeat::Eos.into(),
+        ..Default::default()
+    };
+    let data = [
+        &[7][..],
+        &1.5f32.to_be_bytes(),
+        &(-4.25f64).to_le_bytes(),
+        &[8],
+        &2.5f32.to_be_bytes(),
+        &5.5f64.to_le_bytes(),
+    ]
+    .concat();
+    assert_eq!(
+        plain_rows(run(&program(&layout), &data)),
+        reference_rows(&layout, &data)
+    );
+    let mut builder = PlanBuilder::new();
+    let boolean = Type {
+        kind: Some(substrait_l2core::proto::r#type::Kind::Bool(
+            substrait_l2core::proto::r#type::Boolean {
+                nullability: substrait_l2core::proto::r#type::Nullability::Required as i32,
+                ..Default::default()
+            },
+        )),
+    };
+    let predicate = builder.function(
+        "comparison",
+        "equal:any_any",
+        vec![
+            field(1),
+            builder::literal(substrait_l2core::proto::expression::literal::LiteralType::Fp32(1.5)),
+        ],
+        boolean,
+    );
+    let filtered = builder::filter(builder::record(&layout).unwrap(), predicate);
+    let program =
+        Program::load(&builder.root(filtered, names(&layout.row)).encode_to_vec()).unwrap();
+    assert_eq!(plain_rows(run(&program, &data))[0][0], PlainCell::Int(7));
 }

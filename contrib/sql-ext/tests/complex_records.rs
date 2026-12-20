@@ -1,0 +1,403 @@
+#![cfg(all(feature = "frontend", feature = "jit"))]
+
+use loom_sql::distribution::{compile_with_schema, kaitai::compile};
+use loom_substrait_scan::record::verify_input;
+use prost::Message;
+use serde_json::{json, Value};
+use substrait_l2core::{HostCatalog, Program, RunLimits};
+use substrait_prost::Plan;
+
+const PACKETS: &str = include_str!("../../../assets/program-distribution/kaitai/sensor.ksy");
+const DATA: &[u8] = include_bytes!("../../../assets/program-distribution/kaitai/packets.bin");
+
+fn program(sql: &str) -> Program {
+    program_with(PACKETS, sql)
+}
+
+fn program_with(schema: &str, sql: &str) -> Program {
+    let bytes = compile_with_schema(sql, schema).unwrap();
+    Program::load(&bytes).unwrap()
+}
+
+fn run(program: &Program, data: &[u8], limits: &RunLimits) -> Result<Value, String> {
+    let catalog = HostCatalog::new().with_input(data);
+    program
+        .run(&catalog, limits)
+        .map(|rows| json!({"columns": program.schema().names, "rows": rows}))
+        .map_err(|error| error.to_string())
+}
+
+#[test]
+fn packets_match_partial_projection_empty_filter_and_exact_header_steps() {
+    let aggregate = program(include_str!(
+        "../../../assets/program-distribution/kaitai/analyze.sql"
+    ));
+    assert_eq!(
+        run(&aggregate, DATA, &RunLimits::default()).unwrap()["rows"],
+        json!([[3, 25.0, 31]])
+    );
+
+    let projected = program("SELECT station, temperature FROM sensor WHERE has_quality");
+    assert_eq!(
+        run(&projected, DATA, &RunLimits::default()).unwrap()["rows"],
+        json!([[2, 18], [1, 20], [3, 31]])
+    );
+    let quality = program("SELECT quality, tenths FROM sensor");
+    assert_eq!(
+        run(&quality, DATA, &RunLimits::default()).unwrap()["rows"],
+        json!([[null, -50], [91, 180], [99, 200], [null, 240], [93, 310]])
+    );
+    let filtered = program("SELECT count(*) FROM sensor WHERE temperature > 1000");
+    assert_eq!(
+        run(&filtered, DATA, &RunLimits::default()).unwrap()["rows"],
+        json!([[0]])
+    );
+
+    let mut plan = Plan::decode(compile(PACKETS).unwrap().as_slice()).unwrap();
+    plan.execution_behavior = None;
+    let input = verify_input(&plan.encode_to_vec()).unwrap();
+    let (header, row) = input.step_cost();
+    let exact = header + 5 * row;
+    let steps = RunLimits {
+        max_steps: exact,
+        ..RunLimits::default()
+    };
+    assert_eq!(
+        run(&aggregate, DATA, &steps).unwrap()["rows"],
+        json!([[3, 25.0, 31]])
+    );
+    let short = RunLimits {
+        max_steps: exact - 1,
+        ..RunLimits::default()
+    };
+    assert!(run(&aggregate, DATA, &short)
+        .unwrap_err()
+        .contains("step budget"));
+}
+
+#[test]
+fn packets_validate_filtered_fields_and_reject_truncation_without_rows() {
+    let filtered = program("SELECT count(*) FROM sensor WHERE temperature > 1000");
+    let mut invalid = DATA.to_vec();
+    invalid[5..7].copy_from_slice(&(-101i16).to_le_bytes());
+    let error = run(&filtered, &invalid, &RunLimits::default()).unwrap_err();
+    assert!(error.contains("validation"), "{error}");
+    for cut in [0, 1, 3, 4, DATA.len() - 1] {
+        let error = run(&filtered, &DATA[..cut], &RunLimits::default()).unwrap_err();
+        assert!(
+            error.contains("truncated") || error.contains("incomplete"),
+            "cut {cut}: {error}"
+        );
+    }
+}
+
+const UDP: &str = r#"meta: {id: udp_datagram, endian: be}
+seq:
+  - {id: src_port, type: u2}
+  - {id: dst_port, type: u2}
+  - {id: length, type: u2}
+  - {id: checksum, type: u2}
+  - {id: body, size: length - 8}
+"#;
+
+const STL: &str = r#"meta: {id: stl, endian: le}
+seq:
+  - {id: header, size: 80}
+  - {id: num_triangles, type: u4}
+  - {id: triangles, type: triangle, repeat: expr, repeat-expr: num_triangles}
+types:
+  triangle:
+    seq:
+      - {id: normal, type: vec3d}
+      - {id: vertices, type: vec3d, repeat: expr, repeat-expr: 3}
+      - {id: abr, type: u2}
+  vec3d:
+    seq:
+      - {id: x, type: f4}
+      - {id: y, type: f4}
+      - {id: z, type: f4}
+"#;
+
+const SHX: &str = r#"meta: {id: shapefile_index, endian: le}
+seq:
+  - {id: header, type: file_header}
+  - {id: records, type: record, repeat: eos}
+types:
+  file_header:
+    seq:
+      - {id: file_code, contents: [0, 0, 39, 10]}
+      - {id: unused_field_1, contents: [0, 0, 0, 0]}
+      - {id: unused_field_2, contents: [0, 0, 0, 0]}
+      - {id: unused_field_3, contents: [0, 0, 0, 0]}
+      - {id: unused_field_4, contents: [0, 0, 0, 0]}
+      - {id: unused_field_5, contents: [0, 0, 0, 0]}
+      - {id: file_length, type: s4be}
+      - {id: version, contents: [232, 3, 0, 0]}
+      - {id: shape_type, type: s4}
+      - {id: bounding_box, type: bounds}
+  record:
+    seq:
+      - {id: offset, type: s4be}
+      - {id: content_length, type: s4be}
+  bounds:
+    seq:
+      - {id: x, type: min_max}
+      - {id: y, type: min_max}
+      - {id: z, type: min_max}
+      - {id: m, type: min_max}
+  min_max:
+    seq:
+      - {id: min, type: f8be}
+      - {id: max, type: f8be}
+"#;
+
+const UTMP: &str = r#"meta: {id: glibc_utmp, endian: le}
+seq:
+  - {id: records, size: 384, type: record, repeat: eos}
+types:
+  record:
+    seq:
+      - {id: ut_type, type: s4}
+      - {id: pid, type: s4}
+      - {id: line, type: str, encoding: UTF-8, size: 32}
+      - {id: id, type: str, encoding: UTF-8, size: 4}
+      - {id: user, type: str, encoding: UTF-8, size: 32}
+      - {id: host, type: str, encoding: UTF-8, size: 256}
+      - {id: exit, type: u4}
+      - {id: session, type: s4}
+      - {id: tv, type: timeval}
+      - {id: addr_v6, size: 16}
+      - {id: reserved, size: 20}
+  timeval:
+    seq:
+      - {id: sec, type: u4}
+      - {id: usec, type: s4}
+"#;
+
+fn frozen(path: &str) -> Value {
+    serde_json::from_str(path).unwrap()
+}
+
+#[test]
+fn udp_dynamic_payload_matches_real_input_and_all_filtered_query() {
+    let data = include_bytes!("../../../conformance/kaitai/real/files/isolated-test-net.udp");
+    let projected = program_with(
+        UDP,
+        "SELECT src_port, dst_port, length, checksum FROM udp_datagram",
+    );
+    assert_eq!(
+        run(&projected, data, &RunLimits::default()).unwrap()["rows"],
+        json!([[42423, 42424, 35, 33849]])
+    );
+    let filtered = program_with(UDP, "SELECT count(*) FROM udp_datagram WHERE src_port = 0");
+    assert_eq!(
+        run(&filtered, data, &RunLimits::default()).unwrap()["rows"],
+        json!([[0]])
+    );
+    for cut in [0, 1, 7, 19, data.len() - 1] {
+        let error = run(&filtered, &data[..cut], &RunLimits::default()).unwrap_err();
+        assert!(
+            error.contains("truncated") || error.contains("incomplete"),
+            "cut {cut}: {error}"
+        );
+    }
+}
+
+#[test]
+fn stl_header_count_nested_repeats_and_float_checks_match_real_input() {
+    let data = include_bytes!("../../../conformance/kaitai/real/files/tetrahedron-numpy-stl.stl");
+    let projected = program_with(STL, "SELECT num_triangles, abr FROM stl");
+    assert_eq!(
+        run(&projected, data, &RunLimits::default()).unwrap()["rows"],
+        json!([[4, 0], [4, 0], [4, 0], [4, 0]])
+    );
+    let filtered = program_with(STL, "SELECT count(*) FROM stl WHERE abr <> 0");
+    assert_eq!(
+        run(&filtered, data, &RunLimits::default()).unwrap()["rows"],
+        json!([[0]])
+    );
+    let mut non_finite = data.to_vec();
+    non_finite[84..88].copy_from_slice(&f32::INFINITY.to_le_bytes());
+    assert!(run(&filtered, &non_finite, &RunLimits::default()).is_err());
+    let mut unchecked = data[..84].to_vec();
+    unchecked[80..84].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(run(&filtered, &unchecked, &RunLimits::default()).is_err());
+}
+
+#[test]
+fn shx_header_magic_mixed_endian_and_eos_rows_match_frozen_columns() {
+    let data =
+        include_bytes!("../../../conformance/kaitai/real/files/natural-earth-110m-countries.shx");
+    let expected = frozen(include_str!("../../../conformance/kaitai/real/expected/shapefile-index-natural-earth-110m-countries.json"));
+    let expected_rows = expected["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| json!([row[17].clone(), row[18].clone()]))
+        .collect::<Vec<_>>();
+    let projected = program_with(SHX, "SELECT offset, content_length FROM shapefile_index");
+    assert_eq!(
+        run(&projected, data, &RunLimits::default()).unwrap()["rows"],
+        Value::Array(expected_rows)
+    );
+    let filtered = program_with(SHX, "SELECT count(*) FROM shapefile_index WHERE offset < 0");
+    assert_eq!(
+        run(&filtered, data, &RunLimits::default()).unwrap()["rows"],
+        json!([[0]])
+    );
+    let mut bad_magic = data.to_vec();
+    bad_magic[0] = 1;
+    assert!(run(&filtered, &bad_magic, &RunLimits::default())
+        .unwrap_err()
+        .contains("validation"));
+}
+
+#[test]
+fn utmp_bounded_groups_nested_integers_and_text_checks_match_frozen_columns() {
+    let data = include_bytes!("../../../conformance/kaitai/real/files/fictional-multi.glibc.utmp");
+    let expected = frozen(include_str!(
+        "../../../conformance/kaitai/real/expected/glibc-utmp-fictional-multi.json"
+    ));
+    let expected_rows = expected["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            json!([
+                row[0].clone(),
+                row[1].clone(),
+                row[7].clone(),
+                row[8].clone(),
+                row[9].clone()
+            ])
+        })
+        .collect::<Vec<_>>();
+    let projected = program_with(
+        UTMP,
+        "SELECT ut_type, pid, session, tv_sec, tv_usec FROM glibc_utmp",
+    );
+    assert_eq!(
+        run(&projected, data, &RunLimits::default()).unwrap()["rows"],
+        Value::Array(expected_rows)
+    );
+    let filtered = program_with(UTMP, "SELECT count(*) FROM glibc_utmp WHERE pid < 0");
+    assert_eq!(
+        run(&filtered, data, &RunLimits::default()).unwrap()["rows"],
+        json!([[0]])
+    );
+    assert!(run(&filtered, &data[..data.len() - 1], &RunLimits::default()).is_err());
+    let mut invalid_utf8 = data.to_vec();
+    invalid_utf8[8] = 0xff;
+    assert!(run(&filtered, &invalid_utf8, &RunLimits::default())
+        .unwrap_err()
+        .contains("validation"));
+}
+
+const CONDITIONAL_GROUP: &str = r#"meta: {id: conditional, endian: le}
+seq:
+  - {id: present, type: u1}
+  - {id: grouped, type: group, if: present > 0}
+types:
+  group:
+    seq:
+      - {id: x, type: u1}
+    instances:
+      positive: {value: x > 0}
+"#;
+
+const BOUNDED_GROUP: &str = r#"meta: {id: bounded, endian: le}
+seq:
+  - {id: n, type: u1}
+  - {id: packet, type: packet, size: n}
+  - {id: tail, type: u1}
+types:
+  packet:
+    seq:
+      - {id: a, type: u1, valid: {expr: _io.pos == 1}}
+    instances:
+      size: {value: _io.size}
+"#;
+
+#[test]
+fn skipped_group_consumes_nothing_and_preserves_computed_boolean_type() {
+    let program = program_with(
+        CONDITIONAL_GROUP,
+        "SELECT present, grouped_x, grouped_positive FROM conditional",
+    );
+    assert_eq!(
+        run(&program, &[0], &RunLimits::default()).unwrap()["rows"],
+        json!([[0, null, null]])
+    );
+    assert_eq!(
+        run(&program, &[1, 7], &RunLimits::default()).unwrap()["rows"],
+        json!([[1, 7, true]])
+    );
+    assert!(run(&program, &[0, 0], &RunLimits::default()).is_err());
+}
+
+#[test]
+fn bounded_group_uses_local_position_length_and_parent_padding() {
+    let program = program_with(
+        BOUNDED_GROUP,
+        "SELECT n, packet_a, packet_size, tail FROM bounded",
+    );
+    assert_eq!(
+        run(&program, &[3, 7, 0, 0, 9], &RunLimits::default()).unwrap()["rows"],
+        json!([[3, 7, 3, 9]])
+    );
+    assert!(run(&program, &[4, 7, 0, 0, 9], &RunLimits::default()).is_err());
+}
+
+
+fn normalized(value: &Value) -> Value {
+    match value {
+        Value::Number(number) => json!(number.as_f64().unwrap()),
+        Value::Array(values) => Value::Array(values.iter().map(normalized).collect()),
+        Value::Object(values) => Value::Object(
+            values
+                .iter()
+                .map(|(key, value)| (key.clone(), normalized(value)))
+                .collect(),
+        ),
+        _ => value.clone(),
+    }
+}
+
+fn assert_full(schema: &str, data: &[u8], expected: Value) {
+    let program = Program::load(&compile(schema).unwrap()).unwrap();
+    let actual = run(&program, data, &RunLimits::default()).unwrap();
+    assert_eq!(actual["columns"], expected["columns"]);
+    assert_eq!(normalized(&actual["rows"]), normalized(&expected["rows"]));
+}
+
+#[test]
+fn original_layouts_project_every_column_with_owned_results() {
+    assert_full(
+        UDP,
+        include_bytes!("../../../conformance/kaitai/real/files/isolated-test-net.udp"),
+        frozen(include_str!(
+            "../../../conformance/kaitai/real/expected/udp-isolated-test-net.json"
+        )),
+    );
+    assert_full(
+        STL,
+        include_bytes!("../../../conformance/kaitai/real/files/tetrahedron-numpy-stl.stl"),
+        frozen(include_str!(
+            "../../../conformance/kaitai/real/expected/stl-numpy-stl-tetrahedron.json"
+        )),
+    );
+    assert_full(
+        SHX,
+        include_bytes!("../../../conformance/kaitai/real/files/natural-earth-110m-countries.shx"),
+        frozen(include_str!(
+            "../../../conformance/kaitai/real/expected/shapefile-index-natural-earth-110m-countries.json"
+        )),
+    );
+    assert_full(
+        UTMP,
+        include_bytes!("../../../conformance/kaitai/real/files/fictional-multi.glibc.utmp"),
+        frozen(include_str!(
+            "../../../conformance/kaitai/real/expected/glibc-utmp-fictional-multi.json"
+        )),
+    );
+}

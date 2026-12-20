@@ -42,6 +42,21 @@ jobs:
       - name: Build workspace (release, no JIT)
         run: cargo build --release --locked --workspace --no-default-features
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install Kaitai conformance dependencies
+        run: npm ci --ignore-scripts --prefix conformance/kaitai
+
+      - name: Verify coverage classification with forged outcomes
+        run: node conformance/kaitai/check.cjs --self-test
+
+      - name: Record coverage with JIT disabled
+        run: |
+          node conformance/kaitai/check.cjs --report-dir target/kaitai-no-jit
+          node conformance/kaitai/real-check.cjs --offline --suite core --report-dir target/kaitai-no-jit
+
       - name: Clippy
         run: cargo clippy --release --locked --workspace --no-default-features --features loom-mcp/duckdb -- -D warnings
 
@@ -139,17 +154,25 @@ jobs:
             fuzz/fuzz.log
           if-no-files-found: warn
 
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-
-      - name: Compare 19 upstream Kaitai schemas and exercise large streams
+      - name: Gate 19 upstream Kaitai schemas on observed JIT matches
         run: |
           cargo build --release --locked -p loom-cli --features jit
-          npm ci --ignore-scripts --prefix conformance/kaitai
           node conformance/kaitai/check.cjs --jit
-          node conformance/kaitai/real-check.cjs --offline --suite core
+          node conformance/kaitai/real-check.cjs --offline --suite core --jit
           python3 scripts/stream-input.py
+
+      - name: Upload Kaitai coverage evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kaitai-coverage
+          path: |
+            target/kaitai-no-jit/
+            target/program-demo/ilf-compat/results.json
+            target/program-demo/ilf-compat/real-results.json
+            conformance/kaitai/results.md
+            conformance/kaitai/real-results.md
+          if-no-files-found: warn
 
       - name: Compare LLVM scalar UDFs with C++ and SQL
         run: |

@@ -2,6 +2,24 @@
   "format": "loom-kaitai-real-samples/1",
   "ksyRevision": "dec30633bf27276ce2135e1bf294a1eeb9c716a7",
   "kaitaiCompiler": "0.11.0",
+  "differences": [
+    {
+      "id": "shapefile_index/bounding-box-byte-order",
+      "case": "shapefile_index/natural-earth-110m-countries",
+      "category": "upstream-declaration-vs-geographic-data",
+      "upstreamKsy": "header.bounding_box uses f8be for all min/max values",
+      "actualGeographicData": "x/y/z/m bounds use little-endian f8 bytes",
+      "comparison": "Expected rows preserve upstream KSY values; real-cases.cjs independently validates the actual little-endian geographic bounds separately."
+    },
+    {
+      "id": "glibc_utmp/empty-input",
+      "case": "glibc_utmp/fictional-multi",
+      "category": "valid-empty-loom-rejects",
+      "officialReader": "Zero bytes produce zero records",
+      "loom": "EOS layouts require one complete row and reject empty input as incomplete",
+      "comparison": "Reported separately from the 19 structural truncations."
+    }
+  ],
   "cases": [
     {
       "id": "udp/isolated-test-net",

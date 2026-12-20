@@ -28,7 +28,7 @@ duckdb-native = ["dep:libloading"]
 default = ["frontend"]
 frontend = ["dep:sqlparser", "dep:yaml-rust2"]
 duckdb = ["serde_json/float_roundtrip"]
-jit = ["dep:cc", "substrait-l2core/jit"]
+jit = ["dep:cc", "substrait-l2core/jit", "serde_json/float_roundtrip"]
 
 [dev-dependencies]
 substrait-l2core = { path = "../../crates/substrait-l2core" }

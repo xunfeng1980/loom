@@ -36,6 +36,27 @@ pub enum SupportStatus {
     Error,
 }
 
+impl SupportStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Supported => "supported",
+            Self::Disabled => "disabled",
+            Self::Unsupported => "unsupported",
+            Self::Error => "error",
+        }
+    }
+}
+
+impl Backend {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Interpreter => "interpreter",
+            Self::Jit => "jit",
+            Self::Auto => "auto",
+        }
+    }
+}
+
 /// One component-specific reason that a request cannot run as selected.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SupportLimitation {
@@ -390,12 +411,16 @@ mod tests {
         #[cfg(feature = "jit")]
         {
             assert_eq!(support.status(), SupportStatus::Supported);
+            assert_eq!(support.status().as_str(), "supported");
             assert_eq!(support.selected_backend(), Some(Backend::Jit));
+            assert_eq!(support.selected_backend().unwrap().as_str(), "jit");
             assert!(support.limitations().is_empty());
         }
         #[cfg(not(feature = "jit"))]
         {
             assert_eq!(support.status(), SupportStatus::Disabled);
+            assert_eq!(support.status().as_str(), "disabled");
+            assert_eq!(Backend::Auto.as_str(), "auto");
             assert_eq!(support.selected_backend(), None);
             let limit = support.first_limitation().unwrap();
             assert_eq!(limit.component, SupportComponent::Core);

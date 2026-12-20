@@ -1211,10 +1211,7 @@ impl BoundProgram<'_> {
                     Error::new(Stage::BindInput, "policy_denied", format!("{error:#}"))
                 })?;
             let to_u64 = |value| u64::try_from(value).unwrap_or(u64::MAX);
-            options.max_input_bytes = options
-                .max_input_bytes
-                .min(to_u64(limits.max_input_bytes))
-                .min(self.bounds.max_input_bytes.map(to_u64).unwrap_or(u64::MAX));
+            options.max_input_bytes = options.max_input_bytes.min(to_u64(limits.max_input_bytes));
             let mut inner = DirectStream::new(self.query(None), kernel, &limits.sql(), options)
                 .map_err(|error| backend_unavailable(&format!("{error:#}")))?;
             if let Some(input) = self.input {
@@ -1378,6 +1375,28 @@ impl InputStream<'_> {
         }
         #[cfg(not(feature = "jit"))]
         unreachable!("a stream cannot be constructed without JIT")
+    }
+
+    pub fn retained_bytes(&self) -> usize {
+        #[cfg(feature = "jit")]
+        {
+            self.inner.retained_bytes()
+        }
+        #[cfg(not(feature = "jit"))]
+        {
+            unreachable!("a stream cannot be constructed without JIT")
+        }
+    }
+
+    pub fn peak_retained_bytes(&self) -> usize {
+        #[cfg(feature = "jit")]
+        {
+            self.inner.peak_retained_bytes()
+        }
+        #[cfg(not(feature = "jit"))]
+        {
+            unreachable!("a stream cannot be constructed without JIT")
+        }
     }
 
     pub fn push(

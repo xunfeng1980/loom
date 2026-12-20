@@ -9,7 +9,11 @@ pub(crate) struct Stream<'a> {
     out: Vec<i64>,
     budget: Budget,
     rows: usize,
+    steps: usize,
+    row_steps: usize,
+    header_steps: usize,
     pending: Vec<u8>,
+    peak_pending: usize,
     need: usize,
     field: usize,
     hit: bool,
@@ -21,7 +25,11 @@ impl Kernel {
         self.aggregate
             && !self.post
             && self.group_keys == 0
-            && matches!(self.layout, Layout::Records(_) | Layout::Variable(_))
+            && match &self.layout {
+                Layout::Records(_) => true,
+                Layout::Variable(layout) => !layout.prefix,
+                _ => false,
+            }
     }
 }
 
@@ -39,30 +47,46 @@ impl<'a> Stream<'a> {
             (1..=64 << 20).contains(&max_record_bytes),
             "invalid record byte budget"
         );
-        let (min_stride, steps) = match &kernel.layout {
-            Layout::Records(f) => (f.stride, f.row_steps),
-            Layout::Variable(v) => (v.min_stride, v.row_steps),
+        let (min_stride, steps, header_steps) = match &kernel.layout {
+            Layout::Records(f) => (f.stride, f.row_steps, 0),
+            Layout::Variable(v) => (v.min_stride, v.decode_row_steps, v.header_steps),
             _ => return Err(Unsupported.into()),
         };
+        ensure!(steps != 0, "invalid record step cost");
+        ensure!(header_steps <= limits.max_steps, "step budget exceeded");
         ensure!(
             min_stride <= max_record_bytes,
             "record byte budget exceeded"
         );
-        limits.check_output(1, kernel.width, kernel.initial.len() * 8)?;
+        let scratch = kernel
+            .initial
+            .len()
+            .checked_mul(8)
+            .context("materialization size overflow")?;
+        limits.check_output(1, kernel.width, scratch)?;
         // (2^32 - 1) i32s cannot overflow i64 or collide with the NULL
         // sentinel. AVG carries its own ordered binary64 sum.
         let ceiling = u32::MAX as usize;
+        let budget_rows = match &kernel.layout {
+            Layout::Records(_) => ceiling.min(limits.max_steps / steps),
+            Layout::Variable(_) => ceiling,
+            _ => unreachable!(),
+        };
         Ok(Self {
             kernel,
             limits: *limits,
             out: kernel.initial.clone(),
             budget: Budget {
-                rows: ceiling.min(limits.max_steps / steps),
+                rows: budget_rows,
                 cap: max_record_bytes,
                 text: limits.max_bytes,
             },
             rows: 0,
+            steps: header_steps,
+            row_steps: steps,
+            header_steps,
             pending: Vec::new(),
+            peak_pending: 0,
             need: 0,
             field: 0,
             hit: true,
@@ -73,16 +97,30 @@ impl<'a> Stream<'a> {
     fn process(&mut self, chunk: &[u8]) -> Result<usize> {
         let p = match &self.kernel.layout {
             Layout::Variable(_) => {
+                let remaining = self
+                    .limits
+                    .max_steps
+                    .checked_sub(self.steps)
+                    .context("step budget exceeded")?;
+                // Each native call re-evaluates a stateless header. Compensate
+                // its local charge while the session bills it only once.
+                self.budget.rows = remaining
+                    .checked_add(self.header_steps)
+                    .context("stream step allowance overflow")?;
                 self.kernel
                     .consume(chunk, &mut self.out, self.rows, &mut self.budget)?
             }
             Layout::Records(f) => {
                 let rows = chunk.len() / f.stride;
-                let used = rows * f.stride;
-                ensure!(
-                    rows <= self.budget.rows - self.rows,
-                    "record row or step budget exceeded"
-                );
+                let used = rows
+                    .checked_mul(f.stride)
+                    .context("record input size overflow")?;
+                let remaining = self
+                    .budget
+                    .rows
+                    .checked_sub(self.rows)
+                    .context("record row budget underflow")?;
+                ensure!(rows <= remaining, "record row or step budget exceeded");
                 let hit = if rows == 0 {
                     true
                 } else {
@@ -104,11 +142,35 @@ impl<'a> Stream<'a> {
             }
             _ => return Err(Unsupported.into()),
         };
-        self.rows += p.rows;
+        let steps = p
+            .rows
+            .checked_mul(self.row_steps)
+            .context("stream step count overflow")?;
+        self.steps = self
+            .steps
+            .checked_add(steps)
+            .context("stream step count overflow")?;
+        self.rows = self
+            .rows
+            .checked_add(p.rows)
+            .context("stream row count overflow")?;
+        ensure!(self.steps <= self.limits.max_steps, "step budget exceeded");
         self.hit &= p.hit;
         self.need = p.need;
         self.field = p.field;
         Ok(p.used)
+    }
+
+    fn retain(&mut self, bytes: &[u8]) -> Result<()> {
+        let len = self
+            .pending
+            .len()
+            .checked_add(bytes.len())
+            .context("retained record size overflow")?;
+        ensure!(len <= self.budget.cap, "record byte budget exceeded");
+        self.pending.extend_from_slice(bytes);
+        self.peak_pending = self.peak_pending.max(len);
+        Ok(())
     }
 
     pub(crate) fn push(&mut self, mut chunk: &[u8]) -> Result<()> {
@@ -117,8 +179,12 @@ impl<'a> Stream<'a> {
         while !self.pending.is_empty() && !chunk.is_empty() {
             // Do not rescan an unbounded prefix on tiny reads. Wait for
             // the exact end of the next missing field (at most 128 fields).
-            let n = chunk.len().min(self.need - self.pending.len());
-            self.pending.extend_from_slice(&chunk[..n]);
+            let missing = self
+                .need
+                .checked_sub(self.pending.len())
+                .context("invalid record boundary")?;
+            let n = chunk.len().min(missing);
+            self.retain(&chunk[..n])?;
             chunk = &chunk[n..];
             if self.pending.len() == self.need {
                 let mut row = std::mem::take(&mut self.pending);
@@ -132,7 +198,7 @@ impl<'a> Stream<'a> {
         }
         if !chunk.is_empty() {
             let used = self.process(chunk)?;
-            self.pending.extend_from_slice(&chunk[used..]);
+            self.retain(&chunk[used..])?;
         }
         self.failed = false;
         Ok(())
@@ -140,6 +206,14 @@ impl<'a> Stream<'a> {
 
     pub(crate) fn source_rows(&self) -> u64 {
         self.rows as u64
+    }
+
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.pending.len()
+    }
+
+    pub(crate) fn peak_retained_bytes(&self) -> usize {
+        self.peak_pending
     }
 
     pub(crate) fn finish(self) -> Result<Execution> {
@@ -151,12 +225,18 @@ impl<'a> Stream<'a> {
             bail!("truncated record");
         }
         ensure!(self.rows > 0, "incomplete input row");
-        finish(
+        let scratch = self
+            .out
+            .len()
+            .checked_mul(8)
+            .context("materialization size overflow")?;
+        finish_with_rows(
             self.kernel,
             &self.limits,
-            self.out.len() * 8,
+            scratch,
             &self.out,
             self.hit,
+            None,
         )
     }
 }
@@ -167,6 +247,7 @@ pub struct DirectStream<'a> {
     query: Query<'a>,
     limits: Limits,
     options: crate::StreamOptions,
+    input_bytes: u64,
     left: u64,
     failed: bool,
 }
@@ -180,6 +261,10 @@ impl<'a> DirectStream<'a> {
     ) -> Result<Self> {
         options.check()?;
         ensure!(
+            !matches!(&kernel.inner.layout, Layout::Variable(layout) if layout.prefix),
+            "backend_unavailable: record header prefixes require buffered JIT input"
+        );
+        ensure!(
             options.window_rows.is_none() && kernel.inner.supports_streaming(),
             "backend_unavailable: JIT streaming requires a supported record aggregate without windows"
         );
@@ -191,6 +276,7 @@ impl<'a> DirectStream<'a> {
             )?),
             query,
             limits: *limits,
+            input_bytes: 0,
             left: options.max_input_bytes,
             options,
             failed: false,
@@ -204,15 +290,31 @@ impl<'a> DirectStream<'a> {
     ) -> Result<()> {
         ensure!(!self.failed, "stream is poisoned");
         self.failed = true;
-        let allowed = self.left.min(bytes.len() as u64) as usize;
-        self.left -= allowed as u64;
+        let count = u64::try_from(bytes.len()).context("stream input length overflow")?;
+        let total = self
+            .input_bytes
+            .checked_add(count)
+            .context("stream input byte count overflow")?;
+        ensure!(count <= self.left, "stream input byte limit exceeded");
+        self.input_bytes = total;
+        self.left = self
+            .left
+            .checked_sub(count)
+            .context("stream input byte count underflow")?;
         let _ = &mut emit;
-        for chunk in bytes[..allowed].chunks(self.options.chunk_bytes) {
+        for chunk in bytes.chunks(self.options.chunk_bytes) {
             self.engine.push(chunk)?;
         }
-        ensure!(allowed == bytes.len(), "stream input byte limit exceeded");
         self.failed = false;
         Ok(())
+    }
+
+    pub fn retained_bytes(&self) -> usize {
+        self.engine.retained_bytes()
+    }
+
+    pub fn peak_retained_bytes(&self) -> usize {
+        self.engine.peak_retained_bytes()
     }
 
     pub fn finish_events(
