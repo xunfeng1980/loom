@@ -377,20 +377,6 @@ unsafe fn finish_stream(stream: *mut LoomL2S1StreamHandle, events: &mut Vec<Even
     }
 }
 
-fn window_values(event: &EventSnapshot) -> Vec<i32> {
-    assert_eq!(event.kind, LoomStreamEventKind::LOOM_STREAM_WINDOW);
-    let batches = decode_ipc(&event.ipc);
-    assert_eq!(batches.len(), 1);
-    batches[0]
-        .column(0)
-        .as_any()
-        .downcast_ref::<Int32Array>()
-        .unwrap()
-        .iter()
-        .flatten()
-        .collect()
-}
-
 #[test]
 fn abi_virtual_arrow_ipc_and_repeated_release() {
     assert_eq!(loom_l2s1_abi_version(), LOOM_L2S1_ABI_VERSION);

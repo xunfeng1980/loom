@@ -28,6 +28,7 @@ grep -Eq '^panic *= *"unwind"' Cargo.toml
 grep -A1 '^#\[global_allocator\]' crates/loom-ffi/src/lib.rs | grep -Eq ': System = System;'
 nm -g "$CARGO_TARGET_DIR/release/libloom_ffi.a" > "$work/symbols" 2>"$work/nm.log" || { cat "$work/nm.log" >&2; exit 1; }
 for name in loom_extract loom_free_bytes loom_free_cstr loom_plan_compile \
+            loom_l2s1_load_with_policy loom_l2s1_stream_finish_carray \
             loom_http_start loom_http_stop \
             loom_decode_verify loom_decode_matches \
             loom_index_open loom_substrait_is_bound loom_substrait_open loom_index_read loom_index_close; do

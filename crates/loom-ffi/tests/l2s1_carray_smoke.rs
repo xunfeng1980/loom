@@ -259,6 +259,24 @@ fn assert_values(batch: &RecordBatch) {
 }
 
 #[test]
+fn live_arrow_batches_survive_rebinding_and_handle_close() {
+    let handle = unsafe { load(&all_types_plan(true)) };
+    let (first, first_schema) = unsafe { run(handle) };
+    let pointers = unsafe { value_pointers(&first) };
+    let (second, second_schema) = unsafe { run(handle) };
+    loom_l2s1_close(handle);
+    unsafe {
+        assert_root(&first, &first_schema);
+        assert_root(&second, &second_schema);
+        assert_eq!(value_pointers(&first), pointers);
+    }
+    for (array, schema) in [(second, second_schema), (first, first_schema)] {
+        let data = unsafe { from_ffi(array, &schema) }.unwrap();
+        assert_values(&RecordBatch::from(StructArray::from(data)));
+    }
+}
+
+#[test]
 fn failures_publish_released_empty_outputs() {
     let handle = unsafe { load(&all_types_plan(true)) };
     let mut array = FFI_ArrowArray::empty();
