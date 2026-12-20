@@ -3,17 +3,13 @@ name = "loom-sql"
 version = "0.1.0"
 edition = "2021"
 default-run = "loom-sql"
-description = "L2S1 SQL/Kaitai producers and the shared LLVM JIT lowering runtime"
+description = "SQL and Kaitai Struct producers for L2S1"
 
 [dependencies]
-libloading = { version = "0.8", optional = true }
 anyhow = "1"
-blake3.workspace = true
-loom-ir-core = { path = "../../crates/loom-ir-core" }
+loom-jit = { path = "../../crates/loom-jit" }
 loom-substrait-scan = { path = "../../crates/loom-substrait-scan" }
 prost = "0.14"
-serde.workspace = true
-serde_json.workspace = true
 sqlparser = { version = "=0.61.0", default-features = false, features = ["std"], optional = true }
 substrait-prost = { version = "=0.110.0", features = ["protox"] }
 yaml-rust2 = { version = "=0.13.0", default-features = false, optional = true }
@@ -24,14 +20,12 @@ path = "src/main.rs"
 required-features = ["frontend"]
 
 [features]
-duckdb-native = ["dep:libloading"]
+duckdb-native = ["loom-jit/duckdb-native"]
 default = ["frontend"]
 frontend = ["dep:sqlparser", "dep:yaml-rust2"]
-duckdb = ["serde_json/float_roundtrip"]
-jit = ["dep:cc", "substrait-l2core/jit", "serde_json/float_roundtrip"]
+duckdb = ["loom-jit/duckdb"]
+jit = ["loom-jit/jit", "substrait-l2core/jit"]
 
 [dev-dependencies]
+serde_json = { workspace = true, features = ["float_roundtrip"] }
 substrait-l2core = { path = "../../crates/substrait-l2core" }
-
-[build-dependencies]
-cc = { version = "1", optional = true }

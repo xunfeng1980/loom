@@ -1414,7 +1414,7 @@ struct Frame {
 
 pub(super) fn loop_ir(start: &str, phis: &str, body: &str, end: &str) -> String {
     format!(
-        r#"{intrinsics}{overflow}{helpers}define i32 @loom_sql_loop(ptr %data, i64 %n, ptr %frame) {{
+        r#"{intrinsics}{overflow}{helpers}define i32 @loom_jit_loop(ptr %data, i64 %n, ptr %frame) {{
 entry:
   %out = load ptr, ptr %frame, align 1
   %p_limit = getelementptr i8, ptr %frame, i64 {limit}

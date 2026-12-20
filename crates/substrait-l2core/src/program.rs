@@ -4,9 +4,9 @@ use crate::{
 };
 use loom_ir_core::execution::StaticBounds;
 #[cfg(feature = "jit")]
-use loom_sql::{Backend as SqlBackend, DirectKernel, DirectStream, Query};
-use loom_sql::{Cell, Limits};
-pub use loom_sql::{StreamEnd, StreamOptions};
+use loom_jit::{Backend as EngineBackend, DirectKernel, DirectStream, Query};
+use loom_jit::{Cell, Limits};
+pub use loom_jit::{StreamEnd, StreamOptions};
 use loom_substrait_scan::{
     program::{self, Op},
     record::{self, RecordInput},
@@ -40,20 +40,20 @@ pub enum Backend {
 
 impl Backend {
     #[cfg(feature = "jit")]
-    fn sql(self) -> SqlBackend {
+    fn engine(self) -> EngineBackend {
         match self {
-            Self::Interpreter => SqlBackend::Interpreter,
-            Self::Jit => SqlBackend::Jit,
-            Self::Auto => SqlBackend::Auto,
+            Self::Interpreter => EngineBackend::Interpreter,
+            Self::Jit => EngineBackend::Jit,
+            Self::Auto => EngineBackend::Auto,
         }
     }
 
     #[cfg(feature = "jit")]
-    fn from_sql(backend: SqlBackend) -> Self {
+    fn from_engine(backend: EngineBackend) -> Self {
         match backend {
-            SqlBackend::Interpreter => Self::Interpreter,
-            SqlBackend::Jit => Self::Jit,
-            SqlBackend::Auto => Self::Auto,
+            EngineBackend::Interpreter => Self::Interpreter,
+            EngineBackend::Jit => Self::Jit,
+            EngineBackend::Auto => Self::Auto,
             _ => unreachable!("L2S1 does not select external database backends"),
         }
     }
@@ -193,7 +193,7 @@ impl RunLimits {
     }
 
     #[cfg(feature = "jit")]
-    fn sql(self) -> Limits {
+    fn engine(self) -> Limits {
         Limits {
             max_steps: self.max_steps,
             max_groups: self.max_output_cells,
@@ -540,7 +540,7 @@ impl Program {
         }
         let indexed_columns = indexed
             .as_ref()
-            .and_then(|_| loom_sql::indexed_columns(&checked).ok());
+            .and_then(|_| loom_jit::indexed_columns(&checked).ok());
         let schema = Schema {
             names: checked.root().names.clone(),
             types: checked.output_types().to_vec(),
@@ -773,7 +773,7 @@ impl Program {
             .map_err(|error| Error::bind("invalid_bound_plan", error))?;
         ensure_no_opaque_extensions(&checked)?;
         let indexed_columns = if indexed.is_some() {
-            loom_sql::indexed_columns(&checked)
+            loom_jit::indexed_columns(&checked)
                 .map_err(|error| backend_unavailable(format!("{error:#}")))?
         } else {
             vec![]
@@ -1199,11 +1199,11 @@ impl BoundProgram<'_> {
                 .query(input)
                 .with_kernel(self.kernel.get().expect("preflighted kernel").as_ref());
             let execution = query
-                .run(backend.sql(), &limits.sql())
+                .run(backend.engine(), &limits.engine())
                 .map_err(|error| execution_error(&format!("{error:#}")))?;
             Ok(Execution {
                 rows: execution.rows,
-                backend: Backend::from_sql(execution.backend),
+                backend: Backend::from_engine(execution.backend),
                 cache_hit: execution.cache_hit,
             })
         }
@@ -1239,7 +1239,7 @@ impl BoundProgram<'_> {
                 })?;
             let to_u64 = |value| u64::try_from(value).unwrap_or(u64::MAX);
             options.max_input_bytes = options.max_input_bytes.min(to_u64(limits.max_input_bytes));
-            let mut inner = DirectStream::new(self.query(None), kernel, &limits.sql(), options)
+            let mut inner = DirectStream::new(self.query(None), kernel, &limits.engine(), options)
                 .map_err(|error| {
                     // Header steps and the first output allocation are charged at open.
                     let detail = format!("{error:#}");
@@ -1363,11 +1363,11 @@ impl IndexedWindowSession<'_> {
                     .expect("preflighted Indexed kernel")
                     .as_ref(),
             )
-            .run(SqlBackend::Jit, &self.remaining.sql())
+            .run(EngineBackend::Jit, &self.remaining.engine())
             .map_err(|error| execution_error(&format!("{error:#}")))?;
         let execution = Execution {
             rows: execution.rows,
-            backend: Backend::from_sql(execution.backend),
+            backend: Backend::from_engine(execution.backend),
             cache_hit: execution.cache_hit,
         };
         let usage = self
@@ -1387,19 +1387,19 @@ impl IndexedWindowSession<'_> {
 }
 
 #[cfg(feature = "jit")]
-fn stream_event(event: loom_sql::StreamEvent) -> StreamEvent {
+fn stream_event(event: loom_jit::StreamEvent) -> StreamEvent {
     match event {
-        loom_sql::StreamEvent::Window(window) => StreamEvent::Window(Window {
+        loom_jit::StreamEvent::Window(window) => StreamEvent::Window(Window {
             window_id: window.window_id,
             first: window.first,
             last: window.last,
             execution: Execution {
                 rows: window.execution.rows,
-                backend: Backend::from_sql(window.execution.backend),
+                backend: Backend::from_engine(window.execution.backend),
                 cache_hit: window.execution.cache_hit,
             },
         }),
-        loom_sql::StreamEvent::End(end) => StreamEvent::End(end),
+        loom_jit::StreamEvent::End(end) => StreamEvent::End(end),
     }
 }
 

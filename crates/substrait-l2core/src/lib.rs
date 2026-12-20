@@ -17,7 +17,7 @@ pub use analysis::{
 pub use error::{Error, Result, Stage};
 pub use indexed::{IndexedInput, IndexedSource};
 pub use loom_ir_core::execution::StaticBounds;
-pub use loom_sql::Cell;
+pub use loom_jit::Cell;
 pub use loom_substrait_scan::{program, record};
 pub use runtime::{
     Backend, BoundProgram, Execution, ExecutionUsage, HostCatalog, IndexedWindow,

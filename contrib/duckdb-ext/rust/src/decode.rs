@@ -58,7 +58,7 @@ pub unsafe extern "C" fn loom_duckdb_decode_plan(
 }
 
 #[cfg(feature = "jit")]
-use loom_sql::DecodeKernel;
+use loom_jit::DecodeKernel;
 
 #[cfg(feature = "jit")]
 pub struct LoomDuckdbDecode(DecodeKernel);

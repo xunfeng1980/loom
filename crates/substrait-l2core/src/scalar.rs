@@ -1,5 +1,5 @@
 use crate::{Error, Program, Result, Stage};
-use loom_sql::ScalarKernel;
+use loom_jit::ScalarKernel;
 
 pub struct ScalarProgram {
     _program: Program,

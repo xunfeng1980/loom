@@ -1,4 +1,4 @@
-//! Values for the verified SQL profile. A field has one type across an
+//! Values for the verified L2S1 profile. A field has one type across an
 //! entire relation, so keys need no dynamic SQL type conversions.
 use crate::Query;
 use anyhow::{bail, ensure, Context, Result};
@@ -100,7 +100,11 @@ impl Cell {
         ensure!(v.is_finite(), "REAL overflow");
         Ok(Float(Real32(if v == 0.0 { 0 } else { v.to_bits() })))
     }
-    #[cfg(any(feature = "jit", feature = "duckdb", feature = "duckdb-native"))]
+    #[cfg(any(
+        feature = "jit",
+        feature = "duckdb",
+        all(test, feature = "duckdb-native")
+    ))]
     pub(crate) fn double(v: f64) -> Result<Self> {
         ensure!(v.is_finite(), "DOUBLE overflow");
         Ok(Double(Real(if v == 0.0 { 0 } else { v.to_bits() })))

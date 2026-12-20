@@ -6,13 +6,13 @@ description = "Canonical Substrait L2S1 programs with direct JIT execution"
 
 [features]
 default = []
-jit = ["loom-sql/jit"]
+jit = ["loom-jit/jit"]
 
 [dependencies]
 anyhow = "1"
 blake3 = "1"
 loom-ir-core = { path = "../loom-ir-core" }
-loom-sql = { path = "../../contrib/sql-ext", default-features = false }
+loom-jit = { path = "../loom-jit", default-features = false }
 loom-substrait-scan = { path = "../loom-substrait-scan" }
 prost = "0.14"
 prost-types = "0.14"
