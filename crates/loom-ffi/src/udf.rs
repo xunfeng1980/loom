@@ -61,8 +61,8 @@ pub unsafe extern "C" fn loom_udf_jit_run(
         || src.is_null()
         || dst.is_null()
         || len > isize::MAX as usize / std::mem::size_of::<i64>()
-        || (src as usize) % std::mem::align_of::<i64>() != 0
-        || (dst as usize) % std::mem::align_of::<i64>() != 0
+        || !src.is_aligned()
+        || !dst.is_aligned()
     {
         return 2;
     }
