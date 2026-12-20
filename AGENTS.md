@@ -31,7 +31,13 @@ fall back to another backend.
 - The standalone SQL and Kaitai Struct frontends implement documented subsets,
   not complete SQL or Kaitai compatibility.
 - Streaming supports sequential JIT global record aggregates without row
-  windows, with explicitly documented support boundaries.
+  windows, with explicitly documented support boundaries. Header-prefixed record
+  layouts remain buffered-only. Explicit streaming has host-owned total input
+  and per-record budgets instead of the buffered 64 MiB whole-input ceiling.
+- Record JIT supports independent NULL validity, finite FP32/FP64, UTF-8/bytes,
+  mixed-endian nested and conditional fields, bounded substreams and owned
+  outputs. Coverage claims require actual JIT execution and an independent
+  oracle match; projections are not original-schema compatibility.
 - Runtime assurance comes from executable validation, host-owned policy,
   cumulative limits, and differential and integration tests.
 - BLAKE3 digests detect accidental changes; they do not authenticate a producer.
@@ -172,7 +178,7 @@ cargo test --release --locked -p loom-sql --no-default-features
 cargo test --release --locked -p loom-sql --features jit
 cargo test --manifest-path fuzz/Cargo.toml --locked
 node conformance/kaitai/check.cjs --offline --jit
-node conformance/kaitai/real-check.cjs --offline --suite core
+node conformance/kaitai/real-check.cjs --offline --suite core --jit
 python3 scripts/stream-input.py
 ```
 

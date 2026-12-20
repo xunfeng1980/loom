@@ -455,12 +455,18 @@ impl<'a> Normalizer<'a> {
                     return unsupported();
                 }
                 let value = if source == ScalarType::Integer {
-                    Expression {
-                        rex_type: Some(RexType::Cast(Box::new(Cast {
-                            input: Some(Box::new(value)),
-                            r#type: Some(ScalarType::BigInt.ty()),
-                            failure_behavior: FailureBehavior::ThrowException as i32,
-                        }))),
+                    if let Some(value) = integer_literal(input) {
+                        // Avoid a redundant widening cast for integer literals;
+                        // the common JIT already accepts the exact i64 value.
+                        lit(LiteralType::I64(i64::from(value)))
+                    } else {
+                        Expression {
+                            rex_type: Some(RexType::Cast(Box::new(Cast {
+                                input: Some(Box::new(value)),
+                                r#type: Some(ScalarType::BigInt.ty()),
+                                failure_behavior: FailureBehavior::ThrowException as i32,
+                            }))),
+                        }
                     }
                 } else {
                     value

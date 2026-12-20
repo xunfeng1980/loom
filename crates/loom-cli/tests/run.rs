@@ -59,9 +59,28 @@ fn reject(output: Output, message: &str) {
 }
 
 #[test]
-fn quickstart_inspects_without_an_interpreter_fallback() {
+fn quickstart_executes_with_jit_and_inspects() {
     let output = run(QUICKSTART, &[], b"");
-    reject(output, "backend_unavailable");
+    assert!(output.status.success(), "{output:?}");
+    let actual: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        actual["columns"],
+        json!(["flag", "id", "count", "ratio", "score", "name"])
+    );
+    assert_eq!(
+        actual["rows"],
+        serde_json::Value::Array(vec![
+            json!([
+                true,
+                42,
+                9999,
+                3.140000104904175,
+                2.718,
+                "hello"
+            ]);
+            5
+        ])
+    );
 
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("quickstart.substrait"), QUICKSTART).unwrap();

@@ -148,7 +148,7 @@ Run from the repository root. Choose the checks for the components you changed.
 | `cargo test --release --locked --workspace --no-default-features` | Default production workspace, including `substrait-l2core` and the Lance SDK adapter. Requires `protoc` and `rg`. |
 | `cargo test --release --locked -p substrait-l2core --no-default-features` | L2S1 profile, NamedTable/VirtualTable/ExtensionTable behavior, evaluator and limits. |
 | `cargo test --manifest-path fuzz/Cargo.toml --locked` | Deterministic buffered-JIT cold/warm and buffered/streaming JIT differential seeds and oracle checks. Coverage-guided runs additionally need nightly and cargo-fuzz; see [fuzz README](../fuzz/README.md). |
-| `node conformance/kaitai/real-check.cjs --offline --suite core` | Four original Kaitai layouts against independently sourced real-producer samples. |
+| `node conformance/kaitai/real-check.cjs --offline --suite core --jit` | Four original Kaitai layouts with actual JIT execution against independently sourced real-producer samples. |
 | `bash scripts/e2e-full.sh` | C ABI, workspace tests and Rust JIT with LLVM 22. |
 | `bash scripts/duckdb-smoke-test.sh` | [DuckDB build](duckdb.md#build-and-test), SQL, UDF, HTTP and native runtime checks. Requires Python with Substrait bindings or `uv`. |
 | `bash scripts/runtime-validation-test.sh` | Production L2S1, IR, Record, CLI and sensor runtime checks. |

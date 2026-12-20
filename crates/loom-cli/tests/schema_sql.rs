@@ -74,8 +74,9 @@ fn compile_sql_with_schema_and_inspect_without_either_source() {
     {
         let data = include_bytes!("../../../assets/program-distribution/kaitai/packets.bin");
         fs::write(path.join("packets.bin"), data).unwrap();
-        let unsupported = loom(&["run", "analyze.substrait", "--input", "packets.bin"]);
-        assert!(!unsupported.status.success() && unsupported.stdout.is_empty());
-        assert!(String::from_utf8_lossy(&unsupported.stderr).contains("backend_unavailable"));
+        let executed = loom(&["run", "analyze.substrait", "--input", "packets.bin"]);
+        assert!(executed.status.success(), "{executed:?}");
+        let result: Value = serde_json::from_slice(&executed.stdout).unwrap();
+        assert_eq!(result["rows"], serde_json::json!([[3, 25.0, 31]]));
     }
 }

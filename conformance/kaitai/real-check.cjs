@@ -20,7 +20,12 @@ const parsed = shared.parseOptions(args, ['--offline', '--update', '--update-exp
 const flags = parsed.flags
 
 // Keep this list synchronized with newly observed real-sample JIT matches.
-const requiredJitMatches = []
+const requiredJitMatches = [
+  'udp/isolated-test-net|original|tool-generated|complete|buffered',
+  'stl/numpy-stl-tetrahedron|original|tool-generated|complete|buffered',
+  'shapefile_index/natural-earth-110m-countries|original|real-world|complete|buffered',
+  'glibc_utmp/fictional-multi|original|tool-generated|complete|buffered',
+]
 
 assert.equal(manifest.format, 'loom-kaitai-real-samples/1')
 assert.equal(manifest.ksyRevision, 'dec30633bf27276ce2135e1bf294a1eeb9c716a7')

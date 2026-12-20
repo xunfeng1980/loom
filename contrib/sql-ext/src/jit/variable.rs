@@ -1345,7 +1345,11 @@ stop:
   %count_incomplete = and i1 %count_stop, %count_short
   br i1 %count_incomplete, label %stop_count_incomplete, label %stop_finish
 stop_count_incomplete:
-  store i64 1, ptr %p_need, align 8
+  %existing_need = load i64, ptr %p_need, align 8
+  %has_need = icmp ne i64 %existing_need, 0
+  %count_need = add i64 %cursor, 1
+  %resume_need = select i1 %has_need, i64 %existing_need, i64 %count_need
+  store i64 %resume_need, ptr %p_need, align 8
   br label %stop_finish
 stop_finish:
   %old_used = load i64, ptr %p_used, align 8
@@ -1610,6 +1614,7 @@ pub(super) struct Progress {
     pub rows: usize,
     pub need: usize,
     pub field: usize,
+    pub repeat: Option<usize>,
     pub hit: bool,
 }
 
@@ -1685,12 +1690,12 @@ impl Kernel {
                 .context("output size overflow")?
                 .max(1)
         };
-        let arena_words = arena
-            .checked_add(7)
-            .context("text output size overflow")?
-            / 8;
+        let arena_words = arena.checked_add(7).context("text output size overflow")? / 8;
         ensure!(
-            out.len() >= words.checked_add(arena_words).context("output size overflow")?
+            out.len()
+                >= words
+                    .checked_add(arena_words)
+                    .context("output size overflow")?
                 && budget.cap <= layout.max_bytes,
             "invalid cursor buffers"
         );
@@ -1757,6 +1762,7 @@ impl Kernel {
             rows: frame.rows as usize,
             need: frame.need as usize,
             field: frame.field as usize,
+            repeat: usize::try_from(frame.repeat).ok(),
             hit,
         })
     }

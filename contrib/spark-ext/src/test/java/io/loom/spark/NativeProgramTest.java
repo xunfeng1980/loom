@@ -30,12 +30,17 @@ class NativeProgramTest {
     }
 
     @Test
-    void quickstartVirtualTableIsRejectedWithoutInterpreterFallback() throws Exception {
+    void quickstartVirtualTableExecutesThroughJit() throws Exception {
         try (NativeProgram program = NativeProgram.load(quickstart())) {
-            LoomException error = assertThrows(
-                    LoomException.class,
-                    () -> program.run(Optional.empty(), new byte[0], LIMITS));
-            assertTrue(error.getMessage().contains("backend_unavailable"));
+            IpcResult result = readIpc(program.run(Optional.empty(), new byte[0], LIMITS));
+
+            assertEquals(List.of("flag", "id", "count", "ratio", "score", "name"), result.columns());
+            assertEquals(5, result.rows().size());
+            List<Object> expected = List.of(true, 42, 9_999L, 3.140000104904175f, 2.718d, "hello");
+            for (List<Object> row : result.rows()) {
+                assertEquals(expected.subList(0, 5), row.subList(0, 5));
+                assertEquals(expected.get(5), row.get(5).toString());
+            }
         }
     }
 
@@ -144,13 +149,11 @@ class NativeProgramTest {
     }
 
     @Test
-    void preflightMapsCoreAndPhysicalInputSupportComponents() throws Exception {
+    void preflightSupportsVirtualTableAndMapsMissingPhysicalInput() throws Exception {
         try (NativeProgram quickstart = NativeProgram.load(quickstart())) {
-            LoomException error = assertThrows(
-                    LoomException.class,
-                    () -> quickstart.preflight(Optional.empty(), NativeProgram.Backend.AUTO));
-            assertEquals(SupportComponent.CORE, error.supportComponent());
-            assertTrue(error.publicationProgress().isEmpty());
+            assertEquals(
+                    NativeProgram.Backend.JIT,
+                    quickstart.preflight(Optional.empty(), NativeProgram.Backend.AUTO));
         }
         try (NativeProgram named = NativeProgram.load(namedRecordPlan())) {
             LoomException error = assertThrows(

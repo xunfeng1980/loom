@@ -30,13 +30,26 @@ class NativeProgramCArrayTest {
     private static final List<String> COLUMNS = List.of("b", "i32", "i64", "f32", "f64", "s");
 
     @Test
-    void unsupportedVirtualTableTypesFailWithoutInterpreterOrAllocation() throws Exception {
+    void virtualTableTypesExecuteThroughJitWithoutLeakingAllocation() throws Exception {
         try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE);
                 NativeProgram program = NativeProgram.load(allTypesPlan())) {
-            LoomException error = assertThrows(
-                    LoomException.class,
-                    () -> program.runCArray(Optional.empty(), new byte[0], LIMITS, allocator));
-            assertTrue(error.getMessage().contains("backend_unavailable"));
+            try (NativeArrowBatch batch =
+                    program.runCArray(Optional.empty(), new byte[0], LIMITS, allocator)) {
+                VectorSchemaRoot root = batch.root();
+                assertEquals(2, root.getRowCount());
+                assertEquals(COLUMNS, root.getSchema().getFields().stream()
+                        .map(field -> field.getName())
+                        .toList());
+                assertEquals(true, root.getVector(0).getObject(0));
+                assertEquals(-42, root.getVector(1).getObject(0));
+                assertEquals(9_000_000_000L, root.getVector(2).getObject(0));
+                assertEquals(0.25f, root.getVector(3).getObject(0));
+                assertEquals(-8.5d, root.getVector(4).getObject(0));
+                assertEquals("loom", root.getVector(5).getObject(0).toString());
+                for (int column = 0; column < COLUMNS.size(); column++) {
+                    assertNull(root.getVector(column).getObject(1));
+                }
+            }
             assertEquals(0, allocator.getAllocatedMemory());
         }
     }

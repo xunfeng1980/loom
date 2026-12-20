@@ -562,7 +562,15 @@ fn normalizes_q6_decimal_date_sum_and_preserves_original_output_type() {
                     call("gte", "BOOLEAN", vec![col(2), date("0")]),
                     call("and", "BOOLEAN", vec![
                         call("lt", "BOOLEAN", vec![col(2), date("10")]),
-                        call("between", "BOOLEAN", vec![col(1), decimal("0.05"), decimal("0.07")]),
+                        call("and", "BOOLEAN", vec![
+                            call("between", "BOOLEAN", vec![col(1), decimal("0.05"), decimal("0.07")]),
+                            call("lt", "BOOLEAN", vec![col(0), json!({
+                                "op": "cast",
+                                "ty": "DECIMAL(15,2)",
+                                "safe": false,
+                                "input": int(24),
+                            })]),
+                        ]),
                     ]),
                 ]),
             },

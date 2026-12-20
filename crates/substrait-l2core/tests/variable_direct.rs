@@ -160,9 +160,8 @@ fn reference(
     columns: &[usize],
 ) -> Result<Vec<Vec<Cell>>, String> {
     use loom_substrait_scan::record::Value;
-    let input = loom_substrait_scan::record::verify_input(
-        &loom_substrait_scan::record::encode(layout)?,
-    )?;
+    let input =
+        loom_substrait_scan::record::verify_input(&loom_substrait_scan::record::encode(layout)?)?;
     let mut rows = Vec::new();
     input.visit(data, 128, 1 << 20, |values| {
         rows.push(

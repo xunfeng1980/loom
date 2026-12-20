@@ -348,7 +348,6 @@ fn bounded_group_uses_local_position_length_and_parent_padding() {
     assert!(run(&program, &[4, 7, 0, 0, 9], &RunLimits::default()).is_err());
 }
 
-
 fn normalized(value: &Value) -> Value {
     match value {
         Value::Number(number) => json!(number.as_f64().unwrap()),

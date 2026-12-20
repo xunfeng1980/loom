@@ -137,11 +137,19 @@ impl<'a> Stream<'a> {
                     rows,
                     need: if used == chunk.len() { 0 } else { f.stride },
                     field: 0,
+                    repeat: None,
                     hit,
                 }
             }
             _ => return Err(Unsupported.into()),
         };
+        let total_rows = self
+            .rows
+            .checked_add(p.rows)
+            .context("stream row count overflow")?;
+        if let Some(repeat) = p.repeat {
+            ensure!(total_rows <= repeat, "trailing bytes after last record");
+        }
         let steps = p
             .rows
             .checked_mul(self.row_steps)
@@ -150,13 +158,14 @@ impl<'a> Stream<'a> {
             .steps
             .checked_add(steps)
             .context("stream step count overflow")?;
-        self.rows = self
-            .rows
-            .checked_add(p.rows)
-            .context("stream row count overflow")?;
+        self.rows = total_rows;
         ensure!(self.steps <= self.limits.max_steps, "step budget exceeded");
         self.hit &= p.hit;
-        self.need = p.need;
+        self.need = if p.rows != 0 && p.repeat == Some(total_rows) {
+            0
+        } else {
+            p.need
+        };
         self.field = p.field;
         Ok(p.used)
     }
@@ -190,8 +199,17 @@ impl<'a> Stream<'a> {
                 let mut row = std::mem::take(&mut self.pending);
                 let used = self.process(&row)?;
                 if used != 0 {
-                    ensure!(used == row.len(), "invalid record boundary");
+                    ensure!(
+                        used == row.len(),
+                        "invalid record boundary: consumed {used} of {} buffered bytes, next need {}",
+                        row.len(),
+                        self.need
+                    );
                     row.clear();
+                } else {
+                    // A retried decode must either consume the buffered row or
+                    // advance the absolute end of the next missing field.
+                    ensure!(self.need > row.len(), "record decoder made no progress");
                 }
                 self.pending = row;
             }
@@ -218,7 +236,7 @@ impl<'a> Stream<'a> {
 
     pub(crate) fn finish(self) -> Result<Execution> {
         ensure!(!self.failed, "failed JIT stream");
-        if !self.pending.is_empty() {
+        if self.need != 0 || !self.pending.is_empty() {
             if let Layout::Variable(layout) = &self.kernel.layout {
                 return Err(layout.truncated(self.rows, self.field));
             }

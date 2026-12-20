@@ -21,7 +21,23 @@ let reportDir
 
 // CI compares this set with observed JIT matches. Add each new complete-input
 // row key only after its real execution and independent oracle comparison pass.
-const requiredJitMatches = []
+const requiredJitMatches = [
+  'network/udp_datagram|original|synthetic|complete|buffered',
+  'network/dns_packet|reduced|synthetic|complete|buffered',
+  'network/pcap|reduced|synthetic|complete|buffered',
+  'archive/gzip|reduced|synthetic|complete|buffered',
+  'archive/zip|reduced|synthetic|complete|buffered',
+  'database/sqlite3|reduced|synthetic|complete|buffered',
+  'executable/elf|reduced|synthetic|complete|buffered',
+  'image/png|reduced|synthetic|complete|buffered',
+  'image/bmp|reduced|synthetic|complete|buffered',
+  'image/gif|reduced|synthetic|complete|buffered',
+  'media/stl|original|synthetic|complete|buffered',
+  'media/wav|reduced|synthetic|complete|buffered',
+  'ml/gguf|reduced|synthetic|complete|buffered',
+  'geospatial/shapefile_index|original|synthetic|complete|buffered',
+  'log/glibc_utmp|original|synthetic|complete|buffered',
+]
 
 function parseOptions(args, allowed) {
   const parsed = new Set()
@@ -119,7 +135,7 @@ function invokeStream(plan, inputPath) {
     streamRunner = execFileSync('python3', [path.join(__dirname, '../../scripts/stream-input.py'),
       '--build-runner'], { encoding: 'utf8' }).trim()
   }
-  const result = spawnSync(streamRunner, [plan, inputPath, '8388608', '1'],
+  const result = spawnSync(streamRunner, [plan, inputPath, '8388608', '1', '8388608', '8388608'],
     { encoding: 'utf8', timeout: 15000 })
   if (result.error) throw result.error
   assert.equal(result.signal, null, 'Loom stream runner crashed')
@@ -385,7 +401,9 @@ function createReport(suite, rows) {
 
 function assertClean(report) {
   assert.equal(report.summary.result_mismatches, 0, 'result mismatch in coverage run')
-  assert.equal(report.summary.execution_errors, 0, 'unexpected execution error in coverage run')
+  assert.equal(report.summary.execution_errors, 0, 'unexpected execution error in coverage run: ' +
+    JSON.stringify(report.rows.filter(row => row.classification === 'execution_error')
+      .map(row => ({ key: row.key, stage: row.error_stage, code: row.error_code, diagnostic: row.diagnostic }))))
   assert.equal(report.summary.host_executions, 0, 'host execution cannot satisfy the JIT coverage gate')
 }
 
@@ -515,15 +533,11 @@ async function measure(work, root, name, test) {
     }
     rows.push(truncationAttempt(shortBase, originalBuffered, plan, base + '.short'))
   } else {
-    originalBuffered = {
+    originalBuffered = notRun({
       ...baseRow(common),
       compile: 'succeeded',
       plan_hash: compiled.planHash,
-      error_stage: 'match',
-      error_code: 'missing_full_oracle',
-      classification: 'execution_error',
-      not_run_reason: 'missing_full_oracle',
-    }
+    }, 'missing_full_oracle')
     streamRow = notRun({ ...baseRow({ ...common, mode: 'stream' }), compile: 'succeeded', plan_hash: compiled.planHash },
       'missing_full_oracle')
     rows.push(originalBuffered, streamRow)

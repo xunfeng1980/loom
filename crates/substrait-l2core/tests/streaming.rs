@@ -359,6 +359,38 @@ fn count_header_is_charged_once_across_chunks_with_exact_step_budget() {
         assert_eq!(emissions, 1);
     }
 
+    let mut trailing = input.clone();
+    trailing.extend(4_i32.to_le_bytes());
+    trailing.push(0);
+    for chunk_bytes in [1, 3, 5, 16] {
+        for data in [&trailing, &input[..10]] {
+            let mut emissions = 0;
+            let error = bound
+                .stream(
+                    Backend::Jit,
+                    &RunLimits::default(),
+                    StreamOptions {
+                        chunk_bytes,
+                        max_record_bytes: 5,
+                        max_input_bytes: trailing.len() as u64,
+                        window_rows: None,
+                    },
+                )
+                .unwrap()
+                .read_from(data, |_| {
+                    emissions += 1;
+                    Ok(())
+                })
+                .unwrap_err();
+            assert_eq!(emissions, 0);
+            assert!(
+                error.detail().contains("trailing bytes") || error.detail().contains("truncated"),
+                "chunk_bytes={chunk_bytes}, input_bytes={}: {error}",
+                data.len()
+            );
+        }
+    }
+
     let mut stream = bound
         .stream(
             Backend::Jit,

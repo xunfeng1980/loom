@@ -933,7 +933,7 @@ fn preflight_with(q: &Query, allow_bigint: bool, word_values: bool) -> Result<Ke
             return Err(Unsupported.into());
         }
         ensure!(fields.len() == width, "output width mismatch");
-        let legacy_cursor = cursor
+        let legacy_rows = !matches!(layout, Layout::Words(_))
             && fields.iter().all(|field| {
                 matches!(
                     field.ty,
@@ -943,7 +943,7 @@ fn preflight_with(q: &Query, allow_bigint: bool, word_values: bool) -> Result<Ke
                         | SlotType::BigInt
                 ) && (field.ty != SlotType::BigInt || field.required)
             });
-        if post || legacy_cursor {
+        if post || legacy_rows {
             for field in &fields {
                 if !matches!(
                     field.ty,
@@ -990,12 +990,16 @@ fn preflight_with(q: &Query, allow_bigint: bool, word_values: bool) -> Result<Ke
                     match text.cost {
                         variable::DYNAMIC_ROW_TEXT if cursor => {
                             row_text_factor = row_text_factor
-                                .checked_add(text.encoding.cost(1).context("text encoding overflow")?)
+                                .checked_add(
+                                    text.encoding.cost(1).context("text encoding overflow")?,
+                                )
                                 .context("text output size overflow")?;
                         }
                         variable::DYNAMIC_PREFIX_TEXT if cursor => {
                             prefix_text_factor = prefix_text_factor
-                                .checked_add(text.encoding.cost(1).context("text encoding overflow")?)
+                                .checked_add(
+                                    text.encoding.cost(1).context("text encoding overflow")?,
+                                )
                                 .context("text output size overflow")?;
                         }
                         cost => {
@@ -1011,8 +1015,8 @@ fn preflight_with(q: &Query, allow_bigint: bool, word_values: bool) -> Result<Ke
             let keep_ptr = e.temp(format!("getelementptr i64, ptr %out, i64 {base}"));
             e.body
                 .push_str(&format!("  store i64 {keep}, ptr {keep_ptr}, align 8\n"));
-            let has_text = text_per_row != 0
-                || (cursor && (row_text_factor != 0 || prefix_text_factor != 0));
+            let has_text =
+                text_per_row != 0 || (cursor && (row_text_factor != 0 || prefix_text_factor != 0));
             let heap_base = if !has_text {
                 "0".to_owned()
             } else if cursor {
@@ -1321,11 +1325,12 @@ pub(super) fn run(q: &Query, limits: &Limits) -> Result<Execution> {
         );
         capacity = capacity.min(scratch_capacity);
     }
-    let variable_arena = if let (Layout::Variable(_), Source::Bytes(data)) = (&kernel.layout, &source) {
-        variable_arena(kernel, data, rows, limits)?
-    } else {
-        0
-    };
+    let variable_arena =
+        if let (Layout::Variable(_), Source::Bytes(data)) = (&kernel.layout, &source) {
+            variable_arena(kernel, data, rows, limits)?
+        } else {
+            0
+        };
     let size = if grouped {
         let stride = width + kernel.averages.len();
         group::scratch_words(capacity, stride)
@@ -1425,7 +1430,8 @@ pub(super) fn run(q: &Query, limits: &Limits) -> Result<Execution> {
             cap: layout.max_bytes,
             text: layout.max_bytes.min(limits.max_bytes),
         };
-        let progress = kernel.consume_buffered(data, &mut out, &mut budget, rows, variable_arena)?;
+        let progress =
+            kernel.consume_buffered(data, &mut out, &mut budget, rows, variable_arena)?;
         if progress.need != 0 {
             return Err(layout.truncated(progress.rows, progress.field));
         }
@@ -1503,8 +1509,7 @@ fn finish_with_rows(
     } else {
         native_rows.unwrap_or(usize::MAX)
     };
-    let legacy_rows = kernel.post
-        || (matches!(kernel.layout, Layout::Variable(_)) && kernel.field_layout.is_empty());
+    let legacy_rows = kernel.post || kernel.field_layout.is_empty();
     let row_stride = if legacy_rows {
         width + 1
     } else {
