@@ -2,10 +2,10 @@
 //! pointers nor file digests. LLJIT owns the entry point until eviction.
 use super::*;
 use std::{
-    cell::RefCell,
     collections::VecDeque,
     ffi::{c_char, c_void, CStr, CString},
     ptr::NonNull,
+    sync::{Arc, Mutex},
 };
 
 type Entry = unsafe extern "C" fn(*const c_void, u64, *mut i64) -> i32;
@@ -22,9 +22,17 @@ struct Engine {
     handle: NonNull<c_void>,
     entry: Entry,
 }
+// SAFETY: ORC finishes compilation and symbol lookup before publication.
+// The handle owns executable memory. It is never queried or mutated again
+// and only the final owner disposes it, possibly on another thread.
+unsafe impl Send for Engine {}
+// SAFETY: published kernels have no mutable globals or host symbol lookup.
+// Each invocation gets its own buffers. An Arc pins code until return.
+unsafe impl Sync for Engine {}
+
 impl Drop for Engine {
     fn drop(&mut self) {
-        // SAFETY: the cache owns this engine exclusively and is thread-local.
+        // SAFETY: all calls holding a reference to this engine have finished.
         unsafe { loom_sql_dispose(self.handle.as_ptr()) }
     }
 }
@@ -49,9 +57,37 @@ impl Engine {
         })
     }
 }
-thread_local! {
-    static CACHE: RefCell<VecDeque<(String,Engine)>>=const{RefCell::new(VecDeque::new())};
+// Process-local only: target, native CPU, LLVM, ABI and compilation
+// options are fixed by this loaded binary. Compare the exact emitted
+// module rather than a file identity. Plans with the same code can share
+// it without sharing authorization, counters, output or input addresses.
+const CAPACITY: usize = 16;
+static CACHE: Mutex<VecDeque<(String, Arc<Engine>)>> = Mutex::new(VecDeque::new());
+
+fn acquire(ir: &str) -> Result<(Arc<Engine>, bool)> {
+    // Serialize misses so simultaneous first binds compile once. The
+    // invocation itself and the destructor of evicted code run unlocked.
+    let mut cache = CACHE
+        .lock()
+        .map_err(|_| anyhow::anyhow!("JIT cache poisoned"))?;
+    if let Some(index) = cache.iter().position(|(key, _)| key == ir) {
+        let pair = cache.remove(index).expect("position found under lock");
+        let engine = Arc::clone(&pair.1);
+        cache.push_front(pair);
+        return Ok((engine, true));
+    }
+    let engine = Arc::new(Engine::compile(ir)?);
+    let evicted = if cache.len() == CAPACITY {
+        cache.pop_back()
+    } else {
+        None
+    };
+    cache.push_front((ir.to_owned(), Arc::clone(&engine)));
+    drop(cache);
+    drop(evicted);
+    Ok((engine, false))
 }
+
 pub(super) fn invoke(
     kernel: &Kernel,
     data: &Source,
@@ -94,29 +130,15 @@ pub(super) unsafe fn call(
     rows: usize,
     out: *mut i64,
 ) -> Result<(i32, bool)> {
-    CACHE.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        let pos = cache.iter().position(|(key, _)| key == ir);
-        let pair = if let Some(i) = pos {
-            cache.remove(i).unwrap()
-        } else {
-            let engine = Engine::compile(ir)?;
-            if cache.len() == 16 {
-                cache.pop_back();
-            }
-            (ir.to_owned(), engine)
-        };
-        let entry = pair.1.entry;
-        cache.push_front(pair);
-        let p = match data {
-            Source::Bytes(b) | Source::Words(b) => b.as_ptr().cast(),
-            Source::Values(v) => v.as_ptr().cast(),
-        };
-        // SAFETY: both buffers satisfy the caller contract. The cached
-        // function retains no pointers and its engine stays live throughout.
-        let code = unsafe { entry(p, rows as u64, out) };
-        Ok((code, pos.is_some()))
-    })
+    let (engine, hit) = acquire(ir)?;
+    let p = match data {
+        Source::Bytes(b) | Source::Words(b) => b.as_ptr().cast(),
+        Source::Values(v) => v.as_ptr().cast(),
+    };
+    // SAFETY: caller binds buffers to this exact module. The Arc keeps
+    // the entry alive even if another caller evicts it during execution.
+    let code = unsafe { (engine.entry)(p, rows as u64, out) };
+    Ok((code, hit))
 }
 
 struct FixedSum {
