@@ -5,6 +5,13 @@ physical reads and scalar expressions. Physical plans use typed read extensions.
 The current execution model is policy-governed and bounded, with host-owned
 grants and limits on every run.
 
+Quick task 261220-ww5 completed on 2026-12-21. [Standalone runtime and streaming](../docs/program-distribution.md#standalone-runtime)
+and [local submission](../docs/compute-node.md) use L2S1 and LLVM.
+The current Kaitai evidence covers 6/19 original layouts, 13/13 distinct
+reductions and 10 independent files across four formats. See the
+[verification summary](quick/261220-ww5-l2s1-streaming-and-distributed-compute/261220-ww5-SUMMARY.md)
+for cross-architecture coverage and limits.
+
 Current runtime assurance uses executable Rust schema/nullability tests plus
 L2S1, IR, Record, CLI and sensor validation. The former Lean/K models, formal
 parity tests and evidence checkers have been removed. Run
@@ -184,3 +191,4 @@ scalar wire format. Regenerate old artifacts using the [producer guide](../docs/
 | 261217-i8r | Execute fixed records on LLVM and native DuckDB vectors | 2026-12-17 | 7012eb0, a4d29ef, 3d700f6 | [Summary](quick/261217-i8r-implement-fixed-record-llvm-jit-and-nati/261217-i8r-SUMMARY.md) |
 | 261217-ilf | Test 20 upstream Kaitai schemas and stream variable records on LLVM and the interpreter | 2026-12-17 | 3e2fb09, e2c49cb, 78bfeed | [Summary](quick/261217-ilf-test-twenty-kaitai-formats-jit-variable-/261217-ilf-SUMMARY.md) |
 | 261220-skp | Plan L2S1 JIT P0 coverage, types, records and streaming | 2026-12-20 | 1f9aae0 | [Summary](quick/261220-skp-plan-l2s1-jit-p0-coverage-types-records-/261220-skp-SUMMARY.md) |
+| 261220-ww5 | Stream complex L2S1 aggregates, extend Kaitai, share process JIT kernels and distribute plans to a standalone runtime or loopback worker | 2026-12-21 | f22bd7b, 5e28780, c9960ae, 45db125, 3e6eca7, d83aa8e, 4d500a5 | [Summary](quick/261220-ww5-l2s1-streaming-and-distributed-compute/261220-ww5-SUMMARY.md) |
