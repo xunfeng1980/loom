@@ -427,6 +427,18 @@ int32_t loom_l2s1_run_backend(const struct LoomL2S1Handle *handle,
                               enum LoomBackend *out_backend);
 
 /**
+ * Require an anonymous byte input, JIT support and an Arrow-compatible
+ * result before opening a host file. Apply the smaller of the returned
+ * buffered ceiling and the host limit. Execution rechecks the actual bytes.
+ *
+ * # Safety
+ * Use a live token from `loom_l2s1_load` and a writable, aligned output.
+ * The output is zeroed on failure.
+ */
+int32_t loom_l2s1_preflight_buffer(const struct LoomL2S1Handle *handle,
+                                   uint64_t *out_max_input_bytes);
+
+/**
  * Check structural backend support without executing input. Auto resolves to
  * the concrete selected backend. NamedTable input is represented by an empty
  * buffer because capability checking depends only on its verified layout.

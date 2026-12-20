@@ -963,3 +963,28 @@ fn embedded_nul_string_literal_is_rejected_before_execution() {
     assert!(unsafe { loom_l2s1_load(plan.as_ptr(), plan.len()) }.is_null());
     assert!(last_error().contains("NUL in string"), "{}", last_error());
 }
+
+#[test]
+fn buffer_preflight_checks_the_binding_before_file_access() {
+    use loom_ffi::l2s1::loom_l2s1_preflight_buffer;
+    for (bytes, supported) in [
+        (anonymous_plan(), true),
+        (virtual_plan(), false),
+        (named_plan(), false),
+    ] {
+        let mut cap = u64::MAX;
+        // SAFETY: plan and output storage remain alive throughout the calls.
+        unsafe {
+            let handle = loom_l2s1_load(bytes.as_ptr(), bytes.len());
+            assert!(!handle.is_null(), "{}", last_error());
+            let rc = loom_l2s1_preflight_buffer(handle, &mut cap);
+            loom_l2s1_close(handle);
+            assert_eq!(rc == LOOM_L2S1_OK, supported);
+            if supported {
+                assert!((1..=64 << 20).contains(&cap));
+            } else {
+                assert_eq!(cap, 0);
+            }
+        }
+    }
+}

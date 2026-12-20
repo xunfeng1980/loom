@@ -941,6 +941,47 @@ pub unsafe extern "C" fn loom_l2s1_run_backend(
     .unwrap_or_else(|code| code)
 }
 
+/// Require an anonymous byte input, JIT support and an Arrow-compatible
+/// result before opening a host file. Apply the smaller of the returned
+/// buffered ceiling and the host limit. Execution rechecks the actual bytes.
+///
+/// # Safety
+/// Use a live token from `loom_l2s1_load` and a writable, aligned output.
+/// The output is zeroed on failure.
+#[no_mangle]
+pub unsafe extern "C" fn loom_l2s1_preflight_buffer(
+    handle: *const LoomL2S1Handle,
+    out_max_input_bytes: *mut u64,
+) -> i32 {
+    entry(|| {
+        if out_max_input_bytes.is_null() {
+            return Err(FfiError::invalid("out_max_input_bytes must not be NULL"));
+        }
+        // SAFETY: the caller supplies an exclusive writable u64 for this call.
+        unsafe { out_max_input_bytes.write(0) };
+        let program = lock(programs())
+            .get(&(handle as usize))
+            .cloned()
+            .ok_or_else(|| {
+                FfiError::new(LOOM_L2S1_INVALID_HANDLE, "handle is closed or invalid")
+            })?;
+        let catalog = HostCatalog::new().with_input(Vec::new());
+        let bound = program.bind(&catalog)?;
+        bound.preflight(CoreBackend::Jit)?;
+        result_schema(&program)?;
+        let ceiling = bound
+            .static_bounds()
+            .max_input_bytes
+            .ok_or_else(|| FfiError::run("missing buffered input bound"))?
+            .min(RunLimits::default().max_input_bytes);
+        // SAFETY: the same output remains exclusively owned until return.
+        unsafe { out_max_input_bytes.write(ceiling as u64) };
+        Ok(())
+    })
+    .map(|_| LOOM_L2S1_OK)
+    .unwrap_or_else(|code| code)
+}
+
 /// Check structural backend support without executing input. Auto resolves to
 /// the concrete selected backend. NamedTable input is represented by an empty
 /// buffer because capability checking depends only on its verified layout.
