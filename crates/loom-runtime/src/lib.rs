@@ -22,11 +22,12 @@ pub fn verify(args: Vec<String>) -> Result<(), String> {
 }
 
 fn run_or_verify(args: Vec<String>, verify: bool) -> Result<(), String> {
+    let usage = if verify { VERIFY_USAGE } else { USAGE };
     let Some(path) = args.first() else {
-        return Err(USAGE.into());
+        return Err(usage.into());
     };
     if matches!(path.as_str(), "-h" | "--help") {
-        println!("{USAGE}");
+        println!("{usage}");
         return Ok(());
     }
     let bytes = read_plan(path)?;

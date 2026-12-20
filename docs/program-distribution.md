@@ -43,6 +43,7 @@ cargo build --locked --release -p loom-runtime --features jit
 runtime=target/release/loom-runtime
 plan=conformance/v1/plans/sensor.substrait
 "$runtime" inspect "$plan"
+"$runtime" verify "$plan" --input assets/program-distribution/sensor.bin
 "$runtime" run "$plan" --input assets/program-distribution/sensor.bin
 "$runtime" run "$plan" --input assets/program-distribution/sensor2.bin
 python3 scripts/portable-runtime.py

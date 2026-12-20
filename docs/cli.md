@@ -17,6 +17,21 @@ emits buffered JSON rows when JIT supports the plan. Without JIT, or for an
 unsupported shape, it returns `backend_unavailable`. Validation, authorization
 and execution failures return a nonzero status and no buffered rows.
 
+## Check a plan before reading input
+
+```sh
+plan=conformance/v1/plans/packets.substrait
+target/release/loom inspect "$plan"
+target/release/loom verify "$plan" --input assets/program-distribution/kaitai/packets.bin --stream
+```
+
+`inspect`, `verify` and `run` accept `--allow-capabilities CSV` and
+`--allow-functions CSV`. Use names and signatures from inspection. An empty
+list denies all entries in that category. Omitting a list keeps the portable
+profile. `verify` checks the binding shape and JIT support without opening the
+input. File contents, permissions and actual budget consumption are checked at
+execution. Use `verify-plan` for DuckDB relational checks.
+
 ## Compile and inspect
 
 `loom compile` accepts the documented SQL subset, a Kaitai schema, or SQL with
