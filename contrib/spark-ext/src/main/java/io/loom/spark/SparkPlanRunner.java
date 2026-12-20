@@ -104,8 +104,7 @@ public final class SparkPlanRunner {
     public byte[] toProtobuf(Dataset<Row> query, String namedTable) {
         Objects.requireNonNull(query, "query");
         requireAuthorizedTempView(namedTable);
-        LogicalPlan optimized = query.queryExecution().optimizedPlan();
-        validateSparkRelation(optimized);
+        LogicalPlan optimized = schemaOnlyPlan(query.queryExecution().optimizedPlan());
 
         Plan converted = normalizeFunctionAnchors(
                 new PlanProtoConverter().toProto(new ToSubstraitRel().convert(optimized)));
@@ -565,19 +564,18 @@ public final class SparkPlanRunner {
         return builder.build();
     }
 
-    private static void validateSparkRelation(LogicalPlan plan) {
-        if (plan instanceof Project project) {
-            validateSparkRelation(project.child());
-        } else if (plan instanceof Filter filter) {
-            validateSparkRelation(filter.child());
-        } else if (plan instanceof Aggregate aggregate) {
-            validateSparkRelation(aggregate.child());
-        } else if (plan instanceof Sort sort) {
-            validateSparkRelation(sort.child());
-        } else if (!(plan instanceof LocalRelation) && !(plan instanceof LogicalRDD)) {
-            throw new UnsupportedConversion(
-                    "Unsupported Spark relation: " + plan.getClass().getSimpleName());
+    private static LogicalPlan schemaOnlyPlan(LogicalPlan plan) {
+        if (plan instanceof LocalRelation || plan instanceof LogicalRDD) {
+            // ToSubstraitRel normally counts and samples the RDD, or embeds
+            // every local row. Rebinding needs only the original attributes.
+            return new LocalRelation(
+                    plan.output(), LocalRelation.apply$default$2(), false, scala.Option.empty());
         }
+        if (plan instanceof Project || plan instanceof Filter || plan instanceof Aggregate || plan instanceof Sort) {
+            return plan.mapChildren(SparkPlanRunner::schemaOnlyPlan);
+        }
+        throw new UnsupportedConversion(
+                "Unsupported Spark relation: " + plan.getClass().getSimpleName());
     }
 
     private static boolean isIdentityProjection(ProjectRel project) {
