@@ -121,7 +121,7 @@ fn run_l2core(program: Program, args: &[String]) -> Result<(), String> {
         if streaming {
             if !preflight.supports_streaming(Backend::Jit) {
                 return Err(
-                    "execute/backend_unavailable: JIT streaming requires a supported global RecordInput aggregate without windows or header prefixes"
+                    "execute/backend_unavailable: JIT streaming requires a supported global RecordInput aggregate without windows or total-length-dependent fields"
                         .into(),
                 );
             }

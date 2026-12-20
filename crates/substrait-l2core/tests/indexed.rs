@@ -199,7 +199,8 @@ fn typed_indexed_loads_directly_and_no_jit_fails_closed() {
 #[cfg(feature = "jit")]
 #[test]
 fn fixed_spans_match_host_rows_across_independent_windows() {
-    let (program, catalog, _) = setup(0);
+    // Use a distinct predicate so parallel tests cannot prewarm this kernel.
+    let (program, catalog, _) = setup(-11);
     let bound = program.bind(&catalog).unwrap();
     let mut session = bound.indexed_windows(RunLimits::default()).unwrap();
     let first = session.run(0, 2).unwrap();
@@ -301,7 +302,8 @@ fn five_budget_dimensions_are_cumulative_and_scratch_is_zero() {
 #[cfg(feature = "jit")]
 #[test]
 fn native_cache_identity_depends_on_plan_not_host_storage() {
-    let (program, catalog, _) = setup(0);
+    // Use a distinct predicate so parallel tests cannot prewarm this kernel.
+    let (program, catalog, _) = setup(-13);
     let first = program.bind(&catalog).unwrap();
     let first = first.indexed_window(0, 1, RunLimits::default()).unwrap();
     assert_eq!(first.execution.cache_hit, Some(false));

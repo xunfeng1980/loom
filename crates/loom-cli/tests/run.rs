@@ -190,15 +190,28 @@ fn stream_preflight_rejects_unsupported_plans_before_opening_input() {
         "loom run PROGRAM.substrait",
     );
     reject(run(PAIR, &["--stream"], b""), "requires --input");
+}
 
+#[test]
+fn prefixed_stream_matches_buffered_across_chunks() {
+    let input = include_bytes!("../../../assets/program-distribution/kaitai/packets.bin");
     let prefixed = compile_with_schema(
         "SELECT count(*), avg(temperature), max(temperature) FROM sensor WHERE temperature >= 20",
         include_str!("../../../assets/program-distribution/kaitai/sensor.ksy"),
     )
     .unwrap();
-    let output = run(&prefixed, &["--input", "missing", "--stream"], b"");
-    assert!(!String::from_utf8_lossy(&output.stderr).contains("open missing"));
-    reject(output, "header prefixes");
+    let buffered = run(&prefixed, &["--input", "-"], input);
+    assert!(buffered.status.success(), "{buffered:?}");
+    for chunk in ["1", "2", "31", "1048576"] {
+        let args = ["--input", "-", "--stream", "--chunk-bytes", chunk];
+        let streamed = run(&prefixed, &args, input);
+        assert!(streamed.status.success(), "{streamed:?}");
+        assert_eq!(streamed.stdout, buffered.stdout);
+        reject(
+            run(&prefixed, &args, &input[..input.len() - 1]),
+            "truncated",
+        );
+    }
 }
 
 #[test]
