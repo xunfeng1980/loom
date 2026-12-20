@@ -25,7 +25,10 @@ The host checks both local paths through DuckDB's filesystem. Plan
 validation and JIT preflight precede input I/O. Each execution reads fresh
 bytes and applies `max_steps`, `max_input_bytes`, `max_output_cells`,
 `max_output_bytes` and `max_scratch_bytes`. Defaults match Loom's runtime.
-The input is buffered and subject to the plan ceiling and 64 MiB maximum.
+By default the input is buffered and subject to the plan ceiling and 64 MiB
+maximum. For [streaming global record aggregates](../../docs/duckdb-sql.md#stream-a-record-aggregate),
+pass `stream := true` with a file path and set the total input budget explicitly
+for files above 64 MiB.
 The JIT returns one Arrow C Data batch, copied into DuckDB vectors only
 after successful execution. There is no SQL retry. For a plan with embedded
 virtual rows, omit the second path, e.g. `loom_run('conformance/v1/plans/nullable.substrait')`.

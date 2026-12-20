@@ -61,6 +61,68 @@ class DirectRun(unittest.TestCase):
                 self.query(plan, path, f", {key} := {value}").fetchall()
         self.assertEqual(self.query(plan, path, ", max_steps := 80").fetchall(), [(3, 67.0, 150)])
 
+    def test_stream_global_aggregate_and_fresh_sessions(self):
+        plan = PLANS / "variable.substrait"
+        path = self.tmp / "stream.bin"
+        good = (DATA / "kaitai/variable.bin").read_bytes()
+        path.write_bytes(good)
+        expected = self.query(plan, path).fetchall()
+        for chunk in [1, 3, 65533]:
+            options = f", stream := true, chunk_bytes := {chunk}, max_input_bytes := {len(good)}"
+            self.assertEqual(self.query(plan, path, options).fetchall(), expected)
+        self.db.execute(f"PREPARE agg AS SELECT * FROM loom_run({quote(plan)}, {quote(path)}, "
+                        "stream := true, chunk_bytes := 3)")
+        self.assertEqual(self.db.execute("EXECUTE agg").fetchall(), expected)
+        path.write_bytes(good + good[:-1])
+        with self.assertRaisesRegex(duckdb.Error, "truncated"):
+            self.db.execute("EXECUTE agg").fetchall()
+        path.write_bytes(good * 2)
+        self.assertEqual(self.db.execute("EXECUTE agg").fetchall(), [(6, 67.0, 150)])
+
+    def test_stream_limits_and_preflight(self):
+        plan = PLANS / "variable.substrait"
+        path = DATA / "kaitai/variable.bin"
+        for key, value in [
+            ("max_input_bytes", path.stat().st_size - 1), ("max_record_bytes", 5),
+            ("max_steps", 79), ("max_output_cells", 2), ("max_output_bytes", 0),
+        ]:
+            with self.subTest(key=key), self.assertRaisesRegex(duckdb.Error, "budget|limit"):
+                self.query(plan, path, f", stream := true, {key} := {value}").fetchall()
+        missing = self.tmp / "missing"
+        for options in [", chunk_bytes := 2", ", max_record_bytes := 3", ", stream := NULL",
+                        ", stream := true, chunk_bytes := 0", ", stream := true, max_record_bytes := 0"]:
+            with self.subTest(options=options), self.assertRaises(duckdb.BinderException):
+                self.query(plan, missing, options)
+        with self.assertRaisesRegex(duckdb.Error, "input path"):
+            self.db.execute("SELECT * FROM loom_run(?, stream := true)", [str(plan)])
+        rows = self.tmp / "rows.substrait"
+        subprocess.run([CLI, "compile", DATA / "kaitai/variable.ksy", "-o", rows], check=True)
+        with self.assertRaisesRegex(duckdb.Error, "stream/preflight"):
+            self.query(rows, missing, ", stream := true")
+        explain = self.db.execute(
+            "EXPLAIN SELECT * FROM loom_run(?, ?, stream := true)", [str(plan), str(missing)]
+        ).fetchall()
+        self.assertIn("STREAM", str(explain))
+        self.db.execute(f"PREPARE agg AS SELECT * FROM loom_run({quote(plan)}, {quote(path)}, stream := true)")
+        self.db.execute(f"SET allowed_paths = [{quote(plan)}]")
+        self.db.execute("SET enable_external_access=false")
+        with self.assertRaisesRegex(duckdb.Error, "Permission|disabled"):
+            self.db.execute("EXECUTE agg").fetchall()
+
+    def test_stream_above_buffered_ceiling(self):
+        plan = PLANS / "variable.substrait"
+        path = self.tmp / "large.bin"
+        batch = (DATA / "kaitai/variable.bin").read_bytes() * 10_000
+        with path.open("wb") as output:
+            for _ in range(192):
+                output.write(batch)
+        self.assertGreater(path.stat().st_size, 64 << 20)
+        options = f", max_input_bytes := {path.stat().st_size}, max_steps := {80 * 1_920_000}"
+        with self.assertRaisesRegex(duckdb.Error, "byte budget"):
+            self.query(plan, path, options)
+        result = self.query(plan, path, options + ", stream := true, chunk_bytes := 65533")
+        self.assertEqual(result.fetchall(), [(5_760_000, 67.0, 150)])
+
     def test_sorted_rows_charge_scratch(self):
         sql = self.tmp / "sort.sql"
         sql.write_text("SELECT value FROM input_i32le ORDER BY value")

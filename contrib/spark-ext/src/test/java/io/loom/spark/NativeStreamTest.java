@@ -136,7 +136,7 @@ class NativeStreamTest {
     @Test
     void structuredNativeErrorRetainsPublishedAndCurrentCounts() {
         LoomException failure = LoomException.nativeError(
-                "loom_l2s1_stream_finish", "consumer failed", 3, 0, true, 4, 1, 2, 0, true, false);
+                "loom_l2s1_stream_finish", "consumer failed", 3, 0, false, true, 4, 1, 2, 0, true, false);
 
         PublicationProgress progress = failure.publicationProgress().orElseThrow();
         assertEquals(4, progress.publishedInputRows());

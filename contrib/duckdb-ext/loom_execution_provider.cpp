@@ -37,6 +37,7 @@ constexpr const char *JIT_LIMIT_NAMES[] = {
     "jit_max_input_bytes",
     "jit_max_output_cells",
     "jit_max_output_bytes",
+    "jit_max_scratch_bytes",
 };
 
 string ErrorOrEmpty(const char *text) {
@@ -113,7 +114,8 @@ struct JitBindData : TableFunctionData {
                physical_output_types == other.physical_output_types && limits.max_steps == other.limits.max_steps &&
                limits.max_input_bytes == other.limits.max_input_bytes &&
                limits.max_output_cells == other.limits.max_output_cells &&
-               limits.max_output_bytes == other.limits.max_output_bytes && whole_input == other.whole_input;
+               limits.max_output_bytes == other.limits.max_output_bytes &&
+               limits.max_scratch_bytes == other.limits.max_scratch_bytes && whole_input == other.whole_input;
     }
 };
 
@@ -198,7 +200,7 @@ struct JitGlobalState : GlobalTableFunctionState {
         buffered_input_rows += rows;
     }
 
-    LoomRunLimits RemainingLimits(uint64_t input_bytes) {
+    LoomRunLimits RemainingLimits(uint64_t input_bytes, uint64_t scratch_bytes) {
         std::lock_guard<std::mutex> guard(mutex);
         CheckActive();
         return LoomRunLimits {
@@ -206,7 +208,7 @@ struct JitGlobalState : GlobalTableFunctionState {
             input_bytes,
             remaining_output_cells,
             remaining_output_bytes,
-            128ULL * 1024 * 1024,
+            scratch_bytes,
         };
     }
 
@@ -278,22 +280,15 @@ unique_ptr<FunctionData> JitBind(ClientContext &context, TableFunctionBindInput 
     auto data = make_uniq<JitBindData>();
     data->program = make_shared_ptr<JitProgram>();
     data->input_types = input.input_table_types;
-    for (idx_t i = 0; i < 4; i++) {
+    auto &limits = data->limits;
+    uint64_t *fields[] = {&limits.max_steps, &limits.max_input_bytes, &limits.max_output_cells,
+                          &limits.max_output_bytes, &limits.max_scratch_bytes};
+    static_assert(std::size(fields) == std::size(JIT_LIMIT_NAMES));
+    for (idx_t i = 0; i < std::size(fields); ++i) {
         auto entry = input.named_parameters.find(JIT_LIMIT_NAMES[i]);
-        if (entry == input.named_parameters.end()) {
-            continue;
-        }
-        if (entry->second.IsNull()) {
-            throw BinderException("__loom_jit requires a non-null %s", JIT_LIMIT_NAMES[i]);
-        }
-        auto value = entry->second.GetValue<uint64_t>();
-        switch (i) {
-        case 0: data->limits.max_steps = value; break;
-        case 1: data->limits.max_input_bytes = value; break;
-        case 2: data->limits.max_output_cells = value; break;
-        case 3: data->limits.max_output_bytes = value; break;
-        default: throw InternalException("invalid JIT limit");
-        }
+        if (entry == input.named_parameters.end()) continue;
+        if (entry->second.IsNull()) throw BinderException("__loom_jit requires a non-null %s", entry->first);
+        *fields[i] = entry->second.GetValue<uint64_t>();
     }
     auto &plan = StringValue::Get(input.inputs[1]);
     data->program->handle = loom_l2s1_load(reinterpret_cast<const uint8_t *>(plan.data()), plan.size());
@@ -450,7 +445,7 @@ unique_ptr<OwnedCArray> RunJit(const JitBindData &bind, JitGlobalState &global, 
         input.size(),
         reserved.output_cells,
         reserved.output_bytes,
-        128ULL * 1024 * 1024,
+        bind.limits.max_scratch_bytes,
     };
     auto result = make_uniq<OwnedCArray>();
     LoomBackend actual = LOOM_BACKEND_INTERP;
@@ -473,7 +468,7 @@ unique_ptr<OwnedCArray> RunBufferedJit(const JitBindData &bind, JitGlobalState &
                                         const vector<uint8_t> &input, idx_t input_rows) {
     static const uint8_t empty_input = 0;
     auto bytes = input.empty() ? &empty_input : input.data();
-    auto limits = global.RemainingLimits(input.size());
+    auto limits = global.RemainingLimits(input.size(), bind.limits.max_scratch_bytes);
     auto result = make_uniq<OwnedCArray>();
     LoomBackend actual = LOOM_BACKEND_INTERP;
     auto rc = loom_l2s1_run_carray_backend(bind.program->handle, nullptr, bytes, input.size(), LOOM_BACKEND_JIT,
@@ -639,6 +634,8 @@ struct RunBindData : TableFunctionData {
     shared_ptr<JitProgram> program;
     string plan_path, input_path;
     bool has_input = false;
+    bool stream = false;
+    LoomStreamOptions options {64 * 1024, 1 << 20, MAX_INPUT_BYTES, 0};
     vector<uint8_t> plan;
     vector<LogicalType> types;
     LoomRunLimits limits = DefaultJitLimits();
@@ -658,7 +655,7 @@ struct RunState : GlobalTableFunctionState {
     idx_t offset = 0;
 };
 
-vector<uint8_t> ReadRunFile(ClientContext &context, const string &path, idx_t limit, const char *kind) {
+unique_ptr<FileHandle> OpenRunFile(ClientContext &context, const string &path, const char *kind) {
     // Use the calling connection's filesystem so the external access and
     // allowed-path checks apply on every execution, including prepared SQL.
     if (path.empty() || path.find('\0') != string::npos || path.find("://") != string::npos ||
@@ -671,12 +668,56 @@ vector<uint8_t> ReadRunFile(ClientContext &context, const string &path, idx_t li
     if (file->GetType() != FileType::FILE_TYPE_REGULAR) {
         throw IOException("loom_run[%s] requires a local regular file", kind);
     }
+    return file;
+}
+
+vector<uint8_t> ReadRunFile(ClientContext &context, const string &path, idx_t limit, const char *kind) {
+    auto file = OpenRunFile(context, path, kind);
     auto size = file->GetFileSize();
     if (size > limit) throw IOException("loom_run[%s] exceeds byte budget of %llu", kind, limit);
     vector<uint8_t> bytes(size);
     if (size) file->Read(bytes.data(), size, 0);
     if (file->GetFileSize() != size) throw IOException("loom_run[%s] size changed during read", kind);
     return bytes;
+}
+
+using RunStream = std::unique_ptr<LoomL2S1StreamHandle, decltype(&loom_l2s1_stream_close)>;
+
+RunStream OpenRunStream(const RunBindData &bind) {
+    LoomL2S1StreamHandle *handle = nullptr;
+    auto rc = loom_l2s1_stream_open(bind.program->handle, nullptr, &bind.limits, &bind.options,
+                                    LOOM_BACKEND_JIT, &handle);
+    if (rc != LOOM_L2S1_OK) {
+        throw BinderException("loom_run[stream/preflight]: %s", ErrorOrEmpty(loom_l2s1_last_error()));
+    }
+    return RunStream(handle, &loom_l2s1_stream_close);
+}
+
+void StreamRunFile(ClientContext &context, const RunBindData &bind, OwnedCArray &result) {
+    auto stream = OpenRunStream(bind);
+    auto file = OpenRunFile(context, bind.input_path, "input");
+    auto size = file->GetFileSize();
+    if (size > bind.limits.max_input_bytes) {
+        throw IOException("loom_run[input] exceeds byte budget of %llu", bind.limits.max_input_bytes);
+    }
+    // Open validates chunk_bytes and disables windows. Any unexpected event
+    // during push must abort the session before DuckDB can publish a result.
+    auto reject = [](void *, const LoomStreamEvent *) -> int32_t { return LOOM_L2S1_RUN_ERROR; };
+    vector<uint8_t> bytes(MinValue<idx_t>(bind.options.chunk_bytes, size));
+    for (idx_t offset = 0; offset < size;) {
+        if (context.IsInterrupted()) throw InterruptException();
+        auto count = MinValue<idx_t>(bytes.size(), size - offset);
+        file->Read(bytes.data(), count, offset);
+        if (loom_l2s1_stream_push(stream.get(), bytes.data(), count, reject, nullptr) != LOOM_L2S1_OK) {
+            throw IOException("loom_run[stream/push]: %s", ErrorOrEmpty(loom_l2s1_last_error()));
+        }
+        offset += count;
+    }
+    if (file->GetFileSize() != size) throw IOException("loom_run[input] size changed during read");
+    // Finish consumes the token on every return path. Earlier errors close it via RAII.
+    if (loom_l2s1_stream_finish_carray(stream.release(), &result.array, &result.schema) != LOOM_L2S1_OK) {
+        throw IOException("loom_run[stream/finish]: %s", ErrorOrEmpty(loom_l2s1_last_error()));
+    }
 }
 
 unique_ptr<FunctionData> RunBind(ClientContext &context, TableFunctionBindInput &input,
@@ -697,12 +738,31 @@ unique_ptr<FunctionData> RunBind(ClientContext &context, TableFunctionBindInput 
         if (entry->second.IsNull()) throw BinderException("loom_run requires a non-null %s", entry->first);
         *fields[i] = entry->second.GetValue<uint64_t>();
     }
+    auto stream = input.named_parameters.find("stream");
+    if (stream != input.named_parameters.end()) {
+        if (stream->second.IsNull()) throw BinderException("loom_run requires a non-null stream");
+        data->stream = stream->second.GetValue<bool>();
+    }
+    if (data->stream && !data->has_input) throw BinderException("loom_run streaming requires an input path");
+    auto stream_option = [&](const char *name, uint64_t &value) {
+        auto entry = input.named_parameters.find(name);
+        if (entry == input.named_parameters.end()) return;
+        if (!data->stream) throw BinderException("loom_run %s requires stream := true", name);
+        if (entry->second.IsNull()) throw BinderException("loom_run requires a non-null %s", name);
+        value = entry->second.GetValue<uint64_t>();
+    };
+    stream_option("chunk_bytes", data->options.chunk_bytes);
+    stream_option("max_record_bytes", data->options.max_record_bytes);
+    data->options.max_input_bytes = limits.max_input_bytes;
     data->plan = ReadRunFile(context, data->plan_path, RUN_PLAN_LIMIT, "plan");
     data->program = make_shared_ptr<JitProgram>();
     auto &handle = data->program->handle;
     handle = loom_l2s1_load(data->plan.data(), data->plan.size());
     if (!handle) throw BinderException("loom_run[plan]: %s", ErrorOrEmpty(loom_l2s1_last_error()));
-    if (data->has_input) {
+    if (data->stream) {
+        // Preflight without opening the input. Each execution gets a fresh session.
+        OpenRunStream(*data);
+    } else if (data->has_input) {
         uint64_t ceiling = 0;
         if (loom_l2s1_preflight_buffer(handle, &ceiling) != LOOM_L2S1_OK) {
             throw BinderException("loom_run[preflight]: %s", ErrorOrEmpty(loom_l2s1_last_error()));
@@ -737,22 +797,26 @@ unique_ptr<GlobalTableFunctionState> RunInit(ClientContext &context, TableFuncti
     if (ReadRunFile(context, bind.plan_path, RUN_PLAN_LIMIT, "plan") != bind.plan) {
         throw IOException("loom_run plan changed after binding");
     }
-    vector<uint8_t> bytes;
-    const uint8_t *buffer = nullptr;
-    if (bind.has_input) {
-        bytes = ReadRunFile(context, bind.input_path, bind.limits.max_input_bytes, "input");
-        // A non-null zero-length slice distinguishes an empty file from no grant.
-        static const uint8_t empty = 0;
-        buffer = bytes.empty() ? &empty : bytes.data();
-    }
     auto state = make_uniq<RunState>();
     auto &result = state->result;
-    LoomBackend actual = LOOM_BACKEND_AUTO;
-    auto rc = loom_l2s1_run_carray_backend(bind.program->handle, nullptr, buffer,
-                                           bytes.size(), LOOM_BACKEND_JIT, &bind.limits, &result.array, &result.schema,
-                                           &actual);
-    if (rc != LOOM_L2S1_OK) throw IOException("loom_run[execute]: %s", ErrorOrEmpty(loom_l2s1_last_error()));
-    if (actual != LOOM_BACKEND_JIT) throw InternalException("loom_run expected L2S1 JIT");
+    if (bind.stream) {
+        StreamRunFile(context, bind, result);
+    } else {
+        vector<uint8_t> bytes;
+        const uint8_t *buffer = nullptr;
+        if (bind.has_input) {
+            bytes = ReadRunFile(context, bind.input_path, bind.limits.max_input_bytes, "input");
+            // A non-null zero-length slice distinguishes an empty file from no grant.
+            static const uint8_t empty = 0;
+            buffer = bytes.empty() ? &empty : bytes.data();
+        }
+        LoomBackend actual = LOOM_BACKEND_AUTO;
+        auto rc = loom_l2s1_run_carray_backend(bind.program->handle, nullptr, buffer,
+                                               bytes.size(), LOOM_BACKEND_JIT, &bind.limits, &result.array, &result.schema,
+                                               &actual);
+        if (rc != LOOM_L2S1_OK) throw IOException("loom_run[execute]: %s", ErrorOrEmpty(loom_l2s1_last_error()));
+        if (actual != LOOM_BACKEND_JIT) throw InternalException("loom_run expected L2S1 JIT");
+    }
     ValidateArrowResult(result, bind.types, bind.limits.max_output_cells / bind.types.size());
     return std::move(state);
 }
@@ -781,31 +845,39 @@ bool PreflightFallsBack(const uint8_t *plan_bytes, uintptr_t plan_len) {
     if (!probe.handle) {
         throw BinderException("loom_jit[preflight]: %s", ErrorOrEmpty(loom_l2s1_last_error()));
     }
-    LoomBackend selected = LOOM_BACKEND_AUTO;
-    auto rc = loom_l2s1_preflight(probe.handle, nullptr, LOOM_BACKEND_JIT, &selected);
-    if (rc == 0) {
-        if (selected != LOOM_BACKEND_JIT) {
+    LoomL2S1SupportResult support {};
+    auto rc = loom_l2s1_support(probe.handle, nullptr, LOOM_BACKEND_JIT, &support);
+    if (rc == LOOM_L2S1_OK) {
+        if (support.status != LOOM_L2S1_SUPPORT_SUPPORTED || support.backend != LOOM_BACKEND_JIT) {
             throw InternalException("loom_jit preflight selected a different executor");
         }
         return false;
     }
-    auto message = ErrorOrEmpty(loom_l2s1_last_error());
-    if (rc == LOOM_L2S1_RUN_ERROR && message.rfind("execute/backend_unavailable: ", 0) == 0) {
+    if (rc == LOOM_L2S1_RUN_ERROR && support.status == LOOM_L2S1_SUPPORT_UNSUPPORTED &&
+        support.limitation != LOOM_L2S1_SUPPORT_NONE) {
         return true;
     }
-    throw BinderException("loom_jit[preflight]: %s", message);
+    throw BinderException("loom_jit[preflight]: %s", ErrorOrEmpty(loom_l2s1_last_error()));
 }
 
 } // namespace
 
 unique_ptr<TableRef> TryBindLoomJit(ClientContext &context, TableFunctionBindInput &input,
                                     const uint8_t *plan_bytes, uintptr_t plan_len, const char *native_sql) {
+    auto delegate = [&]() {
+        for (auto name : JIT_LIMIT_NAMES) {
+            if (input.named_parameters.find(name) != input.named_parameters.end()) {
+                throw BinderException("loom_jit[unsupported]: native DuckDB cannot enforce %s", name);
+            }
+        }
+        return BindLoomSelect(context, input, native_sql);
+    };
     LoomSqlResult prepared {};
     auto rc = loom_duckdb_jit_prepare(plan_bytes, plan_len, &prepared);
     std::unique_ptr<uint8_t, FreePlanBytes> bytes(prepared.bytes, FreePlanBytes {prepared.len});
     std::unique_ptr<char, decltype(&loom_free_cstr)> text(prepared.text, &loom_free_cstr);
     if (rc == 1) {
-        return BindLoomSelect(context, input, native_sql);
+        return delegate();
     }
     if (rc != 0 || !bytes || !prepared.len || !text) {
         throw BinderException("loom_jit[prepare]: %s", text ? text.get() : "normalization failed");
@@ -814,14 +886,14 @@ unique_ptr<TableRef> TryBindLoomJit(ClientContext &context, TableFunctionBindInp
     auto output_rc = loom_duckdb_jit_output_types(plan_bytes, plan_len, &output_types);
     std::unique_ptr<char, decltype(&loom_free_cstr)> output_text(output_types.text, &loom_free_cstr);
     if (output_rc == 1) {
-        return BindLoomSelect(context, input, native_sql);
+        return delegate();
     }
     if (output_rc != 0 || !output_text) {
         throw BinderException("loom_jit[prepare]: unable to map original output types");
     }
     auto output_descriptors = string(output_text.get());
     if (PreflightFallsBack(bytes.get(), prepared.len)) {
-        return BindLoomSelect(context, input, native_sql);
+        return delegate();
     }
 
     Parser parser(context.GetParserOptions());
@@ -864,9 +936,13 @@ void RegisterLoomExecutionProvider(ExtensionLoader &loader) {
     TableFunctionSet runs("loom_run");
     TableFunction run("loom_run", {LogicalType::VARCHAR}, RunScan, RunBind, RunInit);
     for (const auto name : RUN_LIMIT_NAMES) run.named_parameters[name] = LogicalType::UBIGINT;
-    run.to_string = [](TableFunctionToStringInput &) {
+    run.named_parameters["stream"] = LogicalType::BOOLEAN;
+    run.named_parameters["chunk_bytes"] = LogicalType::UBIGINT;
+    run.named_parameters["max_record_bytes"] = LogicalType::UBIGINT;
+    run.to_string = [](TableFunctionToStringInput &input) {
         InsertionOrderPreservingMap<string> result;
-        result["Function"] = "LOOM_RUN (L2S1_JIT)";
+        auto stream = input.bind_data && input.bind_data->Cast<RunBindData>().stream;
+        result["Function"] = stream ? "LOOM_RUN (L2S1_JIT STREAM)" : "LOOM_RUN (L2S1_JIT)";
         return result;
     };
     runs.AddFunction(run);

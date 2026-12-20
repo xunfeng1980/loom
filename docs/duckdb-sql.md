@@ -77,6 +77,13 @@ without executing its input SQL. No community Substrait extension is required.
 | `loom_plan_bytes(blob, tables := [...])` | Checks a Plan in memory. This entry point takes no file input and works with external access disabled. |
 | [Ordinary SQL audit](../contrib/duckdb-ext/README.md) | Logs the decision. DuckDB executes its original statement even on denial. |
 
+With the JIT extension, `loom_query`, `loom_plan` and `loom_plan_bytes` may
+delegate an unsupported plan to DuckDB during planning. Supplying any of
+`jit_max_steps`, `jit_max_input_bytes`, `jit_max_output_cells`,
+`jit_max_output_bytes` or `jit_max_scratch_bytes` requires JIT, even for zero
+or a value equal to the default. DuckDB cannot enforce these Loom budgets.
+Load, authorization and execution failures never cause delegation.
+
 Export requires a trusted caller with catalog and filesystem access.
 A file carries no grants or result rows. It may contain schema names and
 sensitive literals. Keep the outer SQL, grants, destination path and
@@ -122,6 +129,31 @@ The test decodes each export independently and runs `loom verify-plan`
 with full grants and one grant removed. This measures correctness.
 The [audit timings](../contrib/duckdb-ext/README.md#local-results-on-macos-arm64)
 exclude replay.
+
+## Stream a record aggregate
+
+The LLVM build supports opt-in streaming for `loom_run` with a local file
+and a global record aggregate. This example returns `(3, 67.0, 150)` even
+when the three-byte reads split records across chunks.
+
+```sql
+SELECT * FROM loom_run('conformance/v1/plans/variable.substrait',
+                       'assets/program-distribution/kaitai/variable.bin',
+                       stream := true, chunk_bytes := 3,
+                       max_record_bytes := 35, max_input_bytes := 1024);
+```
+
+The default chunk is 64 KiB (maximum 16 MiB). The per-record limit defaults
+to 1 MiB (maximum 64 MiB). Both must be positive and require streaming.
+`max_input_bytes` defaults to 64 MiB and can be raised for streams. Steps,
+input and output budgets apply to the entire execution. Adjust `max_steps`
+for larger files. The default buffered path retains its 64 MiB ceiling.
+
+Binding checks stream support without opening the data file. Each execution
+rechecks the plan and file permissions, opens a fresh session and reads
+bounded chunks. DuckDB receives a single Arrow C Data batch at EOF. A
+truncated tail or budget failure publishes no rows. Row windows, full-row
+projections and plans requiring the total file length fail preflight.
 
 ## Inspect an MP4 through trusted SQL fallback
 

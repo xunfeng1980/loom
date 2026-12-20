@@ -10,6 +10,7 @@ extern "C" {
 #endif
 
 #define LOOM_L2S1_OK 0
+#define LOOM_L2S1_RUN_ERROR 3
 
 typedef struct LoomL2S1Handle LoomL2S1Handle;
 typedef struct LoomL2S1StreamHandle LoomL2S1StreamHandle;
