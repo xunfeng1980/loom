@@ -280,7 +280,7 @@ public final class SparkPlanRunner {
             protobuf = toProtobuf(query, namedTable);
         } catch (UnsupportedOperationException failure) {
             if (backend == NativeProgram.Backend.AUTO) {
-                return sparkNative(query, null, failure);
+                return sparkNative(query, null, failure, SupportComponent.NORMALIZER);
             }
             throw failure;
         }
@@ -290,7 +290,7 @@ public final class SparkPlanRunner {
             program = planLoom(protobuf, Optional.of(namedTable), backend);
         } catch (LoomException failure) {
             if (backend == NativeProgram.Backend.AUTO) {
-                return sparkNative(query, protobuf, failure);
+                return sparkNative(query, protobuf, failure, failure.supportComponent());
             }
             throw failure;
         }
@@ -306,7 +306,8 @@ public final class SparkPlanRunner {
                     loom,
                     query,
                     Provider.LOOM_JIT,
-                    null);
+                    null,
+                    SupportComponent.NONE);
         }
     }
 
@@ -364,11 +365,15 @@ public final class SparkPlanRunner {
     }
 
     private static Execution sparkNative(
-            Dataset<Row> query, byte[] protobuf, RuntimeException failure) {
+            Dataset<Row> query,
+            byte[] protobuf,
+            RuntimeException failure,
+            SupportComponent fallbackComponent) {
         String reason = failure.getMessage() == null
                 ? failure.getClass().getSimpleName()
                 : failure.getMessage();
-        return new Execution(protobuf, null, null, query, Provider.SPARK_NATIVE, reason);
+        return new Execution(
+                protobuf, null, null, query, Provider.SPARK_NATIVE, reason, fallbackComponent);
     }
 
     private byte[] packNamedTableInput(ReadRel read, String tableName, RunLimits limits) {
@@ -966,19 +971,24 @@ public final class SparkPlanRunner {
             Dataset<Row> loom,
             Dataset<Row> sparkNative,
             Provider provider,
-            String fallbackReason) {
+            String fallbackReason,
+            SupportComponent fallbackComponent) {
         public Execution {
             Objects.requireNonNull(sparkNative, "sparkNative");
             Objects.requireNonNull(provider, "provider");
+            Objects.requireNonNull(fallbackComponent, "fallbackComponent");
             if (provider == Provider.LOOM_JIT) {
                 Objects.requireNonNull(protobuf, "protobuf");
                 Objects.requireNonNull(arrowIpc, "arrowIpc");
                 Objects.requireNonNull(loom, "loom");
-                if (fallbackReason != null) {
-                    throw new IllegalArgumentException("Loom JIT execution has no fallback reason");
+                if (fallbackReason != null || fallbackComponent != SupportComponent.NONE) {
+                    throw new IllegalArgumentException("Loom JIT execution has no fallback diagnostic");
                 }
             } else {
                 Objects.requireNonNull(fallbackReason, "fallbackReason");
+                if (fallbackComponent == SupportComponent.NONE) {
+                    throw new IllegalArgumentException("Spark native fallback requires a support component");
+                }
             }
         }
 
@@ -989,7 +999,7 @@ public final class SparkPlanRunner {
         public String explain() {
             return provider == Provider.LOOM_JIT
                     ? "Loom JIT: whole-plan execution"
-                    : "Spark native: " + fallbackReason;
+                    : "Spark native (" + fallbackComponent.wireName() + "): " + fallbackReason;
         }
     }
 }

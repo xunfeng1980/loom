@@ -1,3 +1,5 @@
+#[cfg(feature = "jit")]
+use crate::scalar;
 use crate::{builder::PORTABLE_PRODUCER, Error, Result, Stage};
 use loom_ir_core::execution::StaticBounds;
 pub use loom_sql::distribution::{StreamEnd, StreamOptions};
@@ -110,7 +112,7 @@ impl Default for RunLimits {
             max_input_bytes: 64 << 20,
             max_output_cells: limits.max_cells,
             max_output_bytes: limits.max_bytes,
-            max_scratch_bytes: 0,
+            max_scratch_bytes: limits.max_scratch_bytes,
         }
     }
 }
@@ -124,6 +126,7 @@ impl RunLimits {
             max_sort_rows: self.max_output_cells,
             max_cells: self.max_output_cells,
             max_bytes: self.max_output_bytes,
+            max_scratch_bytes: self.max_scratch_bytes,
         }
     }
 }
@@ -746,10 +749,22 @@ impl BoundProgram<'_> {
     /// Resolve backend support without executing input or reading local files.
     /// Auto returns the concrete backend that execution would select.
     pub fn preflight(&self, backend: Backend) -> Result<Backend> {
-        let prepared = self.runtime.prepare(backend.portable()).map_err(|error| {
-            Error::new(Stage::Execute, "backend_unavailable", format!("{error:#}"))
-        })?;
-        Ok(Backend::from_portable(prepared.backend()))
+        match self.runtime.prepare(backend.portable()) {
+            Ok(prepared) => Ok(Backend::from_portable(prepared.backend())),
+            Err(error) => {
+                #[cfg(feature = "jit")]
+                if backend != Backend::Interpreter
+                    && scalar::preflight_fixed_sum(&self.encoded).is_ok()
+                {
+                    return Ok(Backend::Jit);
+                }
+                Err(Error::new(
+                    Stage::Execute,
+                    "backend_unavailable",
+                    format!("{error:#}"),
+                ))
+            }
+        }
     }
 
     pub fn run(&self, limits: &RunLimits) -> Result<Vec<Vec<Cell>>> {
@@ -766,9 +781,29 @@ impl BoundProgram<'_> {
         limits: &RunLimits,
         policy: &HostPolicy,
     ) -> Result<Execution> {
-        let prepared = self.runtime.prepare(backend.portable()).map_err(|error| {
-            Error::new(Stage::Execute, "backend_unavailable", format!("{error:#}"))
-        })?;
+        let prepared = match self.runtime.prepare(backend.portable()) {
+            Ok(prepared) => Some(prepared),
+            Err(error) => {
+                #[cfg(feature = "jit")]
+                if backend != Backend::Interpreter
+                    && scalar::preflight_fixed_sum(&self.encoded).is_ok()
+                {
+                    None
+                } else {
+                    return Err(Error::new(
+                        Stage::Execute,
+                        "backend_unavailable",
+                        format!("{error:#}"),
+                    ));
+                }
+                #[cfg(not(feature = "jit"))]
+                return Err(Error::new(
+                    Stage::Execute,
+                    "backend_unavailable",
+                    format!("{error:#}"),
+                ));
+            }
+        };
         policy
             .authorize(&self.runtime)
             .map_err(|error| Error::new(Stage::BindInput, "policy_denied", format!("{error:#}")))?;
@@ -785,14 +820,37 @@ impl BoundProgram<'_> {
         if input.is_some_and(|bytes| bytes.len() > max_input_bytes) {
             return Err(input_budget("input exceeds RunLimits.max_input_bytes"));
         }
-        let execution = prepared
-            .run_authorized(input, &limits.portable(), policy)
-            .map_err(|error| execution_error(&format!("{error:#}")))?;
-        Ok(Execution {
-            rows: execution.rows,
-            backend: Backend::from_portable(execution.backend),
-            cache_hit: execution.cache_hit,
-        })
+        let execution = if let Some(prepared) = prepared {
+            let execution = prepared
+                .run_authorized(input, &limits.portable(), policy)
+                .map_err(|error| execution_error(&format!("{error:#}")))?;
+            Execution {
+                rows: execution.rows,
+                backend: Backend::from_portable(execution.backend),
+                cache_hit: execution.cache_hit,
+            }
+        } else {
+            #[cfg(feature = "jit")]
+            {
+                let input = input.ok_or_else(|| {
+                    Error::new(
+                        Stage::BindInput,
+                        "missing_input",
+                        "missing RecordInput bytes",
+                    )
+                })?;
+                let execution = scalar::run_fixed_sum(&self.encoded, input, &limits.portable())
+                    .map_err(|error| execution_error(&error))?;
+                Execution {
+                    rows: execution.rows,
+                    backend: Backend::Jit,
+                    cache_hit: execution.cache_hit,
+                }
+            }
+            #[cfg(not(feature = "jit"))]
+            unreachable!("fixed SUM requires the JIT feature")
+        };
+        Ok(execution)
     }
 
     pub fn stream(
@@ -1225,6 +1283,11 @@ fn replace_read(
             Some(RelType::Sort(sort)) => {
                 current = sort.input.as_deref_mut().ok_or_else(|| {
                     Error::validate("invalid_relation", "SortRel is missing its input")
+                })?;
+            }
+            Some(RelType::Fetch(fetch)) => {
+                current = fetch.input.as_deref_mut().ok_or_else(|| {
+                    Error::validate("invalid_relation", "FetchRel is missing its input")
                 })?;
             }
             _ => {

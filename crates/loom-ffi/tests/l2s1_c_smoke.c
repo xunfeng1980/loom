@@ -59,6 +59,12 @@ int main(int argc, char **argv) {
       64 * 1024 * 1024,
       0,
   };
+  LoomL2S1SupportResult support;
+  CHECK(loom_l2s1_support(handle, table_name, LOOM_BACKEND_AUTO, &support) == LOOM_L2S1_OK);
+  CHECK(support.status == LOOM_L2S1_SUPPORT_SUPPORTED);
+  CHECK(support.backend == LOOM_BACKEND_JIT);
+  CHECK(support.limitation == LOOM_L2S1_SUPPORT_NONE);
+
   uint8_t *ipc = (uint8_t *)1;
   uintptr_t ipc_len = 1;
   if (argc == 2) {

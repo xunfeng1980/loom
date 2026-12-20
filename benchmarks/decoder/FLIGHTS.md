@@ -1,5 +1,9 @@
 # Reusing a physical decoder across files in DuckDB
 
+> Historical experiment: the `physical` ExecutionEngine currently returns
+> `UNSUPPORTED`; the commands and measurements below do not represent a
+> currently executable JIT backend.
+
 The [direct DuckDB output backend](DUCKDB.md) adds two scans to the comparison, with and without verified batch reuse. The five-path measurements below record the earlier buffered implementation.
 
 ## Reproduce

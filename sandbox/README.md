@@ -1,4 +1,4 @@
-# Sensor interpreter in Docker
+# Sensor worker in Docker
 
 The host runs `loom execute --sandbox` for the existing [three-step
 plan](../assets/sensor-report/README.md). The agent supplies `task.json` and a sibling
@@ -46,18 +46,23 @@ target/release/loom execute --sandbox \
    worker. Input is the eight-byte snapshot followed by a canonical
    Substrait L2S1 plan (up to 64 KiB) and EOF. The worker loads the plan through
    `substrait-l2core`, verifies the sensor record layout and output shape again,
-   then runs it on the portable interpreter without SQL/YAML parsers. No host
-   path, policy, target or credential is part of this protocol.
+   then requests portable execution without SQL/YAML parsers. The current
+   portable-only worker has no JIT or host-native execution backend, so a valid
+   computation returns `E` with `backend_unavailable`; the worker currently
+   demonstrates validation and fail-closed isolation, not successful sensor
+   computation. No host path, policy, target or credential is part of this
+   protocol.
 4. The broker accepts one byte followed by EOF and a successful exit.
    `O` and `A` are candidate statuses. `V`, `S` and `E` report invalid status,
-   invalid output shape and interpreter failure. Extra bytes or any other
+   invalid output shape and execution failure (including no available backend).
+   Extra bytes or any other
    response fail the task. The host recomputes the sensor rule from the same
    snapshot, checks the release policy and constructs its own POST body.
    The request budget applies to one invocation. HTTP failure can still mean
    delivery. The optional `sandbox_ms` audit field measures the whole worker
    call including Docker startup, IPC and exit.
 
-This isolates the interpreter in a trusted-host experiment. The host still
+This isolates plan validation in a trusted-host experiment. The host still
 parses untrusted tasks and Substrait plans. Keep the staged directories stable, and do
 not give an agent host shell or Docker access. The kernel, Docker daemon,
 image and host broker are trusted. The worker has no general shell, HTTP

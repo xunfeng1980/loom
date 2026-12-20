@@ -1,5 +1,6 @@
 //! An optional single-loop backend. Lower only the validated local profile.
 //! The SQL parser never accepts native code, LLVM text or symbol names.
+mod decode;
 mod emit;
 mod engine;
 mod group;
@@ -7,6 +8,7 @@ mod record;
 mod sort;
 mod stream;
 mod variable;
+pub use decode::DecodeKernel;
 pub(crate) use stream::Stream;
 #[cfg(feature = "duckdb-native")]
 mod vectors;
@@ -55,8 +57,7 @@ enum Layout {
     Values(usize),
     Records(FixedLayout),
     Variable(variable::Cursor),
-    Words(usize, Option<program::Program>),
-    Delta(Option<program::Program>),
+    Decode(decode::Layout, Option<program::Program>),
 }
 
 fn scan(q: &Query, rel: &Rel, e: &mut Emitter) -> Result<(Layout, Vec<Slot>)> {
@@ -102,54 +103,8 @@ fn scan(q: &Query, rel: &Rel, e: &mut Emitter) -> Result<(Layout, Vec<Slot>)> {
                 (None, Some(p)) => (p.first.as_slice(), p.next.as_slice()),
                 _ => return Err(Unsupported.into()),
             };
-            if cfg!(target_endian = "big") {
-                return Err(Unsupported.into());
-            }
-            if first == next {
-                let (width, ty, extend) = match first {
-                    [Op::ReadI8] => (1, "i8", "sext"),
-                    [Op::ReadU8] => (1, "i8", "zext"),
-                    [Op::ReadI16Le] => (2, "i16", "sext"),
-                    [Op::ReadI32Le] => (4, "i32", "sext"),
-                    _ => return Err(Unsupported.into()),
-                };
-                // Constant element width, exactly one verified load per row.
-                let addr = e.temp(format!("getelementptr {ty}, ptr %data, i64 %i"));
-                let word = e.temp(format!("load {ty}, ptr {addr}, align 1"));
-                let value = e.temp(format!("{extend} {ty} {word} to i64"));
-                return Ok((Layout::Words(width, pinned), vec![Slot::int(value)]));
-            }
-            // Row zero uses the seed. Its load at offset 3 is the last
-            // header byte and is ignored. All later offsets are in [4,len).
-            if first != [Op::ReadI32Le] || next.iter().filter(|&&op| op == Op::ReadI8).count() != 1
-            {
-                return Err(Unsupported.into());
-            }
-            let first = e.test("eq", "%i", "0");
-            let offset = e.temp("add i64 %i, 3".into());
-            let addr = e.temp(format!("getelementptr i8, ptr %data, i64 {offset}"));
-            let byte = e.temp(format!("load i8, ptr {addr}, align 1"));
-            let delta = e.temp(format!("sext i8 {byte} to i64"));
-            let active = e.test("ne", "%i", "0");
-            let mut stack: Vec<String> = vec![];
-            for op in next {
-                let v = match op {
-                    Op::Previous => "%prev".into(),
-                    Op::ReadI8 => delta.clone(),
-                    Op::Add | Op::Sub => {
-                        let b = stack.pop().context("missing right operand")?;
-                        let a = stack.pop().context("missing left operand")?;
-                        e.math(if *op == Op::Add { "add" } else { "sub" }, &a, &b, &active)
-                    }
-                    _ => return Err(Unsupported.into()),
-                };
-                stack.push(v)
-            }
-            let [next] = stack.as_slice() else {
-                bail!("invalid decoder stack")
-            };
-            let v = e.choose(&first, "%seed", next);
-            Ok((Layout::Delta(pinned), vec![Slot::int(v)]))
+            let (layout, field) = decode::scan(first, next, e, None)?;
+            Ok((Layout::Decode(layout, pinned), vec![field]))
         }
         _ => Err(Unsupported.into()),
     }
@@ -237,19 +192,11 @@ fn bind<'a>(
                 .min(program::MAX_ROWS as usize);
             Ok((Source::Bytes(data), capacity))
         }
-        Layout::Words(width, pinned) => {
+        Layout::Decode(layout, pinned) => {
             let (data, rows) = input(q, pinned.as_ref())?;
             ensure!(
-                rows.checked_mul(*width) == Some(data.len()),
-                "invalid word input size"
-            );
-            Ok((Source::Words(data), rows))
-        }
-        Layout::Delta(pinned) => {
-            let (data, rows) = input(q, pinned.as_ref())?;
-            ensure!(
-                rows > 0 && data.len() == rows + 3,
-                "invalid delta input size"
+                rows > 0 && layout.head.checked_add((rows - 1) * layout.stride) == Some(data.len()),
+                "invalid decoder input size"
             );
             Ok((Source::Bytes(data), rows))
         }
@@ -544,12 +491,8 @@ fn preflight_with(q: &Query, allow_bigint: bool) -> Result<Kernel> {
     }
     let mut start = String::new();
     let mut phis = String::new();
-    if matches!(layout, Layout::Delta(_)) {
-        start.push_str("  %head = load i32, ptr %data, align 1\n  %seed = sext i32 %head to i64\n");
-        phis.push_str(&format!(
-            "  %prev = phi i64 [ %seed, %entry ], [ {}, %latch ]\n",
-            fields[0].value
-        ));
+    if let Layout::Decode(decode, _) = &layout {
+        phis.push_str(&decode.phis);
     }
     let mut live = "true".to_string();
     for node in stages.into_iter().rev() {
@@ -841,24 +784,49 @@ pub(super) fn run(q: &Query, limits: &Limits) -> Result<Execution> {
         let stride = width
             .checked_add(kernel.averages.len())
             .context("group stride overflow")?;
-        let bytes_per_group = stride.checked_mul(8).context("group size overflow")?;
+        let words_per_group = stride
+            .checked_add(group::INDEX_WORDS_PER_GROUP)
+            .and_then(|words| words.checked_add(if kernel.sorted { stride } else { 0 }))
+            .context("group stride overflow")?;
+        let bytes_per_group = words_per_group
+            .checked_mul(8)
+            .context("group size overflow")?;
         let available = limits
             .max_bytes
             .saturating_sub(source_bytes)
             .saturating_sub(group::METADATA * 8);
         capacity = capacity.min(available / bytes_per_group);
+        let auxiliary_words = group::INDEX_WORDS_PER_GROUP + if kernel.sorted { stride } else { 0 };
+        let scratch_capacity = limits.max_scratch_bytes / 8 / auxiliary_words;
+        ensure!(
+            rows == 0 || scratch_capacity != 0,
+            "scratch byte budget exceeded"
+        );
+        capacity = capacity.min(scratch_capacity);
     }
     let size = if grouped {
-        capacity
-            .checked_mul(width + kernel.averages.len())
-            .and_then(|size| size.checked_add(group::METADATA))
+        let stride = width + kernel.averages.len();
+        group::scratch_words(capacity, stride)
+            .and_then(|size| {
+                size.checked_add(if kernel.sorted {
+                    sort::auxiliary_words(capacity, stride)?
+                } else {
+                    0
+                })
+            })
             .context("output size overflow")?
     } else if aggregate {
         width + kernel.averages.len()
     } else {
-        let size = rows
-            .checked_mul(width + 1)
-            .context("output size overflow")?;
+        let stride = width + 1;
+        let size = rows.checked_mul(stride).context("output size overflow")?;
+        let size = if kernel.sorted {
+            let auxiliary = sort::auxiliary_words(rows, stride).context("output size overflow")?;
+            size.checked_add(auxiliary)
+                .context("output size overflow")?
+        } else {
+            size
+        };
         if kernel.post {
             size.checked_add(sort::ROW_METADATA)
                 .context("output size overflow")?
@@ -874,6 +842,28 @@ pub(super) fn run(q: &Query, limits: &Limits) -> Result<Execution> {
         scratch <= limits.max_bytes,
         "materialization byte budget exceeded"
     );
+    let retained_words = if grouped {
+        group::index_words(capacity)
+            .and_then(|words| {
+                words.checked_add(if kernel.sorted {
+                    sort::auxiliary_words(capacity, width + kernel.averages.len())?
+                } else {
+                    0
+                })
+            })
+            .context("scratch size overflow")?
+    } else if !aggregate && kernel.sorted {
+        sort::auxiliary_words(rows, width + 1).context("scratch size overflow")?
+    } else {
+        0
+    };
+    let retained_scratch = retained_words
+        .checked_mul(8)
+        .context("scratch size overflow")?;
+    ensure!(
+        retained_scratch <= limits.max_scratch_bytes,
+        "scratch byte budget exceeded"
+    );
     let mut out = if grouped {
         let mut out = vec![0_i64; size];
         out[0] = if rows == 0 { 0 } else { capacity as i64 };
@@ -885,7 +875,9 @@ pub(super) fn run(q: &Query, limits: &Limits) -> Result<Execution> {
         vec![0_i64; size]
     };
     if kernel.post && !aggregate {
-        out[rows * (width + 1)] = (limits.max_steps - rows).min(i64::MAX as usize) as i64;
+        let metadata = sort::metadata_offset(rows, width + 1, kernel.sorted)
+            .context("output metadata offset overflow")?;
+        out[metadata] = (limits.max_steps - rows).min(i64::MAX as usize) as i64;
     }
     let hit = if let (Layout::Variable(layout), Source::Bytes(data)) = (&kernel.layout, &source) {
         let mut budget = variable::Budget {
@@ -926,8 +918,11 @@ fn finish(
     let stride = width + kernel.averages.len();
     let groups = if grouped {
         let groups = usize::try_from(out[2]).context("invalid native group count")?;
+        let capacity = usize::try_from(out[0]).context("invalid native group capacity")?;
+        let data_end =
+            group::index_offset(capacity, stride).context("invalid native group layout")?;
         ensure!(
-            groups <= (out.len() - group::METADATA) / stride,
+            groups <= capacity && data_end <= out.len(),
             "invalid native group count"
         );
         groups
@@ -942,10 +937,9 @@ fn finish(
     let row_count = if kernel.post && !aggregate {
         let count = usize::try_from(*out.last().context("missing native row count")?)
             .context("invalid native row count")?;
-        ensure!(
-            count <= (out.len() - sort::ROW_METADATA) / (width + 1),
-            "invalid native row count"
-        );
+        let storage_words = out.len() - sort::ROW_METADATA;
+        let storage_rows = storage_words / (width + 1) / if kernel.sorted { 2 } else { 1 };
+        ensure!(count <= storage_rows, "invalid native row count");
         count
     } else {
         usize::MAX
@@ -1051,7 +1045,7 @@ mod tests {
     use substrait_prost::Plan;
 
     #[test]
-    fn unsupported_fold_steps_are_rejected_even_for_seed_only_input() -> Result<()> {
+    fn verified_fold_steps_are_supported_even_for_seed_only_input() -> Result<()> {
         use Op::*;
         let template = Plan::decode(&include_bytes!("../../tests/fixtures/analyze.substrait")[..])?;
         for next in [
@@ -1064,9 +1058,18 @@ mod tests {
             plan.version = template.version.clone();
             plan.execution_behavior = template.execution_behavior;
             let program = Program::load(&plan.encode_to_vec())?;
-            assert!(program.prepare(Backend::Jit).is_err());
-            let error = program.prepare(Backend::Auto).unwrap_err();
-            assert!(error.to_string().contains("backend_unavailable"));
+            program.prepare(Backend::Jit)?;
+            program.prepare(Backend::Auto)?;
+            let stride: usize = next
+                .iter()
+                .map(|op| match op {
+                    ReadI16Le => 2,
+                    ReadI8 | ReadU8 => 1,
+                    _ => 0,
+                })
+                .sum();
+            let data = [7i32.to_le_bytes().as_slice(), &vec![1; stride * 2]].concat();
+            assert_eq!(program.run(Some(&data), &Limits::default())?.len(), 3);
         }
         Ok(())
     }

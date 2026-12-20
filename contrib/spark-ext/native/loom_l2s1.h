@@ -1,6 +1,7 @@
 #ifndef LOOM_SPARK_L2S1_H
 #define LOOM_SPARK_L2S1_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -19,6 +20,21 @@ typedef enum LoomBackend {
     LOOM_BACKEND_AUTO = 2
 } LoomBackend;
 
+typedef enum LoomL2S1SupportStatus {
+    LOOM_L2S1_SUPPORT_SUPPORTED = 0,
+    LOOM_L2S1_SUPPORT_DISABLED = 1,
+    LOOM_L2S1_SUPPORT_UNSUPPORTED = 2,
+    LOOM_L2S1_SUPPORT_ERROR = 3
+} LoomL2S1SupportStatus;
+
+typedef enum LoomL2S1SupportComponent {
+    LOOM_L2S1_SUPPORT_NONE = 0,
+    LOOM_L2S1_SUPPORT_CORE = 1,
+    LOOM_L2S1_SUPPORT_NORMALIZER = 2,
+    LOOM_L2S1_SUPPORT_PHYSICAL_INPUT = 3,
+    LOOM_L2S1_SUPPORT_OUTPUT = 4
+} LoomL2S1SupportComponent;
+
 typedef enum LoomStreamEventKind {
     LOOM_STREAM_WINDOW = 0,
     LOOM_STREAM_END = 1
@@ -31,6 +47,21 @@ typedef struct LoomRunLimits {
     uint64_t max_output_bytes;
     uint64_t max_scratch_bytes;
 } LoomRunLimits;
+
+typedef struct LoomL2S1SupportResult {
+    LoomL2S1SupportStatus status;
+    LoomBackend backend;
+    LoomL2S1SupportComponent limitation;
+} LoomL2S1SupportResult;
+
+typedef struct LoomPublicationProgress {
+    uint64_t published_input_rows;
+    uint64_t published_output_rows;
+    uint64_t current_window_input_rows;
+    uint64_t current_window_output_rows;
+    bool current_window_input_known;
+    bool current_window_output_known;
+} LoomPublicationProgress;
 
 typedef struct LoomStreamOptions {
     uint64_t chunk_bytes;
@@ -78,6 +109,11 @@ int32_t loom_l2s1_preflight(
     const char *table,
     LoomBackend backend,
     LoomBackend *out_backend);
+int32_t loom_l2s1_support(
+    const LoomL2S1Handle *handle,
+    const char *table,
+    LoomBackend backend,
+    LoomL2S1SupportResult *out_support);
 int32_t loom_l2s1_stream_open(
     const LoomL2S1Handle *handle,
     const char *table,
@@ -91,8 +127,20 @@ int32_t loom_l2s1_stream_push(
     size_t input_len,
     LoomStreamEmit emit,
     void *context);
+int32_t loom_l2s1_stream_push_progress(
+    const LoomL2S1StreamHandle *handle,
+    const uint8_t *input,
+    size_t input_len,
+    LoomStreamEmit emit,
+    void *context,
+    LoomPublicationProgress *out_progress);
 int32_t loom_l2s1_stream_finish(
     LoomL2S1StreamHandle *handle, LoomStreamEmit emit, void *context);
+int32_t loom_l2s1_stream_finish_progress(
+    LoomL2S1StreamHandle *handle,
+    LoomStreamEmit emit,
+    void *context,
+    LoomPublicationProgress *out_progress);
 void loom_l2s1_stream_close(LoomL2S1StreamHandle *handle);
 void loom_l2s1_close(LoomL2S1Handle *handle);
 const char *loom_l2s1_last_error(void);

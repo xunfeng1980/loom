@@ -11,13 +11,13 @@ use arrow_schema::DataType;
 #[cfg(feature = "jit")]
 use loom_ffi::indexed_scan::{
     loom_index_close, loom_index_read, loom_index_read_jit, loom_index_read_jit_usage,
-    LoomIndexJitUsage,
+    loom_index_read_jit_usage_progress, LoomIndexJitUsage,
 };
 use loom_ffi::indexed_scan::{loom_index_open_jit, LoomIndex};
 #[cfg(feature = "jit")]
 use loom_ffi::l2s1::l2s1_carray::loom_l2s1_free_carray;
 #[cfg(feature = "jit")]
-use loom_ffi::l2s1::LoomRunLimits;
+use loom_ffi::l2s1::{LoomPublicationProgress, LoomRunLimits};
 use loom_ffi::sidecar::{compute_chunk_hash, SidecarOverlay};
 use loom_ir_core::indexed::{Field, Group, Kind, Plan, Span};
 #[cfg(feature = "jit")]
@@ -661,10 +661,31 @@ fn jit_execution_overflow_publishes_no_native_fallback_rows() {
         assert_eq!(loom_l2s1_free_carray(&mut array, &mut schema), 0);
     }
 
-    let (status, array, schema) = unsafe { run_jit(index, 1, 1) };
+    let mut array = FFI_ArrowArray::empty();
+    let mut schema = FFI_ArrowSchema::empty();
+    let mut usage = LoomIndexJitUsage::default();
+    let mut progress = LoomPublicationProgress::default();
+    let status = unsafe {
+        loom_index_read_jit_usage_progress(
+            index,
+            1,
+            1,
+            &limits(),
+            &mut array,
+            &mut schema,
+            &mut usage,
+            &mut progress,
+        )
+    };
     assert_eq!(status, EXECUTION_FAILED);
     assert!(array.release.is_none());
     assert!(schema.release.is_none());
+    assert_eq!(usage, LoomIndexJitUsage::default());
+    assert_eq!(progress.published_input_rows, 1);
+    assert_eq!(progress.published_output_rows, 1);
+    assert!(progress.current_window_input_known);
+    assert_eq!(progress.current_window_input_rows, 1);
+    assert!(!progress.current_window_output_known);
     unsafe {
         assert_eq!(
             loom_l2s1_free_carray(std::ptr::null_mut(), &mut output_schema),

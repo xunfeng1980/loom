@@ -1,5 +1,12 @@
 # Four-way physical decoder comparison
 
+> **Current status:** the recorded native-JIT numbers below are historical. The
+> experimental `physical` ExecutionEngine is disabled because LLVM/MLIR 22
+> crashes while combining static MLIR with the production shared LLVM. The
+> benchmark still compiles with `loom-ffi/physical`, but native-JIT execution
+> returns `UNSUPPORTED`; the commands below do not reproduce the JIT numbers
+> until that toolchain issue is fixed.
+
 [DuckDB vector output and matched SQL measurements](DUCKDB.md) compare the buffered JIT with the direct DuckDB JIT backend.
 
 For the flight SQL benchmark, cache lifecycle, and SIMD results see

@@ -169,7 +169,7 @@ impl VerifiedKernel {
         self.encoding
     }
 
-    #[cfg(feature = "jit")]
+    #[cfg(feature = "physical")]
     pub(crate) fn instructions(&self) -> &[Op] {
         &self.code
     }
@@ -203,7 +203,7 @@ impl<'a> Program<'a> {
     pub fn output_len(&self) -> usize {
         self.output_len
     }
-    #[cfg(feature = "jit")]
+    #[cfg(feature = "physical")]
     pub(crate) fn operands(&self) -> (&[u8], &[Args]) {
         (self.input, &self.args)
     }

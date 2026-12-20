@@ -54,6 +54,21 @@ typedef enum LoomBackend {
   LOOM_BACKEND_AUTO = 2,
 } LoomBackend;
 
+typedef enum LoomL2S1SupportStatus {
+  LOOM_L2S1_SUPPORT_SUPPORTED = 0,
+  LOOM_L2S1_SUPPORT_DISABLED = 1,
+  LOOM_L2S1_SUPPORT_UNSUPPORTED = 2,
+  LOOM_L2S1_SUPPORT_ERROR = 3,
+} LoomL2S1SupportStatus;
+
+typedef enum LoomL2S1SupportComponent {
+  LOOM_L2S1_SUPPORT_NONE = 0,
+  LOOM_L2S1_SUPPORT_CORE = 1,
+  LOOM_L2S1_SUPPORT_NORMALIZER = 2,
+  LOOM_L2S1_SUPPORT_PHYSICAL_INPUT = 3,
+  LOOM_L2S1_SUPPORT_OUTPUT = 4,
+} LoomL2S1SupportComponent;
+
 typedef enum LoomStreamEventKind {
   LOOM_STREAM_WINDOW = 0,
   LOOM_STREAM_END = 1,
@@ -115,6 +130,30 @@ typedef struct LoomIndexJitUsage {
   uint64_t output_bytes;
   uint64_t scratch_bytes;
 } LoomIndexJitUsage;
+
+/**
+ * Published counts survive failures. Boolean flags distinguish an exact
+ * current-window count from one that could not be obtained safely.
+ */
+typedef struct LoomPublicationProgress {
+  uint64_t published_input_rows;
+  uint64_t published_output_rows;
+  uint64_t current_window_input_rows;
+  uint64_t current_window_output_rows;
+  bool current_window_input_known;
+  bool current_window_output_known;
+} LoomPublicationProgress;
+
+/**
+ * Structured support detail. `backend == LOOM_BACKEND_AUTO` means no concrete
+ * backend was selected. On a limited result, `limitation` identifies the first
+ * rejected layer and `loom_l2s1_last_error` retains its code and detail.
+ */
+typedef struct LoomL2S1SupportResult {
+  enum LoomL2S1SupportStatus status;
+  enum LoomBackend backend;
+  enum LoomL2S1SupportComponent limitation;
+} LoomL2S1SupportResult;
 
 /**
  * Host-owned stream limits. `window_rows == 0` disables early windows.
@@ -282,8 +321,9 @@ int32_t loom_index_open_jit(const char *path,
                             void *schema);
 
 /**
- * Execute one row window through the explicit L2S1 JIT adapter. Errors are
- * returned without invoking the native Indexed reader or publishing output.
+ * Execute one independent row window through the explicit L2S1 JIT adapter.
+ * Errors do not invoke the native Indexed reader or publish the current
+ * window; earlier successful windows remain published and cannot be retracted.
  * # Safety
  * The index must be a live handle from `loom_index_open_jit`; limits and
  * disjoint Arrow outputs must be valid. Release both roots with
@@ -300,7 +340,8 @@ int32_t loom_index_read_jit(const struct LoomIndex *index,
  * Execute one row window and return its exact L2S1 budget charges. Scratch is
  * zero for the supported fixed Record Filter/Project pipeline. The host can
  * subtract all five charges from a scan-owned remaining budget before the next
- * window, including when the returned Arrow array contains no rows.
+ * window, including when the returned Arrow array contains no rows. Windows
+ * are independent; a later failure does not retract earlier output.
  * # Safety
  * The index must be a live handle from `loom_index_open_jit`; limits, usage and
  * disjoint Arrow outputs must be valid. Release both Arrow roots with
@@ -313,6 +354,25 @@ int32_t loom_index_read_jit_usage(const struct LoomIndex *index,
                                   FFI_ArrowArray *out_array,
                                   FFI_ArrowSchema *out_schema,
                                   struct LoomIndexJitUsage *out_usage);
+
+/**
+ * Execute one row window and additionally retain publication counts on error.
+ * Earlier successful windows remain valid after any later failure. On failure,
+ * current-window input is known after packing succeeds and output is known
+ * after execution succeeds; neither flag implies that the current window was
+ * published.
+ * # Safety
+ * The same requirements as `loom_index_read_jit_usage` apply. `out_progress`
+ * must be writable and disjoint from every other argument.
+ */
+int32_t loom_index_read_jit_usage_progress(const struct LoomIndex *index,
+                                           uint64_t row,
+                                           uint64_t count,
+                                           const struct LoomRunLimits *limits,
+                                           FFI_ArrowArray *out_array,
+                                           FFI_ArrowSchema *out_schema,
+                                           struct LoomIndexJitUsage *out_usage,
+                                           struct LoomPublicationProgress *out_progress);
 
 /**
  * Read one projected range as a caller-owned Arrow C Data Interface array.
@@ -406,6 +466,22 @@ int32_t loom_l2s1_preflight(const struct LoomL2S1Handle *handle,
                             enum LoomBackend *out_backend);
 
 /**
+ * Check L2S1, physical-input and Arrow-output support and return a structured
+ * result. A supported request returns `LOOM_L2S1_OK`. A limited request fills
+ * `out_support`, returns `LOOM_L2S1_RUN_ERROR`, and preserves the first reason
+ * in `loom_l2s1_last_error`. Normalizer diagnostics use the same Rust types in
+ * adapters that convert another plan representation into L2S1.
+ *
+ * # Safety
+ * Handle and `table_name` follow `loom_l2s1_preflight`. `out_support` must be
+ * writable and disjoint from the other inputs.
+ */
+int32_t loom_l2s1_support(const struct LoomL2S1Handle *handle,
+                          const char *table_name,
+                          enum LoomBackend backend,
+                          struct LoomL2S1SupportResult *out_support);
+
+/**
  * Open a bounded incremental input session. The input starts empty and is
  * supplied through `loom_l2s1_stream_push`. Explicit JIT support is checked
  * before a handle is returned; there is no fallback for explicit JIT.
@@ -425,7 +501,8 @@ int32_t loom_l2s1_stream_open(const struct LoomL2S1Handle *handle,
  * Push an arbitrary input fragment and synchronously emit every completed
  * window. The callback returns `LOOM_L2S1_OK` to continue. Its IPC pointer is
  * borrowed and must be copied if retained. Any push or callback error poisons
- * the session; only close is valid afterwards.
+ * the session; only close is valid afterwards. Error text retains published
+ * input/output counts; earlier successful windows cannot be retracted.
  *
  * # Safety
  * The stream handle must be live, input must be readable for `input_len`
@@ -439,10 +516,26 @@ int32_t loom_l2s1_stream_push(const struct LoomL2S1StreamHandle *handle,
                               void *context);
 
 /**
- * Finish at EOF, emit a final partial window when present, then one End event.
- * This consumes the handle on both success and failure. No End event is
- * emitted when decoding, execution, limits, IPC serialization or the callback
- * fails.
+ * Push with structured publication counts on both success and failure.
+ *
+ * # Safety
+ * The same requirements as `loom_l2s1_stream_push` apply. `out_progress` must
+ * be writable and disjoint from the input.
+ */
+int32_t loom_l2s1_stream_push_progress(const struct LoomL2S1StreamHandle *handle,
+                                       const uint8_t *input_bytes,
+                                       uintptr_t input_len,
+                                       LoomStreamEmit emit,
+                                       void *context,
+                                       struct LoomPublicationProgress *out_progress);
+
+/**
+ * Finish at EOF, emit the final result window after all decoding, execution
+ * and limit checks succeed, then one End event. Pushes never emit rows. This
+ * consumes the handle on both success and failure. No End event is emitted
+ * when decoding, execution, limits, IPC serialization or the callback fails.
+ * If the final window was accepted but a later callback fails, its counts and
+ * rows remain published. Error text retains those counts.
  *
  * # Safety
  * The stream handle must be live and the callback must be valid for
@@ -451,6 +544,18 @@ int32_t loom_l2s1_stream_push(const struct LoomL2S1StreamHandle *handle,
 int32_t loom_l2s1_stream_finish(struct LoomL2S1StreamHandle *handle,
                                 LoomStreamEmit emit,
                                 void *context);
+
+/**
+ * Finish with structured publication counts on both success and failure.
+ *
+ * # Safety
+ * The same requirements as `loom_l2s1_stream_finish` apply. `out_progress`
+ * must be writable.
+ */
+int32_t loom_l2s1_stream_finish_progress(struct LoomL2S1StreamHandle *handle,
+                                         LoomStreamEmit emit,
+                                         void *context,
+                                         struct LoomPublicationProgress *out_progress);
 
 /**
  * Close a stream and discard pending output. NULL is a no-op. A repeated,

@@ -70,11 +70,22 @@ optional `jit_max_steps`, `jit_max_input_bytes`, `jit_max_output_cells`,
 `jit_max_output_bytes` and `jit_max_scratch_bytes` parameters set one fixed
 budget per scan. Every window consumes the remaining budget using its actual
 L2S1 charges, including windows whose filter returns no rows; exceeding any
-remaining limit fails and poisons the scan. Fixed Record Filter/Project scans
-have zero retained scratch. The
+remaining limit fails and poisons the scan. Each successfully returned window
+is independent: a later execution, I/O, verification, budget or output failure
+cannot retract earlier chunks. The scan calls
+`loom_index_read_jit_usage_progress`; its C++ execution, host-I/O, verification,
+usage and result-validation exceptions include `published_input_rows`,
+`published_output_rows`, `current_window_input_rows` and
+`current_window_output_rows`, using `unknown` when an exact current count is
+unavailable. Fixed Record Filter/Project scans have zero retained scratch. The
 [Indexed JIT regression test](../contrib/duckdb-ext/tests/indexed_jit.py)
 exercises this pruning and cumulative budgeting with the original four-field
 Lance 2.1 sidecar and multi-window integer inputs.
+
+Backend reporting must keep these paths distinct: ordinary `loom_scan` uses the
+native Indexed reader and ordinary `loom_apply` uses the verified C++ vector
+loop. Only `loom_scan_jit`, `loom_apply_jit` and L2S1 execution that actually
+selected JIT are reported as JIT.
 
 ## Try a generated plan
 

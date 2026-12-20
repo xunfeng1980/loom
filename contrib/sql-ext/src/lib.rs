@@ -13,7 +13,7 @@ mod frontend;
 #[cfg(feature = "jit")]
 mod jit;
 #[cfg(feature = "jit")]
-pub use jit::ScalarKernel;
+pub use jit::{DecodeKernel, ScalarKernel};
 mod runtime;
 mod value;
 pub use value::Cell;
@@ -234,6 +234,7 @@ pub struct Limits {
     pub max_sort_rows: usize,
     pub max_cells: usize,
     pub max_bytes: usize,
+    pub max_scratch_bytes: usize,
 }
 impl Limits {
     /// Minimum storage for fixed cells. Text and operators with retained
@@ -260,6 +261,7 @@ impl Default for Limits {
             max_sort_rows: 262_144,
             max_cells: 1 << 20,
             max_bytes: 128 << 20,
+            max_scratch_bytes: 128 << 20,
         }
     }
 }

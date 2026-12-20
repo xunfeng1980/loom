@@ -23,7 +23,8 @@ use substrait_l2core::proto::{Plan, ReadRel, Rel, RelRoot};
 use substrait_l2core::record::{record_field, record_input, RecordField, RecordInput};
 use substrait_l2core::{
     Backend as CoreBackend, BoundProgram, Cell, HostCatalog, InputStream, PhysicalInput, Program,
-    RunLimits, StreamEvent, StreamOptions,
+    PublicationError, PublicationProgress, RunLimits, StreamEvent, StreamOptions, SupportComponent,
+    SupportResult, SupportStatus,
 };
 
 pub const LOOM_L2S1_ABI_VERSION: u32 = 1;
@@ -70,6 +71,120 @@ impl LoomBackend {
             CoreBackend::Auto => Err(FfiError::run("L2S1 did not resolve automatic backend")),
         }
     }
+}
+
+#[allow(non_camel_case_types)]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LoomL2S1SupportStatus {
+    LOOM_L2S1_SUPPORT_SUPPORTED = 0,
+    LOOM_L2S1_SUPPORT_DISABLED = 1,
+    LOOM_L2S1_SUPPORT_UNSUPPORTED = 2,
+    LOOM_L2S1_SUPPORT_ERROR = 3,
+}
+
+#[allow(non_camel_case_types)]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LoomL2S1SupportComponent {
+    LOOM_L2S1_SUPPORT_NONE = 0,
+    LOOM_L2S1_SUPPORT_CORE = 1,
+    LOOM_L2S1_SUPPORT_NORMALIZER = 2,
+    LOOM_L2S1_SUPPORT_PHYSICAL_INPUT = 3,
+    LOOM_L2S1_SUPPORT_OUTPUT = 4,
+}
+
+/// Structured support detail. `backend == LOOM_BACKEND_AUTO` means no concrete
+/// backend was selected. On a limited result, `limitation` identifies the first
+/// rejected layer and `loom_l2s1_last_error` retains its code and detail.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LoomL2S1SupportResult {
+    pub status: LoomL2S1SupportStatus,
+    pub backend: LoomBackend,
+    pub limitation: LoomL2S1SupportComponent,
+}
+
+impl LoomL2S1SupportResult {
+    fn from_core(result: &SupportResult) -> Self {
+        let status = match result.status() {
+            SupportStatus::Supported => LoomL2S1SupportStatus::LOOM_L2S1_SUPPORT_SUPPORTED,
+            SupportStatus::Disabled => LoomL2S1SupportStatus::LOOM_L2S1_SUPPORT_DISABLED,
+            SupportStatus::Unsupported => LoomL2S1SupportStatus::LOOM_L2S1_SUPPORT_UNSUPPORTED,
+            SupportStatus::Error => LoomL2S1SupportStatus::LOOM_L2S1_SUPPORT_ERROR,
+            _ => LoomL2S1SupportStatus::LOOM_L2S1_SUPPORT_ERROR,
+        };
+        let limitation = match result.first_limitation().map(|limit| limit.component) {
+            None => LoomL2S1SupportComponent::LOOM_L2S1_SUPPORT_NONE,
+            Some(SupportComponent::Core) => LoomL2S1SupportComponent::LOOM_L2S1_SUPPORT_CORE,
+            Some(SupportComponent::Normalizer) => {
+                LoomL2S1SupportComponent::LOOM_L2S1_SUPPORT_NORMALIZER
+            }
+            Some(SupportComponent::PhysicalInput) => {
+                LoomL2S1SupportComponent::LOOM_L2S1_SUPPORT_PHYSICAL_INPUT
+            }
+            Some(SupportComponent::Output) => LoomL2S1SupportComponent::LOOM_L2S1_SUPPORT_OUTPUT,
+            Some(_) => LoomL2S1SupportComponent::LOOM_L2S1_SUPPORT_CORE,
+        };
+        Self {
+            status,
+            backend: result
+                .selected_backend()
+                .and_then(|backend| LoomBackend::from_core(backend).ok())
+                .unwrap_or(LoomBackend::LOOM_BACKEND_AUTO),
+            limitation,
+        }
+    }
+}
+
+impl Default for LoomL2S1SupportResult {
+    fn default() -> Self {
+        Self {
+            status: LoomL2S1SupportStatus::LOOM_L2S1_SUPPORT_ERROR,
+            backend: LoomBackend::LOOM_BACKEND_AUTO,
+            limitation: LoomL2S1SupportComponent::LOOM_L2S1_SUPPORT_CORE,
+        }
+    }
+}
+
+/// Published counts survive failures. Boolean flags distinguish an exact
+/// current-window count from one that could not be obtained safely.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct LoomPublicationProgress {
+    pub published_input_rows: u64,
+    pub published_output_rows: u64,
+    pub current_window_input_rows: u64,
+    pub current_window_output_rows: u64,
+    pub current_window_input_known: bool,
+    pub current_window_output_known: bool,
+}
+
+impl From<PublicationProgress> for LoomPublicationProgress {
+    fn from(progress: PublicationProgress) -> Self {
+        Self {
+            published_input_rows: progress.published_input_rows,
+            published_output_rows: progress.published_output_rows,
+            current_window_input_rows: progress.current_window_input_rows.unwrap_or(0),
+            current_window_output_rows: progress.current_window_output_rows.unwrap_or(0),
+            current_window_input_known: progress.current_window_input_rows.is_some(),
+            current_window_output_known: progress.current_window_output_rows.is_some(),
+        }
+    }
+}
+
+pub(crate) unsafe fn write_publication(
+    out: *mut LoomPublicationProgress,
+    progress: PublicationProgress,
+) {
+    if !out.is_null() {
+        unsafe { out.write(progress.into()) };
+    }
+}
+
+fn publication_error(error: FfiError, progress: PublicationProgress) -> FfiError {
+    let message = PublicationError::new(error.message, progress).to_string();
+    FfiError::new(error.code, message)
 }
 
 /// Host-owned stream limits. `window_rows == 0` disables early windows.
@@ -313,6 +428,7 @@ struct StreamSession {
     stream: Option<InputStream<'static>>,
     owners: StreamOwners,
     poisoned: bool,
+    publication: PublicationProgress,
 }
 
 impl Drop for StreamSession {
@@ -877,6 +993,90 @@ pub unsafe extern "C" fn loom_l2s1_preflight(
     .unwrap_or_else(|code| code)
 }
 
+fn support_impl(
+    handle: *const LoomL2S1Handle,
+    table_name: *const c_char,
+    backend: LoomBackend,
+) -> Result<SupportResult, FfiError> {
+    if handle.is_null() {
+        return Err(FfiError::new(LOOM_L2S1_INVALID_HANDLE, "handle is NULL"));
+    }
+    let program = lock(programs())
+        .get(&(handle as usize))
+        .cloned()
+        .ok_or_else(|| FfiError::new(LOOM_L2S1_INVALID_HANDLE, "handle is closed or invalid"))?;
+    let input = if table_name.is_null()
+        && matches!(
+            read_rel(root(program.plan())?.input.as_ref())?.read_type,
+            Some(ReadType::ExtensionTable(_))
+        ) {
+        Some(&[][..])
+    } else {
+        None
+    };
+    let catalog = match catalog(
+        &program,
+        table_name,
+        if table_name.is_null() {
+            input
+        } else {
+            Some(&[])
+        },
+    ) {
+        Ok(catalog) => catalog,
+        Err(error) => {
+            return Ok(SupportResult::unsupported(
+                SupportComponent::PhysicalInput,
+                "invalid_physical_input",
+                error.message,
+            ))
+        }
+    };
+    let mut support = program.support(&catalog, backend.into_core());
+    if support.is_supported() {
+        if let Err(error) = result_schema(&program) {
+            support.add_limitation(substrait_l2core::SupportLimitation::unsupported(
+                SupportComponent::Output,
+                "unsupported_output",
+                error.message,
+            ));
+        }
+    }
+    Ok(support)
+}
+
+/// Check L2S1, physical-input and Arrow-output support and return a structured
+/// result. A supported request returns `LOOM_L2S1_OK`. A limited request fills
+/// `out_support`, returns `LOOM_L2S1_RUN_ERROR`, and preserves the first reason
+/// in `loom_l2s1_last_error`. Normalizer diagnostics use the same Rust types in
+/// adapters that convert another plan representation into L2S1.
+///
+/// # Safety
+/// Handle and `table_name` follow `loom_l2s1_preflight`. `out_support` must be
+/// writable and disjoint from the other inputs.
+#[no_mangle]
+pub unsafe extern "C" fn loom_l2s1_support(
+    handle: *const LoomL2S1Handle,
+    table_name: *const c_char,
+    backend: LoomBackend,
+    out_support: *mut LoomL2S1SupportResult,
+) -> i32 {
+    entry(|| {
+        if out_support.is_null() {
+            return Err(FfiError::invalid("out_support must not be NULL"));
+        }
+        unsafe { out_support.write(LoomL2S1SupportResult::default()) };
+        let support = support_impl(handle, table_name, backend)?;
+        unsafe { out_support.write(LoomL2S1SupportResult::from_core(&support)) };
+        if let Some(limitation) = support.first_limitation() {
+            return Err(FfiError::run(limitation.to_string()));
+        }
+        Ok(())
+    })
+    .map(|_| LOOM_L2S1_OK)
+    .unwrap_or_else(|code| code)
+}
+
 fn stream_session(
     handle: *const LoomL2S1StreamHandle,
 ) -> Result<Arc<Mutex<StreamSession>>, FfiError> {
@@ -903,29 +1103,36 @@ fn emit_stream_event(
     event: StreamEvent,
     emit: unsafe extern "C" fn(*mut c_void, *const LoomStreamEvent) -> i32,
     context: *mut c_void,
-) -> Result<(), FfiError> {
-    let (kind, backend, ipc, window_id, first, last, window_count, source_rows) = match event {
-        StreamEvent::Window(window) => (
-            LoomStreamEventKind::LOOM_STREAM_WINDOW,
-            LoomBackend::from_core(window.execution.backend)?,
-            ipc_stream(program, &window.execution.rows)?,
-            window.window_id,
-            window.first,
-            window.last,
-            0,
-            0,
-        ),
-        StreamEvent::End(end) => (
-            LoomStreamEventKind::LOOM_STREAM_END,
-            selected,
-            Vec::new(),
-            0,
-            0,
-            0,
-            end.window_count,
-            end.source_rows,
-        ),
-    };
+) -> Result<Option<(u64, u64)>, FfiError> {
+    let (kind, backend, ipc, window_id, first, last, window_count, source_rows, published) =
+        match event {
+            StreamEvent::Window(window) => {
+                let input_rows = window.last.saturating_sub(window.first);
+                let output_rows = window.execution.rows.len() as u64;
+                (
+                    LoomStreamEventKind::LOOM_STREAM_WINDOW,
+                    LoomBackend::from_core(window.execution.backend)?,
+                    ipc_stream(program, &window.execution.rows)?,
+                    window.window_id,
+                    window.first,
+                    window.last,
+                    0,
+                    0,
+                    Some((input_rows, output_rows)),
+                )
+            }
+            StreamEvent::End(end) => (
+                LoomStreamEventKind::LOOM_STREAM_END,
+                selected,
+                Vec::new(),
+                0,
+                0,
+                0,
+                end.window_count,
+                end.source_rows,
+                None,
+            ),
+        };
     let event = LoomStreamEvent {
         kind,
         backend,
@@ -947,7 +1154,7 @@ fn emit_stream_event(
             "stream event consumer failed with status {status}"
         )));
     }
-    Ok(())
+    Ok(published)
 }
 
 /// Open a bounded incremental input session. The input starts empty and is
@@ -997,6 +1204,7 @@ pub unsafe extern "C" fn loom_l2s1_stream_open(
             stream: Some(stream),
             owners,
             poisoned: false,
+            publication: PublicationProgress::default(),
         }));
         static NEXT_STREAM: AtomicUsize = AtomicUsize::new(1);
         let token = NEXT_STREAM.fetch_add(1, Ordering::Relaxed);
@@ -1017,10 +1225,64 @@ pub unsafe extern "C" fn loom_l2s1_stream_open(
     .unwrap_or_else(|code| code)
 }
 
+unsafe fn stream_push_impl(
+    handle: *const LoomL2S1StreamHandle,
+    input_bytes: *const u8,
+    input_len: usize,
+    emit: LoomStreamEmit,
+    context: *mut c_void,
+    out_progress: *mut LoomPublicationProgress,
+) -> Result<(), FfiError> {
+    unsafe { write_publication(out_progress, PublicationProgress::default()) };
+    let session = stream_session(handle)?;
+    let mut session = lock(&session);
+    let result = (|| {
+        if session.poisoned {
+            return Err(FfiError::run("stream is poisoned"));
+        }
+        session.poisoned = true;
+        let input = unsafe { optional_input_slice(input_bytes, input_len) }?.unwrap_or_default();
+        let emit = emit.ok_or_else(|| FfiError::invalid("stream callback must not be NULL"))?;
+        let program = session.owners.program();
+        let StreamSession {
+            stream,
+            publication,
+            ..
+        } = &mut *session;
+        let selected = LoomBackend::from_core(
+            stream
+                .as_ref()
+                .ok_or_else(|| FfiError::new(LOOM_L2S1_INVALID_HANDLE, "stream is finishing"))?
+                .backend(),
+        )?;
+        let result = stream
+            .as_mut()
+            .expect("stream presence was checked")
+            .push_events(input, |event| {
+                let published = emit_stream_event(&program, selected, event, emit, context)
+                    .map_err(|error| std::io::Error::other(error.message))?;
+                if let Some((input_rows, output_rows)) = published {
+                    publication.publish(input_rows, output_rows);
+                }
+                Ok(())
+            });
+        match result {
+            Ok(()) => {
+                session.poisoned = false;
+                Ok(())
+            }
+            Err(error) => Err(FfiError::run(error.to_string())),
+        }
+    })();
+    unsafe { write_publication(out_progress, session.publication) };
+    result.map_err(|error| publication_error(error, session.publication))
+}
+
 /// Push an arbitrary input fragment and synchronously emit every completed
 /// window. The callback returns `LOOM_L2S1_OK` to continue. Its IPC pointer is
 /// borrowed and must be copied if retained. Any push or callback error poisons
-/// the session; only close is valid afterwards.
+/// the session; only close is valid afterwards. Error text retains published
+/// input/output counts; earlier successful windows cannot be retracted.
 ///
 /// # Safety
 /// The stream handle must be live, input must be readable for `input_len`
@@ -1034,47 +1296,95 @@ pub unsafe extern "C" fn loom_l2s1_stream_push(
     emit: LoomStreamEmit,
     context: *mut c_void,
 ) -> i32 {
-    entry(|| {
-        let session = stream_session(handle)?;
-        let mut session = lock(&session);
-        if session.poisoned {
-            return Err(FfiError::run("stream is poisoned"));
-        }
-        session.poisoned = true;
-        let input = unsafe { optional_input_slice(input_bytes, input_len) }?.unwrap_or_default();
-        let emit = emit.ok_or_else(|| FfiError::invalid("stream callback must not be NULL"))?;
-        let program = session.owners.program();
-        let selected = LoomBackend::from_core(
-            session
-                .stream
-                .as_ref()
-                .ok_or_else(|| FfiError::new(LOOM_L2S1_INVALID_HANDLE, "stream is finishing"))?
-                .backend(),
-        )?;
-        let result = session
-            .stream
-            .as_mut()
-            .expect("stream presence was checked")
-            .push_events(input, |event| {
-                emit_stream_event(&program, selected, event, emit, context)
-                    .map_err(|error| std::io::Error::other(error.message))
-            });
-        match result {
-            Ok(()) => {
-                session.poisoned = false;
-                Ok(())
-            }
-            Err(error) => Err(FfiError::run(error.to_string())),
-        }
+    entry(|| unsafe {
+        stream_push_impl(
+            handle,
+            input_bytes,
+            input_len,
+            emit,
+            context,
+            std::ptr::null_mut(),
+        )
     })
     .map(|_| LOOM_L2S1_OK)
     .unwrap_or_else(|code| code)
 }
 
-/// Finish at EOF, emit a final partial window when present, then one End event.
-/// This consumes the handle on both success and failure. No End event is
-/// emitted when decoding, execution, limits, IPC serialization or the callback
-/// fails.
+/// Push with structured publication counts on both success and failure.
+///
+/// # Safety
+/// The same requirements as `loom_l2s1_stream_push` apply. `out_progress` must
+/// be writable and disjoint from the input.
+#[no_mangle]
+pub unsafe extern "C" fn loom_l2s1_stream_push_progress(
+    handle: *const LoomL2S1StreamHandle,
+    input_bytes: *const u8,
+    input_len: usize,
+    emit: LoomStreamEmit,
+    context: *mut c_void,
+    out_progress: *mut LoomPublicationProgress,
+) -> i32 {
+    entry(|| {
+        if out_progress.is_null() {
+            return Err(FfiError::invalid("out_progress must not be NULL"));
+        }
+        unsafe { stream_push_impl(handle, input_bytes, input_len, emit, context, out_progress) }
+    })
+    .map(|_| LOOM_L2S1_OK)
+    .unwrap_or_else(|code| code)
+}
+
+unsafe fn stream_finish_impl(
+    handle: *mut LoomL2S1StreamHandle,
+    emit: LoomStreamEmit,
+    context: *mut c_void,
+    out_progress: *mut LoomPublicationProgress,
+) -> Result<(), FfiError> {
+    unsafe { write_publication(out_progress, PublicationProgress::default()) };
+    if handle.is_null() {
+        return Err(FfiError::new(
+            LOOM_L2S1_INVALID_HANDLE,
+            "stream handle is NULL",
+        ));
+    }
+    let session = lock(streams()).remove(&(handle as usize)).ok_or_else(|| {
+        FfiError::new(
+            LOOM_L2S1_INVALID_HANDLE,
+            "stream handle is closed or invalid",
+        )
+    })?;
+    let mut session = lock(&session);
+    let result = (|| {
+        let emit = emit.ok_or_else(|| FfiError::invalid("stream callback must not be NULL"))?;
+        session.poisoned = true;
+        let program = session.owners.program();
+        let stream = session
+            .stream
+            .take()
+            .ok_or_else(|| FfiError::new(LOOM_L2S1_INVALID_HANDLE, "stream is finishing"))?;
+        let selected = LoomBackend::from_core(stream.backend())?;
+        let publication = &mut session.publication;
+        stream
+            .finish_events(|event| {
+                let published = emit_stream_event(&program, selected, event, emit, context)
+                    .map_err(|error| std::io::Error::other(error.message))?;
+                if let Some((input_rows, output_rows)) = published {
+                    publication.publish(input_rows, output_rows);
+                }
+                Ok(())
+            })
+            .map_err(|error| FfiError::run(error.to_string()))
+    })();
+    unsafe { write_publication(out_progress, session.publication) };
+    result.map_err(|error| publication_error(error, session.publication))
+}
+
+/// Finish at EOF, emit the final result window after all decoding, execution
+/// and limit checks succeed, then one End event. Pushes never emit rows. This
+/// consumes the handle on both success and failure. No End event is emitted
+/// when decoding, execution, limits, IPC serialization or the callback fails.
+/// If the final window was accepted but a later callback fails, its counts and
+/// rows remain published. Error text retains those counts.
 ///
 /// # Safety
 /// The stream handle must be live and the callback must be valid for
@@ -1085,35 +1395,28 @@ pub unsafe extern "C" fn loom_l2s1_stream_finish(
     emit: LoomStreamEmit,
     context: *mut c_void,
 ) -> i32 {
+    entry(|| unsafe { stream_finish_impl(handle, emit, context, std::ptr::null_mut()) })
+        .map(|_| LOOM_L2S1_OK)
+        .unwrap_or_else(|code| code)
+}
+
+/// Finish with structured publication counts on both success and failure.
+///
+/// # Safety
+/// The same requirements as `loom_l2s1_stream_finish` apply. `out_progress`
+/// must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn loom_l2s1_stream_finish_progress(
+    handle: *mut LoomL2S1StreamHandle,
+    emit: LoomStreamEmit,
+    context: *mut c_void,
+    out_progress: *mut LoomPublicationProgress,
+) -> i32 {
     entry(|| {
-        if handle.is_null() {
-            return Err(FfiError::new(
-                LOOM_L2S1_INVALID_HANDLE,
-                "stream handle is NULL",
-            ));
+        if out_progress.is_null() {
+            return Err(FfiError::invalid("out_progress must not be NULL"));
         }
-        let session = lock(streams()).remove(&(handle as usize)).ok_or_else(|| {
-            FfiError::new(
-                LOOM_L2S1_INVALID_HANDLE,
-                "stream handle is closed or invalid",
-            )
-        })?;
-        let emit = emit.ok_or_else(|| FfiError::invalid("stream callback must not be NULL"))?;
-        let mut session = lock(&session);
-        session.poisoned = true;
-        let program = session.owners.program();
-        let stream = session
-            .stream
-            .take()
-            .ok_or_else(|| FfiError::new(LOOM_L2S1_INVALID_HANDLE, "stream is finishing"))?;
-        let selected = LoomBackend::from_core(stream.backend())?;
-        stream
-            .finish_events(|event| {
-                emit_stream_event(&program, selected, event, emit, context)
-                    .map_err(|error| std::io::Error::other(error.message))
-            })
-            .map_err(|error| FfiError::run(error.to_string()))?;
-        Ok(())
+        unsafe { stream_finish_impl(handle, emit, context, out_progress) }
     })
     .map(|_| LOOM_L2S1_OK)
     .unwrap_or_else(|code| code)

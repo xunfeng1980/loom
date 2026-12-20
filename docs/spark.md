@@ -45,6 +45,13 @@ The Maven build pins Spark 4.0.2 for Scala 2.13 and Java 17.
 rebinds the local read to a named temporary view, and validates the resulting
 bytes. Conversion support does not imply JIT support: native preflight checks
 the complete plan, every expression and the input type profile before execution.
+The shared Rust `SupportResult` and C `loom_l2s1_support` contract keeps Spark
+conversion (`normalizer`), L2S1 core, physical input and Arrow output
+limitations distinct so a Spark-native fallback is not mislabeled as JIT. JNI
+uses that structured entry point for preflight and exposes the layer through
+`LoomException.supportComponent()`. `SparkPlanRunner.Execution` retains it as
+`fallbackComponent`; conversion failures map to `NORMALIZER`, native preflight
+limitations retain their core, physical-input or output component.
 
 `run(query, view, limits)` uses `AUTO`. It authorizes the temporary view, converts
 the plan and preflights JIT before packing input. A supported plan executes once
@@ -171,9 +178,16 @@ not enlarge Loom limits implicitly.
 
 `NativeStream.open` binds one program and host-selected `RunLimits`, stream
 options and backend before any input is pushed. `push` accepts arbitrary byte
-fragments without changing a direct buffer's position or limit. `finish` emits
-the final aggregate and one END event. A failure poisons the session; further
-push or finish calls fail instead of resuming with partial state.
+fragments without changing a direct buffer's position or limit and publishes no
+rows. `finish` requires clean EOF and successful final decoding, execution,
+limit and IPC checks before emitting the sole final aggregate window and one
+END event. A failure poisons the session; further push or finish calls fail
+instead of resuming with partial state. If the final window callback succeeded
+but a later callback fails, that window remains published. JNI calls the
+`_progress` stream entry points and throws `LoomException` with a structured
+`PublicationProgress`, available through `publicationProgress()`. Its published
+input/output counts survive the failure; nullable current-window counts are
+present only when exactly known.
 
 Current JIT streaming requires a supported global record aggregate with
 `windowRows == 0`. Positive row windows, grouped aggregation, sort and local-file
@@ -195,7 +209,8 @@ error, invalid foreign pointer, native segmentation fault, explicit abort,
 stack overflow, or process-wide out-of-memory termination can terminate the JVM
 and cannot be converted reliably into `LoomException`. Spark may retry a failed
 task according to its own policy. The C ABI, JNI shim, Arrow serialization and
-generated/native code are outside Loom's formal proofs; see the general
+generated/native code are covered by runtime differential and integration
+checks, not an end-to-end formal proof; see the general
 [runtime trust boundaries](runtime.md#embed-loom).
 
 ## Host authorization: `LocalFiles` and `NamedTable`

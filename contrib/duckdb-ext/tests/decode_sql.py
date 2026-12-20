@@ -219,6 +219,38 @@ def long_stream(db, jit, work, bench):
             ]
         print("PASS prepared JIT decoder resets state and spans scan partitions")
 
+        # Exercise the common Substrait kernel directly with distinct multi-byte
+        # seed and step layouts, including every arithmetic operation.
+        first = [op.READ_I8, op.READ_U8, op.READ_I16_LE, op.ADD, op.ADD]
+        body = [
+            op.PREVIOUS,
+            op.READ_I16_LE,
+            op.READ_U8,
+            op.ADD,
+            op.READ_I8,
+            op.SUB,
+            op.XOR,
+        ]
+        data = bytes(
+            [
+                0xFB, 5, 2, 0,
+                1, 0, 2, 0xFF,
+                3, 0, 4, 1,
+                0xFE, 0xFF, 7, 2,
+                2, 0, 1, 0,
+            ]
+        )
+        multi = work / "multi.bin"
+        multi_plan = work / "multi.substrait"
+        multi.write_bytes(data)
+        producer["make_plan"](multi_plan, data, 5, first, body, op)
+        assert db.execute(scan(multi, multi_plan)).fetchall() == [
+            (2,), (6,), (0,), (3,), (0,),
+        ]
+        source = f"loom_scan({quote(multi)}, substrait := {quote(multi_plan)})"
+        assert db.execute(f"SELECT count(*), sum(value) FROM {source}").fetchall() == [(5, 11)]
+        print("PASS multi-read common JIT and projected-away stateful scans")
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)

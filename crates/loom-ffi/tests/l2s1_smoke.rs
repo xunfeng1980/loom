@@ -12,10 +12,12 @@ use arrow_ipc::reader::StreamReader;
 use loom_ffi::l2s1::{
     loom_l2s1_abi_version, loom_l2s1_close, loom_l2s1_free_bytes, loom_l2s1_last_error,
     loom_l2s1_load, loom_l2s1_run, loom_l2s1_run_backend, loom_l2s1_stream_close,
-    loom_l2s1_stream_finish, loom_l2s1_stream_open, loom_l2s1_stream_push, LoomBackend,
-    LoomL2S1Handle, LoomL2S1StreamHandle, LoomRunLimits, LoomStreamEvent, LoomStreamEventKind,
-    LoomStreamOptions, LOOM_L2S1_ABI_VERSION, LOOM_L2S1_INVALID_ARGUMENT, LOOM_L2S1_INVALID_BUFFER,
-    LOOM_L2S1_INVALID_HANDLE, LOOM_L2S1_OK, LOOM_L2S1_RUN_ERROR,
+    loom_l2s1_stream_finish, loom_l2s1_stream_finish_progress, loom_l2s1_stream_open,
+    loom_l2s1_stream_push, loom_l2s1_stream_push_progress, loom_l2s1_support, LoomBackend,
+    LoomL2S1Handle, LoomL2S1StreamHandle, LoomL2S1SupportComponent, LoomL2S1SupportResult,
+    LoomL2S1SupportStatus, LoomPublicationProgress, LoomRunLimits, LoomStreamEvent,
+    LoomStreamEventKind, LoomStreamOptions, LOOM_L2S1_ABI_VERSION, LOOM_L2S1_INVALID_ARGUMENT,
+    LOOM_L2S1_INVALID_BUFFER, LOOM_L2S1_INVALID_HANDLE, LOOM_L2S1_OK, LOOM_L2S1_RUN_ERROR,
 };
 use prost::Message;
 use substrait_l2core::builder::{self, literal, PlanBuilder};
@@ -306,6 +308,19 @@ unsafe extern "C" fn collect_event(
     LOOM_L2S1_OK
 }
 
+unsafe extern "C" fn reject_end(
+    context: *mut std::ffi::c_void,
+    event: *const LoomStreamEvent,
+) -> i32 {
+    let kind = unsafe { (*event).kind };
+    assert_eq!(unsafe { collect_event(context, event) }, LOOM_L2S1_OK);
+    if kind == LoomStreamEventKind::LOOM_STREAM_END {
+        17
+    } else {
+        LOOM_L2S1_OK
+    }
+}
+
 fn stream_options(window_rows: u64) -> LoomStreamOptions {
     LoomStreamOptions {
         chunk_bytes: 3,
@@ -536,6 +551,174 @@ fn jit_stream_reports_actual_backend_for_explicit_and_auto_selection() {
         assert_eq!((end.window_count, end.source_rows), (1, 3));
         loom_l2s1_close(handle);
     }
+}
+
+#[test]
+fn structured_support_distinguishes_core_and_physical_input() {
+    let supported = unsafe { load(&virtual_plan()) };
+    let mut result = LoomL2S1SupportResult::default();
+    assert_eq!(
+        unsafe {
+            loom_l2s1_support(
+                supported,
+                std::ptr::null(),
+                LoomBackend::LOOM_BACKEND_AUTO,
+                &mut result,
+            )
+        },
+        LOOM_L2S1_OK
+    );
+    assert_eq!(
+        result.status,
+        LoomL2S1SupportStatus::LOOM_L2S1_SUPPORT_SUPPORTED
+    );
+    assert_eq!(result.backend, LoomBackend::LOOM_BACKEND_JIT);
+    assert_eq!(
+        result.limitation,
+        LoomL2S1SupportComponent::LOOM_L2S1_SUPPORT_NONE
+    );
+    loom_l2s1_close(supported);
+
+    let unsupported = unsafe { load(&all_types_plan()) };
+    assert_eq!(
+        unsafe {
+            loom_l2s1_support(
+                unsupported,
+                std::ptr::null(),
+                LoomBackend::LOOM_BACKEND_AUTO,
+                &mut result,
+            )
+        },
+        LOOM_L2S1_RUN_ERROR
+    );
+    assert_eq!(
+        result.status,
+        LoomL2S1SupportStatus::LOOM_L2S1_SUPPORT_UNSUPPORTED
+    );
+    assert_eq!(result.backend, LoomBackend::LOOM_BACKEND_AUTO);
+    assert_eq!(
+        result.limitation,
+        LoomL2S1SupportComponent::LOOM_L2S1_SUPPORT_CORE
+    );
+    assert!(last_error().contains("core/backend_unavailable"));
+    loom_l2s1_close(unsupported);
+
+    let missing_table = unsafe { load(&named_plan()) };
+    assert_eq!(
+        unsafe {
+            loom_l2s1_support(
+                missing_table,
+                std::ptr::null(),
+                LoomBackend::LOOM_BACKEND_JIT,
+                &mut result,
+            )
+        },
+        LOOM_L2S1_RUN_ERROR
+    );
+    assert_eq!(
+        result.limitation,
+        LoomL2S1SupportComponent::LOOM_L2S1_SUPPORT_PHYSICAL_INPUT
+    );
+    assert!(last_error().contains("physical_input/missing_table"));
+    loom_l2s1_close(missing_table);
+}
+
+#[test]
+fn eof_callback_error_retains_the_published_final_window() {
+    let handle = unsafe { load(&aggregate_plan()) };
+    let stream = unsafe { open_stream(handle, LoomBackend::LOOM_BACKEND_AUTO, &stream_options(0)) };
+    let input = [4_i32, 8, 3].map(|value| value.to_le_bytes()).concat();
+    let mut events: Vec<EventSnapshot> = Vec::new();
+    let mut progress = LoomPublicationProgress::default();
+    assert_eq!(
+        unsafe {
+            loom_l2s1_stream_push_progress(
+                stream,
+                input.as_ptr(),
+                input.len(),
+                Some(collect_event),
+                &mut events as *mut Vec<EventSnapshot> as *mut std::ffi::c_void,
+                &mut progress,
+            )
+        },
+        LOOM_L2S1_OK
+    );
+    assert!(events.is_empty());
+    assert_eq!(progress, LoomPublicationProgress::default());
+
+    assert_eq!(
+        unsafe {
+            loom_l2s1_stream_finish_progress(
+                stream,
+                Some(reject_end),
+                &mut events as *mut Vec<EventSnapshot> as *mut std::ffi::c_void,
+                &mut progress,
+            )
+        },
+        LOOM_L2S1_RUN_ERROR
+    );
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].kind, LoomStreamEventKind::LOOM_STREAM_WINDOW);
+    assert_eq!(progress.published_input_rows, 3);
+    assert_eq!(progress.published_output_rows, 1);
+    assert!(!progress.current_window_input_known);
+    assert!(!progress.current_window_output_known);
+    let error = last_error();
+    assert!(error.contains("consumer failed with status 17"));
+    assert!(error.contains("published_input_rows=3"));
+    assert!(error.contains("published_output_rows=1"));
+    loom_l2s1_close(handle);
+}
+
+#[test]
+fn failed_record_finish_publishes_nothing_and_failed_push_stays_poisoned() {
+    let handle = unsafe { load(&aggregate_plan()) };
+    let stream = unsafe { open_stream(handle, LoomBackend::LOOM_BACKEND_JIT, &stream_options(0)) };
+    let mut events: Vec<EventSnapshot> = Vec::new();
+    let mut progress = LoomPublicationProgress::default();
+    assert_eq!(
+        unsafe { push_stream(stream, &[1, 0, 0], &mut events) },
+        LOOM_L2S1_OK
+    );
+    assert_eq!(
+        unsafe {
+            loom_l2s1_stream_finish_progress(
+                stream,
+                Some(collect_event),
+                &mut events as *mut Vec<EventSnapshot> as *mut std::ffi::c_void,
+                &mut progress,
+            )
+        },
+        LOOM_L2S1_RUN_ERROR
+    );
+    assert!(events.is_empty());
+    assert_eq!(progress, LoomPublicationProgress::default());
+    assert!(last_error().contains("published_input_rows=0"));
+
+    let mut limited = stream_options(0);
+    limited.max_input_bytes = 1;
+    let stream = unsafe { open_stream(handle, LoomBackend::LOOM_BACKEND_JIT, &limited) };
+    assert_eq!(
+        unsafe { push_stream(stream, &[1, 0], &mut events) },
+        LOOM_L2S1_RUN_ERROR
+    );
+    assert_eq!(
+        unsafe {
+            loom_l2s1_stream_push_progress(
+                stream,
+                [0].as_ptr(),
+                1,
+                Some(collect_event),
+                &mut events as *mut Vec<EventSnapshot> as *mut std::ffi::c_void,
+                &mut progress,
+            )
+        },
+        LOOM_L2S1_RUN_ERROR
+    );
+    assert!(last_error().contains("stream is poisoned"));
+    assert_eq!(progress, LoomPublicationProgress::default());
+    loom_l2s1_stream_close(stream);
+    loom_l2s1_close(handle);
 }
 
 #[test]

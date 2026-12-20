@@ -137,7 +137,7 @@ public final class NativeStream implements AutoCloseable {
         }
     }
 
-    /** Emits any final partial window followed by one END event and consumes the native session. */
+    /** Emits the final EOF result followed by one END event and consumes the native session. */
     public synchronized List<Event> finish() {
         long currentHandle = finishHandle();
         handle = 0;

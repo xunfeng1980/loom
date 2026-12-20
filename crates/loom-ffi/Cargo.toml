@@ -8,11 +8,13 @@ description = "Loom sidecar and L2S1 FFI — staticlib/cdylib, Arrow IPC materia
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [features]
-# `jit` enables L2S1 LLVM execution and the physical MLIR kernels used by the
-# decoder benchmarks. The DuckDB sidecar extension builds with
+# `jit` enables L2S1 LLVM execution. The DuckDB sidecar extension builds with
 # `--no-default-features` so its staticlib carries no LLVM symbols.
 default = ["jit"]
 jit = ["dep:melior", "substrait-l2core/jit"]
+# Experimental physical MLIR is isolated from production JIT. The LLVM/MLIR 22
+# ExecutionEngine route is explicitly unsupported; see jit::physical::UNSUPPORTED.
+physical = ["jit"]
 
 [dependencies]
 constant_time_eq = "=0.4.2"

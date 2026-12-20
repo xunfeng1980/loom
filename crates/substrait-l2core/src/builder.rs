@@ -221,9 +221,14 @@ fn width(rel: &Rel) -> Result<usize> {
             .as_deref()
             .map(width)
             .unwrap_or_else(|| Err(Error::validate("invalid_relation", "missing sort input"))),
+        Some(RelType::Fetch(fetch)) => fetch
+            .input
+            .as_deref()
+            .map(width)
+            .unwrap_or_else(|| Err(Error::validate("invalid_relation", "missing fetch input"))),
         _ => Err(Error::validate(
             "invalid_relation",
-            "project input must be Read, Filter, Project, Aggregate or Sort",
+            "project input must be Read, Filter, Project, Aggregate, Sort or Fetch",
         )),
     }
 }
@@ -476,6 +481,7 @@ fn physical_url(rel: &Rel) -> Option<&str> {
         Some(RelType::Project(project)) => physical_url(project.input.as_deref()?),
         Some(RelType::Aggregate(aggregate)) => physical_url(aggregate.input.as_deref()?),
         Some(RelType::Sort(sort)) => physical_url(sort.input.as_deref()?),
+        Some(RelType::Fetch(fetch)) => physical_url(fetch.input.as_deref()?),
         _ => None,
     }
 }

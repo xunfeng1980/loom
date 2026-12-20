@@ -144,6 +144,43 @@ class Suite:
         self.compare("SELECT customer FROM orders WHERE amount > 1", jit=False)
         self.compare("SELECT customer FROM orders ORDER BY amount", jit=False)
 
+        self.con.execute(
+            "CREATE TEMP TABLE jit_decimals("
+            "price DECIMAL(15,2) NOT NULL, discount DECIMAL(15,2) NOT NULL, day DATE NOT NULL)"
+        )
+        self.con.execute(
+            "INSERT INTO jit_decimals VALUES "
+            "(100.00, 0.05, DATE '1994-01-01'), "
+            "(200.00, 0.06, DATE '1994-02-01'), "
+            "(300.00, 0.10, DATE '1995-01-01')"
+        )
+        decimal_sum = (
+            "SELECT SUM(price * discount) AS revenue FROM jit_decimals "
+            "WHERE day >= DATE '1994-01-01' AND day < DATE '1995-01-01' "
+            "AND discount BETWEEN 0.05 AND 0.07"
+        )
+        self.compare(decimal_sum, ("jit_decimals",))
+        self.compare(
+            "SELECT day FROM jit_decimals WHERE day >= DATE '1994-01-01'",
+            ("jit_decimals",),
+        )
+
+        precision_overflow = "SELECT SUM(price * discount) AS revenue FROM jit_decimals"
+        self.con.execute("INSERT INTO jit_decimals VALUES (1000000000.00, 100000.00, DATE '1994-03-01')")
+        for statement in (
+            self.query(precision_overflow, ("jit_decimals",)),
+            self.replay(self.export(precision_overflow), ("jit_decimals",)),
+        ):
+            assert "L2S1_JIT" in self.explain(statement)
+            self.rejected(statement, "loom_jit[execution]", "overflow")
+
+        self.con.execute("CREATE TEMP TABLE jit_null_decimal(value DECIMAL(15,2))")
+        self.con.execute("INSERT INTO jit_null_decimal VALUES (1.23), (NULL)")
+        self.compare("SELECT value FROM jit_null_decimal", ("jit_null_decimal",), jit=False)
+        self.con.execute("CREATE TEMP TABLE jit_wide_decimal(value DECIMAL(19,2) NOT NULL)")
+        self.con.execute("INSERT INTO jit_wide_decimal VALUES (1.23)")
+        self.compare("SELECT SUM(value) AS total FROM jit_wide_decimal", ("jit_wide_decimal",), jit=False)
+
         path = self.export(SUPPORTED)
         self.rejected(self.query(SUPPORTED, ()), "denied")
         self.rejected(self.replay(path, ()), "denied")
@@ -283,7 +320,7 @@ class Suite:
         assert self.rows(SUPPORTED) == native
 
 
-def tpch(suite, scale):
+def tpch(suite, scale, query_ids=None, require_jit=False):
     from audit import tpch_fixture
 
     setup, queries, _, expected_reads = tpch_fixture()
@@ -291,7 +328,11 @@ def tpch(suite, scale):
     suite.con.execute("SET threads=1")
     suite.con.execute(f"CALL dbgen(sf={scale})")
     counts = {"L2S1_JIT": 0, "NATIVE": 0}
-    for item in queries:
+    selected_queries = [
+        item for item in queries if query_ids is None or item["query_nr"] in query_ids
+    ]
+    assert query_ids is None or len(selected_queries) == len(query_ids)
+    for item in selected_queries:
         nr = item["query_nr"]
         sql = item["query"].strip().rstrip(";")
         tables = expected_reads[nr].split()
@@ -316,6 +357,8 @@ def tpch(suite, scale):
         f"TPC-H SF {scale}: L2S1_JIT={counts['L2S1_JIT']} "
         f"NATIVE={counts['NATIVE']} total={sum(counts.values())}"
     )
+    if require_jit:
+        assert counts["L2S1_JIT"] > 0, counts
     return counts
 
 
@@ -330,7 +373,22 @@ if __name__ == "__main__":
     parser.add_argument("--tpch", action="store_true", help="run and count all 22 TPC-H queries")
     parser.add_argument("--tpch-only", action="store_true", help="skip the focused provider suite")
     parser.add_argument("--scale", choices=("0.01", "0.1"), default="0.01")
+    parser.add_argument(
+        "--query",
+        type=int,
+        action="append",
+        choices=range(1, 23),
+        metavar="N",
+        help="run only TPC-H query N; repeat to select multiple queries",
+    )
+    parser.add_argument(
+        "--require-jit",
+        action="store_true",
+        help="fail unless at least one selected TPC-H query uses L2S1_JIT",
+    )
     args = parser.parse_args()
+    if (args.query or args.require_jit) and not (args.tpch or args.tpch_only):
+        parser.error("--query and --require-jit require --tpch or --tpch-only")
     if sys.platform == "darwin":
         sys.setdlopenflags(sys.getdlopenflags() | os.RTLD_GLOBAL)
     duckdb = importlib.import_module("duckdb")
@@ -343,7 +401,7 @@ if __name__ == "__main__":
             if not args.tpch_only:
                 suite.run()
             if args.tpch or args.tpch_only:
-                tpch(suite, args.scale)
+                tpch(suite, args.scale, args.query, args.require_jit)
     print(
         f"PASS {suite.comparisons} native/loom_query/loom_plan execution-provider comparisons; "
         f"L2S1_JIT={suite.backends['L2S1_JIT']} NATIVE={suite.backends['NATIVE']}"

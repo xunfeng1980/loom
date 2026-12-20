@@ -1,10 +1,27 @@
-//! Required-key grouped aggregates. Native code owns lookup, group creation,
-//! and every accumulator update; the host only supplies bounded scratch words.
+//! Required-key grouped aggregates. Native code owns hashing, lookup, group
+//! creation, and every accumulator update; the host only supplies bounded
+//! scratch words. Groups are never deleted, so zero empty slots need no
+//! tombstones; probing a full table fails with the existing group limit.
 use super::*;
 
 pub(super) const GROUP_LIMIT: i32 = i32::MIN;
 pub(super) const STEP_LIMIT: i32 = i32::MIN + 1;
 pub(super) const METADATA: usize = 3;
+pub(super) const INDEX_WORDS_PER_GROUP: usize = 2;
+
+pub(super) fn index_offset(capacity: usize, stride: usize) -> Option<usize> {
+    capacity
+        .checked_mul(stride)
+        .and_then(|words| words.checked_add(METADATA))
+}
+
+pub(super) fn index_words(capacity: usize) -> Option<usize> {
+    capacity.checked_mul(INDEX_WORDS_PER_GROUP)
+}
+
+pub(super) fn scratch_words(capacity: usize, stride: usize) -> Option<usize> {
+    index_offset(capacity, stride).and_then(|offset| offset.checked_add(index_words(capacity)?))
+}
 
 pub(super) struct Emitted {
     pub start: String,
@@ -54,34 +71,76 @@ pub(super) fn emit(
     );
     e.body.push_str(&format!(
         "  br i1 {live}, label %group_begin, label %group_done\n\
-         group_begin:\n  br label %group_loop\n\
+         group_begin:\n"
+    ));
+    let index_data = e.temp(format!("mul i64 %group_cap, {stride}"));
+    let index_base = e.temp(format!("add i64 {index_data}, {METADATA}"));
+    let table_size = e.temp(format!("mul i64 %group_cap, {INDEX_WORDS_PER_GROUP}"));
+    let no_capacity = e.temp(format!("icmp eq i64 {table_size}, 0"));
+    e.body.push_str(&format!(
+        "  br i1 {no_capacity}, label %group_no_capacity, label %group_hash\n\
+         group_no_capacity:\n\
+           %group_empty_steps = load i64, ptr %group_steps_slot, align 8\n\
+           %group_empty_step_end = icmp eq i64 %group_empty_steps, 0\n\
+           br i1 %group_empty_step_end, label %group_step_limit, label %group_no_capacity_charge\n\
+         group_no_capacity_charge:\n\
+           %group_empty_steps_next = sub i64 %group_empty_steps, 1\n\
+           store i64 %group_empty_steps_next, ptr %group_steps_slot, align 8\n\
+           br label %group_limit\n\
+         group_hash:\n"
+    ));
+    let mut hash = "-3750763034362895579".to_owned();
+    for key in &keys {
+        hash = e.temp(format!("xor i64 {hash}, {}", key.value));
+        hash = e.temp(format!("mul i64 {hash}, 1099511628211"));
+    }
+    let shifted = e.temp(format!("lshr i64 {hash}, 32"));
+    let mixed = e.temp(format!("xor i64 {hash}, {shifted}"));
+    let initial_slot = e.temp(format!("urem i64 {mixed}, {table_size}"));
+    e.body.push_str(&format!(
+        "  br label %group_loop\n\
          group_loop:\n\
-           %group_index = phi i64 [ 0, %group_begin ], [ %group_index_next, %group_advance ]\n\
+           %group_slot = phi i64 [ {initial_slot}, %group_hash ], [ %group_slot_next, %group_advance ]\n\
+           %group_probe = phi i64 [ 0, %group_hash ], [ %group_probe_next, %group_advance ]\n\
            %group_steps = load i64, ptr %group_steps_slot, align 8\n\
            %group_step_end = icmp eq i64 %group_steps, 0\n\
-           br i1 %group_step_end, label %group_step_limit, label %group_search\n\
+           br i1 %group_step_end, label %group_step_limit, label %group_probe_bound\n\
+         group_probe_bound:\n\
+           %group_table_full = icmp uge i64 %group_probe, {table_size}\n\
+           br i1 %group_table_full, label %group_limit, label %group_search\n\
          group_search:\n\
            %group_steps_next = sub i64 %group_steps, 1\n\
-           store i64 %group_steps_next, ptr %group_steps_slot, align 8\n\
-           %group_count = load i64, ptr %group_count_slot, align 8\n\
-           %group_end = icmp eq i64 %group_index, %group_count\n\
-           br i1 %group_end, label %group_new, label %group_compare\n\
+           store i64 %group_steps_next, ptr %group_steps_slot, align 8\n"
+    ));
+    let table_offset = e.temp(format!("add i64 {index_base}, %group_slot"));
+    let table_pointer = e.temp(format!("getelementptr i64, ptr %out, i64 {table_offset}"));
+    let entry = e.temp(format!("load i64, ptr {table_pointer}, align 8"));
+    let empty = e.temp(format!("icmp eq i64 {entry}, 0"));
+    e.body.push_str(&format!(
+        "  br i1 {empty}, label %group_new, label %group_compare\n\
          group_compare:\n"
     ));
-    let base = e.temp(format!("mul i64 %group_index, {stride}"));
+    let group_index = e.temp(format!("sub i64 {entry}, 1"));
+    let base = e.temp(format!("mul i64 {group_index}, {stride}"));
     let base = e.temp(format!("add i64 {base}, {METADATA}"));
     let mut matches = "true".to_owned();
     for (i, key) in keys.iter().enumerate() {
-        let offset = e.temp(format!("add i64 {base}, {i}"));
-        let pointer = e.temp(format!("getelementptr i64, ptr %out, i64 {offset}"));
-        let stored = e.temp(format!("load i64, ptr {pointer}, align 8"));
+        let stored = load(e, &base, i);
         let same = e.test("eq", &stored, &key.value);
         matches = e.both(&matches, &same);
     }
     e.body.push_str(&format!(
         "  br i1 {matches}, label %group_found, label %group_advance\n\
-         group_advance:\n  %group_index_next = add i64 %group_index, 1\n  br label %group_loop\n\
-         group_new:\n  %group_new_count = load i64, ptr %group_count_slot, align 8\n\
+         group_advance:\n"
+    ));
+    let advanced = e.temp("add i64 %group_slot, 1".into());
+    let wrapped = e.temp(format!("icmp eq i64 {advanced}, {table_size}"));
+    e.body.push_str(&format!(
+        "  %group_slot_next = select i1 {wrapped}, i64 0, i64 {advanced}\n\
+           %group_probe_next = add i64 %group_probe, 1\n\
+           br label %group_loop\n\
+         group_new:\n\
+           %group_new_count = load i64, ptr %group_count_slot, align 8\n\
            %group_full = icmp uge i64 %group_new_count, %group_cap\n\
            br i1 %group_full, label %group_limit, label %group_create\n\
          group_create:\n"
@@ -104,7 +163,8 @@ pub(super) fn emit(
     }
     let next = e.temp("add i64 %group_new_count, 1".into());
     e.body.push_str(&format!(
-        "  store i64 {next}, ptr %group_count_slot, align 8\n  br label %group_update\n\
+        "  store i64 {next}, ptr {table_pointer}, align 8\n\
+           store i64 {next}, ptr %group_count_slot, align 8\n  br label %group_update\n\
          group_found:\n  br label %group_update\n\
          group_update:\n  %group_base = phi i64 [ {new_base}, %group_create ], [ {base}, %group_found ]\n"
     ));

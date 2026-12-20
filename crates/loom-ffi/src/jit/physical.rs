@@ -1,11 +1,10 @@
-//! Lower the closed physical instruction set to the MLIR LLVM dialect.
-//! Registers start as local stack slots. mem2reg synthesizes the loop and
-//! branch block arguments, so the generated function has no VM dispatch.
+//! Experimental lowering of the closed physical instruction set to MLIR.
+//! ExecutionEngine construction is disabled while the LLVM/MLIR 22 mixed-linking
+//! crash remains; callers receive [`UNSUPPORTED`] before native code is created.
 use crate::interp::physical::{
     Encoding, Op, Program, Slot, VerifiedKernel, Width, REGISTERS, SLOT_COUNT,
 };
-use melior::ir::operation::OperationLike;
-use melior::{dialect::DialectRegistry, ir::Module, pass, utility, Context, ExecutionEngine};
+use melior::ExecutionEngine;
 use std::fmt::Write;
 
 pub mod duckdb;
@@ -102,33 +101,10 @@ impl MachineCode {
     }
 }
 
-fn build_engine(text: &str) -> Result<(ExecutionEngine, *mut ()), &'static str> {
-    let context = Context::new();
-    let registry = DialectRegistry::new();
-    utility::register_all_dialects(&registry);
-    context.append_dialect_registry(&registry);
-    context.load_all_available_dialects();
-    utility::register_all_llvm_translations(&context);
-    utility::register_all_passes();
-    let mut module = Module::parse(&context, text).ok_or("physical MLIR parse failed")?;
-    let pm = pass::PassManager::new(&context);
-    utility::parse_pass_pipeline(
-        pm.as_operation_pass_manager(),
-        "builtin.module(llvm.func(mem2reg,canonicalize,cse))",
-    )
-    .map_err(|_| "physical MLIR pipeline parse failed")?;
-    pm.run(&mut module)
-        .map_err(|_| "physical MLIR optimization failed")?;
-    if !module.as_operation().verify() {
-        return Err("invalid physical module");
-    }
-    let engine = ExecutionEngine::new(&module, 3, &[], false, false);
-    let symbol = engine.lookup("loom_physical");
-    if symbol.is_null() {
-        return Err("missing physical entry point");
-    }
+pub const UNSUPPORTED: &str = "experimental physical MLIR is unsupported: LLVM/MLIR 22 ExecutionEngine crashes when static MLIR is combined with the production shared LLVM";
 
-    Ok((engine, symbol))
+fn build_engine(_text: &str) -> Result<(ExecutionEngine, *mut ()), &'static str> {
+    Err(UNSUPPORTED)
 }
 
 struct Emitter {

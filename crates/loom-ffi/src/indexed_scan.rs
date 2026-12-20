@@ -2,7 +2,10 @@
 //! reader knows typed ranges and FSST symbols. Layout discovery is offline.
 //! Every input is pinned and checked before any rows are visible.
 use crate::ffi::LoomSidecarError::{self as Error, *};
-use crate::l2s1::{l2s1_carray::export_batch, record_batch, result_schema, LoomRunLimits};
+use crate::l2s1::{
+    l2s1_carray::export_batch, record_batch, result_schema, write_publication,
+    LoomPublicationProgress, LoomRunLimits,
+};
 use crate::scan::{check_snapshot, read_at, status};
 use arrow::ffi::{FFI_ArrowArray, FFI_ArrowSchema};
 use arrow_buffer::{Buffer, NullBuffer};
@@ -18,7 +21,7 @@ use std::{
     fs::{self, File, Metadata},
     panic::{catch_unwind, AssertUnwindSafe},
     path::Path,
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 use substrait_l2core::{
     builder,
@@ -29,7 +32,7 @@ use substrait_l2core::{
         rel_common::EmitKind,
         ExecutionBehavior, Expression, Plan as SubstraitPlan, ReadRel, Rel, RelCommon, Version,
     },
-    Backend, HostCatalog, Program, RunLimits,
+    Backend, HostCatalog, Program, PublicationProgress, RunLimits,
 };
 
 type Result<T> = std::result::Result<T, Error>;
@@ -104,6 +107,16 @@ struct IndexedJit {
     program: Program,
     columns: Vec<usize>,
     row_width: usize,
+    publication: Mutex<PublicationProgress>,
+}
+
+impl IndexedJit {
+    fn publication(&self) -> PublicationProgress {
+        *self
+            .publication
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
 }
 
 #[repr(C)]
@@ -503,6 +516,7 @@ fn prepare_jit(
         program,
         columns,
         row_width,
+        publication: Mutex::new(PublicationProgress::default()),
     })
 }
 
@@ -743,7 +757,13 @@ impl LoomIndex {
         limits: RunLimits,
     ) -> Result<(FFI_ArrowArray, FFI_ArrowSchema, LoomIndexJitUsage)> {
         let jit = self.jit.as_ref().ok_or(BackendUnavailable)?;
+        let mut publication = jit
+            .publication
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        publication.clear_current_window();
         let input = self.pack_fixed(row, count, &jit.columns, jit.row_width)?;
+        publication.set_current_window(Some(count), None);
         let input_bytes = u64::try_from(input.len()).map_err(|_| ExecutionFailed)?;
         let catalog = HostCatalog::new().with_input(input);
         let bound = jit.program.bind(&catalog).map_err(|_| ExecutionFailed)?;
@@ -753,22 +773,22 @@ impl LoomIndex {
         if execution.backend != Backend::Jit {
             return Err(ExecutionFailed);
         }
+        let output_rows = execution.rows.len() as u64;
+        publication.current_window_output_rows = Some(output_rows);
         let usage = bound
             .execution_usage(&execution)
             .map_err(|_| ExecutionFailed)?;
         let batch = record_batch(&jit.program, &execution.rows).map_err(|_| ExecutionFailed)?;
         let (array, schema) = export_batch(batch).map_err(|_| ExecutionFailed)?;
-        Ok((
-            array,
-            schema,
-            LoomIndexJitUsage {
-                steps: u64::try_from(usage.steps).map_err(|_| ExecutionFailed)?,
-                input_bytes,
-                output_cells: u64::try_from(usage.output_cells).map_err(|_| ExecutionFailed)?,
-                output_bytes: u64::try_from(usage.output_bytes).map_err(|_| ExecutionFailed)?,
-                scratch_bytes: 0,
-            },
-        ))
+        let usage = LoomIndexJitUsage {
+            steps: u64::try_from(usage.steps).map_err(|_| ExecutionFailed)?,
+            input_bytes,
+            output_cells: u64::try_from(usage.output_cells).map_err(|_| ExecutionFailed)?,
+            output_bytes: u64::try_from(usage.output_bytes).map_err(|_| ExecutionFailed)?,
+            scratch_bytes: 0,
+        };
+        publication.publish(count, output_rows);
+        Ok((array, schema, usage))
     }
 
     fn read(&self, id: usize, mut row: u64, n: u64) -> Result<ArrayData> {
@@ -1031,6 +1051,7 @@ unsafe fn read_jit_status(
     out_array: *mut FFI_ArrowArray,
     out_schema: *mut FFI_ArrowSchema,
     out_usage: *mut LoomIndexJitUsage,
+    out_progress: *mut LoomPublicationProgress,
 ) -> i32 {
     status(|| {
         if !out_array.is_null() {
@@ -1042,11 +1063,19 @@ unsafe fn read_jit_status(
         if !out_usage.is_null() {
             out_usage.write(LoomIndexJitUsage::default());
         }
+        write_publication(out_progress, PublicationProgress::default());
         if index.is_null() || limits.is_null() || out_array.is_null() || out_schema.is_null() {
             return Err(NullPointer);
         }
-        let limits = limits.read().into_core().map_err(|_| VerificationFailed)?;
-        let (array, schema, usage) = (*index).read_jit(row, count, limits)?;
+        let result = limits
+            .read()
+            .into_core()
+            .map_err(|_| VerificationFailed)
+            .and_then(|limits| (*index).read_jit(row, count, limits));
+        if let Some(jit) = (*index).jit.as_ref() {
+            write_publication(out_progress, jit.publication());
+        }
+        let (array, schema, usage) = result?;
         out_array.write(array);
         out_schema.write(schema);
         if !out_usage.is_null() {
@@ -1056,8 +1085,9 @@ unsafe fn read_jit_status(
     })
 }
 
-/// Execute one row window through the explicit L2S1 JIT adapter. Errors are
-/// returned without invoking the native Indexed reader or publishing output.
+/// Execute one independent row window through the explicit L2S1 JIT adapter.
+/// Errors do not invoke the native Indexed reader or publish the current
+/// window; earlier successful windows remain published and cannot be retracted.
 /// # Safety
 /// The index must be a live handle from `loom_index_open_jit`; limits and
 /// disjoint Arrow outputs must be valid. Release both roots with
@@ -1079,13 +1109,15 @@ pub unsafe extern "C" fn loom_index_read_jit(
         out_array,
         out_schema,
         std::ptr::null_mut(),
+        std::ptr::null_mut(),
     )
 }
 
 /// Execute one row window and return its exact L2S1 budget charges. Scratch is
 /// zero for the supported fixed Record Filter/Project pipeline. The host can
 /// subtract all five charges from a scan-owned remaining budget before the next
-/// window, including when the returned Arrow array contains no rows.
+/// window, including when the returned Arrow array contains no rows. Windows
+/// are independent; a later failure does not retract earlier output.
 /// # Safety
 /// The index must be a live handle from `loom_index_open_jit`; limits, usage and
 /// disjoint Arrow outputs must be valid. Release both Arrow roots with
@@ -1103,7 +1135,50 @@ pub unsafe extern "C" fn loom_index_read_jit_usage(
     if out_usage.is_null() {
         return NullPointer.code();
     }
-    read_jit_status(index, row, count, limits, out_array, out_schema, out_usage)
+    read_jit_status(
+        index,
+        row,
+        count,
+        limits,
+        out_array,
+        out_schema,
+        out_usage,
+        std::ptr::null_mut(),
+    )
+}
+
+/// Execute one row window and additionally retain publication counts on error.
+/// Earlier successful windows remain valid after any later failure. On failure,
+/// current-window input is known after packing succeeds and output is known
+/// after execution succeeds; neither flag implies that the current window was
+/// published.
+/// # Safety
+/// The same requirements as `loom_index_read_jit_usage` apply. `out_progress`
+/// must be writable and disjoint from every other argument.
+#[no_mangle]
+pub unsafe extern "C" fn loom_index_read_jit_usage_progress(
+    index: *const LoomIndex,
+    row: u64,
+    count: u64,
+    limits: *const LoomRunLimits,
+    out_array: *mut FFI_ArrowArray,
+    out_schema: *mut FFI_ArrowSchema,
+    out_usage: *mut LoomIndexJitUsage,
+    out_progress: *mut LoomPublicationProgress,
+) -> i32 {
+    if out_usage.is_null() || out_progress.is_null() {
+        return NullPointer.code();
+    }
+    read_jit_status(
+        index,
+        row,
+        count,
+        limits,
+        out_array,
+        out_schema,
+        out_usage,
+        out_progress,
+    )
 }
 
 /// Read one projected range as a caller-owned Arrow C Data Interface array.

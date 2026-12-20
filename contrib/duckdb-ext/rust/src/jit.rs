@@ -20,11 +20,11 @@ use substrait_prost::{
         field_reference::{ReferenceType, RootType},
         literal::LiteralType,
         reference_segment::ReferenceType as SegmentType,
-        Cast, RexType, ScalarFunction,
+        Cast, IfThen, RexType, ScalarFunction,
     },
     extensions::simple_extension_declaration::MappingType,
     function_argument::ArgType,
-    plan_rel,
+    plan_rel, r#type as ty,
     r#type::{Nullability, I32, I64},
     read_rel::{NamedTable, ReadType},
     rel::RelType,
@@ -63,15 +63,24 @@ struct Normalizer<'a> {
     target: Plan,
     source_read: Option<ReadRel>,
     source_sql_read: Option<ReadRel>,
+    source_columns: Vec<SourceColumn>,
     grant: Option<String>,
     dummy_input: bool,
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy)]
+struct SourceColumn {
+    index: usize,
+    ty: ScalarType,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ScalarType {
     Integer,
     BigInt,
     Boolean,
+    Date,
+    Decimal { precision: i32, scale: i32 },
 }
 
 impl ScalarType {
@@ -92,6 +101,14 @@ impl ScalarType {
                     ..Default::default()
                 })
             }
+            Self::Date => substrait_prost::r#type::Kind::I32(I32 {
+                nullability,
+                ..Default::default()
+            }),
+            Self::Decimal { .. } => substrait_prost::r#type::Kind::I64(I64 {
+                nullability,
+                ..Default::default()
+            }),
         };
         Type { kind: Some(kind) }
     }
@@ -103,6 +120,48 @@ impl ScalarType {
     fn nullable(self) -> Type {
         self.with_nullability(Nullability::Nullable)
     }
+}
+
+fn scalar_type(ty: &Type) -> Option<ScalarType> {
+    if ty == &ScalarType::Integer.ty() {
+        Some(ScalarType::Integer)
+    } else if ty == &ScalarType::BigInt.ty() {
+        Some(ScalarType::BigInt)
+    } else if let Some(kind) = &ty.kind {
+        match kind {
+            ty::Kind::Date(inner) if inner.nullability == Nullability::Required as i32 => {
+                Some(ScalarType::Date)
+            }
+            ty::Kind::Decimal(inner)
+                if inner.nullability == Nullability::Required as i32
+                    && (1..=18).contains(&inner.precision)
+                    && (0..=inner.precision).contains(&inner.scale) =>
+            {
+                Some(ScalarType::Decimal {
+                    precision: inner.precision,
+                    scale: inner.scale,
+                })
+            }
+            _ => None,
+        }
+    } else {
+        None
+    }
+}
+
+fn decimal_type(ty: &Type, nullable: bool) -> Option<(i32, i32)> {
+    let Some(ty::Kind::Decimal(decimal)) = &ty.kind else {
+        return None;
+    };
+    let expected = if nullable {
+        Nullability::Nullable
+    } else {
+        Nullability::Required
+    } as i32;
+    (decimal.nullability == expected
+        && (1..=38).contains(&decimal.precision)
+        && (0..=decimal.precision).contains(&decimal.scale))
+    .then_some((decimal.precision, decimal.scale))
 }
 
 fn unsupported<T>() -> Result<T> {
@@ -181,13 +240,43 @@ fn integer_literal(expression: &Expression) -> Option<i32> {
     (expression == &expected).then_some(value)
 }
 
+fn decimal_literal(expression: &Expression) -> Option<(i64, i32, i32)> {
+    let Some(RexType::Literal(literal)) = &expression.rex_type else {
+        return None;
+    };
+    let Some(LiteralType::Decimal(decimal)) = &literal.literal_type else {
+        return None;
+    };
+    if decimal.value.len() != 16 {
+        return None;
+    }
+    let value = i128::from_le_bytes(decimal.value.clone().try_into().ok()?);
+    let value = i64::try_from(value).ok()?;
+    (expression == &lit(LiteralType::Decimal(decimal.clone()))
+        && (1..=38).contains(&decimal.precision)
+        && (0..=decimal.precision).contains(&decimal.scale))
+    .then_some((value, decimal.precision, decimal.scale))
+}
+
 fn collect_fields(expression: &Expression, fields: &mut BTreeSet<usize>) -> Result<()> {
     if let Some(index) = direct_field(expression) {
         fields.insert(index);
         return Ok(());
     }
-    if integer_literal(expression).is_some() {
+    if integer_literal(expression).is_some()
+        || decimal_literal(expression).is_some()
+        || matches!(
+            expression.rex_type.as_ref(),
+            Some(RexType::Literal(substrait_prost::expression::Literal {
+                literal_type: Some(LiteralType::Date(_)),
+                ..
+            }))
+        )
+    {
         return Ok(());
+    }
+    if let Some(RexType::Cast(cast)) = &expression.rex_type {
+        return collect_fields(cast.input.as_deref().ok_or(Error::Unsupported)?, fields);
     }
     let Some(RexType::ScalarFunction(function)) = &expression.rex_type else {
         return unsupported();
@@ -220,7 +309,9 @@ fn function_definition(plan: &Plan, anchor: u32) -> Result<(&str, &str)> {
         let library = match urn {
             "extension:io.substrait:functions_aggregate_generic" => "aggregate_generic",
             "extension:io.substrait:functions_arithmetic" => "arithmetic",
+            "extension:io.substrait:functions_arithmetic_decimal" => "arithmetic_decimal",
             "extension:io.substrait:functions_comparison" => "comparison",
+            "extension:io.substrait:functions_boolean" => "boolean",
             _ => return unsupported(),
         };
         return Ok((library, function.name.as_str()));
@@ -235,6 +326,75 @@ fn checked_overflow() -> Vec<FunctionOption> {
     }]
 }
 
+fn decimal_scale_up(plan: &mut Plan, value: Expression, scale: i32) -> Result<Expression> {
+    if scale == 0 {
+        return Ok(value);
+    }
+    let factor = 10_i64.checked_pow(scale as u32).ok_or(Error::Unsupported)?;
+    Ok(Expression {
+        rex_type: Some(RexType::ScalarFunction(ScalarFunction {
+            function_reference: declare(plan, "arithmetic", "multiply:i64_i64"),
+            arguments: vec![arg(value), arg(lit(LiteralType::I64(factor)))],
+            options: checked_overflow(),
+            output_type: Some(ScalarType::BigInt.ty()),
+        })),
+    })
+}
+
+fn decimal_precision_guard(
+    plan: &mut Plan,
+    value: Expression,
+    precision: i32,
+) -> Result<Expression> {
+    if precision >= 19 {
+        return Ok(value);
+    }
+    let maximum = 10_i64
+        .checked_pow(precision as u32)
+        .and_then(|limit| limit.checked_sub(1))
+        .ok_or(Error::Unsupported)?;
+    let minimum = -maximum;
+    let output = ScalarType::BigInt.ty();
+    let mut comparison = |name: &str, right: i64| Expression {
+        rex_type: Some(RexType::ScalarFunction(ScalarFunction {
+            function_reference: declare(plan, "comparison", name),
+            arguments: vec![arg(value.clone()), arg(lit(LiteralType::I64(right)))],
+            options: vec![],
+            output_type: Some(ScalarType::Boolean.ty()),
+        })),
+    };
+    let above = comparison("gt:any_any", maximum);
+    let below = comparison("lt:any_any", minimum);
+    let outside = Expression {
+        rex_type: Some(RexType::ScalarFunction(ScalarFunction {
+            function_reference: declare(plan, "boolean", "or:bool"),
+            arguments: vec![arg(above), arg(below)],
+            options: vec![],
+            output_type: Some(ScalarType::Boolean.ty()),
+        })),
+    };
+    let overflow = Expression {
+        rex_type: Some(RexType::ScalarFunction(ScalarFunction {
+            function_reference: declare(plan, "arithmetic", "multiply:i64_i64"),
+            arguments: vec![
+                arg(lit(LiteralType::I64(i64::MAX))),
+                arg(lit(LiteralType::I64(2))),
+            ],
+            options: checked_overflow(),
+            output_type: Some(output.clone()),
+        })),
+    };
+    Ok(Expression {
+        rex_type: Some(RexType::IfThen(Box::new(IfThen {
+            ifs: vec![substrait_prost::expression::if_then::IfClause {
+                r#if: Some(outside),
+                then: Some(overflow),
+            }],
+            r#else: Some(Box::new(value)),
+        }))),
+    })
+}
+
 impl<'a> Normalizer<'a> {
     fn new(source: &'a Plan) -> Self {
         Self {
@@ -242,6 +402,7 @@ impl<'a> Normalizer<'a> {
             target: envelope(PRODUCER),
             source_read: None,
             source_sql_read: None,
+            source_columns: vec![],
             grant: None,
             dummy_input: false,
         }
@@ -265,17 +426,152 @@ impl<'a> Normalizer<'a> {
         if let Some(value) = integer_literal(expression) {
             return Ok((lit(LiteralType::I32(value)), ScalarType::Integer));
         }
+        if let Some(RexType::Literal(literal)) = &expression.rex_type {
+            if let Some(LiteralType::Date(days)) = literal.literal_type {
+                return Ok((lit(LiteralType::I32(days)), ScalarType::Date));
+            }
+        }
+        if let Some((value, precision, scale)) = decimal_literal(expression) {
+            return Ok((
+                lit(LiteralType::I64(value)),
+                ScalarType::Decimal { precision, scale },
+            ));
+        }
+        if let Some(RexType::Cast(cast)) = &expression.rex_type {
+            let input = cast.input.as_deref().ok_or(Error::Unsupported)?;
+            let target = cast.r#type.as_ref().ok_or(Error::Unsupported)?;
+            let (value, source) = self.expression(input, fields, types)?;
+            if decimal_type(target, false).is_some() {
+                let (precision, scale) = decimal_type(target, false).unwrap();
+                let source_scale = match source {
+                    ScalarType::Decimal {
+                        scale: source_scale,
+                        ..
+                    } => source_scale,
+                    ScalarType::Integer | ScalarType::BigInt => 0,
+                    _ => return unsupported(),
+                };
+                if scale < source_scale {
+                    return unsupported();
+                }
+                let value = if source == ScalarType::Integer {
+                    Expression {
+                        rex_type: Some(RexType::Cast(Box::new(Cast {
+                            input: Some(Box::new(value)),
+                            r#type: Some(ScalarType::BigInt.ty()),
+                            failure_behavior: FailureBehavior::ThrowException as i32,
+                        }))),
+                    }
+                } else {
+                    value
+                };
+                let value = decimal_scale_up(&mut self.target, value, scale - source_scale)?;
+                let value = decimal_precision_guard(&mut self.target, value, precision)?;
+                return Ok((value, ScalarType::Decimal { precision, scale }));
+            }
+            if matches!(target.kind, Some(ty::Kind::Date(_)))
+                && source == ScalarType::Date
+                && decimal_type(target, false).is_none()
+            {
+                return Ok((value, source));
+            }
+            return unsupported();
+        }
         let Some(RexType::ScalarFunction(function)) = &expression.rex_type else {
             return unsupported();
         };
         let (library, signature) = function_definition(self.source, function.function_reference)?;
-        let arithmetic = matches!(
+        if (library, signature) == ("comparison", "between:any_any_any") {
+            if function.arguments.len() != 3
+                || !function.options.is_empty()
+                || function.output_type.as_ref() != Some(&ScalarType::Boolean.ty())
+            {
+                return unsupported();
+            }
+            let mut lowered = Vec::with_capacity(3);
+            let mut lowered_types = Vec::with_capacity(3);
+            for argument in &function.arguments {
+                let Some(ArgType::Value(value)) = &argument.arg_type else {
+                    return unsupported();
+                };
+                let (value, ty) = self.expression(value, fields, types)?;
+                lowered.push(value);
+                lowered_types.push(ty);
+            }
+            if lowered_types[0] != lowered_types[1] || lowered_types[0] != lowered_types[2] {
+                return unsupported();
+            }
+            let boolean = ScalarType::Boolean.ty();
+            let mut call = |name: &str, arguments| Expression {
+                rex_type: Some(RexType::ScalarFunction(ScalarFunction {
+                    function_reference: declare(&mut self.target, "comparison", name),
+                    arguments,
+                    options: vec![],
+                    output_type: Some(boolean.clone()),
+                })),
+            };
+            let gte = call(
+                "gte:any_any",
+                vec![arg(lowered[0].clone()), arg(lowered[1].clone())],
+            );
+            let lte = call(
+                "lte:any_any",
+                vec![arg(lowered[0].clone()), arg(lowered[2].clone())],
+            );
+            return Ok((
+                Expression {
+                    rex_type: Some(RexType::ScalarFunction(ScalarFunction {
+                        function_reference: declare(&mut self.target, "boolean", "and:bool"),
+                        arguments: vec![arg(gte), arg(lte)],
+                        options: vec![],
+                        output_type: Some(boolean),
+                    })),
+                },
+                ScalarType::Boolean,
+            ));
+        }
+        if matches!((library, signature), ("boolean", "and:bool" | "or:bool")) {
+            if function.arguments.len() < 2
+                || !function.options.is_empty()
+                || function.output_type.as_ref() != Some(&ScalarType::Boolean.ty())
+            {
+                return unsupported();
+            }
+            let mut lowered = Vec::with_capacity(function.arguments.len());
+            for argument in &function.arguments {
+                let Some(ArgType::Value(value)) = &argument.arg_type else {
+                    return unsupported();
+                };
+                let (value, ty) = self.expression(value, fields, types)?;
+                if ty != ScalarType::Boolean {
+                    return unsupported();
+                }
+                lowered.push(value);
+            }
+            let mut lowered = lowered.into_iter();
+            let mut value = lowered.next().ok_or(Error::Unsupported)?;
+            for next in lowered {
+                value = Expression {
+                    rex_type: Some(RexType::ScalarFunction(ScalarFunction {
+                        function_reference: declare(&mut self.target, library, signature),
+                        arguments: vec![arg(value), arg(next)],
+                        options: vec![],
+                        output_type: Some(ScalarType::Boolean.ty()),
+                    })),
+                };
+            }
+            return Ok((value, ScalarType::Boolean));
+        }
+        let operation = signature.split_once(':').map(|parts| parts.0);
+        let integer_arithmetic = matches!(
             (library, signature),
             (
                 "arithmetic",
                 "add:i32_i32" | "subtract:i32_i32" | "multiply:i32_i32"
             )
         );
+        let decimal_arithmetic = library == "arithmetic_decimal"
+            && signature == format!("{}:dec_dec", operation.unwrap_or_default());
         let comparison = matches!(
             (library, signature),
             (
@@ -288,38 +584,76 @@ impl<'a> Normalizer<'a> {
                     | "gte:any_any"
             )
         );
-        if (!arithmetic && !comparison) || function.arguments.len() != 2 {
+        let boolean_logic = matches!((library, signature), ("boolean", "and:bool" | "or:bool"));
+        if (!integer_arithmetic && !decimal_arithmetic && !comparison && !boolean_logic)
+            || function.arguments.len() != 2
+        {
             return unsupported();
         }
-        if (arithmetic && !function.options.is_empty() && function.options != checked_overflow())
+        if ((integer_arithmetic || decimal_arithmetic)
+            && !function.options.is_empty()
+            && function.options != checked_overflow())
             || (comparison && !function.options.is_empty())
         {
             return unsupported();
         }
         let mut arguments = Vec::with_capacity(2);
+        let mut argument_types = Vec::with_capacity(2);
         for argument in &function.arguments {
             let Some(ArgType::Value(value)) = &argument.arg_type else {
                 return unsupported();
             };
             let (value, ty) = self.expression(value, fields, types)?;
-            if ty != ScalarType::Integer {
+            arguments.push(arg(value));
+            argument_types.push(ty);
+        }
+        let (result_type, target_library, target_signature) = if integer_arithmetic {
+            if argument_types != [ScalarType::Integer, ScalarType::Integer]
+                || function.output_type.as_ref() != Some(&ScalarType::Integer.ty())
+            {
                 return unsupported();
             }
-            arguments.push(arg(value));
-        }
-        let result_type = if arithmetic {
-            ScalarType::Integer
+            (ScalarType::Integer, library, signature.to_owned())
+        } else if decimal_arithmetic {
+            let (precision, scale) = decimal_type(
+                function.output_type.as_ref().ok_or(Error::Unsupported)?,
+                false,
+            )
+            .ok_or(Error::Unsupported)?;
+            let [ScalarType::Decimal { scale: left, .. }, ScalarType::Decimal { scale: right, .. }] =
+                argument_types.as_slice()
+            else {
+                return unsupported();
+            };
+            if (operation == Some("multiply") && *left + *right != scale)
+                || (operation != Some("multiply") && (*left != scale || *right != scale))
+            {
+                return unsupported();
+            }
+            (
+                ScalarType::Decimal { precision, scale },
+                "arithmetic",
+                format!("{}:i64_i64", operation.unwrap()),
+            )
         } else {
-            ScalarType::Boolean
+            if argument_types[0] != argument_types[1]
+                || function.output_type.as_ref() != Some(&ScalarType::Boolean.ty())
+            {
+                return unsupported();
+            }
+            (ScalarType::Boolean, library, signature.to_owned())
         };
-        if function.output_type.as_ref() != Some(&result_type.ty()) {
-            return unsupported();
-        }
-        let options = arithmetic.then(checked_overflow).unwrap_or_default();
+        let options = (integer_arithmetic || decimal_arithmetic)
+            .then(checked_overflow)
+            .unwrap_or_default();
         Ok((
             Expression {
                 rex_type: Some(RexType::ScalarFunction(ScalarFunction {
-                    function_reference: declare(&mut self.target, library, signature),
+                    function_reference: declare(
+                        &mut self.target,
+                        target_library,
+                        target_signature.as_str(),
+                    ),
                     arguments,
                     options,
                     output_type: Some(result_type.ty()),
@@ -355,14 +689,22 @@ impl<'a> Normalizer<'a> {
         let mut retained = Vec::with_capacity(needed.len().max(1));
         let mut fields = vec![None; structure.types.len()];
         for (new, &old) in needed.iter().enumerate() {
-            if structure.types.get(old) != Some(&ScalarType::Integer.ty()) {
-                return unsupported();
-            }
+            let ty = structure
+                .types
+                .get(old)
+                .and_then(scalar_type)
+                .ok_or(Error::Unsupported)?;
             let name = schema.names.get(old).ok_or(Error::Unsupported)?.clone();
             fields[old] = Some(new);
+            self.source_columns.push(SourceColumn { index: old, ty });
             retained.push(RecordField {
                 name,
-                kind: record_field::Kind::S4le as i32,
+                kind: match ty {
+                    ScalarType::BigInt | ScalarType::Decimal { .. } => {
+                        record_field::Kind::S8le as i32
+                    }
+                    _ => record_field::Kind::S4le as i32,
+                },
                 ..Default::default()
             });
         }
@@ -405,11 +747,7 @@ impl<'a> Normalizer<'a> {
             ..Default::default()
         });
         self.grant = Some(names.join("."));
-        let types = structure
-            .types
-            .iter()
-            .map(|ty| (ty == &ScalarType::Integer.ty()).then_some(ScalarType::Integer))
-            .collect();
+        let types = structure.types.iter().map(scalar_type).collect();
         Ok(Normalized {
             width: layout.row.len(),
             fields,
@@ -653,6 +991,45 @@ impl<'a> Normalizer<'a> {
             let function = measure.measure.as_ref().ok_or(Error::Unsupported)?;
             let (library, signature) =
                 function_definition(self.source, function.function_reference)?;
+            if library == "arithmetic_decimal" && signature == "sum:dec" {
+                if function.arguments.len() != 1 {
+                    return unsupported();
+                }
+                let (precision, scale) = decimal_type(
+                    function.output_type.as_ref().ok_or(Error::Unsupported)?,
+                    true,
+                )
+                .ok_or(Error::Unsupported)?;
+                if precision != 38 {
+                    return unsupported();
+                }
+                let Some(ArgType::Value(value)) = function.arguments[0].arg_type.as_ref() else {
+                    return unsupported();
+                };
+                let (value, ty) = self.expression(value, &child.fields, &child.types)?;
+                let ScalarType::Decimal {
+                    scale: input_scale, ..
+                } = ty
+                else {
+                    return unsupported();
+                };
+                if input_scale != scale {
+                    return unsupported();
+                }
+                let function = AggregateFunction {
+                    function_reference: declare(&mut self.target, "arithmetic", "sum:i64"),
+                    arguments: vec![arg(value)],
+                    output_type: Some(ScalarType::BigInt.nullable()),
+                    phase: AggregationPhase::InitialToResult as i32,
+                    ..Default::default()
+                };
+                measures.push(Measure {
+                    measure: Some(function),
+                    filter: None,
+                });
+                types.push(Some(ScalarType::BigInt));
+                continue;
+            }
             let (result_type, nullable) = match (library, signature) {
                 ("aggregate_generic", "count:") if function.arguments.is_empty() => {
                     (ScalarType::BigInt, false)
@@ -944,6 +1321,86 @@ fn contains_sort_or_fetch(rel: &Rel) -> bool {
     }
 }
 
+fn quote_identifier(name: &str) -> Result<String> {
+    if name.is_empty() || name.contains('\0') {
+        return unsupported();
+    }
+    Ok(format!("\"{}\"", name.replace('"', "\"\"")))
+}
+
+fn packed_source_sql(
+    read: &ReadRel,
+    columns: &[SourceColumn],
+    aliases: &[String],
+) -> Result<String> {
+    let Some(ReadType::NamedTable(table)) = &read.read_type else {
+        return unsupported();
+    };
+    let schema = read.base_schema.as_ref().ok_or(Error::Unsupported)?;
+    let structure = schema.r#struct.as_ref().ok_or(Error::Unsupported)?;
+    if columns.len() != aliases.len() || columns.len() > structure.types.len() {
+        return unsupported();
+    }
+    let table = table
+        .names
+        .iter()
+        .map(|name| quote_identifier(name))
+        .collect::<Result<Vec<_>>>()?
+        .join(".");
+    let mut projections = Vec::with_capacity(columns.len());
+    for (column, alias) in columns.iter().zip(aliases) {
+        let name = schema.names.get(column.index).ok_or(Error::Unsupported)?;
+        let source = quote_identifier(name)?;
+        let ty = structure
+            .types
+            .get(column.index)
+            .ok_or(Error::Unsupported)?;
+        if scalar_type(ty) != Some(column.ty) {
+            return unsupported();
+        }
+        let type_name = match column.ty {
+            ScalarType::Integer => "INTEGER".into(),
+            ScalarType::BigInt => "BIGINT".into(),
+            ScalarType::Date => "DATE".into(),
+            ScalarType::Decimal { precision, scale } => {
+                format!("DECIMAL({precision},{scale})")
+            }
+            _ => return unsupported(),
+        };
+        let value = match column.ty {
+            ScalarType::Date => format!("CAST(({source} - DATE '1970-01-01') AS INTEGER)"),
+            ScalarType::Decimal { scale, .. } => {
+                let factor = 10_i128
+                    .checked_pow(scale as u32)
+                    .ok_or(Error::Unsupported)?;
+                format!(
+                    "CAST({source} * CAST({factor} AS DECIMAL({},0)) AS BIGINT)",
+                    scale + 1
+                )
+            }
+            _ => source.clone(),
+        };
+        let alias = quote_identifier(alias)?;
+        projections.push(format!(
+            "CASE WHEN typeof({source}) = '{type_name}' AND {source} IS NOT NULL \
+             THEN {value} ELSE NULL END AS {alias}"
+        ));
+    }
+    Ok(format!("SELECT {} FROM {table}", projections.join(", ")))
+}
+
+fn output_type_name(ty: &Type) -> Result<String> {
+    match ty.kind.as_ref().ok_or(Error::Unsupported)? {
+        ty::Kind::I32(_) => Ok("INTEGER".into()),
+        ty::Kind::I64(_) => Ok("BIGINT".into()),
+        ty::Kind::Date(_) => Ok("DATE".into()),
+        ty::Kind::Decimal(decimal) => {
+            Ok(format!("DECIMAL({},{})", decimal.precision, decimal.scale))
+        }
+        _ => unsupported(),
+    }
+}
+
 fn prepare_impl(bytes: &[u8], check_target: bool) -> Result<Option<Prepared>> {
     let checked = validate_plan(bytes, 0).map_err(|_| Error::Internal)?;
     let source = checked.plan();
@@ -952,11 +1409,10 @@ fn prepare_impl(bytes: &[u8], check_target: bool) -> Result<Option<Prepared>> {
         || !source.expected_type_urls.is_empty()
         || source.advanced_extensions.is_some()
         || source.relations.len() != 1
-        || checked.output_types().iter().any(|ty| {
-            ![ScalarType::Integer, ScalarType::BigInt]
-                .into_iter()
-                .any(|kind| ty == &kind.ty() || ty == &kind.nullable())
-        })
+        || checked
+            .output_types()
+            .iter()
+            .any(|ty| output_type_name(ty).is_err())
     {
         return Ok(None);
     }
@@ -1000,6 +1456,8 @@ fn prepare_impl(bytes: &[u8], check_target: bool) -> Result<Option<Prepared>> {
     }
 
     let source_read = normalizer.source_read.ok_or(Error::Internal)?;
+    let source_plan = envelope("loom-duckdb");
+    let mut packed_sql = None;
     let (input, names) = if normalizer.dummy_input {
         let source_sql_read = normalizer.source_sql_read.ok_or(Error::Internal)?;
         (
@@ -1025,12 +1483,22 @@ fn prepare_impl(bytes: &[u8], check_target: bool) -> Result<Option<Prepared>> {
             Some(schema) => schema.names.clone(),
             None => return Err(Error::Internal),
         };
-        (
-            Rel {
-                rel_type: Some(RelType::Read(Box::new(source_read))),
-            },
-            names,
-        )
+        let requires_projection = normalizer
+            .source_columns
+            .iter()
+            .any(|column| matches!(column.ty, ScalarType::Date | ScalarType::Decimal { .. }));
+        if requires_projection {
+            let source_sql_read = normalizer.source_sql_read.ok_or(Error::Internal)?;
+            packed_sql = Some(packed_source_sql(
+                &source_sql_read,
+                &normalizer.source_columns,
+                &names,
+            )?);
+        }
+        let input = Rel {
+            rel_type: Some(RelType::Read(Box::new(source_read))),
+        };
+        (input, names)
     };
     let source_plan = Plan {
         relations: vec![PlanRel {
@@ -1040,15 +1508,19 @@ fn prepare_impl(bytes: &[u8], check_target: bool) -> Result<Option<Prepared>> {
             })),
             ..Default::default()
         }],
-        ..envelope("loom-duckdb")
+        ..source_plan
     };
-    let sql = compile_plan(
-        &source_plan.encode_to_vec(),
-        &[normalizer.grant.ok_or(Error::Internal)?],
-        None,
-        0,
-    )
-    .map_err(|_| Error::Internal)?;
+    let sql = if let Some(sql) = packed_sql {
+        sql
+    } else {
+        compile_plan(
+            &source_plan.encode_to_vec(),
+            &[normalizer.grant.ok_or(Error::Internal)?],
+            None,
+            0,
+        )
+        .map_err(|_| Error::Internal)?
+    };
     let sql = CString::new(sql).map_err(|_| Error::Internal)?;
     Ok(Some(Prepared { plan, sql }))
 }
@@ -1092,6 +1564,52 @@ pub unsafe extern "C" fn loom_duckdb_jit_prepare(
         }
         Ok(None) => 1,
         Err(_) => 2,
+    })
+    .unwrap_or(2)
+}
+
+/// Return canonical DuckDB output type names as newline-separated text.
+/// Returns 0 on success, 1 for an unsupported output type and 2 for invalid input.
+/// Free a non-null text result with loom_free_cstr.
+///
+/// # Safety
+/// bytes must be readable for len bytes. out must be writable, exclusively
+/// accessible and disjoint from the input.
+#[no_mangle]
+pub unsafe extern "C" fn loom_duckdb_jit_output_types(
+    bytes: *const u8,
+    len: usize,
+    out: *mut LoomSqlResult,
+) -> i32 {
+    if out.is_null() {
+        return 2;
+    }
+    out.write(LoomSqlResult::default());
+    if bytes.is_null() || !(1..=LOOM_PLAN_MAX_BYTES).contains(&len) {
+        return 2;
+    }
+    catch_unwind(|| {
+        let checked = match validate_plan(slice::from_raw_parts(bytes, len), 0) {
+            Ok(checked) => checked,
+            Err(_) => return 2,
+        };
+        let names = match checked
+            .output_types()
+            .iter()
+            .map(output_type_name)
+            .collect::<Result<Vec<_>>>()
+        {
+            Ok(names) => names,
+            Err(Error::Unsupported) => return 1,
+            Err(Error::Internal) => return 2,
+        };
+        match CString::new(names.join("\n")) {
+            Ok(names) => {
+                (*out).text = names.into_raw();
+                0
+            }
+            Err(_) => 2,
+        }
     })
     .unwrap_or(2)
 }

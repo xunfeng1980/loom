@@ -56,3 +56,95 @@ pub unsafe extern "C" fn loom_duckdb_decode_plan(
     })
     .unwrap_or(4)
 }
+
+#[cfg(feature = "jit")]
+use loom_sql::DecodeKernel;
+
+#[cfg(feature = "jit")]
+pub struct LoomDuckdbDecode(DecodeKernel);
+
+/// Bind an immutable input to the common Substrait/L2S1 decode kernel.
+/// Returns 0 on success, 3 for a rejected plan or source identity, and 4 on
+/// an internal error. The caller owns a successful handle.
+///
+/// # Safety
+/// plan and input must be readable for their stated lengths. out must be
+/// writable and disjoint from both inputs.
+#[cfg(feature = "jit")]
+#[no_mangle]
+pub unsafe extern "C" fn loom_duckdb_decode_open(
+    plan: *const u8,
+    plan_len: usize,
+    input: *const u8,
+    input_len: usize,
+    out: *mut *mut LoomDuckdbDecode,
+) -> i32 {
+    if out.is_null() {
+        return 4;
+    }
+    out.write(std::ptr::null_mut());
+    if plan.is_null()
+        || input.is_null()
+        || !(1..=loom_substrait_scan::MAX_BYTES).contains(&plan_len)
+    {
+        return 3;
+    }
+    catch_unwind(|| {
+        let kernel = DecodeKernel::lower(
+            slice::from_raw_parts(plan, plan_len),
+            slice::from_raw_parts(input, input_len),
+        );
+        match kernel {
+            Ok(kernel) => {
+                out.write(Box::into_raw(Box::new(LoomDuckdbDecode(kernel))));
+                0
+            }
+            Err(_) => 3,
+        }
+    })
+    .unwrap_or(4)
+}
+
+/// Release a handle returned by loom_duckdb_decode_open.
+///
+/// # Safety
+/// handle must be null or a live handle returned exactly once by open.
+#[cfg(feature = "jit")]
+#[no_mangle]
+pub unsafe extern "C" fn loom_duckdb_decode_close(handle: *mut LoomDuckdbDecode) {
+    if !handle.is_null() {
+        let _ = catch_unwind(|| drop(Box::from_raw(handle)));
+    }
+}
+
+/// Execute one ordered row window. Status 1 is checked INTEGER overflow;
+/// status 2 is an invalid window or native execution error. There is no
+/// native retry for either failure.
+///
+/// # Safety
+/// handle must be live and output must be writable for count i32 values.
+/// Calls sharing a handle must be externally serialized.
+#[cfg(feature = "jit")]
+#[no_mangle]
+pub unsafe extern "C" fn loom_duckdb_decode_read(
+    handle: *const LoomDuckdbDecode,
+    row: u64,
+    count: usize,
+    previous: i32,
+    output: *mut i32,
+) -> i32 {
+    if handle.is_null() || output.is_null() || count == 0 {
+        return 2;
+    }
+    catch_unwind(|| {
+        match (*handle)
+            .0
+            .read(row, previous, slice::from_raw_parts_mut(output, count))
+        {
+            Ok(_) => 0,
+            Err(error) if error.to_string().contains("overflow") => 1,
+            Err(_) => 2,
+        }
+    })
+    .unwrap_or(2)
+}

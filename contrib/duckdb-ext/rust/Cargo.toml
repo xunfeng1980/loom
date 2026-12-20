@@ -8,10 +8,15 @@ description = "DuckDB SQL frontend and extension C ABI"
 [lib]
 crate-type = ["staticlib", "rlib"]
 
+[features]
+default = []
+jit = ["loom-ffi/jit", "loom-sql/jit"]
+
 [dependencies]
 # Link the shared C ABI into the extension archive without the optional LLVM backend.
 loom-ffi = { path = "../../../crates/loom-ffi", default-features = false }
 loom-substrait-scan = { path = "../../../crates/loom-substrait-scan" }
+loom-sql = { path = "../../sql-ext", default-features = false }
 prost = "0.14"
 serde = { workspace = true }
 serde_json = { workspace = true }

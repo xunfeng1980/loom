@@ -6,6 +6,7 @@ mod error;
 mod runtime;
 #[cfg(feature = "jit")]
 mod scalar;
+pub mod support;
 
 pub use error::{Error, Result, Stage};
 pub use loom_ir_core::execution::StaticBounds;
@@ -24,3 +25,7 @@ pub use runtime::{
 #[cfg(feature = "jit")]
 pub use scalar::ScalarProgram;
 pub use substrait_prost as proto;
+pub use support::{
+    PublicationError, PublicationMode, PublicationProgress, SupportComponent, SupportLimitation,
+    SupportResult, SupportStatus,
+};

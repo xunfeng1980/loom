@@ -98,7 +98,13 @@ class NativeStreamTest {
                 NativeStream stream = program.openStream(
                         Optional.of(TABLE), LIMITS, options(6))) {
             assertTrue(stream.push(ints(1)).isEmpty());
-            assertThrows(LoomException.class, () -> stream.push(ints(2, 3)));
+            LoomException failure = assertThrows(LoomException.class, () -> stream.push(ints(2, 3)));
+            PublicationProgress progress = failure.publicationProgress().orElseThrow();
+            assertEquals(0, progress.publishedInputRows());
+            assertEquals(0, progress.publishedOutputRows());
+            assertNull(progress.currentWindowInputRows());
+            assertNull(progress.currentWindowOutputRows());
+            assertEquals(SupportComponent.NONE, failure.supportComponent());
             assertTrue(stream.isPoisoned());
             assertEquals("poisoned", assertThrows(LoomException.class, () -> stream.push(ints(4))).code());
             assertEquals("poisoned", assertThrows(LoomException.class, stream::finish).code());
@@ -115,13 +121,28 @@ class NativeStreamTest {
         NativeProgram program = NativeProgram.load(namedAggregatePlan());
         NativeStream stream = program.openStream(Optional.of(TABLE), LIMITS, options(1024));
         stream.push(new byte[] {1, 0});
-        assertThrows(LoomException.class, stream::finish);
+        LoomException failure = assertThrows(LoomException.class, stream::finish);
+        PublicationProgress progress = failure.publicationProgress().orElseThrow();
+        assertEquals(0, progress.publishedInputRows());
+        assertEquals(0, progress.publishedOutputRows());
         assertTrue(stream.isPoisoned());
         assertEquals("poisoned", assertThrows(LoomException.class, () -> stream.push(ints(1))).code());
 
         stream.close();
         stream.close();
         program.close();
+    }
+
+    @Test
+    void structuredNativeErrorRetainsPublishedAndCurrentCounts() {
+        LoomException failure = LoomException.nativeError(
+                "loom_l2s1_stream_finish", "consumer failed", 3, 0, true, 4, 1, 2, 0, true, false);
+
+        PublicationProgress progress = failure.publicationProgress().orElseThrow();
+        assertEquals(4, progress.publishedInputRows());
+        assertEquals(1, progress.publishedOutputRows());
+        assertEquals(2, progress.currentWindowInputRows());
+        assertNull(progress.currentWindowOutputRows());
     }
 
     @Test

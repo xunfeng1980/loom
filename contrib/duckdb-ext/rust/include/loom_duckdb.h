@@ -13,6 +13,8 @@
 
 #define LOOM_SQL_DECODE_MAX_INPUT (((4 * 1024) * 1024) + 3)
 
+typedef struct LoomDuckdbDecode LoomDuckdbDecode;
+
 typedef struct LoomSqlResult {
   uint8_t *bytes;
   uintptr_t len;
@@ -45,6 +47,44 @@ int32_t loom_duckdb_decode_plan(const uint8_t *input,
                                 struct LoomSqlResult *out);
 
 /**
+ * Bind an immutable input to the common Substrait/L2S1 decode kernel.
+ * Returns 0 on success, 3 for a rejected plan or source identity, and 4 on
+ * an internal error. The caller owns a successful handle.
+ *
+ * # Safety
+ * plan and input must be readable for their stated lengths. out must be
+ * writable and disjoint from both inputs.
+ */
+int32_t loom_duckdb_decode_open(const uint8_t *plan,
+                                uintptr_t plan_len,
+                                const uint8_t *input,
+                                uintptr_t input_len,
+                                struct LoomDuckdbDecode **out);
+
+/**
+ * Release a handle returned by loom_duckdb_decode_open.
+ *
+ * # Safety
+ * handle must be null or a live handle returned exactly once by open.
+ */
+void loom_duckdb_decode_close(struct LoomDuckdbDecode *handle);
+
+/**
+ * Execute one ordered row window. Status 1 is checked INTEGER overflow;
+ * status 2 is an invalid window or native execution error. There is no
+ * native retry for either failure.
+ *
+ * # Safety
+ * handle must be live and output must be writable for count i32 values.
+ * Calls sharing a handle must be externally serialized.
+ */
+int32_t loom_duckdb_decode_read(const struct LoomDuckdbDecode *handle,
+                                uint64_t row,
+                                uintptr_t count,
+                                int32_t previous,
+                                int32_t *output);
+
+/**
  * Normalize a verified bound plan for the L2S1 JIT execution provider.
  * Returns 0 for JIT, 1 for NativeFallback and 2 for invalid input or an
  * internal error. Status 0 returns canonical plan bytes and input source SQL.
@@ -55,6 +95,19 @@ int32_t loom_duckdb_decode_plan(const uint8_t *input,
  * accessible and disjoint from the input.
  */
 int32_t loom_duckdb_jit_prepare(const uint8_t *bytes, uintptr_t len, struct LoomSqlResult *out);
+
+/**
+ * Return canonical DuckDB output type names as newline-separated text.
+ * Returns 0 on success, 1 for an unsupported output type and 2 for invalid input.
+ * Free a non-null text result with loom_free_cstr.
+ *
+ * # Safety
+ * bytes must be readable for len bytes. out must be writable, exclusively
+ * accessible and disjoint from the input.
+ */
+int32_t loom_duckdb_jit_output_types(const uint8_t *bytes,
+                                     uintptr_t len,
+                                     struct LoomSqlResult *out);
 
 /**
  * Return 1 when a normalized plan needs whole-input finalization, 0 for a

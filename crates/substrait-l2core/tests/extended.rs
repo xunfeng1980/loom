@@ -634,6 +634,17 @@ fn sort_and_fetch_preserve_budgets_overflow_and_cache_rebinding() {
             },
         )
         .is_err());
+    assert!(program
+        .run(
+            &HostCatalog::new(),
+            &RunLimits {
+                max_scratch_bytes: 0,
+                ..RunLimits::default()
+            },
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("scratch"));
 
     let mut builder = PlanBuilder::new();
     let overflow = builder.function(
@@ -860,7 +871,11 @@ fn grouped_aggregate_checks_overflow_and_cumulative_budgets() {
             ..RunLimits::default()
         },
         RunLimits {
-            max_steps: 12,
+            max_steps: 5,
+            ..RunLimits::default()
+        },
+        RunLimits {
+            max_scratch_bytes: 0,
             ..RunLimits::default()
         },
         RunLimits {
@@ -1069,6 +1084,27 @@ fn local_file_binding_defers_io_and_checks_regular_file_length_and_digest() {
             .unwrap_err()
             .code(),
         "local_file_not_regular"
+    );
+}
+
+#[cfg(feature = "jit")]
+#[test]
+fn local_file_fetch_preserves_physical_binding_and_post_projection() {
+    let temp = TempDir::new();
+    let path = temp.join("input.bin");
+    let uri = uri(&path);
+    let data = [3_i32, 1, 2].map(i32::to_le_bytes).concat();
+    fs::write(&path, &data).unwrap();
+
+    let mut plan = local_plan(&uri);
+    let input = root_rel_mut(&mut plan).clone();
+    let projected = builder::project(fetch(input, 1, 1), vec![field(0)]).unwrap();
+    *root_rel_mut(&mut plan) = projected;
+    let program = load(&plan);
+    let catalog = HostCatalog::new().with_local_file(&uri, grant(&path, &data));
+    assert_eq!(
+        program.run(&catalog, &RunLimits::default()).unwrap(),
+        [[Cell::Int(1)]]
     );
 }
 

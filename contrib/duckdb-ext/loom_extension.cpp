@@ -9,7 +9,7 @@
 // Failed binds raise SQL errors. Unsupported physical plans are rejected before
 // scans. The execution provider publishes independent input-chunk windows and
 // never retries native SQL after an execution error.
-// The optional scalar JIT links LLVM separately from the Rust scan runtime.
+// Optional JIT scans share the Rust L2S1 code generator and ORC runtime.
 //
 // Scans own their bind and global state. Scalar UDF plans are immutable.
 
@@ -158,7 +158,7 @@ static LoomRunLimits ScanJitLimits() {
         64ULL * 1024 * 1024,
         1ULL << 20,
         128ULL * 1024 * 1024,
-        0,
+        128ULL * 1024 * 1024,
     };
 }
 
@@ -436,7 +436,7 @@ static shared_ptr<ScanSource> OpenSubstrait(ClientContext &context, const string
             if (!loom_decode_matches(&program, stream.data(), stream.size())) {
                 throw BinderException("loom_scan[verification/HashMismatch]: compressed input changed");
             }
-            decoded->decode = std::make_unique<LoomDecodeJit>(program, std::move(stream));
+            decoded->decode = std::make_unique<LoomDecodeJit>(program, bytes, size, stream.data(), stream.size());
             rows = program.rows;
             return decoded;
 #else
@@ -689,10 +689,24 @@ static void ValidateScanJitResult(const SidecarBindData &bind, const OwnedScanJi
     }
 }
 
-static void ChargeScanJitUsage(LoomRunLimits &remaining, const LoomIndexJitUsage &usage) {
-    auto charge = [](uint64_t &available, uint64_t used, const char *name) {
+static string ScanJitProgressDetail(const LoomPublicationProgress &progress) {
+    auto current = [](bool known, uint64_t rows) {
+        return known ? std::to_string(rows) : "unknown";
+    };
+    return "published_input_rows=" + std::to_string(progress.published_input_rows) +
+           ", published_output_rows=" + std::to_string(progress.published_output_rows) +
+           ", current_window_input_rows=" +
+           current(progress.current_window_input_known, progress.current_window_input_rows) +
+           ", current_window_output_rows=" +
+           current(progress.current_window_output_known, progress.current_window_output_rows);
+}
+
+static void ChargeScanJitUsage(LoomRunLimits &remaining, const LoomIndexJitUsage &usage,
+                               const LoomPublicationProgress &progress) {
+    auto charge = [&](uint64_t &available, uint64_t used, const char *name) {
         if (used > available) {
-            throw IOException("loom_scan_jit[limits/usage]: %s exceeds the remaining scan budget", name);
+            throw IOException("loom_scan_jit[limits/usage]: %s exceeds the remaining scan budget; %s",
+                              name, ScanJitProgressDetail(progress));
         }
         available -= used;
     };
@@ -723,6 +737,7 @@ static void SidecarJitScan(ClientContext &, TableFunctionInput &data, DataChunk 
             }
             idx_t n = MinValue<idx_t>(local.end - local.pos, STANDARD_VECTOR_SIZE);
             OwnedScanJitResult result;
+            LoomPublicationProgress progress {};
             {
                 std::lock_guard<std::mutex> guard(state.jit_budget_mutex);
                 try {
@@ -730,26 +745,32 @@ static void SidecarJitScan(ClientContext &, TableFunctionInput &data, DataChunk 
                         throw IOException("loom_scan_jit[execution/failed]: scan is poisoned");
                     }
                     LoomIndexJitUsage usage {};
-                    auto rc = loom_index_read_jit_usage(bind.decoded->index, local.pos, n,
-                                                        &state.jit_remaining, &result.array,
-                                                        &result.schema, &usage);
+                    auto rc = loom_index_read_jit_usage_progress(
+                        bind.decoded->index, local.pos, n, &state.jit_remaining, &result.array,
+                        &result.schema, &usage, &progress);
                     if (rc != 0) {
                         if (rc == 2) {
-                            throw IOException("loom_scan_jit[host/read-failed]: '%s'", bind.file_path);
+                            throw IOException("loom_scan_jit[host/read-failed]: '%s'; %s", bind.file_path,
+                                              ScanJitProgressDetail(progress));
                         }
                         if (rc == 6) {
-                            throw IOException("loom_scan_jit[verification/failed]: '%s'", bind.file_path);
+                            throw IOException("loom_scan_jit[verification/failed]: '%s'; %s", bind.file_path,
+                                              ScanJitProgressDetail(progress));
                         }
-                        throw IOException("loom_scan_jit[execution/failed]: '%s' (code %d)",
-                                          bind.file_path, rc);
+                        throw IOException("loom_scan_jit[execution/failed]: '%s' (code %d); %s",
+                                          bind.file_path, rc, ScanJitProgressDetail(progress));
                     }
-                    ChargeScanJitUsage(state.jit_remaining, usage);
+                    ChargeScanJitUsage(state.jit_remaining, usage, progress);
                 } catch (...) {
                     state.jit_poisoned = true;
                     throw;
                 }
             }
-            ValidateScanJitResult(bind, result, n);
+            try {
+                ValidateScanJitResult(bind, result, n);
+            } catch (const std::exception &error) {
+                throw IOException("%s; %s", error.what(), ScanJitProgressDetail(progress));
+            }
             local.pos += n;
             auto count = static_cast<idx_t>(result.array.length);
             if (count == 0) {

@@ -538,6 +538,95 @@ fn normalizes_grouped_sort_fetch_and_collapses_identity_project() {
 }
 
 #[test]
+fn normalizes_q6_decimal_date_sum_and_preserves_original_output_type() {
+    let decimal = |value: &str| json!({"op":"lit","ty":"DECIMAL(15,2)","value":value});
+    let date = |value: &str| json!({"op":"lit","ty":"DATE","value":value});
+    let source = audited(json!({
+        "names": ["revenue"],
+        "types": ["DECIMAL(38,4)"],
+        "grants": ["temp.main.lineitem"],
+        "root": {
+            "op": "aggregate",
+            "input": {
+                "op": "filter",
+                "input": {
+                    "op": "read",
+                    "table": ["temp", "main", "lineitem"],
+                    "columns": [
+                        {"name":"price","ty":"DECIMAL(15,2)","nullable":false},
+                        {"name":"discount","ty":"DECIMAL(15,2)","nullable":false},
+                        {"name":"day","ty":"DATE","nullable":false},
+                    ],
+                },
+                "condition": call("and", "BOOLEAN", vec![
+                    call("gte", "BOOLEAN", vec![col(2), date("0")]),
+                    call("and", "BOOLEAN", vec![
+                        call("lt", "BOOLEAN", vec![col(2), date("10")]),
+                        call("between", "BOOLEAN", vec![col(1), decimal("0.05"), decimal("0.07")]),
+                    ]),
+                ]),
+            },
+            "groups": [],
+            "measures": [{
+                "op":"measure", "name":"sum", "ty":"DECIMAL(38,4)", "distinct":false,
+                "args":[call("multiply", "DECIMAL(18,4)", vec![col(0), col(1)])],
+            }],
+        },
+    }));
+    let (status, bytes, sql) = prepared(&source);
+    assert_eq!(status, 0, "Q6 normalization fell back");
+    assert!(sql.contains("BIGINT"), "{sql}");
+    assert!(sql.contains("100"), "{sql}");
+    let plan = normalized(&bytes);
+    let Some(RelType::Aggregate(aggregate)) = &root(&plan).input.as_ref().unwrap().rel_type else {
+        panic!("expected Q6 aggregate")
+    };
+    let measure = aggregate.measures[0].measure.as_ref().unwrap();
+    assert_eq!(
+        function_definition(&plan, measure.function_reference).unwrap(),
+        ("arithmetic", "sum:i64")
+    );
+    let Some(ArgType::Value(guarded_product)) = measure.arguments[0].arg_type.as_ref() else {
+        panic!("missing decimal product")
+    };
+    assert!(matches!(guarded_product.rex_type, Some(RexType::IfThen(_))));
+    let Some(RelType::Filter(filter)) = &aggregate.input.as_ref().unwrap().rel_type else {
+        panic!("expected date filter")
+    };
+    let Some(RelType::Read(read)) = &filter.input.as_ref().unwrap().rel_type else {
+        panic!("expected fixed record input")
+    };
+    let Some(ReadType::ExtensionTable(table)) = &read.read_type else {
+        panic!("missing physical input")
+    };
+    let layout = RecordInput::decode(table.detail.as_ref().unwrap().value.as_slice()).unwrap();
+    assert_eq!(
+        layout
+            .row
+            .iter()
+            .map(|field| field.kind)
+            .collect::<Vec<_>>(),
+        [
+            record_field::Kind::S8le as i32,
+            record_field::Kind::S8le as i32,
+            record_field::Kind::S4le as i32,
+        ]
+    );
+
+    let mut out = LoomSqlResult::default();
+    unsafe {
+        assert_eq!(
+            loom_duckdb_jit_output_types(source.as_ptr(), source.len(), &mut out),
+            0
+        );
+        assert!(out.bytes.is_null());
+        let text = CStr::from_ptr(out.text).to_str().unwrap();
+        assert_eq!(text, "DECIMAL(38,4)");
+        assert_eq!(loom_free_cstr(out.text), 0);
+    }
+}
+
+#[test]
 fn aggregate_join_and_nullable_plans_fall_back() {
     let sum = audited(json!({
         "names": ["total"],
@@ -605,9 +694,18 @@ fn ffi_rejects_null_and_unverified_inputs() {
     unsafe {
         assert_eq!(loom_duckdb_jit_prepare(ptr::null(), 0, ptr::null_mut()), 2);
         assert_eq!(loom_duckdb_jit_prepare(ptr::null(), 0, &mut out), 2);
+        assert_eq!(
+            loom_duckdb_jit_output_types(ptr::null(), 0, ptr::null_mut()),
+            2
+        );
+        assert_eq!(loom_duckdb_jit_output_types(ptr::null(), 0, &mut out), 2);
         assert!(out.bytes.is_null() && out.text.is_null());
         assert_eq!(loom_duckdb_jit_needs_finalization(ptr::null(), 0), -1);
         let invalid = [0xff];
+        assert_eq!(
+            loom_duckdb_jit_output_types(invalid.as_ptr(), 1, &mut out),
+            2
+        );
         assert_eq!(loom_duckdb_jit_needs_finalization(invalid.as_ptr(), 1), -1);
         assert_eq!(loom_duckdb_jit_prepare(invalid.as_ptr(), 1, &mut out), 2);
         assert!(out.bytes.is_null() && out.text.is_null());

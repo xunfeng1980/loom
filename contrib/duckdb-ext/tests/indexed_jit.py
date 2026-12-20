@@ -327,6 +327,10 @@ def run(connection, work, extension, physical):
         f"SELECT * FROM {cumulative_cells_jit}",
         "loom_scan_jit[execution/failed]",
         "code 8",
+        "published_input_rows=4096",
+        "published_output_rows=1595",
+        "current_window_input_rows=905",
+        "current_window_output_rows=unknown",
     )
     cumulative_input_jit = jit_sql(
         host, filtered_execution, single_sidecar, jit_max_input_bytes=20_000
@@ -336,6 +340,10 @@ def run(connection, work, extension, physical):
         f"SELECT * FROM {cumulative_input_jit}",
         "loom_scan_jit[execution/failed]",
         "code 8",
+        "published_input_rows=4096",
+        "published_output_rows=1595",
+        "current_window_input_rows=905",
+        "current_window_output_rows=unknown",
     )
     assert connection.execute(f"SELECT count(*) FROM {filtered_native}").fetchone() == (5001,)
     print("PASS cumulative output-cell/input-byte budgets fail in a later window without fallback")
@@ -344,7 +352,16 @@ def run(connection, work, extension, physical):
     overflow_execution = work / "values-overflow.substrait"
     overflow_execution.write_bytes(execution(single, ["next"], [], add=2_147_480_000))
     overflow_jit = jit_sql(host, overflow_execution, single_sidecar)
-    rejected(connection, f"SELECT * FROM {overflow_jit}", "loom_scan_jit[execution/failed]", "code 8")
+    rejected(
+        connection,
+        f"SELECT * FROM {overflow_jit}",
+        "loom_scan_jit[execution/failed]",
+        "code 8",
+        "published_input_rows=2048",
+        "published_output_rows=2048",
+        "current_window_input_rows=2048",
+        "current_window_output_rows=unknown",
+    )
     assert connection.execute(f"SELECT count(*) FROM {filtered_native}").fetchone() == (5001,)
     print("PASS second-window JIT overflow reports code 8; native loom_scan remains usable")
 

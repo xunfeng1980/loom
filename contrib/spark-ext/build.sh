@@ -84,12 +84,15 @@ required_symbols=(
     loom_l2s1_run
     loom_l2s1_run_backend
     loom_l2s1_preflight
+    loom_l2s1_support
     loom_l2s1_run_carray
     loom_l2s1_run_carray_backend
     loom_l2s1_free_carray
     loom_l2s1_stream_open
     loom_l2s1_stream_push
+    loom_l2s1_stream_push_progress
     loom_l2s1_stream_finish
+    loom_l2s1_stream_finish_progress
     loom_l2s1_stream_close
     loom_l2s1_close
     loom_l2s1_last_error

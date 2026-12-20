@@ -1,5 +1,9 @@
 # Direct DuckDB vector output
 
+> Historical experiment: the `physical` ExecutionEngine currently returns
+> `UNSUPPORTED`; these JIT/direct-vector paths and measurements are not
+> reproducible until the LLVM/MLIR 22 engine-creation crash is fixed.
+
 The [physical JIT backend](../../crates/loom-ffi/src/jit/physical/duckdb.rs) can decode an arbitrary row slice of a verified batch into the current flat DuckDB vectors. The [SQL adapter](src/flights/db.rs) exercises this path as `loom_duckdb` alongside the original `loom_jit` path through Rust buffers. The backend plugs into the benchmark table function. The existing sidecar extension, on-disk format and default `loom_scan` execution stay unchanged.
 
 | Input | Destination | Implementation |

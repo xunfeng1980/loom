@@ -33,6 +33,65 @@ static void throw_loom_status(JNIEnv *env, const char *operation, int32_t status
     throw_loom_message(env, message);
 }
 
+static void throw_loom_structured_status(
+    JNIEnv *env,
+    const char *operation,
+    int32_t status,
+    LoomL2S1SupportComponent component,
+    const LoomPublicationProgress *progress) {
+    if ((*env)->ExceptionCheck(env)) {
+        return;
+    }
+    LoomPublicationProgress empty = {0};
+    if (progress == NULL) {
+        progress = &empty;
+    }
+    jclass exception_class = (*env)->FindClass(env, "io/loom/spark/LoomException");
+    if (exception_class == NULL) {
+        return;
+    }
+    jmethodID constructor = (*env)->GetStaticMethodID(
+        env,
+        exception_class,
+        "nativeError",
+        "(Ljava/lang/String;Ljava/lang/String;IIZJJJJZZ)Lio/loom/spark/LoomException;");
+    if (constructor == NULL) {
+        (*env)->DeleteLocalRef(env, exception_class);
+        return;
+    }
+    jstring java_operation = (*env)->NewStringUTF(env, operation);
+    const char *detail = loom_l2s1_last_error();
+    jstring java_detail = detail == NULL ? NULL : (*env)->NewStringUTF(env, detail);
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->DeleteLocalRef(env, exception_class);
+        return;
+    }
+    jobject exception = (*env)->CallStaticObjectMethod(
+        env,
+        exception_class,
+        constructor,
+        java_operation,
+        java_detail,
+        (jint)status,
+        (jint)component,
+        progress != &empty,
+        (jlong)progress->published_input_rows,
+        (jlong)progress->published_output_rows,
+        (jlong)progress->current_window_input_rows,
+        (jlong)progress->current_window_output_rows,
+        progress->current_window_input_known,
+        progress->current_window_output_known);
+    (*env)->DeleteLocalRef(env, java_operation);
+    if (java_detail != NULL) {
+        (*env)->DeleteLocalRef(env, java_detail);
+    }
+    (*env)->DeleteLocalRef(env, exception_class);
+    if (exception != NULL && !(*env)->ExceptionCheck(env)) {
+        (*env)->Throw(env, (jthrowable)exception);
+        (*env)->DeleteLocalRef(env, exception);
+    }
+}
+
 static void throw_loom_last_error(JNIEnv *env, const char *operation) {
     if ((*env)->ExceptionCheck(env)) {
         return;
@@ -372,17 +431,19 @@ JNIEXPORT jint JNICALL Java_io_loom_spark_NativeProgram_nativePreflight(
     if (table != NULL && table_chars == NULL) {
         return LOOM_BACKEND_AUTO;
     }
-    LoomBackend selected = LOOM_BACKEND_AUTO;
-    int32_t status = loom_l2s1_preflight(
+    LoomL2S1SupportResult support = {0};
+    int32_t status = loom_l2s1_support(
         (const LoomL2S1Handle *)(intptr_t)raw_handle,
         table_chars,
         (LoomBackend)backend,
-        &selected);
+        &support);
+    LoomBackend selected = support.backend;
     if (table_chars != NULL) {
         (*env)->ReleaseStringUTFChars(env, table, table_chars);
     }
     if (status != 0) {
-        throw_loom_status(env, "loom_l2s1_preflight", status);
+        throw_loom_structured_status(
+            env, "loom_l2s1_support", status, support.limitation, NULL);
         return LOOM_BACKEND_AUTO;
     }
     if (selected != LOOM_BACKEND_JIT) {
@@ -820,9 +881,13 @@ static int32_t collect_java_stream_event(void *raw_context, const LoomStreamEven
 }
 
 static jobject finish_java_stream_call(
-    JNIEnv *env, JavaStreamEvents *context, int32_t status, const char *operation) {
+    JNIEnv *env,
+    JavaStreamEvents *context,
+    int32_t status,
+    const char *operation,
+    const LoomPublicationProgress *progress) {
     if (status != 0) {
-        throw_loom_status(env, operation, status);
+        throw_loom_structured_status(env, operation, status, LOOM_L2S1_SUPPORT_NONE, progress);
     }
     (*env)->DeleteLocalRef(env, context->event_class);
     if (status != 0 || (*env)->ExceptionCheck(env)) {
@@ -936,14 +1001,16 @@ JNIEXPORT jobject JNICALL Java_io_loom_spark_NativeStream_nativeStreamPush(
         throw_jni_failure(env, "could not access input bytes");
         return NULL;
     }
-    int32_t status = loom_l2s1_stream_push(
+    LoomPublicationProgress progress = {0};
+    int32_t status = loom_l2s1_stream_push_progress(
         (const LoomL2S1StreamHandle *)(intptr_t)raw_handle,
         length == 0 ? NULL : (const uint8_t *)input_bytes + offset,
         (size_t)length,
         collect_java_stream_event,
-        &context);
+        &context,
+        &progress);
     (*env)->ReleaseByteArrayElements(env, input, input_bytes, JNI_ABORT);
-    return finish_java_stream_call(env, &context, status, "loom_l2s1_stream_push");
+    return finish_java_stream_call(env, &context, status, "loom_l2s1_stream_push", &progress);
 }
 
 JNIEXPORT jobject JNICALL Java_io_loom_spark_NativeStream_nativeStreamPushDirect(
@@ -981,13 +1048,15 @@ JNIEXPORT jobject JNICALL Java_io_loom_spark_NativeStream_nativeStreamPushDirect
         throw_jni_failure(env, "could not create the stream event list");
         return NULL;
     }
-    int32_t status = loom_l2s1_stream_push(
+    LoomPublicationProgress progress = {0};
+    int32_t status = loom_l2s1_stream_push_progress(
         (const LoomL2S1StreamHandle *)(intptr_t)raw_handle,
         input_bytes,
         (size_t)length,
         collect_java_stream_event,
-        &context);
-    return finish_java_stream_call(env, &context, status, "loom_l2s1_stream_push");
+        &context,
+        &progress);
+    return finish_java_stream_call(env, &context, status, "loom_l2s1_stream_push", &progress);
 }
 
 JNIEXPORT jobject JNICALL Java_io_loom_spark_NativeStream_nativeStreamFinish(
@@ -1003,11 +1072,13 @@ JNIEXPORT jobject JNICALL Java_io_loom_spark_NativeStream_nativeStreamFinish(
         throw_jni_failure(env, "could not create the stream event list");
         return NULL;
     }
-    int32_t status = loom_l2s1_stream_finish(
+    LoomPublicationProgress progress = {0};
+    int32_t status = loom_l2s1_stream_finish_progress(
         (LoomL2S1StreamHandle *)(intptr_t)raw_handle,
         collect_java_stream_event,
-        &context);
-    return finish_java_stream_call(env, &context, status, "loom_l2s1_stream_finish");
+        &context,
+        &progress);
+    return finish_java_stream_call(env, &context, status, "loom_l2s1_stream_finish", &progress);
 }
 
 JNIEXPORT void JNICALL Java_io_loom_spark_NativeStream_nativeStreamClose(

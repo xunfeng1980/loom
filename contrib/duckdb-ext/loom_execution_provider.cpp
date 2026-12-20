@@ -84,7 +84,7 @@ LoomRunLimits DefaultJitLimits() {
         MAX_INPUT_BYTES,
         1ULL << 20,
         128ULL * 1024 * 1024,
-        0,
+        128ULL * 1024 * 1024,
     };
 }
 
@@ -92,6 +92,7 @@ struct JitBindData : TableFunctionData {
     shared_ptr<JitProgram> program;
     vector<LogicalType> input_types;
     vector<LogicalType> output_types;
+    vector<LogicalType> physical_output_types;
     LoomRunLimits limits = DefaultJitLimits();
     bool whole_input = false;
 
@@ -100,6 +101,7 @@ struct JitBindData : TableFunctionData {
         result->program = program;
         result->input_types = input_types;
         result->output_types = output_types;
+        result->physical_output_types = physical_output_types;
         result->limits = limits;
         result->whole_input = whole_input;
         return std::move(result);
@@ -108,7 +110,8 @@ struct JitBindData : TableFunctionData {
     bool Equals(const FunctionData &other_p) const override {
         auto &other = other_p.Cast<JitBindData>();
         return program == other.program && input_types == other.input_types && output_types == other.output_types &&
-               limits.max_steps == other.limits.max_steps && limits.max_input_bytes == other.limits.max_input_bytes &&
+               physical_output_types == other.physical_output_types && limits.max_steps == other.limits.max_steps &&
+               limits.max_input_bytes == other.limits.max_input_bytes &&
                limits.max_output_cells == other.limits.max_output_cells &&
                limits.max_output_bytes == other.limits.max_output_bytes && whole_input == other.whole_input;
     }
@@ -203,7 +206,7 @@ struct JitGlobalState : GlobalTableFunctionState {
             input_bytes,
             remaining_output_cells,
             remaining_output_bytes,
-            0,
+            128ULL * 1024 * 1024,
         };
     }
 
@@ -239,19 +242,37 @@ struct JitGlobalState : GlobalTableFunctionState {
     }
 };
 
-unique_ptr<FunctionData> JitBind(ClientContext &, TableFunctionBindInput &input,
+unique_ptr<FunctionData> JitBind(ClientContext &context, TableFunctionBindInput &input,
                                  vector<LogicalType> &return_types, vector<string> &names) {
-    if (input.inputs.size() != 2 || input.inputs[1].IsNull() ||
-        input.inputs[1].type().id() != LogicalTypeId::BLOB) {
-        throw BinderException("__loom_jit requires a non-null normalized plan BLOB");
+    if (input.inputs.size() != 3 || input.inputs[1].IsNull() || input.inputs[2].IsNull() ||
+        input.inputs[1].type().id() != LogicalTypeId::BLOB ||
+        input.inputs[2].type().id() != LogicalTypeId::BLOB) {
+        throw BinderException("__loom_jit requires normalized plan and output type BLOBs");
     }
     if (input.input_table_types.empty()) {
         throw BinderException("__loom_jit requires at least one input column");
     }
     for (auto &type : input.input_table_types) {
-        if (type.id() != LogicalTypeId::INTEGER) {
-            throw BinderException("__loom_jit requires INTEGER input columns");
+        if (type.id() != LogicalTypeId::INTEGER && type.id() != LogicalTypeId::BIGINT) {
+            throw BinderException("__loom_jit requires fixed-width INTEGER or BIGINT input columns");
         }
+    }
+
+    vector<LogicalType> logical_output_types;
+    auto descriptors = StringValue::Get(input.inputs[2]);
+    idx_t start = 0;
+    while (start <= descriptors.size()) {
+        auto end = descriptors.find('\n', start);
+        auto length = end == string::npos ? string::npos : end - start;
+        auto name = descriptors.substr(start, length);
+        if (name.empty()) {
+            throw BinderException("loom_jit[schema]: empty output type descriptor");
+        }
+        logical_output_types.push_back(TransformStringToLogicalType(name, context));
+        if (end == string::npos) {
+            break;
+        }
+        start = end + 1;
     }
 
     auto data = make_uniq<JitBindData>();
@@ -305,10 +326,24 @@ unique_ptr<FunctionData> JitBind(ClientContext &, TableFunctionBindInput &input,
             auto format = schema.children[c]->format;
             throw BinderException("loom_jit[schema]: unsupported Arrow format '%s'", format ? format : "");
         }
-        return_types.push_back(type);
-        data->output_types.push_back(type);
+        data->physical_output_types.push_back(type);
         auto name = schema.children[c]->name;
         names.emplace_back(name ? name : "col" + std::to_string(c));
+    }
+    if (logical_output_types.size() != data->physical_output_types.size()) {
+        throw BinderException("loom_jit[schema]: output type count mismatch");
+    }
+    for (idx_t c = 0; c < logical_output_types.size(); c++) {
+        auto &logical = logical_output_types[c];
+        auto &physical = data->physical_output_types[c];
+        auto decimal = physical.id() == LogicalTypeId::BIGINT && logical.id() == LogicalTypeId::DECIMAL;
+        auto date = physical.id() == LogicalTypeId::INTEGER && logical.id() == LogicalTypeId::DATE;
+        if (logical != physical && !decimal && !date) {
+            throw BinderException("loom_jit[schema]: unsupported output mapping %s -> %s",
+                                  physical.ToString(), logical.ToString());
+        }
+        data->output_types.push_back(logical);
+        return_types.push_back(logical);
     }
     return std::move(data);
 }
@@ -317,27 +352,48 @@ unique_ptr<GlobalTableFunctionState> JitInitGlobal(ClientContext &, TableFunctio
     return make_uniq<JitGlobalState>(input.bind_data->Cast<JitBindData>().limits);
 }
 
-vector<uint8_t> PackInput(DataChunk &input) {
+idx_t InputRowStride(const vector<LogicalType> &types) {
+    idx_t stride = 0;
+    for (auto &type : types) {
+        switch (type.id()) {
+        case LogicalTypeId::INTEGER: stride += sizeof(int32_t); break;
+        case LogicalTypeId::BIGINT: stride += sizeof(int64_t); break;
+        default: throw InternalException("loom_jit input type changed during execution");
+        }
+    }
+    return stride;
+}
+
+vector<uint8_t> PackInput(DataChunk &input, const vector<LogicalType> &types) {
     vector<UnifiedVectorFormat> formats;
     formats.reserve(input.ColumnCount());
     for (idx_t c = 0; c < input.ColumnCount(); c++) {
         formats.emplace_back();
         input.data[c].ToUnifiedFormat(input.size(), formats.back());
     }
-    vector<uint8_t> packed(input.size() * input.ColumnCount() * sizeof(int32_t));
+    auto stride = InputRowStride(types);
+    vector<uint8_t> packed(input.size() * stride);
     for (idx_t row = 0; row < input.size(); row++) {
+        idx_t at = row * stride;
         for (idx_t col = 0; col < input.ColumnCount(); col++) {
             auto &format = formats[col];
             auto source = format.sel->get_index(row);
             if (!format.validity.RowIsValid(source)) {
                 throw InvalidInputException("loom_jit[bind_input]: nullable input is unsupported");
             }
-            auto value = static_cast<uint32_t>(UnifiedVectorFormat::GetData<int32_t>(format)[source]);
-            auto at = (row * input.ColumnCount() + col) * sizeof(int32_t);
-            packed[at] = static_cast<uint8_t>(value);
-            packed[at + 1] = static_cast<uint8_t>(value >> 8);
-            packed[at + 2] = static_cast<uint8_t>(value >> 16);
-            packed[at + 3] = static_cast<uint8_t>(value >> 24);
+            uint64_t value;
+            idx_t width;
+            if (types[col].id() == LogicalTypeId::INTEGER) {
+                value = static_cast<uint32_t>(UnifiedVectorFormat::GetData<int32_t>(format)[source]);
+                width = sizeof(int32_t);
+            } else {
+                value = static_cast<uint64_t>(UnifiedVectorFormat::GetData<int64_t>(format)[source]);
+                width = sizeof(int64_t);
+            }
+            for (idx_t byte = 0; byte < width; byte++) {
+                packed[at + byte] = static_cast<uint8_t>(value >> (byte * 8));
+            }
+            at += width;
         }
     }
     return packed;
@@ -358,7 +414,7 @@ void ValidateResult(const OwnedCArray &result, const JitBindData &bind, idx_t in
     for (idx_t c = 0; c < output_columns; c++) {
         auto child = array.children[c];
         auto child_schema = schema.children[c];
-        auto format = bind.output_types[c].id() == LogicalTypeId::INTEGER ? "i" : "l";
+        auto format = bind.physical_output_types[c].id() == LogicalTypeId::INTEGER ? "i" : "l";
         if (!child || !child_schema || !child->release || !child_schema->release || !child_schema->format ||
             string(child_schema->format) != format || child->n_children != 0 || child_schema->n_children != 0 ||
             child->length < 0 || child->offset < 0 || child->offset > child->length ||
@@ -383,7 +439,7 @@ unique_ptr<OwnedCArray> RunJit(const JitBindData &bind, JitGlobalState &global, 
         input.size(),
         reserved.output_cells,
         reserved.output_bytes,
-        0,
+        128ULL * 1024 * 1024,
     };
     auto result = make_uniq<OwnedCArray>();
     LoomBackend actual = LOOM_BACKEND_INTERP;
@@ -437,10 +493,59 @@ unique_ptr<OwnedCArray> ReserveAndRun(const JitBindData &bind, JitGlobalState &g
     return RunJit(bind, global, input, reserved, input_rows, actual);
 }
 
+void FillMappedVector(Vector &vec, const LogicalType &logical, const LogicalType &physical,
+                      const ArrowArray *child, int64_t src_row, idx_t count) {
+    if (logical == physical) {
+        FillVector(vec, physical, child, src_row, count);
+        return;
+    }
+    auto base = child->offset + src_row;
+    auto validity = child->n_buffers > 0 ? static_cast<const uint8_t *>(child->buffers[0]) : nullptr;
+    auto valid = [&](idx_t row) {
+        if (!validity) {
+            return true;
+        }
+        auto index = base + static_cast<int64_t>(row);
+        return ((validity[index >> 3] >> (index & 7)) & 1) != 0;
+    };
+    auto &out_validity = FlatVector::Validity(vec);
+    if (logical.id() == LogicalTypeId::DATE && physical.id() == LogicalTypeId::INTEGER) {
+        auto source = static_cast<const int32_t *>(child->buffers[1]);
+        auto target = FlatVector::GetData<date_t>(vec);
+        for (idx_t row = 0; row < count; row++) {
+            if (valid(row)) {
+                target[row] = date_t(source[base + static_cast<int64_t>(row)]);
+            } else {
+                out_validity.SetInvalid(row);
+            }
+        }
+        return;
+    }
+    if (logical.id() == LogicalTypeId::DECIMAL && physical.id() == LogicalTypeId::BIGINT) {
+        auto source = static_cast<const int64_t *>(child->buffers[1]);
+        for (idx_t row = 0; row < count; row++) {
+            if (!valid(row)) {
+                out_validity.SetInvalid(row);
+                continue;
+            }
+            auto value = source[base + static_cast<int64_t>(row)];
+            switch (logical.InternalType()) {
+            case PhysicalType::INT16: FlatVector::GetData<int16_t>(vec)[row] = static_cast<int16_t>(value); break;
+            case PhysicalType::INT32: FlatVector::GetData<int32_t>(vec)[row] = static_cast<int32_t>(value); break;
+            case PhysicalType::INT64: FlatVector::GetData<int64_t>(vec)[row] = value; break;
+            case PhysicalType::INT128: FlatVector::GetData<hugeint_t>(vec)[row] = hugeint_t(value); break;
+            default: throw InternalException("loom_jit invalid DECIMAL physical type");
+            }
+        }
+        return;
+    }
+    throw InternalException("loom_jit invalid output type mapping");
+}
+
 void EmitResult(const JitBindData &bind, const OwnedCArray &result, idx_t offset, idx_t count, DataChunk &output) {
     for (idx_t c = 0; c < output.ColumnCount(); c++) {
-        FillVector(output.data[c], bind.output_types[c], result.array.children[c], result.array.offset + offset,
-                   count);
+        FillMappedVector(output.data[c], bind.output_types[c], bind.physical_output_types[c],
+                         result.array.children[c], result.array.offset + offset, count);
     }
     output.SetCardinality(count);
 }
@@ -456,12 +561,13 @@ OperatorResultType JitExecute(ExecutionContext &, TableFunctionInput &data, Data
             output.SetCardinality(0);
             return OperatorResultType::NEED_MORE_INPUT;
         }
-        if (input.ColumnCount() > std::numeric_limits<size_t>::max() / (input.size() * sizeof(int32_t))) {
+        auto stride = InputRowStride(bind.input_types);
+        if (stride > std::numeric_limits<size_t>::max() / input.size()) {
             throw OutOfRangeException("loom_jit[resource_limit/input_budget]: input size overflow");
         }
-        auto chunk_bytes = input.size() * input.ColumnCount() * sizeof(int32_t);
+        auto chunk_bytes = input.size() * stride;
         global.ReserveInput(chunk_bytes);
-        auto packed = PackInput(input);
+        auto packed = PackInput(input, bind.input_types);
         if (bind.whole_input) {
             global.AppendBufferedInput(packed, input.size());
             output.SetCardinality(0);
@@ -550,6 +656,16 @@ unique_ptr<TableRef> TryBindLoomJit(ClientContext &context, TableFunctionBindInp
     if (rc != 0 || !bytes || !prepared.len || !text) {
         throw BinderException("loom_jit[prepare]: %s", text ? text.get() : "normalization failed");
     }
+    LoomSqlResult output_types {};
+    auto output_rc = loom_duckdb_jit_output_types(plan_bytes, plan_len, &output_types);
+    std::unique_ptr<char, decltype(&loom_free_cstr)> output_text(output_types.text, &loom_free_cstr);
+    if (output_rc == 1) {
+        return BindLoomSelect(context, input, native_sql);
+    }
+    if (output_rc != 0 || !output_text) {
+        throw BinderException("loom_jit[prepare]: unable to map original output types");
+    }
+    auto output_descriptors = string(output_text.get());
     if (PreflightFallsBack(bytes.get(), prepared.len)) {
         return BindLoomSelect(context, input, native_sql);
     }
@@ -567,6 +683,8 @@ unique_ptr<TableRef> TryBindLoomJit(ClientContext &context, TableFunctionBindInp
     vector<unique_ptr<ParsedExpression>> children;
     children.push_back(std::move(subquery));
     children.push_back(make_uniq<ConstantExpression>(Value::BLOB(bytes.get(), prepared.len)));
+    children.push_back(make_uniq<ConstantExpression>(Value::BLOB(
+        reinterpret_cast<const uint8_t *>(output_descriptors.data()), output_descriptors.size())));
     for (auto name : JIT_LIMIT_NAMES) {
         auto limit = input.named_parameters.find(name);
         if (limit == input.named_parameters.end()) {
@@ -589,7 +707,8 @@ void RegisterLoomJitLimitParameters(TableFunction &function) {
 }
 
 void RegisterLoomExecutionProvider(ExtensionLoader &loader) {
-    TableFunction jit("__loom_jit", {LogicalType::TABLE, LogicalType::BLOB}, nullptr, JitBind, JitInitGlobal);
+    TableFunction jit("__loom_jit", {LogicalType::TABLE, LogicalType::BLOB, LogicalType::BLOB}, nullptr,
+                      JitBind, JitInitGlobal);
     RegisterLoomJitLimitParameters(jit);
     jit.in_out_function = JitExecute;
     jit.in_out_function_final = JitFinalize;

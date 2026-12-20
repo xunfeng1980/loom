@@ -171,16 +171,23 @@ class SparkPlanRunnerTest {
 
         String unsupportedView = "loom_jit_unsupported_input";
         stringInput().createOrReplaceTempView(unsupportedView);
+        Dataset<Row> unsupportedQuery = spark.table(unsupportedView);
         LoomException unsupported = assertThrows(
                 LoomException.class,
                 () -> runner.run(
-                        spark.table(unsupportedView),
+                        unsupportedQuery,
                         unsupportedView,
                         RunLimits.defaults(),
                         NativeProgram.Backend.JIT));
         assertTrue(
                 unsupported.getMessage().contains("supports only Bool/I32/I64/Fp32/Fp64"),
                 unsupported.getMessage());
+        assertEquals(SupportComponent.PHYSICAL_INPUT, unsupported.supportComponent());
+
+        SparkPlanRunner.Execution fallback = runner.run(
+                unsupportedQuery, unsupportedView, RunLimits.defaults(), NativeProgram.Backend.AUTO);
+        assertEquals(SupportComponent.PHYSICAL_INPUT, fallback.fallbackComponent());
+        assertNativeFallback(unsupportedQuery, fallback);
     }
 
     @Test
@@ -207,6 +214,8 @@ class SparkPlanRunnerTest {
         SparkPlanRunner.Execution execution = runner.run(joined, VIEW, RunLimits.defaults());
 
         assertNativeFallback(joined, execution);
+        assertEquals(SupportComponent.NORMALIZER, execution.fallbackComponent());
+        assertTrue(execution.explain().contains("normalizer"));
         assertNull(execution.protobuf());
         assertEquals(joined.collectAsList(), execution.result().collectAsList());
     }
@@ -461,6 +470,7 @@ class SparkPlanRunnerTest {
         assertNull(execution.loom());
         assertNull(execution.arrowIpc());
         assertFalse(execution.fallbackReason().isBlank());
+        assertTrue(execution.fallbackComponent() != SupportComponent.NONE);
         assertTrue(execution.explain().contains("Spark native"));
     }
 

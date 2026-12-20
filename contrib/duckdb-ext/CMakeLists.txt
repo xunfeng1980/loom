@@ -15,7 +15,12 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 # ---------------------------------------------------------------------------
 set(WORKSPACE_ROOT "${CMAKE_SOURCE_DIR}/../..")
 set(WORKSPACE_CARGO_TOML "${WORKSPACE_ROOT}/Cargo.toml")
-set(LIBLOOM_DUCKDB "${WORKSPACE_ROOT}/target/release/libloom_duckdb.a")
+if(DEFINED ENV{CARGO_TARGET_DIR})
+    get_filename_component(LOOM_CARGO_TARGET_DIR "$ENV{CARGO_TARGET_DIR}" ABSOLUTE BASE_DIR "${WORKSPACE_ROOT}")
+else()
+    set(LOOM_CARGO_TARGET_DIR "${WORKSPACE_ROOT}/target")
+endif()
+set(LIBLOOM_DUCKDB "${LOOM_CARGO_TARGET_DIR}/release/libloom_duckdb.a")
 set(DUCKDB_VERSION v1.5.3)
 
 # The public amalgamation omits logical operators and planner callbacks.
@@ -40,12 +45,12 @@ FetchContent_MakeAvailable(duckdb_headers)
 option(LOOM_UDF_JIT "Compile verified scalar expressions, decode programs and L2S1 plans with LLVM" OFF)
 set(LOOM_DUCKDB_FEATURES --no-default-features)
 if(LOOM_UDF_JIT)
-    list(APPEND LOOM_DUCKDB_FEATURES --features loom-ffi/jit)
+    list(APPEND LOOM_DUCKDB_FEATURES --features jit)
 endif()
 add_custom_target(loom_duckdb_build ALL
     BYPRODUCTS "${LIBLOOM_DUCKDB}"
     COMMAND cargo build -p loom-duckdb --release --locked ${LOOM_DUCKDB_FEATURES}
-            --target-dir "${WORKSPACE_ROOT}/target"
+            --target-dir "${LOOM_CARGO_TARGET_DIR}"
             --manifest-path "${WORKSPACE_CARGO_TOML}"
     WORKING_DIRECTORY "${WORKSPACE_ROOT}"
     COMMENT "Building libloom_duckdb.a (SQL adapter and shared runtime)"
@@ -70,24 +75,25 @@ if(LOOM_UDF_BENCHMARK)
     target_compile_definitions(loom_loadable_extension PRIVATE LOOM_UDF_BENCHMARK)
 endif()
 
-# The optional JIT consumes the same verified instruction stream as loom_apply.
-# Keep LLVM headers and linkage out of the default build.
+# The optional JIT lowers DecodeScan and L2S1 plans through the shared Rust
+# backend. The C++ extension contains no native code emitter; libLLVM supplies
+# the common ORC runtime used by the Rust static library.
 if(LOOM_UDF_JIT)
-    find_program(LOOM_LLVM_CONFIG NAMES llvm-config-22 llvm-config llvm-config-21 llvm-config-20 REQUIRED)
-    execute_process(COMMAND "${LOOM_LLVM_CONFIG}" --includedir
-        OUTPUT_VARIABLE llvm_include OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
+    if(DEFINED ENV{LLVM_CONFIG})
+        set(LOOM_LLVM_CONFIG "$ENV{LLVM_CONFIG}")
+    else()
+        find_program(LOOM_LLVM_CONFIG NAMES llvm-config-22 llvm-config llvm-config-21 llvm-config-20 REQUIRED)
+    endif()
     execute_process(COMMAND "${LOOM_LLVM_CONFIG}" --link-shared --libfiles
         OUTPUT_VARIABLE llvm_library OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
     if(NOT EXISTS "${llvm_library}")
         message(FATAL_ERROR "LOOM_UDF_JIT requires the shared libLLVM library from llvm-config")
     endif()
-    message(STATUS "Loom scalar JIT: ${llvm_library}")
     target_sources(loom_loadable_extension PRIVATE
         loom_decode_jit.cpp
         loom_execution_provider.cpp
     )
     target_compile_definitions(loom_loadable_extension PRIVATE LOOM_UDF_JIT)
-    target_include_directories(loom_loadable_extension SYSTEM PRIVATE "${llvm_include}")
     target_link_libraries(loom_loadable_extension PRIVATE "${llvm_library}")
 endif()
 

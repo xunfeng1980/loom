@@ -144,6 +144,26 @@ class NativeProgramTest {
     }
 
     @Test
+    void preflightMapsCoreAndPhysicalInputSupportComponents() throws Exception {
+        try (NativeProgram quickstart = NativeProgram.load(quickstart())) {
+            LoomException error = assertThrows(
+                    LoomException.class,
+                    () -> quickstart.preflight(Optional.empty(), NativeProgram.Backend.AUTO));
+            assertEquals(SupportComponent.CORE, error.supportComponent());
+            assertTrue(error.publicationProgress().isEmpty());
+        }
+        try (NativeProgram named = NativeProgram.load(namedRecordPlan())) {
+            LoomException error = assertThrows(
+                    LoomException.class,
+                    () -> named.preflight(Optional.empty(), NativeProgram.Backend.JIT));
+            assertEquals(SupportComponent.PHYSICAL_INPUT, error.supportComponent());
+            assertEquals(
+                    NativeProgram.Backend.JIT,
+                    named.preflight(Optional.of(TABLE), NativeProgram.Backend.JIT));
+        }
+    }
+
+    @Test
     void rejectsNegativeLimits() {
         assertThrows(
                 IllegalArgumentException.class,

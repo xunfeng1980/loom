@@ -8,7 +8,7 @@ public record RunLimits(
         long maxOutputBytes,
         long maxScratchBytes) {
     public static final RunLimits DEFAULT =
-            new RunLimits(8_388_608L, 64L << 20, 1L << 20, 128L << 20, 0L);
+            new RunLimits(8_388_608L, 64L << 20, 1L << 20, 128L << 20, 128L << 20);
 
     public RunLimits {
         requireNonNegative(maxSteps, "maxSteps");

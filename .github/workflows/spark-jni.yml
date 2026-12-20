@@ -9,8 +9,11 @@ on:
       - "Cargo.toml"
       - "rust-toolchain.toml"
       - "contrib/spark-ext/**"
+      - "contrib/sql-ext/**"
       - "docs/spark.md"
       - "crates/loom-ffi/**"
+      - "crates/loom-ir-core/**"
+      - "crates/loom-substrait-scan/**"
       - "crates/substrait-l2core/**"
   pull_request:
     branches: ["**"]
@@ -20,8 +23,11 @@ on:
       - "Cargo.toml"
       - "rust-toolchain.toml"
       - "contrib/spark-ext/**"
+      - "contrib/sql-ext/**"
       - "docs/spark.md"
       - "crates/loom-ffi/**"
+      - "crates/loom-ir-core/**"
+      - "crates/loom-substrait-scan/**"
       - "crates/substrait-l2core/**"
 
 permissions:

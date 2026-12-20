@@ -19,7 +19,7 @@ sql = ["dep:libduckdb-sys"]
 libduckdb-sys = { version = "=1.10503.0", optional = true }
 anyhow = "1"
 blake3 = "1"
-loom-ffi = { path = "../../crates/loom-ffi" }
+loom-ffi = { path = "../../crates/loom-ffi", features = ["physical"] }
 fsst = { package = "fsst-rs", version = "=0.5.11" }
 serde_json = "=1.0.150"
 wasmtime = { version = "=26.0.1", default-features = false, features = ["cranelift", "runtime", "std"] }
