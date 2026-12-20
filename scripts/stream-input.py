@@ -349,11 +349,45 @@ def run(tmp):
     print("Truncated tail rejected without output; Rust push failures verified poisoned")
 
 
+def gib(tmp):
+    """Scale the same aggregate 16x, measuring RSS in fresh processes."""
+    plan = tmp / "variable.substrait"
+    sql = tmp / "aggregate.sql"
+    sql.write_text("SELECT count(*), sum(temperature), avg(temperature), max(humidity) "
+                   "FROM sensor WHERE temperature >= 20")
+    subprocess.run([LOOM, "compile", sql, "--schema", SAMPLES / "variable.ksy",
+                    "-o", plan], check=True)
+    batch = (SAMPLES / "variable.bin").read_bytes() * 10_000
+    data = tmp / "samples.bin"
+    peaks = []
+    for batches in [192, 3072]:
+        with data.open("wb") as out:
+            for _ in range(batches):
+                out.write(batch)
+        repetitions = batches * 10_000
+        size = data.stat().st_size
+        assert size == repetitions * 35
+        command = cli_args(plan, data, repetitions * 80, 65533, size)
+        # Each five-record sample includes ten payload bytes. Hidden byte
+        # fields still spend the cumulative hexadecimal conversion budget.
+        command += ["--max-bytes", str(repetitions * 20 + 1024)]
+        result, elapsed, rss = measure(command, tmp)
+        assert result["rows"] == [[3 * repetitions, 201 * repetitions, 67.0, 100]]
+        report(f"CLI {size} B", result, elapsed, rss)
+        peaks.append(rss)
+    assert size >= 1 << 30
+    # Allow startup/JIT variance while catching whole-input buffering.
+    assert peaks[1] <= peaks[0] + 64, peaks
+
+
 if __name__ == "__main__":
     if sys.argv[1:] == ["--build-runner"]:
         print(build_runner())
+    elif sys.argv[1:] == ["--gib"]:
+        with tempfile.TemporaryDirectory() as directory:
+            gib(Path(directory))
     elif not sys.argv[1:]:
         with tempfile.TemporaryDirectory() as directory:
             run(Path(directory))
     else:
-        raise SystemExit("usage: stream-input.py [--build-runner]")
+        raise SystemExit("usage: stream-input.py [--build-runner|--gib]")
