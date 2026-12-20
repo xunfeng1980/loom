@@ -1,5 +1,5 @@
-//! Resumable, global record aggregates. The only retained data bytes belong
-//! to one unfinished row. The host supplies and counts input chunks.
+//! Resumable global record aggregates. Retain at most one unfinished
+//! header/row and, for visible header strings, a bounded prefix copy.
 use super::*;
 use variable::{Budget, Progress};
 
@@ -11,7 +11,7 @@ pub(crate) struct Stream<'a> {
     rows: usize,
     steps: usize,
     row_steps: usize,
-    header_steps: usize,
+    resume: variable::Resume,
     pending: Vec<u8>,
     peak_pending: usize,
     need: usize,
@@ -26,8 +26,8 @@ impl Kernel {
             && !self.post
             && self.group_keys == 0
             && match &self.layout {
-                Layout::Records(_) => true,
-                Layout::Variable(layout) => !layout.prefix,
+                Layout::Records(_) | Layout::TypedRecords(_) => true,
+                Layout::Variable(layout) => layout.streamable,
                 _ => false,
             }
     }
@@ -49,13 +49,14 @@ impl<'a> Stream<'a> {
         );
         let (min_stride, steps, header_steps) = match &kernel.layout {
             Layout::Records(f) => (f.stride, f.row_steps, 0),
+            Layout::TypedRecords(f) => (f.stride, f.row_steps, 0),
             Layout::Variable(v) => (v.min_stride, v.decode_row_steps, v.header_steps),
             _ => return Err(Unsupported.into()),
         };
         ensure!(steps != 0, "invalid record step cost");
         ensure!(header_steps <= limits.max_steps, "step budget exceeded");
         ensure!(
-            min_stride <= max_record_bytes,
+            min_stride != 0 && min_stride <= max_record_bytes,
             "record byte budget exceeded"
         );
         let scratch = kernel
@@ -68,8 +69,8 @@ impl<'a> Stream<'a> {
         // sentinel. AVG carries its own ordered binary64 sum.
         let ceiling = u32::MAX as usize;
         let budget_rows = match &kernel.layout {
-            Layout::Records(_) => ceiling.min(limits.max_steps / steps),
-            Layout::Variable(_) => ceiling,
+            Layout::Records(_) | Layout::TypedRecords(_) => ceiling.min(limits.max_steps / steps),
+            Layout::Variable(_) => limits.max_steps,
             _ => unreachable!(),
         };
         Ok(Self {
@@ -84,7 +85,7 @@ impl<'a> Stream<'a> {
             rows: 0,
             steps: header_steps,
             row_steps: steps,
-            header_steps,
+            resume: variable::Resume::default(),
             pending: Vec::new(),
             peak_pending: 0,
             need: 0,
@@ -97,23 +98,27 @@ impl<'a> Stream<'a> {
     fn process(&mut self, chunk: &[u8]) -> Result<usize> {
         let p = match &self.kernel.layout {
             Layout::Variable(_) => {
-                let remaining = self
-                    .limits
-                    .max_steps
-                    .checked_sub(self.steps)
-                    .context("step budget exceeded")?;
-                // Each native call re-evaluates a stateless header. Compensate
-                // its local charge while the session bills it only once.
-                self.budget.rows = remaining
-                    .checked_add(self.header_steps)
-                    .context("stream step allowance overflow")?;
-                self.kernel
-                    .consume(chunk, &mut self.out, self.rows, &mut self.budget)?
+                ensure!(
+                    self.resume.repeat() != Some(self.rows),
+                    "trailing bytes after last record"
+                );
+                self.kernel.consume(
+                    chunk,
+                    &mut self.out,
+                    self.rows,
+                    &mut self.budget,
+                    &mut self.resume,
+                )?
             }
-            Layout::Records(f) => {
-                let rows = chunk.len() / f.stride;
+            Layout::Records(_) | Layout::TypedRecords(_) => {
+                let stride = match &self.kernel.layout {
+                    Layout::Records(f) => f.stride,
+                    Layout::TypedRecords(f) => f.stride,
+                    _ => unreachable!(),
+                };
+                let rows = chunk.len() / stride;
                 let used = rows
-                    .checked_mul(f.stride)
+                    .checked_mul(stride)
                     .context("record input size overflow")?;
                 let remaining = self
                     .budget
@@ -121,6 +126,12 @@ impl<'a> Stream<'a> {
                     .checked_sub(self.rows)
                     .context("record row budget underflow")?;
                 ensure!(rows <= remaining, "record row or step budget exceeded");
+                if let Layout::TypedRecords(layout) = &self.kernel.layout {
+                    self.budget.text = rows
+                        .checked_mul(layout.text_bytes)
+                        .and_then(|cost| self.budget.text.checked_sub(cost))
+                        .context("record text budget exceeded")?;
+                }
                 let hit = if rows == 0 {
                     true
                 } else {
@@ -135,7 +146,7 @@ impl<'a> Stream<'a> {
                 Progress {
                     used,
                     rows,
-                    need: if used == chunk.len() { 0 } else { f.stride },
+                    need: if used == chunk.len() { 0 } else { stride },
                     field: 0,
                     repeat: None,
                     hit,
@@ -148,7 +159,14 @@ impl<'a> Stream<'a> {
             .checked_add(p.rows)
             .context("stream row count overflow")?;
         if let Some(repeat) = p.repeat {
-            ensure!(total_rows <= repeat, "trailing bytes after last record");
+            ensure!(repeat <= u32::MAX as usize, "record row budget exceeded");
+            ensure!(
+                total_rows < repeat || (total_rows == repeat && p.used == chunk.len()),
+                "trailing bytes after last record"
+            );
+            if total_rows == repeat {
+                self.resume.header.clear();
+            }
         }
         let steps = p
             .rows
@@ -161,11 +179,7 @@ impl<'a> Stream<'a> {
         self.rows = total_rows;
         ensure!(self.steps <= self.limits.max_steps, "step budget exceeded");
         self.hit &= p.hit;
-        self.need = if p.rows != 0 && p.repeat == Some(total_rows) {
-            0
-        } else {
-            p.need
-        };
+        self.need = p.need;
         self.field = p.field;
         Ok(p.used)
     }
@@ -177,8 +191,13 @@ impl<'a> Stream<'a> {
             .checked_add(bytes.len())
             .context("retained record size overflow")?;
         ensure!(len <= self.budget.cap, "record byte budget exceeded");
+        if len > self.pending.capacity() {
+            let target = len.max(self.pending.capacity() * 2).min(self.budget.cap);
+            self.pending
+                .try_reserve_exact(target - self.pending.len())?;
+        }
         self.pending.extend_from_slice(bytes);
-        self.peak_pending = self.peak_pending.max(len);
+        self.peak_pending = self.peak_pending.max(self.retained_bytes());
         Ok(())
     }
 
@@ -214,9 +233,22 @@ impl<'a> Stream<'a> {
                 self.pending = row;
             }
         }
-        if !chunk.is_empty() {
+        while !chunk.is_empty() {
+            let initialized = self.resume.initialized();
             let used = self.process(chunk)?;
-            self.retain(&chunk[used..])?;
+            chunk = &chunk[used..];
+            // A complete prefix (possibly zero-width) is committed in a
+            // separate native call. Feed its unconsumed tail as row data.
+            if !initialized
+                && self.resume.initialized()
+                && self.rows == 0
+                && matches!(&self.kernel.layout, Layout::Variable(v) if v.prefix)
+            {
+                self.peak_pending = self.peak_pending.max(self.retained_bytes());
+                continue;
+            }
+            self.retain(chunk)?;
+            break;
         }
         self.failed = false;
         Ok(())
@@ -227,7 +259,7 @@ impl<'a> Stream<'a> {
     }
 
     pub(crate) fn retained_bytes(&self) -> usize {
-        self.pending.len()
+        self.pending.len() + self.resume.header.len()
     }
 
     pub(crate) fn peak_retained_bytes(&self) -> usize {
@@ -242,7 +274,10 @@ impl<'a> Stream<'a> {
             }
             bail!("truncated record");
         }
-        ensure!(self.rows > 0, "incomplete input row");
+        ensure!(
+            self.rows > 0 || self.resume.repeat() == Some(0),
+            "incomplete input row"
+        );
         let scratch = self
             .out
             .len()
@@ -278,10 +313,6 @@ impl<'a> DirectStream<'a> {
         options: crate::StreamOptions,
     ) -> Result<Self> {
         options.check()?;
-        ensure!(
-            !matches!(&kernel.inner.layout, Layout::Variable(layout) if layout.prefix),
-            "backend_unavailable: record header prefixes require buffered JIT input"
-        );
         ensure!(
             options.window_rows.is_none() && kernel.inner.supports_streaming(),
             "backend_unavailable: JIT streaming requires a supported record aggregate without windows"

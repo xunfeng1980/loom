@@ -9,12 +9,12 @@ use yaml_rust2::{
 
 pub(super) fn parse(source: &str) -> Result<Yaml> {
     ensure!(
-        source.len() <= crate::MAX_SQL && !source.contains('\0'),
+        source.len() <= super::MAX_KSY && !source.contains('\0'),
         "invalid Kaitai source size or NUL byte"
     );
     let mut parser = Parser::new_from_str(source);
     let mut depth = 0;
-    for _ in 0..8192 {
+    for _ in 0..32768 {
         let (event, mark) = parser.next_token()?;
         match event {
             Event::MappingStart(0, None) | Event::SequenceStart(0, None) => {

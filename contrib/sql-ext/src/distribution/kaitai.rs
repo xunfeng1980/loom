@@ -2,8 +2,10 @@
 //! A final repeated field supplies rows, preceding fields supply shared header
 //! values. A sequence without such a field describes a single record.
 mod expression;
+mod imports;
 mod predicate;
 mod primitive;
+mod repeat;
 mod types;
 mod yaml;
 
@@ -27,6 +29,11 @@ use substrait_prost::{
 };
 use yaml_rust2::Yaml;
 
+/// Byte budgets for one KSY file and the complete, caller-authorized bundle.
+pub const MAX_KSY: usize = 128 * 1024;
+pub const MAX_BUNDLE: usize = 512 * 1024;
+pub const MAX_IMPORTS: usize = 32;
+
 /// Compile a standalone KSY program. The schema and input paths are never
 /// embedded in the distributed artifact.
 pub fn compile(source: &str) -> Result<Vec<u8>> {
@@ -34,11 +41,35 @@ pub fn compile(source: &str) -> Result<Vec<u8>> {
 }
 
 pub(crate) fn schema(source: &str) -> Result<(String, Plan)> {
+    schema_with_imports(source, &BTreeMap::new())
+}
+
+/// Resolve KSY imports only from logical names explicitly supplied by the
+/// producer host. No access to paths, network or runtime inputs is required.
+pub fn compile_with_imports(
+    source: &str,
+    imports: &BTreeMap<String, String>,
+    sql: Option<&str>,
+) -> Result<Vec<u8>> {
+    let schema = schema_with_imports(source, imports)?;
+    super::finish(match sql {
+        Some(query) => crate::frontend::build_with_schema(query, schema)?,
+        None => schema.1,
+    })
+}
+
+fn schema_with_imports(source: &str, imports: &BTreeMap<String, String>) -> Result<(String, Plan)> {
     let doc = yaml::parse(source).context("invalid Kaitai schema")?;
     let id = doc["meta"]["id"]
         .id()
         .context("missing or invalid meta.id")?;
+    let dependencies = imports::resolve(&doc, source.len(), imports)?;
     let mut defs = Definitions::default();
+    for (name, body) in &dependencies {
+        ensure!(name != id, "Kaitai import shadows root {id}");
+        defs.define(name.clone(), body, Default::default())
+            .with_context(|| format!("invalid Kaitai import {name}"))?;
+    }
     defs.define(id.to_owned(), &doc, Default::default())?;
     let root = defs.class("", id)?;
     let layout = Lower::new(&defs).layout(root)?;
@@ -104,6 +135,8 @@ fn simple_read(layout: &RecordInput) -> Option<Op> {
 #[derive(Clone)]
 struct Scope<'a> {
     class: &'a Class<'a>,
+    // An imported type has its own _root, independent of the enclosing KSY.
+    root: String,
     path: String,
     prefix: String,
     index: Option<Term>,
@@ -121,6 +154,7 @@ struct Lower<'a> {
     fields: BTreeMap<String, u32>,
     out: Vec<RecordField>,
     active: BTreeSet<&'a str>,
+    evaluating: BTreeSet<String>,
 }
 
 impl<'a> Lower<'a> {
@@ -130,6 +164,7 @@ impl<'a> Lower<'a> {
             fields: BTreeMap::new(),
             out: Vec::new(),
             active: BTreeSet::new(),
+            evaluating: BTreeSet::new(),
         }
     }
 
@@ -152,6 +187,7 @@ impl<'a> Lower<'a> {
     fn layout(mut self, class: &'a Class<'a>) -> Result<RecordInput> {
         let mut scope = Scope {
             class,
+            root: String::new(),
             path: String::new(),
             prefix: String::new(),
             index: None,
@@ -234,35 +270,8 @@ impl<'a> Lower<'a> {
                 is_row: false,
             };
             if node["repeat"].present() {
-                ensure!(
-                    node["repeat"].string()? == "expr",
-                    "only the final top-level field can repeat dynamically"
-                );
-                let count = self.expr(scope, &node["repeat-expr"], Usage::Normal)?;
-                let [RecordTerm {
-                    kind: Some(Term::Integer(n)),
-                }] = count.terms.as_slice()
-                else {
-                    bail!("nested repeat-expr must be a constant")
-                };
-                let n = *n;
-                ensure!((1..=128).contains(&n), "nested repeat count outside 1..128");
-                for index in 0..n {
-                    let item = Scope {
-                        index: Some(Term::Integer(index)),
-                        ..scope.clone()
-                    };
-                    self.field(
-                        &item,
-                        node,
-                        Slot {
-                            name: format!("{}_{index}", slot.name),
-                            path: format!("{}[{index}]", slot.path),
-                            when: slot.when.clone(),
-                            is_row: false,
-                        },
-                    )?;
-                }
+                self.nested_repeat(scope, node, slot)
+                    .with_context(|| format!("invalid Kaitai repeat {id}"))?;
             } else {
                 self.field(scope, node, slot)
                     .with_context(|| format!("invalid Kaitai field {id}"))?;
@@ -270,30 +279,50 @@ impl<'a> Lower<'a> {
         }
         let instances = scope.class.instances;
         if instances.present() {
-            for (id, node) in instances.map()? {
-                let id = id.id()?;
-                self.enumeration(scope, node)?;
-                let value = self.expr(scope, &node["value"], Usage::Normal)?;
-                let when = self.guard(scope, node)?;
-                ensure!(
-                    !std::iter::once(&value)
-                        .chain(&when)
-                        .flat_map(|expr| &expr.terms)
-                        .any(|t| t.kind == Some(Term::Op(RecordOp::Position.into()))),
-                    "value instances cannot depend on a changing stream position"
-                );
-                self.push(
-                    Some(format!("{}{id}", scope.path)),
-                    RecordField {
-                        name: format!("{}{id}", scope.prefix),
-                        kind: Kind::Value.into(),
-                        value: Some(value),
-                        when,
-                        ..Default::default()
-                    },
-                )?;
+            for id in instances.map()?.keys() {
+                self.instance(scope, id.id()?)?;
             }
         }
+        Ok(())
+    }
+
+    // Materialize each value once, as soon as it is needed. This permits
+    // dependencies on other instances regardless of their declaration order.
+    fn instance(&mut self, scope: &Scope<'_>, id: &str) -> Result<()> {
+        let path = format!("{}{id}", scope.path);
+        if self.fields.contains_key(&path) {
+            return Ok(());
+        }
+        ensure!(
+            self.evaluating.len() < 16 && self.evaluating.insert(path.clone()),
+            "recursive or deeply nested Kaitai instance {id}"
+        );
+        let node = &scope.class.instances[id];
+        self.enumeration(scope, node)?;
+        let declaration = Scope {
+            index: None,
+            ..scope.clone()
+        };
+        let value = self.expr(&declaration, &node["value"], Usage::Normal)?;
+        let when = self.guard(&declaration, node)?;
+        ensure!(
+            !std::iter::once(&value)
+                .chain(&when)
+                .flat_map(|expr| &expr.terms)
+                .any(|t| t.kind == Some(Term::Op(RecordOp::Position.into()))),
+            "value instances cannot depend on a changing stream position"
+        );
+        self.evaluating.remove(&path);
+        self.push(
+            Some(path),
+            RecordField {
+                name: format!("{}{id}", scope.prefix),
+                kind: Kind::Value.into(),
+                value: Some(value),
+                when,
+                ..Default::default()
+            },
+        )?;
         Ok(())
     }
 
@@ -346,7 +375,14 @@ impl<'a> Lower<'a> {
                     .find(|f| f.kind() != Kind::Value)
                     .is_some_and(|f| f.bits != 0);
             }
-            field.size = size;
+            if field.contents.is_empty() {
+                field.size = size;
+            } else if let Some(expr) = size {
+                ensure!(
+                    expr == single(Term::Integer(field.contents.len() as i64)),
+                    "size must equal contents length"
+                );
+            }
             field.size_eos = size_eos;
             field.valid = self.validate(scope, node)?;
             self.push(Some(slot.path), field)?;
@@ -390,6 +426,11 @@ impl<'a> Lower<'a> {
         )?;
         let nested = Scope {
             class,
+            root: if scope.class.name.split("::").next() == class.name.split("::").next() {
+                scope.root.clone()
+            } else {
+                format!("{}.", slot.path)
+            },
             path: format!("{}.", slot.path),
             prefix: if slot.is_row {
                 String::new()
@@ -438,6 +479,7 @@ impl<'a> Lower<'a> {
         let mut seen = std::collections::HashSet::new();
         let mut fallback = slot.when.clone();
         let mut default_ty = None;
+        let mut branches = Vec::new();
         for (case, target) in cases {
             let label = case.scalar()?;
             if label == "_" {
@@ -461,6 +503,7 @@ impl<'a> Lower<'a> {
             };
             ensure!(seen.insert(*constant), "duplicate Kaitai switch case");
             let test = combine(lhs.clone(), rhs.clone(), RecordOp::Eq)?;
+            branches.push((test.clone(), format!("{}#{suffix}", slot.path)));
             fallback = Some(and(fallback, combine(lhs.clone(), rhs, RecordOp::Ne)?)?);
             self.typed(
                 scope,
@@ -486,6 +529,51 @@ impl<'a> Lower<'a> {
                 },
                 default_ty,
             )?;
+            // Preserve branch-specific nullable outputs. A subsequent size,
+            // guard or validation may also reference the selected integer
+            // by the original field's name.
+            let integer = |path: &str| {
+                let index = *self.fields.get(path)?;
+                let field = &self.out[index as usize];
+                match field.kind() {
+                    Kind::U1
+                    | Kind::U2be
+                    | Kind::U2le
+                    | Kind::U4be
+                    | Kind::U4le
+                    | Kind::U8be
+                    | Kind::U8le
+                    | Kind::S1
+                    | Kind::S2be
+                    | Kind::S2le
+                    | Kind::S4be
+                    | Kind::S4le
+                    | Kind::S8be
+                    | Kind::S8le => Some(index),
+                    _ => None,
+                }
+            };
+            if let Some(default) = integer(&format!("{}#default", slot.path)) {
+                let mut value = single(Term::Field(default));
+                for (mut test, path) in branches.into_iter().rev() {
+                    let Some(index) = integer(&path) else {
+                        return Ok(());
+                    };
+                    test.terms.extend(single(Term::Field(index)).terms);
+                    value = combine(test, value, RecordOp::Choose)?;
+                }
+                self.push(
+                    Some(slot.path),
+                    RecordField {
+                        name: format!("_selected_{}", self.out.len()),
+                        kind: Kind::Value.into(),
+                        hidden: true,
+                        when: slot.when,
+                        value: Some(value),
+                        ..Default::default()
+                    },
+                )?;
+            }
         }
         Ok(())
     }

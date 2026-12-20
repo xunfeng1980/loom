@@ -344,6 +344,7 @@ pub(super) struct TypedLayout {
     pub stride: usize,
     pub fields: Vec<TypedField>,
     pub row_steps: usize,
+    pub text_bytes: usize,
     pub max_bytes: usize,
 }
 
@@ -417,6 +418,7 @@ pub(super) fn typed_layout(input: &Input) -> Option<TypedLayout> {
     }
     let mut fields = Vec::with_capacity(layout.row.len());
     let mut stride = 0usize;
+    let mut text_bytes = 0usize;
     let mut outputs = 0usize;
     for (index, wire) in layout.row.iter().enumerate() {
         if wire.kind() == Kind::Group
@@ -442,6 +444,11 @@ pub(super) fn typed_layout(input: &Input) -> Option<TypedLayout> {
                 kind: TypedKind::Integer(field),
             });
             continue;
+        }
+        // Predicates that integer_field could not lower must be evaluated
+        // in the cursor loop, including hidden text and float predicates.
+        if wire.valid.is_some() {
+            return None;
         }
         let (kind, width) = match wire.kind() {
             Kind::F4le => (
@@ -492,7 +499,9 @@ pub(super) fn typed_layout(input: &Input) -> Option<TypedLayout> {
                     Kind::Ascii => TextEncoding::Ascii,
                     _ => TextEncoding::Utf8,
                 };
-                encoding.cost(len)?;
+                if !wire.hidden {
+                    text_bytes = text_bytes.checked_add(encoding.cost(len)?)?;
+                }
                 (TypedKind::Text { len, encoding }, len)
             }
             _ => return None,
@@ -505,8 +514,12 @@ pub(super) fn typed_layout(input: &Input) -> Option<TypedLayout> {
             kind,
         });
     }
+    if stride == 0 {
+        return None;
+    }
     Some(TypedLayout {
         stride,
+        text_bytes,
         fields,
         row_steps: input.step_cost().1,
         max_bytes: input.max_bytes(),

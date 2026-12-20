@@ -4,7 +4,7 @@ use loom_sql::distribution::{compile_with_schema, kaitai::compile};
 use loom_substrait_scan::record::verify_input;
 use prost::Message;
 use serde_json::{json, Value};
-use substrait_l2core::{HostCatalog, Program, RunLimits};
+use substrait_l2core::{Backend, HostCatalog, Program, RunLimits, StreamOptions};
 use substrait_prost::Plan;
 
 const PACKETS: &str = include_str!("../../../assets/program-distribution/kaitai/sensor.ksy");
@@ -173,6 +173,161 @@ types:
       - {id: sec, type: u4}
       - {id: usec, type: s4}
 "#;
+
+#[test]
+fn real_records_stream_identically_at_every_split_and_fail_closed() {
+    let samples: [(&str, &str, &[u8], usize, usize); 4] = [
+        (
+            UDP,
+            "SELECT count(*), sum(length) FROM udp_datagram",
+            include_bytes!("../../../conformance/kaitai/real/files/isolated-test-net.udp"),
+            35,
+            4,
+        ),
+        (
+            STL,
+            "SELECT count(*), max(abr) FROM stl WHERE abr >= 0",
+            include_bytes!("../../../conformance/kaitai/real/files/tetrahedron-numpy-stl.stl"),
+            84,
+            85,
+        ),
+        (
+            SHX,
+            "SELECT count(*), sum(content_length) FROM shapefile_index WHERE offset > 0",
+            include_bytes!(
+                "../../../conformance/kaitai/real/files/natural-earth-110m-countries.shx"
+            ),
+            100,
+            0,
+        ),
+        (
+            UTMP,
+            "SELECT count(*), max(pid) FROM glibc_utmp WHERE pid >= 0",
+            include_bytes!("../../../conformance/kaitai/real/files/fictional-multi.glibc.utmp"),
+            384,
+            8,
+        ),
+    ];
+    for (schema, sql, data, cap, corrupt) in samples {
+        let plan = program_with(schema, sql);
+        let limits = RunLimits::default();
+        let expected = plan
+            .run(&HostCatalog::new().with_input(data), &limits)
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let catalog = HostCatalog::new().with_input([]);
+        let bound = plan.bind(&catalog).unwrap();
+        assert!(bound.supports_streaming(Backend::Jit), "{sql}");
+        let opts = StreamOptions {
+            chunk_bytes: data.len(),
+            max_record_bytes: cap,
+            max_input_bytes: data.len() as u64 + 1,
+            window_rows: None,
+        };
+        for split in 0..=data.len() {
+            let mut stream = bound
+                .stream(
+                    Backend::Jit,
+                    &limits,
+                    StreamOptions {
+                        chunk_bytes: if split == 0 { 1 } else { data.len() },
+                        ..opts
+                    },
+                )
+                .unwrap();
+            for chunk in [&data[..split], &data[split..]] {
+                stream.push(chunk, |_| panic!("premature result")).unwrap();
+                assert!(stream.peak_retained_bytes() <= 2 * cap);
+            }
+            let mut rows = Vec::new();
+            stream
+                .finish(|execution| {
+                    assert_eq!(execution.backend, Backend::Jit);
+                    rows.extend(execution.rows);
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(rows, expected, "{sql} split {split}");
+        }
+
+        let mut invalid = data.to_vec();
+        if schema == STL {
+            invalid[84..88].copy_from_slice(&f32::NAN.to_le_bytes());
+        } else {
+            invalid[corrupt] = 255;
+        }
+        for chunk_bytes in [1, 13, data.len()] {
+            let opts = StreamOptions {
+                chunk_bytes,
+                ..opts
+            };
+            for bad in [
+                &data[..data.len() - 1],
+                &invalid[..],
+                &[data, &[0]].concat(),
+            ] {
+                let result = bound
+                    .stream(Backend::Jit, &limits, opts)
+                    .unwrap()
+                    .read_from(bad, |_| panic!("premature result"));
+                assert!(result.is_err(), "{sql} chunk {chunk_bytes}");
+            }
+            let too_small = StreamOptions {
+                max_record_bytes: cap - 1,
+                ..opts
+            };
+            if let Ok(stream) = bound.stream(Backend::Jit, &limits, too_small) {
+                assert!(stream.read_from(data, |_| panic!("over budget")).is_err());
+            }
+        }
+    }
+}
+
+#[test]
+fn visible_prefix_text_survives_reused_chunk_storage() {
+    let schema = r#"meta: {id: labels, endian: le}
+seq:
+  - {id: tag, type: str, encoding: UTF-8, size: 3}
+  - {id: samples, type: sample, repeat: eos}
+types:
+  sample:
+    seq:
+      - {id: value, type: u1}
+"#;
+    let program = program_with(schema, "SELECT count(*) FROM labels WHERE tag = 'abc'");
+    let catalog = HostCatalog::new().with_input([]);
+    let bound = program.bind(&catalog).unwrap();
+    let mut stream = bound
+        .stream(
+            Backend::Jit,
+            &RunLimits::default(),
+            StreamOptions {
+                chunk_bytes: 3,
+                max_record_bytes: 3,
+                max_input_bytes: 9,
+                window_rows: None,
+            },
+        )
+        .unwrap();
+    let mut storage = *b"abc";
+    stream
+        .push(&storage, |_| panic!("premature result"))
+        .unwrap();
+    storage.fill(0xff);
+    stream
+        .push(&storage, |_| panic!("premature result"))
+        .unwrap();
+    stream
+        .push(&storage, |_| panic!("premature result"))
+        .unwrap();
+    let mut rows = vec![];
+    stream
+        .finish(|execution| {
+            rows.extend(execution.rows);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(json!(rows), json!([[6]]));
+}
 
 fn frozen(path: &str) -> Value {
     serde_json::from_str(path).unwrap()

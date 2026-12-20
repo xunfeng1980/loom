@@ -1,13 +1,14 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Write};
 
+use loom_sql::distribution::kaitai;
 use substrait_l2core::{Program, MAX_PLAN_BYTES};
 
 pub const USAGE: &str =
-    "loom compile (QUERY.sql [--schema FORMAT.ksy] | FORMAT.ksy) -o PROGRAM.substrait";
+    "loom compile (QUERY.sql [--schema FORMAT.ksy] | FORMAT.ksy) [--ksy-import NAME=FILE.ksy]... -o PROGRAM.substrait";
 
-fn read(path: &str) -> Result<Vec<u8>, String> {
+fn read(path: &str, limit: usize) -> Result<String, String> {
     let file = File::open(path).map_err(|e| format!("open {path}: {e}"))?;
     if !file
         .metadata()
@@ -17,13 +18,13 @@ fn read(path: &str) -> Result<Vec<u8>, String> {
         return Err("expected regular file".into());
     }
     let mut bytes = Vec::new();
-    file.take(loom_sql::MAX_SQL as u64 + 1)
+    file.take(limit as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| format!("read {path}: {e}"))?;
-    if bytes.len() > loom_sql::MAX_SQL {
+    if bytes.len() > limit {
         return Err("file exceeds byte budget".into());
     }
-    Ok(bytes)
+    String::from_utf8(bytes).map_err(|e| e.to_string())
 }
 
 pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
@@ -34,32 +35,51 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     }
     let mut output = None;
     let mut schema = None;
+    let mut grants = BTreeMap::new();
     let mut seen = HashSet::new();
     while let Some(flag) = args.next() {
-        if !seen.insert(flag.clone()) {
+        if flag != "--ksy-import" && !seen.insert(flag.clone()) {
             return Err(format!("duplicate option {flag}"));
         }
         let value = args.next().ok_or(USAGE)?;
         match flag.as_str() {
             "-o" | "--output" if output.is_none() => output = Some(value),
             "--schema" if schema.is_none() => schema = Some(value),
+            "--ksy-import" => {
+                let (name, file) = value.split_once('=').ok_or(USAGE)?;
+                if grants.len() >= kaitai::MAX_IMPORTS
+                    || grants.insert(name.to_owned(), file.to_owned()).is_some()
+                {
+                    return Err("duplicate or excessive Kaitai import grants".into());
+                }
+            }
             _ => return Err(USAGE.into()),
         }
     }
     let output = output.ok_or(USAGE)?;
-    let source = read(&path)?;
-    let text = std::str::from_utf8(&source).map_err(|e| e.to_string())?;
-    let bytes = if let Some(name) = schema {
-        if path.ends_with(".ksy") {
+    let sql = if path.ends_with(".ksy") {
+        if schema.replace(path).is_some() {
             return Err("--schema needs a SQL query".into());
         }
-        let spec = read(&name)?;
-        let spec = std::str::from_utf8(&spec).map_err(|e| e.to_string())?;
-        loom_sql::distribution::compile_with_schema(text, spec)
-    } else if path.ends_with(".ksy") {
-        loom_sql::distribution::kaitai::compile(text)
+        None
     } else {
-        loom_sql::distribution::compile(text)
+        Some(read(&path, loom_sql::MAX_SQL)?)
+    };
+    let bytes = if let Some(name) = schema {
+        let spec = read(&name, kaitai::MAX_KSY)?;
+        let mut remaining = kaitai::MAX_BUNDLE - spec.len();
+        let mut imports = BTreeMap::new();
+        for (key, file) in grants {
+            let source = read(&file, remaining.min(kaitai::MAX_KSY))?;
+            remaining -= source.len();
+            imports.insert(key, source);
+        }
+        kaitai::compile_with_imports(&spec, &imports, sql.as_deref())
+    } else {
+        if !grants.is_empty() {
+            return Err("--ksy-import needs a Kaitai schema".into());
+        }
+        loom_sql::distribution::compile(sql.as_deref().ok_or(USAGE)?)
     }
     .map_err(|e| format!("{e:#}"))?;
     if bytes.len() > MAX_PLAN_BYTES {
