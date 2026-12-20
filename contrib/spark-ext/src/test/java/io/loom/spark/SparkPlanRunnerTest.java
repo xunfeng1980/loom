@@ -211,6 +211,22 @@ class SparkPlanRunnerTest {
     }
 
     @Test
+    void namedTableConversionDoesNotCollectInputBeforePreflight() {
+        String view = "loom_schema_only_input";
+        integerInput().createOrReplaceTempView(view);
+        Dataset<Row> query = spark.table(view).agg(functions.sum("id").as("total"));
+        JavaSparkContext context = JavaSparkContext.fromSparkContext(spark.sparkContext());
+        String group = "loom-schema-only";
+        context.setJobGroup(group, "Convert the plan without reading the input");
+        try {
+            runner.toProtobuf(query, view);
+            assertEquals(0, context.statusTracker().getJobIdsForGroup(group).length);
+        } finally {
+            context.clearJobGroup();
+        }
+    }
+
+    @Test
     void namedTableChecksWholeRowsAndZeroBeforePacking() {
         String view = "loom_bounded_input";
         integerInput().createOrReplaceTempView(view);

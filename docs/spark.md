@@ -40,11 +40,13 @@ compatibility.
 ## Spark SQL adapter
 
 The Maven build pins Spark 4.0.2 for Scala 2.13 and Java 17.
-`SparkPlanRunner.toProtobuf` accepts an optimized `LocalRelation` beneath
-`Project`, `Filter`, `Aggregate` and `Sort` nodes, converts it to Substrait,
-rebinds the local read to a named temporary view, and validates the resulting
-bytes. Conversion support does not imply JIT support: native preflight checks
-the complete plan, every expression and the input type profile before execution.
+`SparkPlanRunner.toProtobuf` accepts an optimized `LocalRelation` or
+`LogicalRDD` beneath `Project`, `Filter`, `Aggregate` and `Sort` nodes.
+It passes only the leaf attributes to the Substrait converter so conversion
+does not count, sample or embed input rows. It then rebinds the local read
+to a named temporary view and validates the resulting bytes. Native preflight
+checks the complete plan, every expression and the input type profile before
+execution.
 The shared Rust `SupportResult` and C `loom_l2s1_support` contract keeps Spark
 conversion (`normalizer`), L2S1 core, physical input and Arrow output
 limitations distinct so a Spark-native fallback is not mislabeled as JIT. JNI
