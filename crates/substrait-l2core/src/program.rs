@@ -75,6 +75,7 @@ pub struct ExecutionUsage {
     pub scratch_bytes: usize,
 }
 
+#[cfg(feature = "jit")]
 impl ExecutionUsage {
     fn accumulate(&mut self, other: Self) -> Result<()> {
         fn add(left: &mut usize, value: usize) -> Result<()> {
@@ -104,7 +105,10 @@ pub struct IndexedWindow {
 }
 
 pub struct IndexedWindowSession<'a> {
+    #[cfg(feature = "jit")]
     bound: &'a BoundProgram<'a>,
+    #[cfg(not(feature = "jit"))]
+    _unavailable: std::marker::PhantomData<&'a ()>,
     remaining: RunLimits,
     usage: ExecutionUsage,
     progress: crate::PublicationProgress,
@@ -161,6 +165,7 @@ impl Default for RunLimits {
 }
 
 impl RunLimits {
+    #[cfg(feature = "jit")]
     fn charge(&mut self, usage: ExecutionUsage) -> Result<()> {
         fn take(left: &mut usize, used: usize, code: &'static str) -> Result<()> {
             *left = left.checked_sub(used).ok_or_else(|| {
@@ -828,6 +833,7 @@ impl Program {
             checked: Arc::new(checked),
             decoder,
             indexed,
+            #[cfg(feature = "jit")]
             indexed_columns,
             indexed_input,
             analysis,
@@ -878,6 +884,7 @@ pub struct BoundProgram<'a> {
     checked: Arc<loom_substrait_scan::ValidatedPlan>,
     decoder: Option<PhysicalDecoder>,
     indexed: Option<Arc<loom_ir_core::indexed::Plan>>,
+    #[cfg(feature = "jit")]
     indexed_columns: Vec<usize>,
     indexed_input: Option<&'a crate::IndexedInput>,
     analysis: Analysis,
@@ -1060,7 +1067,10 @@ impl BoundProgram<'_> {
             .authorize_requirements(&self.analysis.requirements, &self.analysis.fallibility)
             .map_err(|error| Error::new(Stage::BindInput, "policy_denied", format!("{error:#}")))?;
         Ok(IndexedWindowSession {
+            #[cfg(feature = "jit")]
             bound: self,
+            #[cfg(not(feature = "jit"))]
+            _unavailable: std::marker::PhantomData,
             remaining: limits,
             usage: ExecutionUsage::default(),
             progress: crate::PublicationProgress::default(),
@@ -1218,7 +1228,7 @@ impl BoundProgram<'_> {
         &self,
         backend: Backend,
         limits: &RunLimits,
-        mut options: StreamOptions,
+        options: StreamOptions,
     ) -> Result<InputStream<'_>> {
         if self.local_file.is_some() {
             return Err(Error::new(
@@ -1238,6 +1248,7 @@ impl BoundProgram<'_> {
                     Error::new(Stage::BindInput, "policy_denied", format!("{error:#}"))
                 })?;
             let to_u64 = |value| u64::try_from(value).unwrap_or(u64::MAX);
+            let mut options = options;
             options.max_input_bytes = options.max_input_bytes.min(to_u64(limits.max_input_bytes));
             let mut inner = DirectStream::new(self.query(None), kernel, &limits.engine(), options)
                 .map_err(|error| {
@@ -1449,10 +1460,11 @@ impl InputStream<'_> {
     pub fn push_events(
         &mut self,
         bytes: &[u8],
-        mut emit: impl FnMut(StreamEvent) -> std::io::Result<()>,
+        emit: impl FnMut(StreamEvent) -> std::io::Result<()>,
     ) -> Result<()> {
         #[cfg(feature = "jit")]
         {
+            let mut emit = emit;
             self.inner
                 .push_events(bytes, |event| emit(stream_event(event)).map_err(Into::into))
                 .map_err(|error| execution_error(&format!("{error:#}")))
@@ -1471,12 +1483,10 @@ impl InputStream<'_> {
         })
     }
 
-    pub fn finish_events(
-        self,
-        mut emit: impl FnMut(StreamEvent) -> std::io::Result<()>,
-    ) -> Result<()> {
+    pub fn finish_events(self, emit: impl FnMut(StreamEvent) -> std::io::Result<()>) -> Result<()> {
         #[cfg(feature = "jit")]
         {
+            let mut emit = emit;
             self.inner
                 .finish_events(|event| emit(stream_event(event)).map_err(Into::into))
                 .map_err(|error| execution_error(&format!("{error:#}")))
@@ -1502,10 +1512,11 @@ impl InputStream<'_> {
     pub fn read_from_events(
         self,
         reader: impl Read,
-        mut emit: impl FnMut(StreamEvent) -> std::io::Result<()>,
+        emit: impl FnMut(StreamEvent) -> std::io::Result<()>,
     ) -> Result<()> {
         #[cfg(feature = "jit")]
         {
+            let mut emit = emit;
             self.inner
                 .read_from_events(reader, |event| {
                     emit(stream_event(event)).map_err(Into::into)

@@ -1,6 +1,6 @@
 use crate::{Error, Result};
 use loom_ir_core::{
-    indexed::{Extra, Field, Group, Kind, Plan as IndexedPlan, Span, MAX_VECTOR_BYTES},
+    indexed::{Extra, Field, Group, Kind, Plan as IndexedPlan, Span},
     sidecar::{compute_chunk_hash, ChunkBinding, SidecarOverlay},
 };
 use prost::Message;
@@ -92,6 +92,7 @@ impl IndexedInput {
         row_width_for(&self.plan, columns)
     }
 
+    #[cfg(feature = "jit")]
     pub(crate) fn pack(
         &self,
         expected: &IndexedPlan,
@@ -120,7 +121,7 @@ impl IndexedInput {
         let count = usize::try_from(count).map_err(|_| invalid("Indexed window is too large"))?;
         let input_bytes = row_width
             .checked_mul(count)
-            .filter(|&bytes| bytes as u64 <= MAX_VECTOR_BYTES)
+            .filter(|&bytes| bytes as u64 <= loom_ir_core::indexed::MAX_VECTOR_BYTES)
             .ok_or_else(|| invalid("Indexed window exceeds the byte bound"))?;
         let mut packed = vec![0; input_bytes];
         let mut column_offset = 0usize;
