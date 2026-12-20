@@ -29,6 +29,7 @@ or [build the DuckDB extension](duckdb.md) to query files with SQL.
 
 ## Build and verify
 
+- [L2S1 JIT P0 development plan (中文)](l2s1-jit-p0.md) defines proposed coverage, type, record and streaming gates.
 - [Produce Substrait plans and typed physical reads](substrait.md)
 - [Understand the runtime, C API and trust boundaries](runtime.md)
 - [Run the runtime validation gate](../scripts/runtime-validation-test.sh)
