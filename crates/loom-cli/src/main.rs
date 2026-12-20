@@ -1,6 +1,7 @@
 mod compile;
 use loom_runtime as execute;
 mod report;
+mod submit;
 
 use std::env;
 use std::fs;
@@ -25,6 +26,7 @@ fn run() -> Result<(), String> {
         "inspect" => execute::inspect(args.collect()),
         "compile" => compile::run(args),
         "run" => execute::run(args.collect()),
+        "submit" => submit::run(args),
         "sidecar" => {
             let mode = args.next().ok_or_else(sidecar_usage)?;
             sidecar(&mode, args.collect())
@@ -48,6 +50,8 @@ fn usage() -> String {
     s.push_str(execute::INSPECT_USAGE);
     s.push_str("\n  ");
     s.push_str(execute::USAGE);
+    s.push_str("\n  ");
+    s.push_str(submit::USAGE);
     s.push('\n');
     s.push_str("  ");
     s.push_str(report::USAGE);

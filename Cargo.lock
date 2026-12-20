@@ -3175,6 +3175,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "loom-compute-node"
+version = "0.1.0"
+dependencies = [
+ "httparse",
+ "rustix",
+ "serde",
+ "serde_json",
+ "subtle",
+ "tempfile",
+]
+
+[[package]]
 name = "loom-duckdb"
 version = "0.1.0"
 dependencies = [
