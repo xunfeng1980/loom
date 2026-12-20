@@ -431,7 +431,7 @@ fn relation(
             cols
         }
         R::Fetch(f) => {
-            only!(f, input, count_expr);
+            only!(f, input, count_expr, offset_expr);
             let cols = child(f.input.as_deref())?;
             let e = f.count_expr.as_deref().context("missing limit")?;
             ensure!(
@@ -439,6 +439,13 @@ fn relation(
                     && matches!(&e.rex_type,Some(X::Literal(l)) if matches!(l.literal_type,Some(L::I64(v)) if v>=0)),
                 "invalid limit"
             );
+            if let Some(e) = f.offset_expr.as_deref() {
+                ensure!(
+                    expr(q, needs, e, &[])? == "i64"
+                        && matches!(&e.rex_type,Some(X::Literal(l)) if matches!(l.literal_type,Some(L::I64(v)) if v>=0)),
+                    "invalid offset"
+                );
+            }
             cols
         }
         R::Join(j) => {

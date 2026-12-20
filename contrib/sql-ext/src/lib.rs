@@ -12,6 +12,8 @@ mod expr;
 mod frontend;
 #[cfg(feature = "jit")]
 mod jit;
+#[cfg(feature = "jit")]
+pub use jit::ScalarKernel;
 mod runtime;
 mod value;
 pub use value::Cell;

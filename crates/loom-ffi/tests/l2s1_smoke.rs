@@ -179,20 +179,6 @@ fn aggregate_plan() -> Vec<u8> {
     plan.root(rel, names(&["total"])).encode_to_vec()
 }
 
-fn grouped_plan() -> Vec<u8> {
-    let mut plan = PlanBuilder::new();
-    let count = plan.measure("aggregate_generic", "count:", vec![], i64_type(false));
-    let values = builder::values(
-        builder::schema(names(&["n"]), vec![i32_type(false)]),
-        vec![
-            vec![literal(LiteralType::I32(7))],
-            vec![literal(LiteralType::I32(9))],
-        ],
-    );
-    let rel = builder::aggregate(values, vec![builder::field(0)], vec![count]).unwrap();
-    plan.root(rel, names(&["n", "count"])).encode_to_vec()
-}
-
 fn limits() -> LoomRunLimits {
     LoomRunLimits::from(RunLimits::default())
 }
@@ -484,7 +470,7 @@ fn backend_selection_rejects_interpreter_and_never_retries_jit() {
     assert_i32_batches(&decode_ipc(&jit), &[4, 8]);
     loom_l2s1_close(handle);
 
-    let unsupported = unsafe { load(&grouped_plan()) };
+    let unsupported = unsafe { load(&all_types_plan()) };
     for backend in [
         LoomBackend::LOOM_BACKEND_JIT,
         LoomBackend::LOOM_BACKEND_AUTO,

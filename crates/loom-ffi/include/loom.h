@@ -12,8 +12,6 @@ typedef struct ArrowSchema FFI_ArrowSchema;
 #include <stdint.h>
 #include <stdlib.h>
 
-#define EXPECTED_MLIR_MAJOR 22
-
 #define LOOM_DECODE_MAX_OPS 16
 
 #define LOOM_L2S1_ABI_VERSION 1
@@ -77,7 +75,7 @@ typedef struct LoomL2S1Handle LoomL2S1Handle;
 
 typedef struct LoomL2S1StreamHandle LoomL2S1StreamHandle;
 
-typedef struct RuntimeAbiVersion RuntimeAbiVersion;
+typedef struct LoomUdfJitHandle LoomUdfJitHandle;
 
 typedef struct LoomDecodeProgram {
   uint64_t rows;
@@ -109,6 +107,14 @@ typedef struct LoomRunLimits {
   uint64_t max_output_bytes;
   uint64_t max_scratch_bytes;
 } LoomRunLimits;
+
+typedef struct LoomIndexJitUsage {
+  uint64_t steps;
+  uint64_t input_bytes;
+  uint64_t output_cells;
+  uint64_t output_bytes;
+  uint64_t scratch_bytes;
+} LoomIndexJitUsage;
 
 /**
  * Host-owned stream limits. `window_rows == 0` disables early windows.
@@ -148,8 +154,6 @@ typedef struct LoomUdfStep {
   int32_t right;
   int64_t immediate;
 } LoomUdfStep;
-
-
 
 /**
  * Verify a Substrait integer stream, returning zero on success.
@@ -255,6 +259,60 @@ int32_t loom_index_open(const char *path,
                         struct LoomIndex **out,
                         uint64_t *rows,
                         void *schema);
+
+/**
+ * Open an explicit L2S1 JIT adapter for required scalar I32/I64 Indexed spans.
+ * `execution_bytes` is a canonical Substrait plan containing only Project/Filter
+ * above the exact Indexed read in the bound sidecar. Only referenced columns are
+ * packed; unselected fields retain full sidecar, span and source-file validation.
+ * Unsupported referenced layouts and JIT capabilities are rejected before a
+ * handle is returned.
+ * # Safety
+ * Provide valid C strings, readable plan bytes and disjoint writable outputs.
+ * Release the Arrow schema and returned index independently.
+ */
+int32_t loom_index_open_jit(const char *path,
+                            uint64_t version,
+                            const uint8_t *bytes,
+                            uintptr_t len,
+                            const uint8_t *execution_bytes,
+                            uintptr_t execution_len,
+                            struct LoomIndex **out,
+                            uint64_t *rows,
+                            void *schema);
+
+/**
+ * Execute one row window through the explicit L2S1 JIT adapter. Errors are
+ * returned without invoking the native Indexed reader or publishing output.
+ * # Safety
+ * The index must be a live handle from `loom_index_open_jit`; limits and
+ * disjoint Arrow outputs must be valid. Release both roots with
+ * `loom_l2s1_free_carray` after success.
+ */
+int32_t loom_index_read_jit(const struct LoomIndex *index,
+                            uint64_t row,
+                            uint64_t count,
+                            const struct LoomRunLimits *limits,
+                            FFI_ArrowArray *out_array,
+                            FFI_ArrowSchema *out_schema);
+
+/**
+ * Execute one row window and return its exact L2S1 budget charges. Scratch is
+ * zero for the supported fixed Record Filter/Project pipeline. The host can
+ * subtract all five charges from a scan-owned remaining budget before the next
+ * window, including when the returned Arrow array contains no rows.
+ * # Safety
+ * The index must be a live handle from `loom_index_open_jit`; limits, usage and
+ * disjoint Arrow outputs must be valid. Release both Arrow roots with
+ * `loom_l2s1_free_carray` after success.
+ */
+int32_t loom_index_read_jit_usage(const struct LoomIndex *index,
+                                  uint64_t row,
+                                  uint64_t count,
+                                  const struct LoomRunLimits *limits,
+                                  FFI_ArrowArray *out_array,
+                                  FFI_ArrowSchema *out_schema,
+                                  struct LoomIndexJitUsage *out_usage);
 
 /**
  * Read one projected range as a caller-owned Arrow C Data Interface array.
@@ -559,5 +617,36 @@ int32_t loom_plan_compile(const uint8_t *bytes,
  * The output must not overlap the input.
  */
 int32_t loom_udf_compile(const uint8_t *bytes, uintptr_t len, struct LoomUdfStep *out);
+
+/**
+ * Validate and normalize an ExtendedExpression for the shared L2S1 scalar JIT.
+ *
+ * # Safety
+ * Supply len readable bytes. A non-null returned handle must eventually be
+ * passed once to `loom_udf_jit_close`.
+ */
+struct LoomUdfJitHandle *loom_udf_jit_load(const uint8_t *bytes, uintptr_t len);
+
+/**
+ * Execute a contiguous non-null BIGINT run through the shared L2S1 JIT.
+ * Returns 0 on success, 1 on checked BIGINT overflow, and 2 on any other error.
+ *
+ * # Safety
+ * The handle must be live. For nonzero len, src and dst must be aligned,
+ * disjoint, and readable/writable respectively for len i64 elements.
+ */
+int32_t loom_udf_jit_run(const struct LoomUdfJitHandle *handle,
+                         const int64_t *src,
+                         int64_t *dst,
+                         uintptr_t len);
+
+/**
+ * Release a scalar JIT handle. NULL is a no-op.
+ *
+ * # Safety
+ * A non-null handle must be a live token returned by `loom_udf_jit_load` and
+ * must not be used after this call.
+ */
+void loom_udf_jit_close(struct LoomUdfJitHandle *handle);
 
 #endif  /* LOOM_SIDECAR_H */

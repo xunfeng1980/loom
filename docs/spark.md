@@ -325,10 +325,11 @@ ownership, direct-buffer position preservation, named record input, program
 reuse, failure mapping, limits, idempotent close and stream lifecycle. They
 also verify that every Interpreter request is rejected and that unsupported
 VirtualTable and stream-window plans fail without allocation or fallback.
-A real `local[1]` Spark 4 session compares Project/Filter and global Aggregate
-JIT results with Spark, checks grouped Aggregate/Sort/Join native fallbacks and
-their reports, and covers explicit JIT planning and execution failures, empty
-input and authorization. It also checks reusable C Data conversion, final
+A real `local[1]` Spark 4 session compares Project/Filter, global and grouped
+Aggregate, and supported Sort JIT results with Spark, checks unsupported
+Sort/Join native fallbacks and their reports, and covers explicit JIT planning,
+unsupported-type and execution failures, empty input and authorization. It also
+checks reusable C Data conversion, final
 stream aggregates, exact-file authorization, regular-file/digest failures, and
 rejection of globs, directories, other schemes and unauthorized names. The
 focused Rust commands cover the C ABI with and without JIT. The

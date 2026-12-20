@@ -21,7 +21,9 @@ use prost::Message;
 use substrait_l2core::builder::{self, field, literal, named, project, PlanBuilder};
 use substrait_l2core::proto::expression::literal::LiteralType;
 use substrait_l2core::proto::r#type::{self as ty, Nullability};
-use substrait_l2core::proto::Type;
+use substrait_l2core::proto::rel::RelType;
+use substrait_l2core::proto::{FetchRel, Rel, Type};
+use substrait_l2core::record::{record_field, record_input, RecordField, RecordInput, URL};
 use substrait_l2core::RunLimits;
 
 const ARROW_FLAG_NULLABLE: i64 = 2;
@@ -377,6 +379,32 @@ fn named_project_plan() -> Vec<u8> {
         .encode_to_vec()
 }
 
+fn record_fetch_plan() -> Vec<u8> {
+    let layout = RecordInput {
+        row: vec![RecordField {
+            name: "n".into(),
+            kind: record_field::Kind::S4le as i32,
+            ..Default::default()
+        }],
+        repeat: record_input::Repeat::Eos as i32,
+        ..Default::default()
+    };
+    let input = project(builder::record(&layout).unwrap(), vec![field(0)]).unwrap();
+    let mut plan = PlanBuilder::new().root(
+        Rel {
+            rel_type: Some(RelType::Fetch(Box::new(FetchRel {
+                input: Some(Box::new(input)),
+                count_expr: Some(Box::new(literal(LiteralType::I64(1)))),
+                offset_expr: Some(Box::new(literal(LiteralType::I64(0)))),
+                ..Default::default()
+            }))),
+        },
+        names(&["n"]),
+    );
+    plan.expected_type_urls = vec![URL.into()];
+    plan.encode_to_vec()
+}
+
 unsafe fn run_backend(
     handle: *const LoomL2S1Handle,
     table_name: *const c_char,
@@ -508,6 +536,27 @@ fn explicit_carray_jit_never_falls_back_for_an_unsupported_plan() {
     assert!(array.release.is_none());
     assert!(schema.release.is_none());
     assert_eq!(actual, LoomBackend::LOOM_BACKEND_AUTO);
+    loom_l2s1_close(handle);
+}
+
+#[test]
+fn fetch_preflight_finds_the_record_read_through_its_input() {
+    let handle = unsafe { load(&record_fetch_plan()) };
+    let mut selected = LoomBackend::LOOM_BACKEND_AUTO;
+    assert_eq!(
+        unsafe {
+            loom_l2s1_preflight(
+                handle,
+                std::ptr::null(),
+                LoomBackend::LOOM_BACKEND_JIT,
+                &mut selected,
+            )
+        },
+        LOOM_L2S1_OK,
+        "{}",
+        last_error()
+    );
+    assert_eq!(selected, LoomBackend::LOOM_BACKEND_JIT);
     loom_l2s1_close(handle);
 }
 

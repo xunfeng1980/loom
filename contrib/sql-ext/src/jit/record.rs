@@ -56,7 +56,11 @@ pub(super) fn scan(layout: &FixedLayout, e: &mut Emitter) -> Result<Vec<Slot>> {
             } else {
                 SlotType::Integer
             };
-            fields.push(Slot { value, ty });
+            fields.push(Slot {
+                value,
+                ty,
+                required: true,
+            });
         }
     }
     Ok(fields)

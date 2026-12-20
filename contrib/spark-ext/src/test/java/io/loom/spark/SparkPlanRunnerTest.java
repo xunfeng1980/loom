@@ -138,12 +138,8 @@ class SparkPlanRunnerTest {
             assertEquals(query.schema(), execution.result().schema());
             assertEquals(query.collectAsList(), execution.sparkNative().collectAsList());
             assertEquals(query.collectAsList(), execution.result().collectAsList());
-            if (query == aggregate) {
-                assertEquals(SparkPlanRunner.Provider.LOOM_JIT, execution.provider());
-                assertEquals(query.collectAsList(), execution.loom().collectAsList());
-            } else {
-                assertNativeFallback(query, execution);
-            }
+            assertEquals(SparkPlanRunner.Provider.LOOM_JIT, execution.provider());
+            assertEquals(query.collectAsList(), execution.loom().collectAsList());
         }
     }
 
@@ -173,10 +169,18 @@ class SparkPlanRunnerTest {
                 aggregate, jitView, RunLimits.defaults(), NativeProgram.Backend.JIT);
         assertEquals(aggregate.collectAsList(), execution.loom().collectAsList());
 
-        Dataset<Row> grouped = spark.table(jitView).groupBy("id").count();
-        assertThrows(
+        String unsupportedView = "loom_jit_unsupported_input";
+        stringInput().createOrReplaceTempView(unsupportedView);
+        LoomException unsupported = assertThrows(
                 LoomException.class,
-                () -> runner.run(grouped, jitView, RunLimits.defaults(), NativeProgram.Backend.JIT));
+                () -> runner.run(
+                        spark.table(unsupportedView),
+                        unsupportedView,
+                        RunLimits.defaults(),
+                        NativeProgram.Backend.JIT));
+        assertTrue(
+                unsupported.getMessage().contains("supports only Bool/I32/I64/Fp32/Fp64"),
+                unsupported.getMessage());
     }
 
     @Test
@@ -481,6 +485,14 @@ class SparkPlanRunnerTest {
                 RowFactory.create(2),
                 RowFactory.create(3),
                 RowFactory.create(4));
+        JavaSparkContext context = JavaSparkContext.fromSparkContext(spark.sparkContext());
+        return spark.createDataFrame(context.parallelize(rows, 1), schema);
+    }
+
+    private static Dataset<Row> stringInput() {
+        StructType schema = DataTypes.createStructType(List.of(
+                DataTypes.createStructField("value", DataTypes.StringType, false)));
+        List<Row> rows = List.of(RowFactory.create("unsupported"));
         JavaSparkContext context = JavaSparkContext.fromSparkContext(spark.sparkContext());
         return spark.createDataFrame(context.parallelize(rows, 1), schema);
     }

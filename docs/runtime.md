@@ -12,15 +12,15 @@ Loom supports a subset of Substrait and is still experimental.
 | [Relational `Plan`](substrait.md#run-a-complete-query-plan) | Loom checks supported operators, expressions, sources and physical leaves. DuckDB binds and executes the selected root. |
 | [Portable `loom-program/1` Plan](program-distribution.md#choose-an-executor-on-the-development-machine) | Loom checks the input grant and budgets on every run. LLVM JIT and host DuckDB adapters execute different subsets. Auto accepts only JIT; unsupported automatic execution returns `backend_unavailable`. An explicit backend must run the requested plan or return an error. |
 | [L2S1 `Plan`](substrait.md#l2s1-production-profile) | `substrait-l2core` validates standard relations, expressions, schemas and host requirements. `NamedTable` uses host catalog grants, `VirtualTable` carries rows, and registered `ExtensionTable` messages describe typed physical inputs. |
-| `IndexedScan` | The reader checks the schema, file bindings and byte spans before projecting Arrow columns. |
+| `IndexedScan` | The native reader checks the schema, file bindings and byte spans before projecting Arrow columns. The explicit JIT adapter validates the same complete input, packs only referenced supported columns and executes Project/Filter through L2S1. |
 | `FixedWidthScan` | The reader checks the input digest, dimensions and contiguous ranges, then uses the indexed reader. |
 | `DecodeScan` | The LLVM build checks the integer instructions and compiles the first-value and subsequent-value programs. |
 | `ExtendedExpression` | The scalar validator checks function references, types and limits before emitting vector instructions for a DuckDB loop or LLVM JIT. |
 
 The default DuckDB build runs without LLVM. Enable `LOOM_UDF_JIT` for
 [`loom_apply_jit`](duckdb-udf.md), [compiled HTTP functions](duckdb-serve.md)
-and [`DecodeScan`](duckdb-foozip.md). The separate Rust MLIR/LLVM backend
-is tested offline against the interpreter.
+and [`DecodeScan`](duckdb-foozip.md). The Rust physical MLIR/LLVM decoder
+kernels are tested offline against their checked interpreter.
 
 ## Control-plane stages
 
@@ -34,7 +34,7 @@ without opening input; binding and execution apply fresh input and limits.
 | L2S1 Substrait execution | Validate the canonical Plan, relation and expression profile, typed reads and static bounds. | Check host catalog/input grants and selected-backend support separately. | Bind fresh host inputs and `RunLimits`, execute the selected L2S1 path, publish buffered output only on success, then release state. |
 | Substrait relational `Plan` | Validate the relation tree and derive function and source requirements. | Check host grants and selected-backend support separately. | Bind authorized sources, execute in the selected host adapter, then release host batches and connections. |
 | Portable `loom-program/1` | Revalidate the canonical program and derive its closed requirements. | Recheck `HostPolicy` on every run; `prepare` performs pure-plan backend preflight. | Bind a fresh optional buffer and `Limits`, execute the pinned backend, then release owned cells and backend state. |
-| Scalar `ExtendedExpression` UDF | Validate functions, types, steps and the expression-specific limits. | Apply the host UDF policy and compile only a supported expression. | Bind host vectors, execute the interpreter or JIT, then release compiled code and output buffers. |
+| Scalar `ExtendedExpression` UDF | Validate functions, types, steps and the expression-specific limits. | Apply the host UDF policy and compile only a supported expression. | Bind host vectors, execute the checked vector loop or shared L2S1 JIT, then release compiled code and output buffers. |
 | MCP operation | Validate the closed operation and registration revision. | Authenticate and authorize the application operation, then preflight its application budgets. | Bind authorized application resources, execute, apply publication rules, then release operation state. |
 
 `loom_ir_core::execution` defines the host-neutral `BackendSupport` and
@@ -72,7 +72,8 @@ the [DuckDB extension](../contrib/duckdb-ext).
 | Validate and execute an L2S1 Plan | `substrait-l2core` Rust API; `loom run` for the standalone host |
 | Compile a read-only relational query | `loom_plan_compile`, `loom_free_cstr` |
 | Read indexed Arrow columns | `loom_index_open`, `loom_index_read`, `loom_index_close` |
-| Validate and lower a scalar expression | `loom_udf_compile` |
+| Execute an Indexed Project/Filter through L2S1 JIT | `loom_index_open_jit`, `loom_index_read_jit`, `loom_index_read_jit_usage` |
+| Validate and lower a scalar expression | `loom_udf_compile`, `loom_udf_jit_load`, `loom_udf_jit_run` |
 | Release returned strings or buffers | `loom_free_cstr`, `loom_free_bytes` |
 
 Only typed physical readers are exposed. Unregistered physical plans fail

@@ -1,5 +1,5 @@
 #include "loom_decode_jit.hpp"
-#include "loom_orc.hpp"
+#include "../jit/loom_orc.hpp"
 extern "C" {
 #include "loom.h"
 }

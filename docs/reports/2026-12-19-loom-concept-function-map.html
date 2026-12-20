@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="color-scheme" content="light dark">
-<title>Loom 概念与功能地图 · main 9e1e45d</title>
+<title>Loom 概念与功能地图 · main 1ab6976</title>
 <style>
 :root{--bg:#f4f6f8;--paper:#fff;--ink:#17242c;--muted:#5b6b75;--line:#d8e0e5;--blue:#2563eb;--blue-bg:#eaf1ff;--green:#08745e;--green-bg:#e4f4ed;--purple:#7450a8;--purple-bg:#f0eafb;--orange:#a55b13;--orange-bg:#fff1dd;--red:#b13b43;--red-bg:#fff0f0;--gray:#65717a;--gray-bg:#edf0f2;--code:ui-monospace,SFMono-Regular,Consolas,monospace}
 @media(prefers-color-scheme:dark){:root{--bg:#10171b;--paper:#172228;--ink:#e4edf1;--muted:#a8b8c1;--line:#33454f;--blue:#8db4ff;--blue-bg:#1b3154;--green:#83dfbd;--green-bg:#173c32;--purple:#c9a9f3;--purple-bg:#322645;--orange:#ffc37d;--orange-bg:#47321e;--red:#ff9ca4;--red-bg:#48262b;--gray:#b1bdc5;--gray-bg:#263239}}
@@ -15,50 +15,49 @@
 </style>
 </head>
 <body>
-<header><div class="brand">Loom <span>概念与功能地图</span></div><nav aria-label="章节"><a href="#map">总图</a><a href="#profiles">协议</a><a href="#control">控制面</a><a href="#runtimes">执行</a><a href="#physical">物理层</a><a href="#assurance">验证</a><a href="#glossary">术语</a><a href="#status">边界</a></nav></header>
+<header><div class="brand">Loom <span>概念与功能地图 · Execution Provider</span></div><nav aria-label="章节"><a href="#map">总图</a><a href="#profiles">协议</a><a href="#control">控制面</a><a href="#runtimes">执行</a><a href="#physical">物理层</a><a href="#assurance">验证</a><a href="#glossary">术语</a><a href="#status">边界</a></nav></header>
 <main>
 <div class="hero">
-  <div class="eyebrow"><span>审查版</span><span>main 9e1e45d</span><span>2026-12-19</span><span>不引入差分隐私</span></div>
-  <h1>从计算生产者到可信执行的完整关系图</h1>
-  <p>Loom 当前不是单一 SQL 引擎，而是由多个 <strong>Substrait profile、物理解码扩展、宿主授权模型和执行后端</strong>组成的受限运行时。阅读本图时最重要的原则是：<strong>.substrait 只是文件后缀；不同 Plan profile 和 ExtendedExpression 不能混用。</strong></p>
-  <div class="callout warn"><strong>版本说明：</strong>本图记录 main 9e1e45d 的改造前架构。后续已删除 Lean/K 与通用 Rust Interpreter，并在 DuckDB 中实现“Loom JIT 支持子集 + DuckDB 原生回退”的 execution-provider 垂直切片。最新状态以 <code>.planning/quick/261219-substrait-execution-provider/SUMMARY.md</code> 为准。</div>
+  <div class="eyebrow"><span>最新审查版</span><span>main 1ab6976</span><span>2026-12-19</span><span>无 Lean/K · 无通用 Interpreter · 不引入差分隐私</span></div>
+  <h1>从 Substrait 到 Loom JIT 与宿主原生回退</h1>
+  <p>Loom 当前以 Substrait 描述计算，以类型化扩展描述二进制布局，并通过 <strong>Execution Provider</strong> 模型执行：能加速的融合计划交给 Loom LLVM JIT，其余计划在执行前交给 DuckDB、Spark 等宿主原生引擎。<strong>不再提供通用 Rust Interpreter，也不再把局部形式化证明作为安全卖点。</strong></p>
   <div class="metrics">
-    <div class="metric"><span class="num">3+1</span><strong>协议形态</strong><small>3 类 Plan 路径 + ExtendedExpression</small></div>
+    <div class="metric"><span class="num">3+1</span><strong>协议形态</strong><small>兼容 Plan profiles + ExtendedExpression</small></div>
     <div class="metric"><span class="num">5</span><strong>类型化物理读取</strong><small>Record / Decode / Indexed / FixedWidth / DecodeScan</small></div>
-    <div class="metric"><span class="num">4</span><strong>后端类别</strong><small>Interpreter / LLVM / DuckDB / Spark</small></div>
+    <div class="metric"><span class="num">2</span><strong>执行方式</strong><small>Loom JIT / Host Native</small></div>
     <div class="metric"><span class="num">4</span><strong>控制阶段</strong><small>验证 → 授权 → 绑定 → 执行与发布</small></div>
-    <div class="metric"><span class="num">0</span><strong>差分隐私</strong><small>当前明确不纳入；形式化仍是 scoped evidence</small></div>
+    <div class="metric"><span class="num">0</span><strong>形式化与 DP</strong><small>Lean/K 已移除；差分隐私未引入</small></div>
   </div>
 </div>
-<div class="legend"><span class="tag blue">协议 / 数据表达</span><span class="tag purple">宿主控制</span><span class="tag orange">执行 / 集成</span><span class="tag green">验证证据</span><span class="tag red">限制 / 风险</span><span class="tag">退役 / 外部研究</span></div>
+<div class="legend"><span class="tag blue">协议 / 数据表达</span><span class="tag purple">宿主控制</span><span class="tag orange">执行 / 集成</span><span class="tag green">运行时证据</span><span class="tag red">限制 / 风险</span><span class="tag">退役 / 外部研究</span></div>
 
 <section id="map"><div class="secthead"><span class="idx">01</span><h2>全局概念关系图</h2></div>
-<p class="sub">纵向是计算从生产到发布的流程，横向是不同协议和后端。MCP 是独立的应用操作网关，不应被理解成通用 SQL/Substrait 执行器。</p>
+<p class="sub">公共计算由不同 Producer 生成，经统一校验和授权后进入执行提供方。MCP 仍是独立的应用操作网关，不是通用 SQL/Substrait 执行器。</p>
 <div class="flow">
-  <div class="node"><span class="tag blue">Producers</span><h3>计算生产者</h3><p>loom-sql<br>DuckDB SQL<br>SparkPlanRunner<br>Kaitai / Python / MCP</p></div><div class="arrow">→</div>
-  <div class="node"><span class="tag blue">Wire</span><h3>Substrait 协议</h3><p>Portable Plan<br>L2S1 Plan<br>DuckDB Relational Plan<br>ExtendedExpression</p></div><div class="arrow">→</div>
+  <div class="node"><span class="tag blue">Producers</span><h3>计算生产者</h3><p>loom-sql<br>DuckDB SQL<br>SparkPlanRunner<br>pandas / Kaitai / MCP</p></div><div class="arrow">→</div>
+  <div class="node"><span class="tag blue">Wire</span><h3>Substrait 协议</h3><p>标准 Plan<br>物理扩展<br>ExtendedExpression<br>兼容 profile</p></div><div class="arrow">→</div>
   <div class="node"><span class="tag purple">Control</span><h3>宿主控制面</h3><p>结构验证<br>Requirements<br>Host Authorization<br>RunLimits / Binding</p></div><div class="arrow">→</div>
-  <div class="node"><span class="tag orange">Execution</span><h3>受限执行</h3><p>Portable Runtime<br>L2S1 Runtime<br>DuckDB Adapters<br>MCP Gateway</p></div><div class="arrow">→</div>
-  <div class="node"><span class="tag orange">Backends</span><h3>后端与输出</h3><p>Interpreter / LLVM<br>DuckDB / Spark JNI<br>Rows / Arrow IPC<br>Arrow C Data / MCP JSON</p></div>
+  <div class="node"><span class="tag orange">Provider</span><h3>执行提供方</h3><p>Normalization<br>JIT preflight<br>Plan-time route<br>预算预留与结算</p></div><div class="arrow">→</div>
+  <div class="node"><span class="tag orange">Execution</span><h3>两条执行路径</h3><p>Loom LLVM JIT<br>Host Native<br>Arrow / Rows / Streams</p></div>
 </div>
-<div class="callout green"><strong>核心价值：</strong>生产者可以分发小型计算程序，但不能借程序自行获得宿主路径、表、函数、执行器或资源额度。每次执行都重新检查授权与限制。</div>
+<div class="callout green"><strong>核心原则：</strong>自动回退只发生在计划阶段。JIT 执行中的 overflow、预算或数据错误不会重新交给宿主执行，也不会让 Loom Interpreter 复活。</div>
 <div class="branches">
-  <div class="box branch"><span class="tag blue">Portable</span><h3><code>loom-program/1</code></h3><p>独立 SQL 与 ARM64 分发，支持较广的受限 SELECT、Join、CTE、Record 和 Streaming。</p></div>
-  <div class="box branch greenline"><span class="tag blue">L2S1</span><h3><code>substrait-l2core/1</code></h3><p>统一生产执行 profile，连接 Rust、C ABI、Spark JNI 和宿主 Catalog。</p></div>
-  <div class="box branch orangeline"><span class="tag orange">DuckDB</span><h3>Relational Plan / UDF</h3><p>DuckDB 自己解析并执行 SQL；Loom 负责 Plan 验证、授权、导出、重放或标量 lowering。</p></div>
+  <div class="box branch"><span class="tag orange">Loom JIT</span><h3>支持的融合计划</h3><p>单表 required-i32 Filter/Project、固定记录与特定解码/聚合管线。经 normalization、preflight 和宿主授权后执行。</p></div>
+  <div class="box branch greenline"><span class="tag orange">DuckDB Native</span><h3>关系查询回退</h3><p>Join、Sort、复杂聚合、nullable/text 和不支持的 Substrait 继续使用已验证的 DuckDB SQL。</p></div>
+  <div class="box branch orangeline"><span class="tag orange">Spark Native</span><h3>分布式计划回退</h3><p>AUTO 不支持时返回原始 Dataset，不经过输入重打包或 driver-local Dataset 重建。</p></div>
   <div class="box branch purpleline"><span class="tag purple">MCP</span><h3>Closed Application IR</h3><p>操作注册、撤销、固定查询和结果发布策略。不是任意 Substrait 或 SQL 的公共入口。</p></div>
 </div>
 </section>
 
 <section id="profiles"><div class="secthead"><span class="idx">02</span><h2>协议与 Profile 地图</h2></div>
-<p class="sub">它们都使用 Substrait 0.110.0 的部分能力，但消息类型、producer、验证器、执行语义和目标环境不同。</p>
+<p class="sub">它们都使用 Substrait 0.110.0 的部分能力，但消息类型、producer、验证器、执行语义和目标环境仍不同。文件名后缀不代表可直接互换。</p>
 <div class="tablewrap"><table><thead><tr><th>协议 / Profile</th><th>主要生产者</th><th>执行路径</th><th>当前能力</th><th>不能混用</th></tr></thead><tbody>
-<tr><td><code>Plan</code><br><code>loom-program/1</code></td><td><code>loom compile</code><br>独立 loom-sql / Kaitai</td><td>Portable Interpreter、可选 JIT、DuckDB adapter、ARM64</td><td>Project/Filter、INNER/LEFT JOIN、GROUP BY、Sort/LIMIT、受限 CTE 与 recursive sequence、Record/Decode/Streaming</td><td>不是 L2S1；不能直接交给 Spark JNI 或 UDF 入口</td></tr>
-<tr><td><code>Plan</code><br><code>substrait-l2core/1</code></td><td>Rust builder、SparkPlanRunner、其他标准 Plan producer</td><td>L2S1 Interpreter/JIT、C ABI、Spark/JVM</td><td>NamedTable、VirtualTable、ExtensionTable、精确 LocalFiles；Project/Filter、Aggregate、Sort、Streaming 子集</td><td>不是完整 Substrait；Join/Window/Fetch 等按 profile 拒绝</td></tr>
-<tr><td>DuckDB relational <code>Plan</code></td><td>DuckDB bound-plan producer、导出文件、Python bindings</td><td><code>loom_query</code>、<code>loom_compile</code>、<code>loom_plan</code>、<code>loom_plan_bytes</code>、<code>loom_scan</code></td><td>DuckDB SQL 方言：Join、非递归 CTE、子查询、DISTINCT、聚合、Sort/Limit、DATE/DECIMAL 等</td><td>DuckDB 执行，不是 L2S1 解释器；通用 SQL 能力不能外推到其他 profile</td></tr>
+<tr><td><code>Plan</code><br><code>loom-program/1</code></td><td><code>loom compile</code><br>独立 loom-sql / Kaitai</td><td>兼容 runtime / JIT / DuckDB；ARM 只保留 load/inspect/preflight</td><td>已有 Plan 的加载、结构检查和特定 JIT/宿主路径；不再提供通用关系解释执行</td><td>不是 L2S1；不能直接交给 Spark JNI 或 UDF 入口</td></tr>
+<tr><td><code>Plan</code><br><code>substrait-l2core/1</code></td><td>Rust builder、SparkPlanRunner、provider normalization</td><td>L2S1 JIT、C ABI、Spark/JVM</td><td>NamedTable、VirtualTable、ExtensionTable、精确 LocalFiles；支持的 JIT/Streaming 子集</td><td>不是完整 Substrait；不支持时返回 backend_unavailable 或由宿主回退</td></tr>
+<tr><td>DuckDB relational <code>Plan</code></td><td>DuckDB bound-plan producer、导出文件、Python/pandas bindings</td><td><code>loom_query</code>、<code>loom_compile</code>、<code>loom_plan</code>、<code>loom_plan_bytes</code>、<code>loom_scan</code></td><td>DuckDB SQL 方言、provider JIT 与 DuckDB 原生回退</td><td>DuckDB 或 Loom JIT 执行，不是通用 L2S1 解释路径</td></tr>
 <tr><td><code>ExtendedExpression</code></td><td>Python / 上游 Protobuf expression producer</td><td><code>loom_apply</code>、<code>loom_apply_jit</code>、<code>loom_register</code></td><td>一个 nullable i64 输入输出、i64 算术、least/greatest、受限向量/JIT 执行</td><td><code>loom compile</code> 产生的 Plan 会被拒绝；不是任意 SQL UDF</td></tr>
 </tbody></table></div>
-<div class="callout warn"><strong>审查重点：</strong>当前“协议统一”是统一使用 Substrait 类型系统与部分表达，而不是所有 profile 已共享执行语义。<code>loom compile --target portable/l2s1/udf</code> 这种统一入口目前仍是后续设计，不是现有能力。</div>
+<div class="callout warn"><strong>当前协议事实：</strong>Substrait 是公共逻辑表示，但不同兼容 profile 尚未完全共享执行语义。<code>loom compile --target portable/l2s1/udf</code> 仍是后续统一入口设计，不是现有能力。</div>
 </section>
 
 <section id="control"><div class="secthead"><span class="idx">03</span><h2>宿主控制面与一次执行的生命周期</h2></div>
@@ -66,9 +65,9 @@
 <div class="flow">
   <div class="node"><span class="tag purple">01 Validate</span><h3>结构与语义检查</h3><p>Canonical Protobuf、版本、schema、nullability、关系/表达式、函数 URN/signature、emit、静态大小与深度</p></div><div class="arrow">→</div>
   <div class="node"><span class="tag purple">02 Authorize</span><h3>宿主授权</h3><p>HostCatalog / HostPolicy、表名、精确文件、函数、backend、MCP operation 与 release policy</p></div><div class="arrow">→</div>
-  <div class="node"><span class="tag purple">03 Bind</span><h3>新鲜输入和预算</h3><p>RunLimits、输入 bytes、digest、LocalFile、StreamOptions、BackendSupport</p></div><div class="arrow">→</div>
-  <div class="node"><span class="tag purple">04 Execute</span><h3>选定后端执行</h3><p>显式 JIT 不静默回退；buffered 失败无部分行；stream 有独立窗口和 poison 语义</p></div><div class="arrow">→</div>
-  <div class="node"><span class="tag purple">05 Release</span><h3>输出与释放</h3><p>Rows、Arrow IPC/C Data、MCP JSON；资源所有权、close、撤销后的结果发布检查</p></div>
+  <div class="node"><span class="tag purple">03 Bind + Preflight</span><h3>输入、预算与能力</h3><p>RunLimits、输入 bytes、digest、LocalFile、StreamOptions、BackendSupport、显式 JIT preflight</p></div><div class="arrow">→</div>
+  <div class="node"><span class="tag purple">04 Execute</span><h3>JIT 或宿主原生</h3><p>计划期回退；执行错误 poison；独立 chunk window；累计 steps/input/cells/bytes</p></div><div class="arrow">→</div>
+  <div class="node"><span class="tag purple">05 Release</span><h3>输出与释放</h3><p>Rows、Arrow IPC/C Data、Spark Dataset、MCP JSON；资源所有权与 close</p></div>
 </div>
 <div class="grid three">
   <div class="box"><span class="tag purple">Host grants</span><h3>宿主拥有</h3><ul><li>表、路径和输入字节</li><li>函数与执行器选择</li><li>steps/input/cells/bytes 等预算</li><li>MCP 操作注册和撤销</li></ul></div>
@@ -78,17 +77,19 @@
 </section>
 
 <section id="runtimes"><div class="secthead"><span class="idx">04</span><h2>执行路径与后端地图</h2></div>
-<div class="tablewrap"><table><thead><tr><th>路径</th><th>解释器 / JIT</th><th>外部集成</th><th>流式与输出</th><th>主要边界</th></tr></thead><tbody>
-<tr><td><strong>Portable Runtime</strong></td><td>有界 Interpreter；可选 LLVM ORC，支持特定记录、投影、过滤和全局聚合</td><td>ARM64 standalone、DuckDB CLI / Native 子集</td><td>增量输入、Interpreter windows、部分 JIT 全局聚合；Rows/JSON</td><td>不是完整 SQL；backend 支持交集不同；显式 backend 失败不能回退</td></tr>
-<tr><td><strong>L2S1 Runtime</strong></td><td>L2S1 Interpreter；JIT 仅支持部分计划，Auto 返回实际 backend</td><td>稳定 C ABI v1、Arrow IPC/C Data、Spark 4 / Java 17 JNI</td><td>Buffered、push/finish、独立 row windows、Arrow batches</td><td>Spark 高层 adapter 会 driver collect；JNI 原生崩溃可终止 JVM；当前不是分布式执行器</td></tr>
-<tr><td><strong>DuckDB relational</strong></td><td>DuckDB 自身执行，Loom 不替代其查询引擎</td><td>SQL inline、Plan export/replay、授权表和物理 scans</td><td>DuckDB result / SQL composition</td><td>SQL 子集之外拒绝；文件授权、extension 和 catalog 属于宿主</td></tr>
-<tr><td><strong>DuckDB scalar UDF</strong></td><td>C++ vector kernels；可选 LLVM JIT</td><td><code>loom_apply</code> / <code>loom_apply_jit</code> / HTTP register</td><td>Nullable i64 vectors、expression cache</td><td>单输入输出、窄表达式集；JIT 与解释器无通用形式化等价证明</td></tr>
-<tr><td><strong>MCP Gateway</strong></td><td>固定 HTTP 或 DuckDB 后端，不是通用计算 profile</td><td>MCP stdio、动态 operation registry、撤销、固定聚合</td><td>MCP JSON / 审核决策</td><td>无通用进程沙箱和身份系统；阈值不能阻止跨版本推断；应用策略不在 Lean 证明内</td></tr>
+<div class="tablewrap"><table><thead><tr><th>路径</th><th>执行方式</th><th>外部集成</th><th>流式与输出</th><th>主要边界</th></tr></thead><tbody>
+<tr><td><strong>DuckDB Execution Provider</strong></td><td>支持的单表 required-i32 Filter/Project 走 Loom JIT；其他 Plan 走已验证的 DuckDB SQL</td><td><code>loom_query</code> / <code>loom_plan</code>、内部 <code>system.main.__loom_jit</code></td><td>独立 chunk windows、Arrow C Data、全局累计预算</td><td>不是任意 Substrait 或逐算子 split；后续 chunk 失败不回滚已发布独立窗口</td></tr>
+<tr><td><strong>Spark Execution Provider</strong></td><td>AUTO 支持时显式 JIT；不支持时 Spark native。显式 JIT 失败不重试</td><td>Spark 4 / Java 17 JNI、<code>LOOM_JIT</code> / <code>SPARK_NATIVE</code> explain</td><td>原始 Spark Dataset、Arrow IPC/C Data、JIT 聚合子集</td><td>高层支持路径仍物化输入；native fallback 不做 driver collect；native crash 可终止 executor JVM</td></tr>
+<tr><td><strong>pandas</strong></td><td>公共路径主要是 DuckDB native；provider 兼容 envelope 下可探测 Loom JIT</td><td><code>loom_plan</code> + pandas DataFrame</td><td>DuckDB result → pandas</td><td><code>loom-pandas-ext</code> 和默认 nullable 输入当前回退；probe 不等于公共 JIT 全覆盖</td></tr>
+<tr><td><strong>Portable / L2S1</strong></td><td>仅 JIT 或宿主原生；Auto 不再选择 Interpreter</td><td>C ABI、Arrow IPC/C Data、CLI/FFI</td><td>JIT streaming 与 Arrow batches</td><td>不支持时 backend_unavailable；旧 Interpreter tag 仅作兼容拒绝</td></tr>
+<tr><td><strong>DuckDB scalar UDF</strong></td><td>C++ vector kernels；可选 LLVM JIT</td><td><code>loom_apply</code> / <code>loom_apply_jit</code> / HTTP register</td><td>Nullable i64 vectors、expression cache</td><td>单输入输出、窄表达式集；不是任意 SQL UDF</td></tr>
+<tr><td><strong>MCP Gateway</strong></td><td>固定 HTTP 或 DuckDB 后端，不是通用计算 profile</td><td>MCP stdio、动态 operation registry、撤销、固定聚合</td><td>MCP JSON / 审核决策</td><td>无通用进程沙箱和身份系统；阈值不能阻止跨版本推断</td></tr>
+<tr><td><strong>ARM portable</strong></td><td>load / inspect / preflight；不支持的关系执行明确拒绝</td><td>静态 AArch64 runtime</td><td>计划与能力报告</td><td>不再宣称无 LLVM 的通用关系解释执行；QEMU 实测仍未完成</td></tr>
 </tbody></table></div>
 </section>
 
 <section id="physical"><div class="secthead"><span class="idx">05</span><h2>物理解码与数据格式地图</h2></div>
-<p class="sub">Substrait 负责逻辑计算，typed extensions 负责字节布局。任意游标、变长记录和压缩布局不能仅靠标准 relation 自动获得安全性。</p>
+<p class="sub">Substrait 负责逻辑计算，typed extensions 负责字节布局。未知 Any URL 和不支持的物理形状必须 fail-closed。</p>
 <div class="flow">
   <div class="node"><span class="tag blue">Read forms</span><h3>逻辑输入</h3><p>VirtualTable<br>NamedTable<br>ExtensionTable<br>精确 LocalFiles</p></div><div class="arrow">→</div>
   <div class="node"><span class="tag blue">Typed reads</span><h3>物理扩展</h3><p>RecordInput<br>DecodeInput<br>IndexedScan<br>FixedWidthScan / DecodeScan</p></div><div class="arrow">→</div>
@@ -99,24 +100,24 @@
 <tr><td>RecordInput / Kaitai</td><td>受检记录布局、条件字段、变长和递归结构子集</td><td>官方 Kaitai 对照、有限真实 producer 样本、流式与 native 差分</td><td>不是通用 Kaitai 执行器；兼容率和样本不能外推到全部真实格式</td></tr>
 <tr><td>Parquet / Lance</td><td>物理 span、IndexedScan、DuckDB 查询和 sidecar</td><td>版本 fixture、行/digest/snapshot 对照</td><td>仅限注册的布局与压缩/编码组合；不是任意文件读取</td></tr>
 <tr><td>SafeTensors</td><td>模型 tensor 元数据与 FixedWidth/Indexed 投影</td><td>MiniLM 真实 checkpoint、原生 SDK 对照</td><td>不等于通用模型执行或任意 tensor 运算</td></tr>
-<tr><td>FooZip / DecodeScan</td><td>特定整数 recurrence、delta decoder 和 LLVM</td><td>解释器/JIT/SQL 对照</td><td>专用窄解码器，不是通用压缩格式</td></tr>
+<tr><td>FooZip / DecodeScan</td><td>特定整数 recurrence、delta decoder 和 LLVM</td><td>JIT/SQL 对照</td><td>专用窄解码器，不是通用压缩格式</td></tr>
 <tr><td>MCAP</td><td>M1 容器与未压缩 chunk 检查</td><td>官方 rosbag2 uncompressed fixture、CRC 与原始记录 hash</td><td>不做 zstd/LZ4、CDR/Twist、完整消息查询或索引剪枝</td></tr>
 <tr><td>Vortex</td><td>隔离的 metadata/native comparison ingress</td><td>有限 metadata 和 reader facts</td><td>没有 DuckDB Vortex producer；不是生产通用 Vortex 执行路径</td></tr>
 </tbody></table></div>
 </section>
 
 <section id="assurance"><div class="secthead"><span class="idx">06</span><h2>验证与证据地图</h2></div>
-<p class="sub">不同证据不能简单叠加成端到端证明。模型定理、Rust 检查、有限差分和外部 oracle 各自有明确边界。</p>
+<p class="sub">当前保障来自真实实现检查、宿主授权、累计预算、差分测试和外部 oracle，不再来自 Lean/K 的形式化模型。</p>
 <div class="grid four">
-  <div class="card"><span class="tag green">Model-proved</span><h3>Lean 4</h3><ul><li>L2S1 normalized VirtualTable / Filter / Project</li><li>整数、Boolean、NULL、schema 和预算</li><li>成功 bounded → reference 的单向蕴含</li><li>Indexed ranges / FSST output bounds</li></ul></div>
-  <div class="card"><span class="tag green">K oracle</span><h3>独立 K semantics</h3><ul><li>L2S1 同一受限语义切片</li><li>20 个真实 Plan 共享向量</li><li>K/Rust values/status/steps</li><li>Rust/Lean rows/steps/cells/schema</li></ul></div>
-  <div class="card"><span class="tag green">Implementation evidence</span><h3>测试与差分</h3><ul><li>Portable backend conformance</li><li>DuckDB SQL 与 TPC-H SF 0.01 22/22</li><li>Kaitai 官方对照与 MCAP oracle</li><li>C ABI / JNI / streaming 生命周期测试</li></ul></div>
-  <div class="card"><span class="tag red">Outside proofs</span><h3>未覆盖</h3><ul><li>Protobuf / Rust 端到端 refinement</li><li>Aggregate/Sort/Streaming 新能力</li><li>LLVM、Arrow ABI、JNI、格式 readers</li><li>MCP 应用策略与所有侧信道</li></ul></div>
+  <div class="card"><span class="tag green">Runtime validation</span><h3>结构与执行检查</h3><ul><li>Canonical Protobuf、schema、类型和函数</li><li>HostCatalog / HostPolicy / RunLimits</li><li>JIT preflight 与实际 backend 一致</li><li>累计预算与失败 poison</li></ul></div>
+  <div class="card"><span class="tag green">Provider differential</span><h3>跨后端差分</h3><ul><li>DuckDB native ↔ loom_query / loom_plan</li><li>Spark native ↔ Loom JIT</li><li>pandas native ↔ provider paths</li><li>overflow、空输入、chunk 切分与授权</li></ul></div>
+  <div class="card"><span class="tag green">External evidence</span><h3>真实工具与格式</h3><ul><li>DuckDB SQL 与 TPC-H SF 0.01 22/22</li><li>Kaitai 官方 parser 对照</li><li>MCAP 官方 SDK / rosbag2 fixture</li><li>C ABI / JNI / streaming 生命周期测试</li></ul></div>
+  <div class="card"><span class="tag red">Outside evidence</span><h3>仍未覆盖</h3><ul><li>任意 Substrait / 任意 backend</li><li>LLVM 和 Arrow/JNI 的完整内存安全</li><li>Spark 分布式与 native failure 的全部场景</li><li>MCP 应用策略和所有侧信道</li></ul></div>
 </div>
-<div class="callout red"><strong>准确声明：</strong>Loom 是“具有 scoped formal assurance 的受限运行时”，不是已经证明 K ≡ Lean ≡ Rust ≡ JIT，也不是整个 MCP、Spark 或 DuckDB 系统已经完成形式化验证。</div>
+<div class="callout red"><strong>准确声明：</strong>Loom 是 policy-governed、bounded execution provider。运行时验证与差分证据不等于端到端形式化证明，也不等于整个 DuckDB、Spark、JVM 或 MCP 系统已证明安全。</div>
 <div class="grid">
-  <div class="box"><span class="tag">外部研究，未并入 main</span><h3>Noninterference / counts-only</h3><p>本地 Demo 讨论了 SUM + COUNT 恢复 AVG 的权限矛盾及特定抽象模型下的非干扰性。它不属于当前 main 的正式证据基线，也不证明 Rust/DuckDB/MCP 的端到端信息流安全。</p></div>
-  <div class="box"><span class="tag red">明确不引入</span><h3>Differential Privacy</h3><p>当前架构不加入噪声机制、ε 预算、敏感度或 DP 组合账本。精确授权、结构/执行检查与 scoped Noninterference 研究和 DP 是不同问题。</p></div>
+  <div class="box"><span class="tag">已删除</span><h3>Lean / K / Formal assurance</h3><p><code>contrib/kloom</code>、<code>conformance/formal</code>、公理审计和 K CI 已删除。保留的是 <code>runtime-validation-test.sh</code> 及真实 Rust/DuckDB/JIT 检查。</p></div>
+  <div class="box"><span class="tag red">明确不引入</span><h3>Differential Privacy</h3><p>当前没有噪声机制、ε 预算、敏感度或 DP 组合账本。外部 Noninterference/counts-only 研究也未并入 main 的正式证据基线。</p></div>
 </div>
 </section>
 
@@ -124,33 +125,36 @@
 <div class="glossary">
   <div class="term"><b>Substrait</b><p>跨引擎的关系计算与表达式协议。合法 Plan 不代表 Loom 支持执行。</p></div>
   <div class="term"><b>Profile</b><p>Loom 对某类 Substrait 消息定义的受限接受与执行规则，例如 <code>loom-program/1</code>、<code>substrait-l2core/1</code>。</p></div>
-  <div class="term"><b>L2S1</b><p>新的统一生产执行 profile。不是旧 L2Core 的改名，也不覆盖全部 Substrait。</p></div>
-  <div class="term"><b>Portable Program</b><p>由独立 loom-sql/Kaitai 编译的 <code>loom-program/1</code> 计划，面向本地、ARM 和多后端执行。</p></div>
+  <div class="term"><b>Execution Provider</b><p>Loom 作为原生加速执行提供方：支持的计划走 Loom JIT，其余计划由宿主原生执行。</p></div>
+  <div class="term"><b>Normalization</b><p>把标准 Plan 转换为 provider 可执行形状，包括字段裁剪/重编号、emit 展开、overflow option 和 RecordInput 绑定。</p></div>
+  <div class="term"><b>Planning-time fallback</b><p>仅在 normalization/preflight 不支持时回退宿主。执行中的 overflow、预算或数据错误不会触发重试。</p></div>
+  <div class="term"><b>JIT preflight</b><p>在输入执行前检查 backend capability。未启用或不支持时可回退，内部错误不能伪装成不支持。</p></div>
+  <div class="term"><b>Portable Program</b><p>由独立 loom-sql/Kaitai 编译的 <code>loom-program/1</code> 计划，现作兼容执行表示，不再提供通用关系 Interpreter。</p></div>
+  <div class="term"><b>L2S1</b><p><code>substrait-l2core/1</code> 执行 profile。不是旧 L2Core 的改名，也不覆盖全部 Substrait。</p></div>
   <div class="term"><b>ExtendedExpression</b><p>Substrait 标量表达式消息，服务 DuckDB UDF/JIT；与关系 Plan 是不同 top-level message。</p></div>
   <div class="term"><b>Typed Physical Extension</b><p>RecordInput、DecodeInput、IndexedScan 等注册消息，负责具体字节布局与解码。</p></div>
   <div class="term"><b>HostCatalog / HostPolicy</b><p>宿主对表名、输入、函数、backend 和策略的授权入口，每次调用重新生效。</p></div>
   <div class="term"><b>RunLimits / StreamOptions</b><p>宿主提供的 steps、input、output、scratch 和流式窗口/记录等限制。</p></div>
   <div class="term"><b>Binding / Sidecar</b><p>把计划身份、输入范围、长度和 BLAKE3 digest 绑定起来；不提供生产者身份认证。</p></div>
-  <div class="term"><b>Buffered execution</b><p>完整成功后才发布结果，失败不返回前缀行。</p></div>
-  <div class="term"><b>Streaming windows</b><p>按独立源行区间发布早期结果；不是默认累计聚合，失败会话会 poison。</p></div>
-  <div class="term"><b>Backend Independence</b><p>明确选择的 backend 必须执行或报错，不能静默换成另一个 backend；Auto 才允许选择。</p></div>
-  <div class="term"><b>Arrow IPC / C Data</b><p>Arrow 的序列化传输与进程内 C ABI 数据接口。C Data 的指针和生命周期不在现有 Lean 证明内。</p></div>
-  <div class="term"><b>Spark JNI</b><p>Java 17 通过 JNI 调用 L2S1 C ABI。当前是嵌入式执行切片，不是通用分布式 Spark 加速器。</p></div>
+  <div class="term"><b>Chunk window</b><p>每个已发布输入 chunk 是独立结果窗口；后续失败不回滚前序窗口，但会 poison 后续执行。</p></div>
+  <div class="term"><b>Usage reservation / settlement</b><p>执行前按上界预留预算，成功后按真实 usage 结算并返还差额，避免跨 chunk 预算穿透。</p></div>
+  <div class="term"><b>Backend Independence</b><p>显式 JIT 必须执行或报错；AUTO 才按规则选择 JIT 或宿主原生，不能静默选择 Loom Interpreter。</p></div>
+  <div class="term"><b>Arrow IPC / C Data</b><p>Arrow 的序列化传输与进程内 C ABI 数据接口。C Data 的指针和生命周期仍需实现级测试，不属于形式化证明。</p></div>
+  <div class="term"><b>Spark JNI</b><p>Java 17 通过 JNI 调用 L2S1 C ABI。当前是 execution-provider 集成，不是通用分布式 Spark 替代品。</p></div>
   <div class="term"><b>MCP Closed IR</b><p>应用层固定操作描述，例如 sum、order.status；由独立注册、撤销和发布策略控制。</p></div>
   <div class="term"><b>Noninterference</b><p>公开输入不变时，秘密变化不能改变可观察轨迹的信息流安全概念；当前仅有外部局部 Demo。</p></div>
   <div class="term"><b>Differential Privacy</b><p>随机化输出分布的隐私框架，涉及敏感度、ε 和组合预算；本图明确不采用。</p></div>
-  <div class="term"><b>Scoped Formal Assurance</b><p>对明确模型和子集提供通用定理，同时保留 Rust、原生代码和外部接口的证明缺口。</p></div>
 </div>
 </section>
 
 <section id="status"><div class="secthead"><span class="idx">08</span><h2>退役边界与当前工程状态</h2></div>
 <div class="grid">
-  <div class="box"><span class="tag">Retired</span><h3>已经退出当前生产路径</h3><ul><li>L2Core statement interpreter、旧 Kernel 和 legacy container</li><li>L2IR、LIX1、自定义 scalar wire format、旧 .loom 容器</li><li>旧 reference-only L2Core Rust/K/Lean 实现和兼容回退</li><li>旧裸/bound Kernel artifact；要求重新生成标准 Substrait</li></ul></div>
-  <div class="box"><span class="tag red">main 9e1e45d</span><h3>当前发布阻塞</h3><ul><li>主 CI：K job 缺少 Lean；Build/Clippy 有 8 个 lint 错误</li><li>Spark JNI CI：安装阶段找不到未版本化的 libmlir-dev</li><li>初版 Spark slice 曾通过 CI，最新 Arrow C Data 扩展尚需完整绿色验证</li><li>当前仍定位 experimental，不能等同生产成熟度</li></ul></div>
+  <div class="box"><span class="tag">Retired</span><h3>已经退出当前生产路径</h3><ul><li>通用 Rust 关系与 streaming Interpreter</li><li>Lean/K、formal coverage、K CI 和形式化安全宣传</li><li>L2Core statement、旧 Kernel、legacy container 与 reference-only 回退</li><li>L2IR、LIX1、自定义 scalar wire format 和旧 .loom 容器</li></ul></div>
+  <div class="box"><span class="tag red">main 1ab6976</span><h3>当前验证与限制</h3><ul><li>DuckDB provider 10 组比较、默认 SQL 20+42、TPC-H SF 0.01 22/22</li><li>Spark 36/36、pandas 10/10、loom-ffi 和 L2S1 JIT 测试通过</li><li>Spark CI 已改用版本化 LLVM/MLIR 22；最新 CI 当前仍在运行</li><li>既有 native Arrow/physical JIT 仍有已知 SIGSEGV；QEMU 尚未实测</li></ul></div>
 </div>
-<div class="callout warn"><strong>建议审查顺序：</strong>先确认四种协议边界是否接受，再确认宿主授权是否统一，随后决定 L2S1 与 Portable 的收敛方式，最后评估真实 MCAP/PCAP、Spark 分区执行、Arrow/JNI 内存安全及证明扩展。不要把继续增加新后端置于这些基础问题之前。</div>
+<div class="callout warn"><strong>下一阶段：</strong>优先扩大真实格式和真实负载、完善 Arrow/JNI 内存安全、Spark 分区数据路径与公共 pandas JIT envelope。不要把这些能力误写成完整 Substrait、完整分布式执行或生产级安全证明。</div>
 </section>
 </main>
-<footer><span>Loom · 概念与功能地图 · 基于 main 9e1e45d</span><span>自包含 HTML · 无外部依赖 · 不引入差分隐私</span></footer>
+<footer><span>Loom · 概念与功能地图 · 基于 main 1ab6976</span><span>自包含 HTML · 无外部依赖 · 无 Lean/K · 不引入差分隐私</span></footer>
 </body>
 </html>

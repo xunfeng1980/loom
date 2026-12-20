@@ -1,6 +1,10 @@
 //! DuckDB scalar UDFs accept only Substrait ExtendedExpression protobufs.
-//! Only the validated instruction sequence crosses the C ABI.
+//! The checked vector program and host-owned scalar buffers cross the C ABI.
 use std::panic::catch_unwind;
+#[cfg(feature = "jit")]
+use std::panic::AssertUnwindSafe;
+#[cfg(feature = "jit")]
+use substrait_l2core::ScalarProgram;
 
 mod substrait;
 
@@ -81,4 +85,86 @@ pub unsafe extern "C" fn loom_udf_compile(
         }
         _ => -1,
     }
+}
+
+#[cfg(feature = "jit")]
+pub struct LoomUdfJitHandle {
+    program: ScalarProgram,
+}
+
+/// Validate and normalize an ExtendedExpression for the shared L2S1 scalar JIT.
+///
+/// # Safety
+/// Supply len readable bytes. A non-null returned handle must eventually be
+/// passed once to `loom_udf_jit_close`.
+#[cfg(feature = "jit")]
+#[no_mangle]
+pub unsafe extern "C" fn loom_udf_jit_load(bytes: *const u8, len: usize) -> *mut LoomUdfJitHandle {
+    if bytes.is_null() || len == 0 || len > LOOM_UDF_MAX_BYTES {
+        return std::ptr::null_mut();
+    }
+    let input = unsafe { std::slice::from_raw_parts(bytes, len) };
+    catch_unwind(AssertUnwindSafe(|| {
+        let plan = substrait::normalize(input)?;
+        let program = ScalarProgram::load(&plan).ok()?;
+        Some(Box::into_raw(Box::new(LoomUdfJitHandle { program })))
+    }))
+    .ok()
+    .flatten()
+    .unwrap_or(std::ptr::null_mut())
+}
+
+/// Execute a contiguous non-null BIGINT run through the shared L2S1 JIT.
+/// Returns 0 on success, 1 on checked BIGINT overflow, and 2 on any other error.
+///
+/// # Safety
+/// The handle must be live. For nonzero len, src and dst must be aligned,
+/// disjoint, and readable/writable respectively for len i64 elements.
+#[cfg(feature = "jit")]
+#[no_mangle]
+pub unsafe extern "C" fn loom_udf_jit_run(
+    handle: *const LoomUdfJitHandle,
+    src: *const i64,
+    dst: *mut i64,
+    len: usize,
+) -> i32 {
+    if len == 0 {
+        return 0;
+    }
+    if handle.is_null()
+        || src.is_null()
+        || dst.is_null()
+        || len > isize::MAX as usize / std::mem::size_of::<i64>()
+        || (src as usize) % std::mem::align_of::<i64>() != 0
+        || (dst as usize) % std::mem::align_of::<i64>() != 0
+    {
+        return 2;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let program = unsafe { &(*handle).program };
+        let input = unsafe { std::slice::from_raw_parts(src, len) };
+        let output = unsafe { std::slice::from_raw_parts_mut(dst, len) };
+        match program.run(input, output) {
+            Ok(_) => 0,
+            Err(error) if error.code() == "bigint_overflow" => 1,
+            Err(_) => 2,
+        }
+    }))
+    .unwrap_or(2)
+}
+
+/// Release a scalar JIT handle. NULL is a no-op.
+///
+/// # Safety
+/// A non-null handle must be a live token returned by `loom_udf_jit_load` and
+/// must not be used after this call.
+#[cfg(feature = "jit")]
+#[no_mangle]
+pub unsafe extern "C" fn loom_udf_jit_close(handle: *mut LoomUdfJitHandle) {
+    if handle.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        drop(unsafe { Box::from_raw(handle) });
+    }));
 }

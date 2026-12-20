@@ -6,6 +6,7 @@ fn main() {
     use std::{env, process::Command};
     println!("cargo:rerun-if-env-changed=LLVM_CONFIG");
     println!("cargo:rerun-if-changed=native/orc.cpp");
+    println!("cargo:rerun-if-changed=../jit/loom_orc.hpp");
     let tool = env::var("LLVM_CONFIG").unwrap_or_else(|_| {
         [
             "llvm-config",

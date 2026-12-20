@@ -1,5 +1,5 @@
-// The Rust verifier emits a bounded, topologically ordered vector program.
-// No IR decoding, file I/O or foreign-function calls in the execution loop.
+// loom_apply uses the verified vector program; loom_apply_jit uses the shared L2S1 scalar kernel.
+// File I/O and IR decoding stay in binding, outside vector execution.
 #include "duckdb.hpp"
 #include "loom_service.hpp"
 #include <algorithm>
@@ -7,14 +7,32 @@
 extern "C" {
 #include "loom.h"
 }
-#ifdef LOOM_UDF_JIT
-#include "loom_udf_jit.hpp"
-#endif
-
 using namespace duckdb;
 
 namespace {
 using Plan = vector<LoomUdfStep>;
+
+#ifdef LOOM_UDF_JIT
+class LoomUdfJit {
+public:
+    explicit LoomUdfJit(const string &bytes)
+        : handle(loom_udf_jit_load(reinterpret_cast<const uint8_t *>(bytes.data()), bytes.size())) {
+        if (!handle) {
+            throw BinderException("loom_apply rejected IR: expected a Substrait 0.110.0 BIGINT ExtendedExpression");
+        }
+    }
+    ~LoomUdfJit() {
+        loom_udf_jit_close(handle);
+    }
+
+    int32_t run(const int64_t *src, int64_t *dst, idx_t count) const {
+        return loom_udf_jit_run(handle, src, dst, count);
+    }
+
+private:
+    LoomUdfJitHandle *handle;
+};
+#endif
 
 template <class T>
 struct PlanCache : ClientContextState {
@@ -47,12 +65,19 @@ shared_ptr<const T> LoadPlan(ClientContext &context, const string &path) {
     if (hit != cache->entries.end()) {
         return hit->second;
     }
-    LoomUdfStep steps[LOOM_UDF_MAX_OPS];
-    int32_t n = loom_udf_compile(reinterpret_cast<const uint8_t *>(bytes.data()), size, steps);
-    if (n < 0 || n > LOOM_UDF_MAX_OPS) {
-        throw BinderException("loom_apply rejected IR: expected a Substrait 0.110.0 BIGINT ExtendedExpression");
+    shared_ptr<const T> plan;
+    if constexpr (std::is_same_v<T, Plan>) {
+        LoomUdfStep steps[LOOM_UDF_MAX_OPS];
+        int32_t n = loom_udf_compile(reinterpret_cast<const uint8_t *>(bytes.data()), size, steps);
+        if (n < 0 || n > LOOM_UDF_MAX_OPS) {
+            throw BinderException("loom_apply rejected IR: expected a Substrait 0.110.0 BIGINT ExtendedExpression");
+        }
+        plan = make_shared_ptr<T>(steps, steps + n);
+    } else {
+#ifdef LOOM_UDF_JIT
+        plan = make_shared_ptr<T>(bytes);
+#endif
     }
-    auto plan = make_shared_ptr<T>(steps, steps + n);
     if (cache->entries.size() >= 32) {
         cache->entries.clear();
     }
@@ -118,8 +143,12 @@ void Apply(const Plan &plan, Vector &input, Vector &result, idx_t count) {
 #ifdef LOOM_UDF_JIT
 void Apply(const LoomUdfJit &plan, Vector &input, Vector &result, idx_t count) {
     auto run = [&](const int64_t *src, int64_t *dst, idx_t n) {
-        if (plan.entry(src, dst, n)) {
+        auto status = plan.run(src, dst, n);
+        if (status == 1) {
             throw OutOfRangeException("loom_apply_jit BIGINT overflow");
+        }
+        if (status != 0) {
+            throw IOException("loom_apply_jit L2S1 execution failed");
         }
     };
     if (input.GetVectorType() == VectorType::CONSTANT_VECTOR) {

@@ -56,4 +56,13 @@ int32_t loom_duckdb_decode_plan(const uint8_t *input,
  */
 int32_t loom_duckdb_jit_prepare(const uint8_t *bytes, uintptr_t len, struct LoomSqlResult *out);
 
+/**
+ * Return 1 when a normalized plan needs whole-input finalization, 0 for a
+ * row-window plan, and -1 for invalid input.
+ *
+ * # Safety
+ * bytes must be readable for len bytes.
+ */
+int32_t loom_duckdb_jit_needs_finalization(const uint8_t *bytes, uintptr_t len);
+
 #endif  /* LOOM_DUCKDB_H */

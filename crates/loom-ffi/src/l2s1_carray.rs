@@ -11,7 +11,9 @@ use super::{
     LOOM_L2S1_RUN_ERROR,
 };
 
-fn export_batch(batch: RecordBatch) -> Result<(FFI_ArrowArray, FFI_ArrowSchema), FfiError> {
+pub(crate) fn export_batch(
+    batch: RecordBatch,
+) -> Result<(FFI_ArrowArray, FFI_ArrowSchema), FfiError> {
     let schema = FFI_ArrowSchema::try_from(batch.schema().as_ref()).map_err(|error| {
         FfiError::new(
             LOOM_L2S1_RUN_ERROR,

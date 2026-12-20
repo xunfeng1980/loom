@@ -15,6 +15,8 @@
 //! | 4    | Panicked           | A Rust panic was caught at the FFI boundary  |
 //! | 5    | NoSidecar          | No Loom sidecar found in the host file       |
 //! | 6    | VerificationFailed | Typed plan or host binding validation failed |
+//! | 7    | BackendUnavailable | Explicit JIT adapter or backend is unsupported |
+//! | 8    | ExecutionFailed    | Explicit JIT execution or result export failed |
 
 use std::ffi::{c_char, CStr, CString};
 use std::panic::{self, AssertUnwindSafe};
@@ -33,6 +35,8 @@ pub(crate) enum LoomSidecarError {
     Panicked = 4,
     NoSidecar = 5,
     VerificationFailed = 6,
+    BackendUnavailable = 7,
+    ExecutionFailed = 8,
 }
 
 impl LoomSidecarError {

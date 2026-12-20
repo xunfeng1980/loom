@@ -152,7 +152,7 @@ pub struct LoomRunLimits {
 }
 
 impl LoomRunLimits {
-    fn into_core(self) -> Result<RunLimits, FfiError> {
+    pub(crate) fn into_core(self) -> Result<RunLimits, FfiError> {
         fn convert(name: &str, value: u64) -> Result<usize, FfiError> {
             usize::try_from(value).map_err(|_| {
                 FfiError::new(
@@ -184,7 +184,7 @@ impl From<RunLimits> for LoomRunLimits {
 }
 
 #[derive(Debug)]
-struct FfiError {
+pub(crate) struct FfiError {
     code: i32,
     message: String,
 }
@@ -443,6 +443,12 @@ fn read_rel(rel: Option<&Rel>) -> Result<&ReadRel, FfiError> {
                     .as_deref()
                     .ok_or_else(|| FfiError::run("loaded sort has no input"))?;
             }
+            Some(RelType::Fetch(fetch)) => {
+                current = fetch
+                    .input
+                    .as_deref()
+                    .ok_or_else(|| FfiError::run("loaded fetch has no input"))?;
+            }
             _ => return Err(FfiError::run("loaded program has an unsupported read path")),
         }
     }
@@ -558,7 +564,7 @@ fn column_values(
     Ok(rows.iter().map(move |row| &row[column]))
 }
 
-fn result_schema(program: &Program) -> Result<ArrowSchema, FfiError> {
+pub(crate) fn result_schema(program: &Program) -> Result<ArrowSchema, FfiError> {
     let schema = program.schema();
     if schema.names.len() != schema.types.len() {
         return Err(FfiError::run("program result schema is ragged"));
@@ -571,7 +577,7 @@ fn result_schema(program: &Program) -> Result<ArrowSchema, FfiError> {
     Ok(ArrowSchema::new(fields))
 }
 
-fn record_batch(program: &Program, rows: &[Vec<Cell>]) -> Result<RecordBatch, FfiError> {
+pub(crate) fn record_batch(program: &Program, rows: &[Vec<Cell>]) -> Result<RecordBatch, FfiError> {
     let schema = result_schema(program)?;
     let mut columns: Vec<ArrayRef> = Vec::with_capacity(schema.fields().len());
     for (column, field) in schema.fields().iter().enumerate() {

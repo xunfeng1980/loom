@@ -2,6 +2,12 @@
 use super::{emit, LoomUdfOp, LoomUdfStep, Operand, LOOM_UDF_MAX_OPS};
 use prost::Message;
 use std::collections::HashMap;
+#[cfg(feature = "jit")]
+use substrait_l2core::{
+    builder::{self, PlanBuilder},
+    proto::r#type::I64,
+    MAX_PLAN_BYTES,
+};
 use substrait_prost::{
     expression::{
         field_reference::{ReferenceType::DirectReference, RootType::RootReference},
@@ -154,6 +160,71 @@ pub(super) fn compile(bytes: &[u8]) -> Option<Vec<LoomUdfStep>> {
     Some(steps)
 }
 
+#[cfg(feature = "jit")]
+fn required_i64() -> Type {
+    Type {
+        kind: Some(Kind::I64(I64 {
+            nullability: Nullability::Required as i32,
+            ..Default::default()
+        })),
+    }
+}
+
+#[cfg(feature = "jit")]
+fn normalize_expression(
+    expression: &Expression,
+    functions: &HashMap<u32, LoomUdfOp>,
+    builder: &mut PlanBuilder,
+) -> Option<Expression> {
+    match expression.rex_type.as_ref()? {
+        RexType::Selection(_) => Some(builder::field(0)),
+        RexType::Literal(literal) => match literal.literal_type.as_ref()? {
+            LiteralType::I64(value) => Some(builder::literal(LiteralType::I64(*value))),
+            _ => None,
+        },
+        RexType::ScalarFunction(call) => {
+            let (library, signature) = match functions.get(&call.function_reference)? {
+                LoomUdfOp::LoomUdfAdd => ("arithmetic", "add:i64_i64"),
+                LoomUdfOp::LoomUdfSub => ("arithmetic", "subtract:i64_i64"),
+                LoomUdfOp::LoomUdfMul => ("arithmetic", "multiply:i64_i64"),
+                LoomUdfOp::LoomUdfMin => ("comparison", "least:any"),
+                LoomUdfOp::LoomUdfMax => ("comparison", "greatest:any"),
+            };
+            let [left, right] = call.arguments.as_slice() else {
+                return None;
+            };
+            let arguments = vec![
+                normalize_expression(value(left)?, functions, builder)?,
+                normalize_expression(value(right)?, functions, builder)?,
+            ];
+            Some(builder.function(library, signature, arguments, required_i64()))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(feature = "jit")]
+pub(super) fn normalize(bytes: &[u8]) -> Option<Vec<u8>> {
+    compile(bytes)?;
+    let program = ExtendedExpression::decode(bytes).ok()?;
+    let functions = functions(&program)?;
+    let projection = program.referred_expr.first()?;
+    let ExprType::Expression(root) = projection.expr_type.as_ref()? else {
+        return None;
+    };
+    let mut builder = PlanBuilder::new();
+    let expression = normalize_expression(root, &functions, &mut builder)?;
+    let schema = builder::schema(
+        vec![program.base_schema.as_ref()?.names.first()?.clone()],
+        vec![required_i64()],
+    );
+    let values = builder::values(schema, vec![vec![builder::literal(LiteralType::I64(0))]]);
+    let project = builder::project(values, vec![expression]).ok()?;
+    let plan = builder.root(project, projection.output_names.clone());
+    let bytes = plan.encode_to_vec();
+    (bytes.len() <= MAX_PLAN_BYTES).then_some(bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -226,6 +297,70 @@ mod tests {
                 (LoomUdfMin, 3, -1, 100),
             ]
         );
+    }
+
+    #[cfg(feature = "jit")]
+    #[test]
+    fn normalized_plan_is_a_required_bigint_project_over_placeholder_values() {
+        use substrait_prost::{plan_rel, read_rel::ReadType, rel::RelType, Plan};
+
+        let bytes = normalize(CLIP).unwrap();
+        assert!(bytes.len() <= MAX_PLAN_BYTES);
+        let plan = Plan::decode(bytes.as_slice()).unwrap();
+        let [relation] = plan.relations.as_slice() else {
+            panic!("expected one root")
+        };
+        let Some(plan_rel::RelType::Root(root)) = &relation.rel_type else {
+            panic!("expected root")
+        };
+        let Some(RelType::Project(project)) = &root.input.as_ref().unwrap().rel_type else {
+            panic!("expected projection")
+        };
+        let Some(RelType::Read(read)) = &project.input.as_ref().unwrap().rel_type else {
+            panic!("expected VALUES")
+        };
+        let Some(ReadType::VirtualTable(table)) = &read.read_type else {
+            panic!("expected VirtualTable")
+        };
+        assert_eq!(table.expressions.len(), 1);
+        assert_eq!(table.expressions[0].fields.len(), 1);
+        assert!(matches!(
+            table.expressions[0].fields[0].rex_type,
+            Some(RexType::Literal(_))
+        ));
+        assert_eq!(
+            read.base_schema
+                .as_ref()
+                .unwrap()
+                .r#struct
+                .as_ref()
+                .unwrap()
+                .types,
+            [required_i64()]
+        );
+        assert_eq!(bytes, normalize(CLIP).unwrap());
+    }
+
+    #[cfg(feature = "jit")]
+    #[test]
+    fn jit_handle_executes_normalized_plan_with_host_bigint_values() {
+        use crate::udf::{loom_udf_jit_close, loom_udf_jit_load, loom_udf_jit_run};
+
+        let double = include_bytes!("../../../../assets/udf/double.substrait");
+        let handle = unsafe { loom_udf_jit_load(double.as_ptr(), double.len()) };
+        assert!(!handle.is_null());
+        let input = [0, 1, -2, i64::MIN / 2];
+        let mut output = [0; 4];
+        assert_eq!(
+            unsafe { loom_udf_jit_run(handle, input.as_ptr(), output.as_mut_ptr(), input.len()) },
+            0
+        );
+        assert_eq!(output, [0, 2, -4, i64::MIN]);
+        assert_eq!(
+            unsafe { loom_udf_jit_run(handle, &i64::MAX, &mut output[0], 1) },
+            1
+        );
+        unsafe { loom_udf_jit_close(handle) };
     }
 
     #[test]

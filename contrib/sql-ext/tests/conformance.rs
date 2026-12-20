@@ -238,7 +238,7 @@ impl Case {
         let result = program.run_authorized(self.input.as_deref(), backend, &limits, &policy);
         for refused in &self.unsupported {
             let reason = match (refused, backend) {
-                (OptionalBackend::Jit, Backend::Jit) => "JIT supports INTEGER/BOOLEAN scans, filters, projections and global SUM/COUNT/MIN/MAX/AVG",
+                (OptionalBackend::Jit, Backend::Jit) => "JIT supports INTEGER/BOOLEAN scans, filters, projections, global or required-key grouped SUM/COUNT/MIN/MAX/AVG, stable sorts and fetch windows",
                 (OptionalBackend::DuckDb, Backend::DuckDb) => "unsupported DuckDB portable profile",
                 (OptionalBackend::DuckDbNative, Backend::DuckDbNative) => "DuckDB native requires a fixed integer stream and a supported global aggregate",
                 _ => continue,

@@ -48,8 +48,9 @@ fn one_kernel_rebinds_files_without_reusing_grants_or_limits() {
         .unwrap_err();
     assert!(denied.is::<PolicyDenial>());
     assert!(q.run(None, &l).is_err());
+    assert_eq!(json!(run(&[], &l).unwrap().rows), json!([[0, null, null]]));
     for n in 0..data.len() {
-        if n == 0 || n % 16 != 0 {
+        if n % 16 != 0 {
             assert!(run(&data[..n], &l).is_err(), "accepted {n} bytes");
         }
     }
@@ -99,6 +100,25 @@ fn required_wide_projection_does_not_reserve_a_null_sentinel() {
         let jit = p.run_with_backend(input, Backend::Jit, &l).unwrap();
         assert_eq!(jit.rows, p.run(input, &l).unwrap(), "{sql}");
     }
+}
+
+#[test]
+fn required_bigint_sort_uses_the_full_signed_domain() {
+    let mut data = sensors(&[-100, 0, 20]);
+    data[0..8].copy_from_slice(&i64::MAX.to_le_bytes());
+    data[16..24].copy_from_slice(&i64::MIN.to_le_bytes());
+    data[32..40].copy_from_slice(&0_i64.to_le_bytes());
+    let p = program(
+        FIXED,
+        "SELECT timestamp, temperature FROM sensor ORDER BY timestamp ASC NULLS LAST",
+    );
+    let execution = p
+        .run_with_backend(Some(&data), Backend::Jit, &Limits::default())
+        .unwrap();
+    assert_eq!(
+        json!(execution.rows),
+        json!([[i64::MIN, 0], [0, 20], [i64::MAX, -100],])
+    );
 }
 
 #[test]

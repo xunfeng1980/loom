@@ -4,6 +4,8 @@ pub mod builder;
 mod error;
 #[path = "program.rs"]
 mod runtime;
+#[cfg(feature = "jit")]
+mod scalar;
 
 pub use error::{Error, Result, Stage};
 pub use loom_ir_core::execution::StaticBounds;
@@ -19,4 +21,6 @@ pub use runtime::{
     Backend, BoundProgram, Execution, HostCatalog, InputStream, LocalFile, PhysicalInput, Program,
     RunLimits, Schema, StreamEnd, StreamEvent, StreamOptions, Window, MAX_PLAN_BYTES,
 };
+#[cfg(feature = "jit")]
+pub use scalar::ScalarProgram;
 pub use substrait_prost as proto;

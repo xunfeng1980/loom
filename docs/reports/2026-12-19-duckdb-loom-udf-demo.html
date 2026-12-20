@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>DuckDB + Loom UDF Demo 流程</title>
+<style>
+:root{--bg:#f4f6f8;--paper:#fff;--ink:#17242c;--muted:#5b6c76;--line:#d9e1e6;--blue:#2864d7;--blue-bg:#eaf1ff;--green:#08745e;--green-bg:#e3f4eb;--purple:#7450a8;--purple-bg:#f0e9fa;--orange:#a55b13;--orange-bg:#fff1dd;--red:#b13b43;--red-bg:#fff0f0;--gray-bg:#eaf0f3;--code:ui-monospace,SFMono-Regular,Consolas,monospace}
+@media(prefers-color-scheme:dark){:root{--bg:#10171b;--paper:#182228;--ink:#e5edf1;--muted:#a8b9c2;--line:#344650;--blue:#8eb4ff;--blue-bg:#1b3255;--green:#82dfbd;--green-bg:#173d32;--purple:#cba9f3;--purple-bg:#332645;--orange:#ffc37d;--orange-bg:#49321e;--red:#ffa2aa;--red-bg:#49262b;--gray-bg:#26343c}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.72 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif}main,header,footer{width:min(1180px,93%);margin:auto}a{color:var(--blue);text-decoration:none}code,.tag,.num,.eyebrow,.idx{font-family:var(--code)}code{font-size:.9em;overflow-wrap:anywhere}h1,h2,h3,p,ul{margin:0}h1,h2,h3{line-height:1.28;text-wrap:balance}h1{font-size:clamp(32px,4.8vw,52px);letter-spacing:-.045em;margin:14px 0 17px}h2{font-size:clamp(23px,2.8vw,30px)}h3{font-size:18px}ul{padding-left:20px}li+li{margin-top:6px}.muted,small,.sub{color:var(--muted)}small{font-size:13px}header{padding:18px 0;border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;gap:18px;flex-wrap:wrap}.brand{font-size:24px;font-weight:750}.brand span{font-size:13px;color:var(--muted);border-left:1px solid var(--line);padding-left:12px;margin-left:6px}nav{display:flex;gap:17px;flex-wrap:wrap}nav a{font-size:13px;color:var(--muted)}.hero{padding:42px 0 34px}.eyebrow{display:flex;gap:14px;flex-wrap:wrap;color:var(--green);font-size:12px;font-weight:650}.hero>p{max-width:990px;color:var(--muted);font-size:clamp(16px,1.8vw,19px)}strong{font-weight:680}.metrics{display:grid;grid-template-columns:repeat(4,1fr);margin-top:26px;border-top:1px solid var(--line);padding-top:20px}.metric{padding:0 18px;border-left:1px solid var(--line)}.metric:first-child{border-left:0;padding-left:0}.num{display:block;color:var(--green);font-size:clamp(25px,3vw,35px);line-height:1.2}.metric strong{display:block;font-size:14px;margin:4px 0}.metric small{display:block;line-height:1.45}section{padding:32px 0 38px;border-top:1px solid var(--line);scroll-margin-top:12px}.secthead{display:flex;align-items:baseline;gap:14px;margin-bottom:12px}.idx{color:var(--green);font-weight:700}.sub{max-width:980px;margin-bottom:20px}.grid{display:grid;grid-template-columns:repeat(2,1fr);gap:16px}.grid.three{grid-template-columns:repeat(3,1fr)}.box,.card,.node{background:var(--paper);border:1px solid var(--line);border-radius:15px;padding:19px}.card h3,.box h3,.node h3{margin:6px 0 9px}.card p,.box p,.node p,.card li,.box li,.node li{font-size:14px}.card p,.box p,.node p{color:var(--muted)}.tag{display:inline-block;padding:2px 8px;border-radius:6px;background:var(--gray-bg);color:var(--muted);font-size:11px;font-weight:650;white-space:nowrap}.tag.blue{background:var(--blue-bg);color:var(--blue)}.tag.green{background:var(--green-bg);color:var(--green)}.tag.purple{background:var(--purple-bg);color:var(--purple)}.tag.orange{background:var(--orange-bg);color:var(--orange)}.tag.red{background:var(--red-bg);color:var(--red)}.callout{margin-top:18px;padding:16px 18px;border-left:4px solid var(--blue);background:var(--blue-bg);border-radius:0 11px 11px 0}.callout.green{border-color:var(--green);background:var(--green-bg)}.callout.warn{border-color:var(--orange);background:var(--orange-bg)}.callout.red{border-color:var(--red);background:var(--red-bg)}.flow{display:flex;align-items:stretch;gap:8px;margin:20px 0}.flow>.node{flex:1;padding:14px;text-align:center}.flow>.node b{display:block}.arrow{align-self:center;color:var(--muted);font:22px var(--code)}.branches{display:grid;grid-template-columns:1fr 1fr;gap:14px}.branch{border-top:4px solid var(--blue)}.branch.greenline{border-top-color:var(--green)}.tablewrap{overflow:auto;border:1px solid var(--line);border-radius:13px;background:var(--paper);margin-top:17px}table{border-collapse:collapse;width:100%;min-width:650px;font-size:14px}th,td{text-align:left;vertical-align:top;padding:11px 13px;border-bottom:1px solid var(--line)}th{background:var(--gray-bg)}tr:last-child td{border-bottom:0}.formula{font-family:var(--code);background:var(--paper);border:1px solid var(--line);border-radius:12px;padding:17px;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.65}.sql{background:var(--paper);border:1px solid var(--line);border-radius:12px;padding:18px;white-space:pre;overflow:auto;font:13px/1.65 var(--code)}footer{padding:20px 0 32px;border-top:1px solid var(--line);color:var(--muted);font-size:13px;display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap}
+@media(max-width:960px){.metrics{grid-template-columns:repeat(2,1fr);gap:17px}.metric:nth-child(3){border-left:0;padding-left:0}.grid.three{grid-template-columns:1fr}.flow{flex-wrap:wrap}.flow>.node{flex-basis:40%}}
+@media(max-width:640px){.metrics{grid-template-columns:1fr}.metric{border-left:0;padding-left:0}.grid,.branches{grid-template-columns:1fr}.flow{display:grid;grid-template-columns:1fr}.arrow{transform:rotate(90deg);margin:auto}.box,.card,.node{padding:16px}}
+@media print{:root{--bg:#fff;--paper:#fff;--ink:#17242c;--muted:#465a65;--line:#ccd8de;--blue:#174ea6;--green:#08745e;--purple:#7450a8;--orange:#9a5717;--red:#b13b43;--blue-bg:#eef3fb;--green-bg:#e9f5ef;--purple-bg:#f2edf7;--orange-bg:#fff3e2;--red-bg:#fff0f0;--gray-bg:#eef1f3;-webkit-print-color-adjust:exact;print-color-adjust:exact}body{font-size:11px}nav{display:none}main,header,footer{width:100%}header,.hero,section{padding:16px 0}.card,.box,.node,tr,.metric{break-inside:avoid}.grid.three{grid-template-columns:repeat(2,1fr)}h1{font-size:30px}.tablewrap{overflow:visible}table{min-width:0;font-size:10px}}
+</style>
+</head>
+<body>
+<header><div class="brand">DuckDB × Loom <span>UDF Demo 流程</span></div><nav aria-label="章节"><a href="#flow">流程</a><a href="#bind">绑定</a><a href="#execute">执行</a><a href="#compare">对比</a><a href="#results">结果</a><a href="#boundary">边界</a></nav></header>
+<main>
+<div class="hero">
+  <div class="eyebrow"><span>可运行 Demo</span><span>main 1ab6976</span><span>DuckDB 1.5.3</span><span>LLVM 22</span></div>
+  <h1>用 SQL 调用一个可替换、可 JIT 的标量 UDF</h1>
+  <p>这个 Demo 比较 <strong>DuckDB 原生 SQL macro</strong> 与 <strong>Loom `loom_apply_jit`</strong>。两边都计算 clip：<code>least(100, greatest(0, x * 3 + 7))</code>，并验证结果和本地执行时间。Loom 的表达式来自 <strong>Substrait ExtendedExpression</strong>，不是 <code>loom compile</code> 产生的关系 Plan。</p>
+  <div class="metrics">
+    <div class="metric"><span class="num">366 B</span><strong>clip 表达式</strong><small>独立的 Substrait ExtendedExpression</small></div>
+    <div class="metric"><span class="num">2</span><strong>执行路径</strong><small>DuckDB vector / Loom LLVM JIT</small></div>
+    <div class="metric"><span class="num">10M</span><strong>对比行数</strong><small>结果 sum 完全一致，0 mismatch</small></div>
+    <div class="metric"><span class="num">≈6×</span><strong>本机这次加速</strong><small>仅 clip、单线程、prepared warm queries</small></div>
+  </div>
+</div>
+
+<section id="flow"><div class="secthead"><span class="idx">01</span><h2>完整调用流程</h2></div>
+<p class="sub">Producer 只生成表达式；DuckDB 负责 SQL、输入向量和结果；Loom 负责验证、bounded lowering 和可选 JIT。</p>
+<div class="flow">
+  <div class="node"><span class="tag blue">Producer</span><h3>生成表达式</h3><p><code>substrait-udf.py</code><br>写出 <code>clip.substrait</code></p></div><div class="arrow">→</div>
+  <div class="node"><span class="tag blue">SQL macro</span><h3>SQL 中调用</h3><p><code>loom_apply</code><br><code>loom_apply_jit</code></p></div><div class="arrow">→</div>
+  <div class="node"><span class="tag purple">Bind</span><h3>宿主读取并验证</h3><p>文件权限与 bytes<br>类型、URN、函数、步数</p></div><div class="arrow">→</div>
+  <div class="node"><span class="tag purple">Lower</span><h3>受限指令序列</h3><p>i64 输入输出<br>最多 16 个二元操作</p></div><div class="arrow">→</div>
+  <div class="node"><span class="tag orange">Execute</span><h3>向量执行或 JIT</h3><p>DuckDB C++ vectors<br>或 LLVM native loop</p></div><div class="arrow">→</div>
+  <div class="node"><span class="tag orange">Result</span><h3>结果与缓存</h3><p>NULL / overflow<br> prepared program / code cache</p></div>
+</div>
+<div class="callout green"><strong>更换计算不需要重编译扩展：</strong>只要替换 ExtendedExpression 文件，绑定新查询时就会重新读取、验证并选择对应执行路径。</div>
+</section>
+
+<section id="bind"><div class="secthead"><span class="idx">02</span><h2>Producer 与绑定阶段</h2></div>
+<div class="grid">
+  <div class="box"><span class="tag blue">表达式文件</span><h3>怎样生成 clip</h3><p>上游 Substrait Protobuf 生成器描述：</p><div class="formula">least(100,
+  greatest(0,
+    add(multiply(x, 3), 7)))</div><p>文件是 ExtendedExpression，版本为 Substrait 0.110.0。</p></div>
+  <div class="box"><span class="tag purple">宿主检查</span><h3>Bind 时做什么</h3><ul><li>DuckDB 读取常量本地路径对应的普通文件</li><li>检查权限、大小和实际 bytes</li><li>验证一个 nullable i64 输入和一个 nullable i64 输出</li><li>检查函数 URN、anchor、签名、options 和最多 16 个操作</li><li>只有通过验证的指令才跨 C ABI</li></ul></div>
+</div>
+<div class="callout warn"><strong>入口边界：</strong><code>loom_apply</code> 和 <code>loom_apply_jit</code> 拒绝关系 <code>Plan</code>。因此不能直接把 <code>loom compile query.sql</code> 的输出交给 UDF。</div>
+<div class="sql">CREATE TEMP MACRO score_jit(x) AS
+  loom_apply_jit('assets/udf/clip.substrait', x);</div>
+</section>
+
+<section id="execute"><div class="secthead"><span class="idx">03</span><h3>两条执行路径</h3></div>
+<div class="branches">
+  <div class="box branch"><span class="tag orange">DuckDB vector</span><h3><code>loom_apply</code></h3><p>Rust 完成验证和 lowering 后，DuckDB C++ 按操作为输入向量执行临时向量指令。热循环不读取文件，也不反复调用 Rust。</p><p><strong>这里的 vector kernel 不是被删除的通用 Rust 关系 Interpreter。</strong></p></div>
+  <div class="box branch greenline"><span class="tag orange">Loom LLVM JIT</span><h3><code>loom_apply_jit</code></h3><p>把验证后的指令转换为 LLVM IR，验证模块并用 ORC 编译。生成代码使用 SSA 中间值和逐步 overflow 检查，按向量或连续有效行运行。</p><p>显式 JIT 失败直接报错，不静默回退。</p></div>
+</div>
+<div class="grid three">
+  <div class="card"><span class="tag purple">NULL</span><h3>空值处理</h3><p>Loom clip 对 NULL 输入返回 NULL。原生 DuckDB macro 需要显式保持相同语义。</p></div>
+  <div class="card"><span class="tag purple">Overflow</span><h3>整数溢出</h3><p>add / subtract / multiply 使用 checked arithmetic，任何一步溢出都会使查询失败，即使后面还有 clamp。</p></div>
+  <div class="card"><span class="tag purple">Cache</span><h3>程序与代码缓存</h3><p>绑定后的 prepared query 保留已验证程序或已编译代码；新 bind 会重新读取文件，因此能发现 bytes 变化。</p></div>
+</div>
+</section>
+
+<section id="compare"><div class="secthead"><span class="idx">04</span><h2>原生 SQL 与 Loom JIT 怎样对齐</h2></div>
+<p class="sub">用于比较的原生 macro 显式处理 NULL，避免 DuckDB 的 least/greatest 与 Loom clip 在空值上的差异。</p>
+<div class="sql">CREATE TEMP MACRO native_score(x) AS
+  CASE WHEN x IS NULL THEN NULL
+       ELSE least(100, greatest(0, x * 3 + 7))
+  END;
+
+CREATE TEMP MACRO loom_score(x) AS
+  loom_apply_jit('assets/udf/clip.substrait', x);</div>
+<div class="callout warn"><strong>实测发现：</strong>如果原生 macro 只写 <code>least(100, greatest(0, x * 3 + 7))</code>，DuckDB 对 NULL 会得到 0，而 Loom 返回 NULL。加入 <code>CASE WHEN x IS NULL</code> 后，两边语义才一致。</div>
+<div class="sql">SELECT x, native_score(x), loom_score(x)
+FROM (VALUES (-5::BIGINT), (3), (100), (NULL)) AS t(x);</div>
+</section>
+
+<section id="results"><div class="secthead"><span class="idx">05</span><h2>实际运行结果</h2></div>
+<div class="grid">
+  <div class="box"><span class="tag green">正确性</span><h3>代表行与 1000 万行</h3><div class="tablewrap"><table><thead><tr><th>x</th><th>Native SQL</th><th>Loom JIT</th></tr></thead><tbody><tr><td>-5</td><td>0</td><td>0</td></tr><tr><td>3</td><td>16</td><td>16</td></tr><tr><td>100</td><td>100</td><td>100</td></tr><tr><td>NULL</td><td>NULL</td><td>NULL</td></tr></tbody></table></div><div class="formula">rows        = 10,000,000
+native_sum = 428,727,193
+jit_sum    = 428,727,193
+mismatches = 0</div></div>
+  <div class="box"><span class="tag orange">本机时间</span><h3>单线程 warm prepared queries</h3><div class="tablewrap"><table><thead><tr><th>运行</th><th>DuckDB 原生 SQL</th><th>Loom JIT</th></tr></thead><tbody><tr><td>1</td><td>117 ms</td><td>20 ms</td></tr><tr><td>2</td><td>121 ms</td><td>19 ms</td></tr><tr><td>3</td><td>121 ms</td><td>20 ms</td></tr></tbody></table></div><p>同一台本机、同一 1000 万行数据、同一表达式，本次约为 6×。这不是普遍加速承诺。</p></div>
+</div>
+<div class="callout green"><strong>官方 UDF 回归同样通过：</strong><code>uv run scripts/duckdb-udf.py --jit</code> 覆盖 400,002 个过滤行、36,364 个 NULL、prepared statement、IR 替换、非法输入、overflow、访问限制和 JIT cache eviction。</div>
+</section>
+
+<section id="boundary"><div class="secthead"><span class="idx">06</span><h2>这个 Demo 能与不能证明什么</h2></div>
+<div class="grid">
+  <div class="box"><span class="tag green">能说明</span><ul><li>Substrait ExtendedExpression 可以独立替换标量计算。</li><li>DuckDB SQL 可以调用 Loom 的向量/JIT 执行。</li><li>在这个 clip 负载上，两条路径结果一致，JIT 有明显本地性能优势。</li><li>宿主仍控制文件、权限、绑定和错误。</li></ul></div>
+  <div class="box"><span class="tag red">不能说明</span><ul><li>不能把任意 SQL UDF body 自动编译成 Loom JIT。</li><li>不能支持多输入、复杂类型、aggregate/window 或任意函数。</li><li>不能把同样的加速比外推到所有查询和 Spark。</li><li>不能把测试结果当作 JIT 生成代码或 Arrow/JNI 的完整安全证明。</li></ul></div>
+</div>
+<div class="callout"><strong>最准确的 Demo 叙事：</strong>DuckDB 负责 SQL 和向量数据，Loom 接收一个受限 Substrait 表达式，验证后有界执行；需要时通过 LLVM JIT 加速。它展示的是“可替换的受限计算程序”，不是通用 SQL UDF 编译器。</div>
+</section>
+</main>
+<footer><span>DuckDB × Loom UDF Demo · main 1ab6976</span><span>自包含 HTML · 实测结果 · 无外部依赖</span></footer>
+</body>
+</html>

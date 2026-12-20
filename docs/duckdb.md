@@ -60,6 +60,22 @@ explicitly, use `loom_scan('values.parquet', substrait := 'plans/values.substrai
   The [version matrix](duckdb-file-versions.md) compares nine files with
   their reference readers.
 
+The explicit `loom_scan_jit` Indexed/Lance path packs only the required scalar,
+non-nullable I32/I64 fixed-width columns into its L2S1 RecordInput and remaps
+Project/Filter field references to that packed layout. Other fields may remain
+in the original sidecar: their schemas, spans and every bound source file are
+still verified. A referenced unsupported field or layout is rejected during
+preflight, and explicit JIT execution never retries through `loom_scan`. The
+optional `jit_max_steps`, `jit_max_input_bytes`, `jit_max_output_cells`,
+`jit_max_output_bytes` and `jit_max_scratch_bytes` parameters set one fixed
+budget per scan. Every window consumes the remaining budget using its actual
+L2S1 charges, including windows whose filter returns no rows; exceeding any
+remaining limit fails and poisons the scan. Fixed Record Filter/Project scans
+have zero retained scratch. The
+[Indexed JIT regression test](../contrib/duckdb-ext/tests/indexed_jit.py)
+exercises this pruning and cumulative budgeting with the original four-field
+Lance 2.1 sidecar and multi-window integer inputs.
+
 ## Try a generated plan
 
 The bundled [quickstart](../assets/quickstart.substrait) is an L2S1

@@ -93,6 +93,7 @@ struct JitBindData : TableFunctionData {
     vector<LogicalType> input_types;
     vector<LogicalType> output_types;
     LoomRunLimits limits = DefaultJitLimits();
+    bool whole_input = false;
 
     unique_ptr<FunctionData> Copy() const override {
         auto result = make_uniq<JitBindData>();
@@ -100,6 +101,7 @@ struct JitBindData : TableFunctionData {
         result->input_types = input_types;
         result->output_types = output_types;
         result->limits = limits;
+        result->whole_input = whole_input;
         return std::move(result);
     }
 
@@ -108,7 +110,15 @@ struct JitBindData : TableFunctionData {
         return program == other.program && input_types == other.input_types && output_types == other.output_types &&
                limits.max_steps == other.limits.max_steps && limits.max_input_bytes == other.limits.max_input_bytes &&
                limits.max_output_cells == other.limits.max_output_cells &&
-               limits.max_output_bytes == other.limits.max_output_bytes;
+               limits.max_output_bytes == other.limits.max_output_bytes && whole_input == other.whole_input;
+    }
+};
+
+struct OwnedCArray {
+    ArrowArray array {};
+    ArrowSchema schema {};
+    ~OwnedCArray() {
+        loom_l2s1_free_carray(&array, &schema);
     }
 };
 
@@ -125,6 +135,11 @@ struct JitGlobalState : GlobalTableFunctionState {
     uint64_t published_input_rows = 0;
     uint64_t published_output_rows = 0;
     bool poisoned = false;
+    vector<uint8_t> buffered_input;
+    idx_t buffered_input_rows = 0;
+    unique_ptr<OwnedCArray> final_result;
+    idx_t final_result_offset = 0;
+    bool final_finished = false;
 
     void CheckActive() {
         if (poisoned) {
@@ -168,6 +183,37 @@ struct JitGlobalState : GlobalTableFunctionState {
         remaining_output_bytes -= usage.output_bytes;
     }
 
+    void AppendBufferedInput(const vector<uint8_t> &packed, idx_t rows) {
+        std::lock_guard<std::mutex> guard(mutex);
+        CheckActive();
+        if (rows > std::numeric_limits<idx_t>::max() - buffered_input_rows ||
+            packed.size() > buffered_input.max_size() - buffered_input.size()) {
+            poisoned = true;
+            throw OutOfRangeException("loom_jit[resource_limit/input_budget]: input size overflow");
+        }
+        buffered_input.insert(buffered_input.end(), packed.begin(), packed.end());
+        buffered_input_rows += rows;
+    }
+
+    LoomRunLimits RemainingLimits(uint64_t input_bytes) {
+        std::lock_guard<std::mutex> guard(mutex);
+        CheckActive();
+        return LoomRunLimits {
+            remaining_steps,
+            input_bytes,
+            remaining_output_cells,
+            remaining_output_bytes,
+            0,
+        };
+    }
+
+    void PublishFinal(idx_t input_rows, idx_t output_rows) {
+        std::lock_guard<std::mutex> guard(mutex);
+        CheckActive();
+        published_input_rows += input_rows;
+        published_output_rows += output_rows;
+    }
+
     void Publish(const JitUsage &reserved, const JitUsage &actual, idx_t input_rows, idx_t output_rows) {
         std::lock_guard<std::mutex> guard(mutex);
         CheckActive();
@@ -190,14 +236,6 @@ struct JitGlobalState : GlobalTableFunctionState {
     void Poison() {
         std::lock_guard<std::mutex> guard(mutex);
         poisoned = true;
-    }
-};
-
-struct OwnedCArray {
-    ArrowArray array {};
-    ArrowSchema schema {};
-    ~OwnedCArray() {
-        loom_l2s1_free_carray(&array, &schema);
     }
 };
 
@@ -241,6 +279,12 @@ unique_ptr<FunctionData> JitBind(ClientContext &, TableFunctionBindInput &input,
     if (!data->program->handle) {
         throw BinderException("loom_jit[plan]: %s", ErrorOrEmpty(loom_l2s1_last_error()));
     }
+    auto whole_input =
+        loom_duckdb_jit_needs_finalization(reinterpret_cast<const uint8_t *>(plan.data()), plan.size());
+    if (whole_input < 0) {
+        throw BinderException("loom_jit[plan]: invalid normalized plan");
+    }
+    data->whole_input = whole_input == 1;
 
     ArrowSchema schema {};
     std::unique_ptr<ArrowSchema, ReleaseSchema> schema_guard(&schema);
@@ -256,7 +300,8 @@ unique_ptr<FunctionData> JitBind(ClientContext &, TableFunctionBindInput &input,
             throw BinderException("loom_jit[schema]: missing result column");
         }
         LogicalType type;
-        if (!ArrowFormatToLogicalType(*schema.children[c], type) || type.id() != LogicalTypeId::INTEGER) {
+        if (!ArrowFormatToLogicalType(*schema.children[c], type) ||
+            (type.id() != LogicalTypeId::INTEGER && type.id() != LogicalTypeId::BIGINT)) {
             auto format = schema.children[c]->format;
             throw BinderException("loom_jit[schema]: unsupported Arrow format '%s'", format ? format : "");
         }
@@ -298,12 +343,14 @@ vector<uint8_t> PackInput(DataChunk &input) {
     return packed;
 }
 
-void ValidateResult(const OwnedCArray &result, idx_t input_rows, idx_t output_columns) {
+void ValidateResult(const OwnedCArray &result, const JitBindData &bind, idx_t input_rows) {
     auto &array = result.array;
     auto &schema = result.schema;
+    auto output_columns = bind.output_types.size();
+    auto max_output_rows = bind.whole_input ? MaxValue<idx_t>(input_rows, 1) : input_rows;
     if (!array.release || !schema.release || !schema.format || string(schema.format) != "+s" ||
         array.length < 0 || array.offset < 0 || array.null_count != 0 ||
-        static_cast<uint64_t>(array.length) > input_rows || array.n_children != schema.n_children ||
+        static_cast<uint64_t>(array.length) > max_output_rows || array.n_children != schema.n_children ||
         array.n_children != static_cast<int64_t>(output_columns) || !array.children || !schema.children ||
         array.n_buffers < 1 || !array.buffers) {
         throw InternalException("loom_jit returned an invalid Arrow struct result");
@@ -311,8 +358,9 @@ void ValidateResult(const OwnedCArray &result, idx_t input_rows, idx_t output_co
     for (idx_t c = 0; c < output_columns; c++) {
         auto child = array.children[c];
         auto child_schema = schema.children[c];
+        auto format = bind.output_types[c].id() == LogicalTypeId::INTEGER ? "i" : "l";
         if (!child || !child_schema || !child->release || !child_schema->release || !child_schema->format ||
-            string(child_schema->format) != "i" || child->n_children != 0 || child_schema->n_children != 0 ||
+            string(child_schema->format) != format || child->n_children != 0 || child_schema->n_children != 0 ||
             child->length < 0 || child->offset < 0 || child->offset > child->length ||
             child->null_count < -1 || child->null_count > child->length || child->n_buffers < 2 ||
             !child->buffers) {
@@ -326,8 +374,8 @@ void ValidateResult(const OwnedCArray &result, idx_t input_rows, idx_t output_co
     }
 }
 
-JitUsage RunJit(const JitBindData &bind, JitGlobalState &global, const vector<uint8_t> &input,
-                const JitUsage &reserved, idx_t input_rows, DataChunk &output) {
+unique_ptr<OwnedCArray> RunJit(const JitBindData &bind, JitGlobalState &global, const vector<uint8_t> &input,
+                               const JitUsage &reserved, idx_t input_rows, JitUsage &usage) {
     static const uint8_t empty_input = 0;
     auto bytes = input.empty() ? &empty_input : input.data();
     const LoomRunLimits limits {
@@ -337,11 +385,10 @@ JitUsage RunJit(const JitBindData &bind, JitGlobalState &global, const vector<ui
         reserved.output_bytes,
         0,
     };
-    OwnedCArray result;
-    JitUsage usage;
+    auto result = make_uniq<OwnedCArray>();
     LoomBackend actual = LOOM_BACKEND_INTERP;
     auto rc = loom_l2s1_run_carray_backend_usage(bind.program->handle, nullptr, bytes, input.size(),
-                                                 LOOM_BACKEND_JIT, &limits, &result.array, &result.schema,
+                                                 LOOM_BACKEND_JIT, &limits, &result->array, &result->schema,
                                                  &actual, &usage.steps, &usage.output_cells, &usage.output_bytes);
     if (rc != 0) {
         auto published = global.PublishedRows();
@@ -351,13 +398,51 @@ JitUsage RunJit(const JitBindData &bind, JitGlobalState &global, const vector<ui
     if (actual != LOOM_BACKEND_JIT) {
         throw InternalException("loom_jit explicit backend returned a different executor");
     }
-    ValidateResult(result, input_rows, output.ColumnCount());
-    auto count = static_cast<idx_t>(result.array.length);
+    ValidateResult(*result, bind, input_rows);
+    return result;
+}
+
+unique_ptr<OwnedCArray> RunBufferedJit(const JitBindData &bind, JitGlobalState &global,
+                                        const vector<uint8_t> &input, idx_t input_rows) {
+    static const uint8_t empty_input = 0;
+    auto bytes = input.empty() ? &empty_input : input.data();
+    auto limits = global.RemainingLimits(input.size());
+    auto result = make_uniq<OwnedCArray>();
+    LoomBackend actual = LOOM_BACKEND_INTERP;
+    auto rc = loom_l2s1_run_carray_backend(bind.program->handle, nullptr, bytes, input.size(), LOOM_BACKEND_JIT,
+                                           &limits, &result->array, &result->schema, &actual);
+    if (rc != 0) {
+        auto published = global.PublishedRows();
+        throw IOException("loom_jit[execution]: after %llu input rows and %llu output rows: %s",
+                          published.input, published.output, ErrorOrEmpty(loom_l2s1_last_error()));
+    }
+    if (actual != LOOM_BACKEND_JIT) {
+        throw InternalException("loom_jit explicit backend returned a different executor");
+    }
+    ValidateResult(*result, bind, input_rows);
+    return result;
+}
+
+unique_ptr<OwnedCArray> ReserveAndRun(const JitBindData &bind, JitGlobalState &global,
+                                      const vector<uint8_t> &input, idx_t input_rows, JitUsage &reserved,
+                                      JitUsage &actual) {
+    static const uint8_t empty_input = 0;
+    auto bytes = input.empty() ? &empty_input : input.data();
+    auto rc = loom_l2s1_usage_upper(bind.program->handle, nullptr, bytes, input.size(), LOOM_BACKEND_JIT,
+                                    &reserved.steps, &reserved.output_cells, &reserved.output_bytes);
+    if (rc != 0) {
+        throw IOException("loom_jit[preflight]: %s", ErrorOrEmpty(loom_l2s1_last_error()));
+    }
+    global.ReserveUsage(reserved);
+    return RunJit(bind, global, input, reserved, input_rows, actual);
+}
+
+void EmitResult(const JitBindData &bind, const OwnedCArray &result, idx_t offset, idx_t count, DataChunk &output) {
     for (idx_t c = 0; c < output.ColumnCount(); c++) {
-        FillVector(output.data[c], bind.output_types[c], result.array.children[c], result.array.offset, count);
+        FillVector(output.data[c], bind.output_types[c], result.array.children[c], result.array.offset + offset,
+                   count);
     }
     output.SetCardinality(count);
-    return usage;
 }
 
 OperatorResultType JitExecute(ExecutionContext &, TableFunctionInput &data, DataChunk &input, DataChunk &output) {
@@ -377,15 +462,15 @@ OperatorResultType JitExecute(ExecutionContext &, TableFunctionInput &data, Data
         auto chunk_bytes = input.size() * input.ColumnCount() * sizeof(int32_t);
         global.ReserveInput(chunk_bytes);
         auto packed = PackInput(input);
-        JitUsage reserved;
-        auto rc = loom_l2s1_usage_upper(bind.program->handle, nullptr, packed.data(), packed.size(),
-                                        LOOM_BACKEND_JIT, &reserved.steps, &reserved.output_cells,
-                                        &reserved.output_bytes);
-        if (rc != 0) {
-            throw IOException("loom_jit[preflight]: %s", ErrorOrEmpty(loom_l2s1_last_error()));
+        if (bind.whole_input) {
+            global.AppendBufferedInput(packed, input.size());
+            output.SetCardinality(0);
+            return OperatorResultType::NEED_MORE_INPUT;
         }
-        global.ReserveUsage(reserved);
-        auto actual = RunJit(bind, global, packed, reserved, input.size(), output);
+        JitUsage reserved;
+        JitUsage actual;
+        auto result = ReserveAndRun(bind, global, packed, input.size(), reserved, actual);
+        EmitResult(bind, *result, 0, result->array.length, output);
         global.Publish(reserved, actual, input.size(), output.size());
         return OperatorResultType::NEED_MORE_INPUT;
     } catch (...) {
@@ -394,9 +479,41 @@ OperatorResultType JitExecute(ExecutionContext &, TableFunctionInput &data, Data
     }
 }
 
-// Each input chunk is an independent row window. Rows returned for earlier
-// windows may be published before a later window fails; a failure poisons the
-// shared session and never selects the native SQL path.
+OperatorFinalizeResultType JitFinalize(ExecutionContext &, TableFunctionInput &data, DataChunk &output) {
+    auto &bind = data.bind_data->Cast<JitBindData>();
+    auto &global = data.global_state->Cast<JitGlobalState>();
+    if (!bind.whole_input || global.final_finished) {
+        output.SetCardinality(0);
+        return OperatorFinalizeResultType::FINISHED;
+    }
+    try {
+        if (output.ColumnCount() != bind.output_types.size()) {
+            throw InternalException("loom_jit schema changed during finalization");
+        }
+        if (!global.final_result) {
+            global.final_result =
+                RunBufferedJit(bind, global, global.buffered_input, global.buffered_input_rows);
+        }
+        auto &result = *global.final_result;
+        auto remaining = static_cast<idx_t>(result.array.length) - global.final_result_offset;
+        auto count = MinValue<idx_t>(remaining, STANDARD_VECTOR_SIZE);
+        EmitResult(bind, result, global.final_result_offset, count, output);
+        global.final_result_offset += count;
+        if (global.final_result_offset < static_cast<idx_t>(result.array.length)) {
+            return OperatorFinalizeResultType::HAVE_MORE_OUTPUT;
+        }
+        global.PublishFinal(global.buffered_input_rows, result.array.length);
+        global.final_finished = true;
+        return OperatorFinalizeResultType::FINISHED;
+    } catch (...) {
+        global.Poison();
+        throw;
+    }
+}
+
+// Row-window plans publish independent chunks. Aggregate, Sort and Fetch plans
+// retain input until finalization and publish only after complete JIT validation.
+// Neither path retries through native SQL after an execution failure.
 
 bool PreflightFallsBack(const uint8_t *plan_bytes, uintptr_t plan_len) {
     JitProgram probe;
@@ -413,10 +530,7 @@ bool PreflightFallsBack(const uint8_t *plan_bytes, uintptr_t plan_len) {
         return false;
     }
     auto message = ErrorOrEmpty(loom_l2s1_last_error());
-    if (rc == LOOM_L2S1_RUN_ERROR &&
-        (message.rfind("execute/backend_unavailable: capability/", 0) == 0 ||
-         (message.rfind("execute/backend_unavailable: ", 0) == 0 &&
-          message.find(": capability/") != string::npos))) {
+    if (rc == LOOM_L2S1_RUN_ERROR && message.rfind("execute/backend_unavailable: ", 0) == 0) {
         return true;
     }
     throw BinderException("loom_jit[preflight]: %s", message);
@@ -478,6 +592,7 @@ void RegisterLoomExecutionProvider(ExtensionLoader &loader) {
     TableFunction jit("__loom_jit", {LogicalType::TABLE, LogicalType::BLOB}, nullptr, JitBind, JitInitGlobal);
     RegisterLoomJitLimitParameters(jit);
     jit.in_out_function = JitExecute;
+    jit.in_out_function_final = JitFinalize;
     jit.projection_pushdown = false;
     jit.filter_pushdown = false;
     jit.filter_prune = false;

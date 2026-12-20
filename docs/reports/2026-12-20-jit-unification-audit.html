@@ -1,0 +1,309 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Loom JIT 统一走查报告 · 最终工作树 · 2026-12-20</title>
+<style>
+:root{--bg:#f4f7fb;--paper:#fff;--ink:#172033;--muted:#5c687c;--line:#dbe3ee;--blue:#175cd3;--blue-bg:#eaf2ff;--green:#067647;--green-bg:#e9f8f0;--amber:#a15c00;--amber-bg:#fff4dc;--red:#b42318;--red-bg:#fff0ee;--purple:#6941c6;--purple-bg:#f3efff;--gray:#596579;--gray-bg:#eef1f5;--code:#eef3f9}
+*{box-sizing:border-box}html{scroll-behavior:smooth;scroll-padding-top:18px}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.72 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif}a{color:var(--blue);text-decoration:none}a:hover{text-decoration:underline}code{font:12.5px/1.55 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;background:var(--code);border-radius:4px;padding:1px 4px;overflow-wrap:anywhere}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#101828;color:#e7edf7;padding:16px;border-radius:10px;font:12.5px/1.65 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}header{background:linear-gradient(135deg,#14213d,#194e91);color:#fff;padding:44px 28px 34px}header .wrap,main,nav .wrap{max-width:1440px;margin:auto}h1{font-size:31px;line-height:1.25;margin:0 0 12px}header p{max-width:1080px;margin:8px 0;color:#e0eaff}.meta{display:flex;flex-wrap:wrap;gap:8px 20px;margin-top:20px;font-size:13px;color:#dce8ff}nav{position:sticky;top:0;z-index:5;background:#fffffff2;border-bottom:1px solid var(--line);backdrop-filter:blur(8px)}nav .wrap{display:flex;gap:17px;overflow-x:auto;padding:11px 24px;white-space:nowrap;font-size:13px}main{padding:26px 24px 60px}section{background:var(--paper);border:1px solid var(--line);border-radius:14px;padding:25px;margin:0 0 22px;box-shadow:0 2px 8px #1b2a4108}h2{font-size:23px;line-height:1.35;margin:0 0 18px}h3{font-size:18px;line-height:1.4;margin:26px 0 10px}h4{font-size:15px;margin:20px 0 7px}p{margin:9px 0}.lead{font-size:17px;color:#344054}.muted,small{color:var(--muted)}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:13px}.card{border:1px solid var(--line);border-radius:11px;padding:15px;background:#fbfcfe}.card h3{font-size:15px;margin:0 0 6px}.card p{font-size:13px;margin:4px 0}.num{font-size:27px;font-weight:750;line-height:1.2}.tag{display:inline-block;border-radius:999px;padding:2px 9px;font-size:12px;font-weight:650;white-space:nowrap}.a{background:var(--green-bg);color:var(--green)}.b{background:var(--blue-bg);color:var(--blue)}.c{background:var(--amber-bg);color:var(--amber)}.d{background:var(--purple-bg);color:var(--purple)}.e{background:var(--gray-bg);color:var(--gray)}.p0{background:var(--red-bg);color:var(--red)}.p1{background:var(--amber-bg);color:var(--amber)}.p2{background:var(--blue-bg);color:var(--blue)}.pass{color:var(--green);font-weight:700}.fail{color:var(--red);font-weight:700}.pending{color:var(--amber);font-weight:700}.callout{border-left:4px solid var(--blue);background:var(--blue-bg);padding:13px 16px;border-radius:7px;margin:15px 0}.callout.warn{border-color:#dc8b00;background:var(--amber-bg)}.callout.danger{border-color:var(--red);background:var(--red-bg)}.callout.good{border-color:var(--green);background:var(--green-bg)}ul,ol{padding-left:23px}li{margin:5px 0}.tablewrap{overflow-x:auto;border:1px solid var(--line);border-radius:10px;margin:13px 0}table{border-collapse:collapse;width:100%;min-width:900px;background:#fff}th,td{text-align:left;vertical-align:top;padding:11px 12px;border-bottom:1px solid var(--line)}th{background:#f2f5f9;font-size:12px;color:#445168;position:sticky;top:0}td{font-size:13px}tr:last-child td{border-bottom:0}tbody tr:hover{background:#fafcff}.matrix td:nth-child(1){min-width:170px}.matrix td:nth-child(2){min-width:150px}.matrix td:nth-child(n+3){min-width:210px}.flow{display:grid;grid-template-columns:1fr 34px 1.25fr 34px 1.25fr 34px 1fr;align-items:stretch;gap:5px;margin:18px 0}.flowcol{display:flex;flex-direction:column;gap:9px}.node{border:1px solid #b9c8dc;border-radius:9px;padding:10px 12px;background:#f8fbff;font-size:12.5px}.node strong{display:block;font-size:13px}.node.core{border:2px solid var(--green);background:var(--green-bg)}.node.side{border-color:#e0ac49;background:var(--amber-bg)}.node.native{border-style:dashed;border-color:#9071ce;background:var(--purple-bg)}.arrow{display:flex;align-items:center;justify-content:center;color:#71809a;font-size:25px}.flowlabel{text-align:center;font-size:11px;color:var(--muted);margin-top:5px}.twocol{display:grid;grid-template-columns:1fr 1fr;gap:18px}.toc{columns:2;column-gap:35px}.checklist{list-style:none;padding-left:0}.checklist li{padding-left:24px;position:relative}.checklist li:before{content:"•";position:absolute;left:7px;color:var(--blue);font-weight:bold}.footer{color:var(--muted);font-size:12px;text-align:center;padding:12px}@media(max-width:980px){.flow{grid-template-columns:1fr}.arrow{transform:rotate(90deg);height:28px}.twocol{grid-template-columns:1fr}.toc{columns:1}section{padding:19px}header{padding:32px 22px}main{padding:18px 12px 45px}}@media print{body{background:#fff;font-size:11px}nav{display:none}header{background:#14213d!important;-webkit-print-color-adjust:exact;print-color-adjust:exact}section{box-shadow:none;break-inside:avoid}main{max-width:none;padding:12px}.tablewrap{overflow:visible}table{min-width:0;font-size:9px}th,td{padding:6px;font-size:9px}.flow{grid-template-columns:1fr 22px 1.25fr 22px 1.25fr 22px 1fr}a{color:inherit}}
+</style>
+</head>
+<body>
+<header><div class="wrap">
+<h1>Loom JIT 统一走查报告 <span style="font-size:16px;font-weight:500">最终工作树版</span></h1>
+<p class="lead" style="color:#f2f6ff">以 2026-12-20 最终当前工作树和重新执行的测试为准，回答“统一后还有哪些没统一”。覆盖 L2S1 relational / scalar / streaming、DuckDB provider、UDF、DecodeScan、Indexed/Lance、native fallback、Spark/pandas、portable runtime、physical MLIR、Arrow 交接与控制面。</p>
+<div class="meta"><span>最终复核：2026-12-20（Asia/Shanghai）</span><span>分支：<code style="background:#ffffff22;color:#fff">main</code></span><span>HEAD：<code style="background:#ffffff22;color:#fff">1ab69764631cbbb2358cbc216cb71d1cb7d57f7e</code></span><span>只改本 HTML；未改生产代码，未 commit</span></div>
+</div></header>
+<nav><div class="wrap">
+<a href="#summary">结论</a><a href="#taxonomy">分类</a><a href="#architecture">架构图</a><a href="#matrix">支持矩阵</a><a href="#details">路径详查</a><a href="#control">控制面</a><a href="#interop">Arrow/vector</a><a href="#gaps">真实限制</a><a href="#recommendations">P0/P1/P2</a><a href="#evidence">最终证据</a><a href="#deleted">已删除</a><a href="#method">范围与方法</a>
+</div></nav>
+<main>
+<section id="summary">
+<h2>1. 执行摘要</h2>
+<div class="callout good"><strong>共同 L2S1 主链已明显扩大：</strong>required INTEGER/BOOLEAN grouped aggregates、稳定 LLVM Sort/Fetch、空 RecordInput aggregate、真实 Lance 列裁剪和 <code>loom_scan_jit</code> 五维累计预算均已落地。DuckDB focused provider 为 <strong>30 comparisons = 25 L2S1_JIT + 5 计划期 NATIVE</strong>。</div>
+<div class="callout danger"><strong>统一仍未完成：</strong>DecodeScan 保留独立 C++ LLVM emitter；physical MLIR/LLVM 是独立 experimental pipeline，且当前 focused test 仍 SIGSEGV。TPC-H SF 0.01 虽 22/22 parity，实际 backend 为 <strong>0 JIT / 22 NATIVE</strong>。</div>
+<div class="grid">
+<div class="card"><div class="num" style="color:var(--green)">34</div><h3>L2S1 测试通过</h3><p>覆盖 grouped、多键、Sort/Fetch、空 RecordInput、cache、预算和 backend boundaries。</p></div>
+<div class="card"><div class="num" style="color:var(--green)">25 / 5</div><h3>DuckDB JIT / NATIVE</h3><p>30 组真实 native / loom_query / loom_plan 对比，含 aggregate、sort、fetch 和空输入。</p></div>
+<div class="card"><div class="num" style="color:var(--amber)">0 / 22</div><h3>TPC-H JIT / NATIVE</h3><p>22/22 parity；join、decimal、date 等未进入 provider JIT。</p></div>
+<div class="card"><div class="num" style="color:var(--red)">SIGSEGV</div><h3>Physical MLIR</h3><p>独立 AnyBlox physical JIT 测试仍直接崩溃，不能视为已验证。</p></div>
+</div>
+<h3>最终关键判断</h3>
+<ol>
+<li><strong>Grouped 与 Sort/Fetch 是真实 native 能力，不是 normalizer 假象。</strong>公共 JIT 生成 LLVM；provider 对 Aggregate/Sort/Fetch 保留完整输入并在 final callback 一次执行，空 global aggregate 返回一行，空 grouped 返回零行。</li>
+<li><strong>能力边界仍很窄。</strong>group key 必须 required INTEGER/BOOLEAN；provider 输入仍要求 non-null INTEGER，SUM、join、decimal、date 等按形状回 DuckDB native。公共 core 支持某算子不代表每个 adapter 都接受它。</li>
+<li><strong>Lance 裁剪不削弱验证。</strong>原四字段 sidecar 可只选择 required I32/I64 列打包，隐藏 F32/F64 不进入 JIT；open 仍校验整个 host identity、版本和 digest，引用不支持列会拒绝。</li>
+<li><strong>预算已跨窗口累计。</strong><code>loom_scan_jit</code> 暴露 steps/input bytes/output cells/output bytes/scratch bytes 五项可选总预算，按每窗口实际 usage 扣账；空窗口也消耗共享 steps。</li>
+<li><strong>排序和分组实现可审计但性能有限。</strong>Sort 是稳定相邻交换，最坏 O(n²)；group 在已创建组中线性 probe，最坏随 rows × groups 增长，并由 step budget 终止。</li>
+<li><strong>窗口失败没有回滚。</strong>row-window provider 与 <code>loom_scan_jit</code> 在后块 overflow/预算失败时，前块可能已发布；session poison，且不切换 native。Aggregate/Sort/Fetch 则在完整 JIT 成功后才发布。</li>
+</ol>
+</section>
+
+<section id="taxonomy">
+<h2>2. 分类口径与总览</h2>
+<p>按“实际执行语义由谁完成”分类。共享验证器、ORC helper 或静态库不等于共享执行内核。</p>
+<div class="tablewrap"><table>
+<thead><tr><th>分类</th><th>定义</th><th>最终当前路径</th></tr></thead>
+<tbody>
+<tr><td><span class="tag a">A · 已统一基础设施</span></td><td>Plan 经 L2S1 load/prepare，使用共同 emitter、ORC cache、执行结果和 backend identity。</td><td>Read/Filter/Project、global/grouped aggregate、Sort/Fetch、scalar、record streaming；共同 C ABI、Arrow IPC/C Data、RecordInput lowering。</td></tr>
+<tr><td><span class="tag b">B · 共同 L2S1 + 专用 adapter</span></td><td>执行来自 A，入口另有 Plan 规范化、host 输入或输出适配。</td><td>DuckDB provider、<code>loom_apply_jit</code>、<code>loom_scan_jit</code>、Spark NativeProgram/SparkPlanRunner；DuckDB native vector 复用低层 record/vector kernel。</td></tr>
+<tr><td><span class="tag c">C · 完全独立 / 遗留</span></td><td>独立执行器或 native-code lowering。</td><td>DecodeScan LLVM、普通 <code>loom_apply</code> C++ vector program、普通 Indexed/Lance reader、experimental physical MLIR/LLVM。</td></tr>
+<tr><td><span class="tag d">D · 明确 native fallback</span></td><td>宿主在计划期选择原生引擎，与执行失败后的重试区分。</td><td>DuckDB 原 SQL、Spark native、DecodeSQL 原递归 CTE、Rust DuckDb CLI 与 DuckDbNative adapter；pandas 继承 DuckDB provider。</td></tr>
+<tr><td><span class="tag e">E · 已删除路径</span></td><td>当前工作树相对 HEAD 删除，或兼容标签存在但 dispatch 拒绝。</td><td>旧 scalar JIT、旧 production Arrow semantic/native MLIR pipeline、Rust Interpreter 执行；physical benchmark interpreter 不在此类。</td></tr>
+</tbody></table></div>
+</section>
+
+<section id="architecture">
+<h2>3. 最终架构图：主链、adapter 与旁路</h2>
+<div class="flow" role="img" aria-label="最终 Loom 执行架构：共同 L2S1 支持 grouped 和 Sort Fetch，DecodeScan 与 physical MLIR 仍独立">
+<div class="flowcol">
+<div class="node"><strong>DuckDB SQL / pandas</strong><code>loom_query</code> / <code>loom_plan</code><br>Plan normalizer + chunk packer<br>25 focused JIT shapes</div>
+<div class="node"><strong>Scalar UDF</strong><code>loom_apply_jit</code><br>ExtendedExpression → placeholder VALUES Plan</div>
+<div class="node"><strong>Indexed / Lance</strong><code>loom_scan_jit</code><br>原 sidecar → required columns → RecordInput<br>五维累计 remaining budget</div>
+<div class="node"><strong>Spark</strong>Dataset → Substrait<br>NativeProgram / NativeStream<br>required grouped 已实际选择 LOOM_JIT</div>
+<div class="node"><strong>CLI / FFI</strong>L2S1 Plan / portable Program</div>
+</div>
+<div><div class="arrow">→</div><div class="flowlabel">专用<br>adapter</div></div>
+<div class="flowcol">
+<div class="node core"><strong>共同验证与 preflight</strong><code>substrait_l2core::Program</code><br><code>loom_sql::distribution::Program</code><br>canonical Plan、HostCatalog、OnceLock capability</div>
+<div class="node core"><strong>共同 L2S1 lowering</strong><code>jit::preflight / Emitter</code><br>Record / Variable / Scalar / Stream<br><code>group.rs</code>：required-key groups + linear probe<br><code>sort.rs</code>：stable O(n²) adjacent swaps + Fetch</div>
+<div class="node core"><strong>共同 ORC 与执行</strong><code>contrib/jit/loom_orc.hpp</code><br>thread-local 16-entry IR LRU<br>checked overflow、step/group/sort/output budgets<br>explicit JIT fail-closed</div>
+</div>
+<div><div class="arrow">→</div><div class="flowlabel">Cell<br>结果</div></div>
+<div class="flowcol">
+<div class="node"><strong>Rust / CLI</strong><code>Execution { rows, backend, cache_hit }</code><br>JSON / Arrow IPC</div>
+<div class="node"><strong>Arrow C Data</strong>RecordBatch → struct array<br>DuckDB FillVector / Java NativeArrowBatch</div>
+<div class="node"><strong>发布语义</strong>row windows：前块可先发布<br>whole-input final：成功后发布<br>record stream：EOF 后 Window + End</div>
+</div>
+</div>
+<div class="twocol">
+<div>
+<h3>仍然独立</h3>
+<div class="node side"><strong>DecodeScan / <code>loom_decode_sql</code></strong><br><code>loom_decode_verify</code> → <code>LoomDecodeJit::EmitKernel</code> → 独立 LLVM IR；共享 ORC helper，不经过 L2S1。最终 --jit suite 通过。</div>
+<div class="node side"><strong>普通 <code>loom_apply</code></strong><br><code>LoomUdfStep[]</code> + C++ DuckDB vector executor；不是 LLVM。</div>
+<div class="node side"><strong>普通 <code>loom_scan</code></strong><br>Rust <code>LoomIndex::read</code> 按列构造 Arrow ArrayData；保留更宽物理类型和布局。</div>
+<div class="node side"><strong>Physical MLIR/LLVM</strong><br>AnyBlox RunEnds/PackedStatus/Fsst3 闭合模板 + 独立 ExecutionEngine；focused JIT test 当前 SIGSEGV。</div>
+</div>
+<div>
+<h3>计划期 native fallback</h3>
+<div class="node native"><strong>DuckDB native</strong><br>normalization 或 JIT capability unsupported → <code>BindLoomSelect(native_sql)</code>。focused 5 组与 TPC-H 22 组均走此路径；执行错误不重试。</div>
+<div class="node native"><strong>Spark native</strong><br>AUTO 在转换/preflight 不支持时返回原 Dataset。required grouped 现已进入 LOOM_JIT；DOUBLE sort 仍 native。Java 17 完整 Maven gate 36/36 通过。</div>
+<div class="node native"><strong>DecodeSQL native</strong><br>CTE 不匹配、超预算或无 LLVM 时保留原 SELECT；匹配时替换递归源为独立 DecodeScan JIT。</div>
+<div class="node native"><strong>Portable ARM64 runtime</strong><br>只带 portable feature，可 inspect；JIT/DuckDB disabled，run 返回 backend_unavailable。</div>
+</div>
+</div>
+</section>
+
+<section id="matrix">
+<h2>4. 入口 / Plan / 编译 / cache / 执行 / 输出支持矩阵</h2>
+<div class="tablewrap"><table class="matrix">
+<thead><tr><th>入口与分类</th><th>Plan 与 preflight</th><th>编译与 cache</th><th>实际执行与 fallback</th><th>输出与 identity</th></tr></thead>
+<tbody>
+<tr><td><strong>L2S1 buffered relational</strong><br><span class="tag a">A</span></td><td>Read/Filter/Project；global 和 required INTEGER/BOOLEAN key grouped SUM/COUNT/MIN/MAX/AVG 子集；稳定 Sort/Fetch。</td><td>prepare 缓存 lowered Kernel；完整 IR 字符串的线程局部 16 项 LRU。</td><td>真实 LLVM group lookup、accumulator、相邻交换 sort 和 fetch。Auto=JIT-only；variable record 不接 grouped/post。</td><td>Cells + Backend::Jit/cache_hit。空 RecordInput global 一行、grouped 零行。</td></tr>
+<tr><td><strong>L2S1 scalar</strong><br><span class="tag a">A</span></td><td>一列 required BIGINT Project over VALUES；host 数值不进入 Plan。</td><td>共同 ScalarKernel 与 ORC cache。</td><td>host i64 slice → JIT；full signed domain、checked overflow。</td><td>host output slice；无 native fallback。</td></tr>
+<tr><td><strong>L2S1 streaming</strong><br><span class="tag a">A</span></td><td>RecordInput 上受支持的 global aggregate；<code>group_keys == 0</code> 且无 post/window。</td><td>共享 prepared kernel，跨 chunk 保留 accumulator。</td><td>任意分片重组，累计 steps/input/output；失败 poison；DuckDB 不接流。</td><td>EOF 成功才发布一个 Window + End。</td></tr>
+<tr><td><strong>DuckDB relational provider</strong><br><span class="tag b">B</span></td><td>required INTEGER NamedTable；Project/Filter、count/min/max global/grouped、required key、Sort/Fetch。</td><td>normalized Plan handle + 共同 kernel/ORC；preflight 不执行输入。</td><td>25 focused JIT。row window 按 chunk；Aggregate/Sort/Fetch 缓存全部 packed input，final 一次 JIT。5 focused NATIVE：SUM、join、DOUBLE 列/过滤/排序。</td><td>INTEGER/BIGINT C Data → DuckDB；actual JIT 检查；EXPLAIN L2S1_JIT 或原生计划。</td></tr>
+<tr><td><strong>TPC-H provider</strong><br><span class="tag d">D</span></td><td>22 个标准查询均生成并验证 bound Plan。</td><td>DuckDB native planner。</td><td>SF 0.01 22/22 native / loom_query / loom_plan parity；0 JIT / 22 NATIVE，join/decimal/date 等未覆盖。</td><td>原生 DuckDB rows/schema。</td></tr>
+<tr><td><strong><code>loom_apply_jit</code></strong><br><span class="tag b">B</span></td><td>ExtendedExpression 验证后规范化为 scalar Plan。</td><td>连接级 exact-bytes 32 项 cache + 共同 IR cache。</td><td>DuckDB flat/constant/dictionary/null run → ScalarKernel；不回普通 apply。</td><td>BIGINT vector；独立入口标识。</td></tr>
+<tr><td><strong><code>loom_scan_jit</code></strong><br><span class="tag b">B</span></td><td>原 Indexed read 与 execution Plan 匹配；required field analysis、remap 和 L2S1 preflight。</td><td>open 校验全部 host files/version/digest；共同 machine code。</td><td>原四字段 sidecar 可只打包 required I32/I64；hidden F32/F64 仍整体验证。Project/Filter；不支持列被引用则 code 7，无 native retry。</td><td>Cells → C Data → DuckDB；LOOM_SCAN_JIT/L2S1_JIT；五维实际 usage。</td></tr>
+<tr><td><strong>普通 <code>loom_scan</code></strong><br><span class="tag c">C</span></td><td>Indexed/FixedWidth sidecar；DecodeScan 另一分支。</td><td>无 L2S1 pipeline。</td><td><code>LoomIndex::read</code> 独立处理 plain/tail/FSST、nullable、float/string/list。</td><td>Arrow C Array per projected column → DuckDB。</td></tr>
+<tr><td><strong>DecodeScan</strong><br><span class="tag c">C</span></td><td><code>loom_decode_verify</code> + size/BLAKE3；bind 时读完整流。</td><td>独立 EmitRow/EmitKernel；每 handle LLJIT，共享 ORC helper，无 L2S1 cache。</td><td>独立 first/next recurrence；I8/U8/I16/I32、Previous、Add/Sub/Xor；<code>loom_scan_jit</code> 不接此路径。</td><td>直接 int32 output/scratch；EXPLAIN Decoder=LLVM JIT。</td></tr>
+<tr><td><strong>普通 <code>loom_apply</code></strong><br><span class="tag c">C</span></td><td>与 JIT 共用 validator，最多 16 个 LoomUdfStep。</td><td>独立 exact-bytes PlanCache。</td><td>C++ 逐指令 Unary/BinaryExecutor，checked i64。</td><td>BIGINT vector。</td></tr>
+<tr><td><strong>DuckDB native fallback</strong><br><span class="tag d">D</span></td><td>已验证并授权的原始 SQL。</td><td>DuckDB 自身 planner/cache。</td><td>仅计划期 unsupported 选择；执行错误不进入此路径。</td><td>原生 DuckDB result，无 L2S1_JIT 标签。</td></tr>
+<tr><td><strong>Rust DuckDb CLI</strong><br><span class="tag d">D</span></td><td>独立窄 profile：decoded/VALUES + global aggregate。</td><td>无 L2S1 cache；每次生成受限 SQL 并启动 host CLI。</td><td>Fold 在 Rust 中解释，DuckDB 执行 SQL；显式 backend。</td><td>JSON → Cells；Backend::DuckDb。</td></tr>
+<tr><td><strong>DuckDbNative C API</strong><br><span class="tag b">B/D</span></td><td>独立 global aggregate Plan；fixed Record/Fold。</td><td>Record fill 可复用共同 VectorKernel/ORC；聚合由 DuckDB。</td><td>宿主 DuckDB C API；无 JIT feature 时 Rust 逐字段读取。</td><td>vectors → Cells；Backend::DuckDbNative。</td></tr>
+<tr><td><strong>Spark NativeProgram</strong><br><span class="tag b">B</span></td><td>L2S1 whole-plan preflight，不 collect 输入。</td><td>共同 Program/kernel/ORC；Java 实例独立 handle。</td><td>NamedTable Java collect+pack；LocalFiles exact grant；显式 JIT 不 fallback。</td><td>Arrow IPC 或 C Data；backend enum。</td></tr>
+<tr><td><strong>SparkPlanRunner</strong><br><span class="tag b">B/D</span></td><td>Java converter 支持 Project/Filter/Aggregate/Sort。</td><td>AUTO 仅在转换/preflight 不支持时选 SPARK_NATIVE。</td><td>required grouped 实测 LOOM_JIT 且 rows 匹配；DOUBLE sort 仍 SPARK_NATIVE。真实 unsupported 类型继续验证 explicit JIT 拒绝，36/36 通过。</td><td>Arrow IPC/C Data → Java Rows → Dataset。</td></tr>
+<tr><td><strong>pandas ext</strong><br><span class="tag b">B/D</span></td><td>Python deferred Substrait producer；execute 走 loom_plan。</td><td>继承 DuckDB provider preflight。</td><td>required i32 filter/project JIT；join/group sum0/sort 等仍 native。最终 10 tests 通过。</td><td>DuckDB .df() → pandas。</td></tr>
+<tr><td><strong>Portable ARM64 runtime</strong><br><span class="tag a">A</span></td><td>无 frontend/JIT/DuckDB 的 portable-only build。</td><td>依赖树脚本禁止 LLVM、Arrow、parser、DuckDB。</td><td>inspect 可用；run 无 backend，明确 backend_unavailable。</td><td>inspect JSON；执行无输出。</td></tr>
+<tr><td><strong>Physical MLIR/LLVM</strong><br><span class="tag c">C</span></td><td>闭合 RunEnds/PackedStatus/Fsst3 模板。</td><td>独立 melior/ExecutionEngine 和 Encoding cache。</td><td>benchmark 专用 buffered/SIMD/direct-vector；当前 focused JIT test SIGSEGV。</td><td>raw buffers 或 DuckDB C API layout；非 L2S1 backend。</td></tr>
+</tbody></table></div>
+</section>
+
+<section id="details">
+<h2>5. 路径详查与代码依据</h2>
+<div class="twocol">
+<div>
+<h3>5.1 公共 grouped / Sort / Fetch</h3>
+<ul>
+<li><code>contrib/sql-ext/src/jit/group.rs</code>：native code 创建组并更新 accumulator；每行从 group 0 开始线性比较，显式消耗 group search steps，组数和 scratch 有界。</li>
+<li><code>contrib/sql-ext/src/jit/sort.rs:178-245</code>：outer/inner 双重循环与相邻交换，等 key 保持输入顺序；最坏 O(n²)，compare/swap 均计费。</li>
+<li><code>contrib/sql-ext/src/jit/mod.rs</code>：pipeline 支持 Aggregate、Sort、Fetch 和 post-projection；required INTEGER/BOOLEAN key，四种 null direction、多 key 和 global/grouped empty semantics。</li>
+<li><code>crates/substrait-l2core/tests/extended.rs</code>：独立 oracle、多键 grouped、cache rebinding、Sort/Fetch budgets、overflow、null ordering 和 empty inputs。</li>
+<li><code>crates/substrait-l2core/tests/l2s1.rs</code>：<code>fixed_record_empty_aggregates_finish_with_sql_semantics</code> 直接覆盖空 RecordInput。</li>
+</ul>
+<h3>5.2 DuckDB provider 的真实 30 组</h3>
+<p><code>execution_provider.py:93-145</code> 的 JIT shapes 包括 Project/Filter、global count/min/max、required grouped count/min/max、computed key、group + sort + fetch、独立 sort/fetch、5000 行和空输入。5 个计划期 NATIVE 是 SUM、join、DOUBLE amount 输出、DOUBLE filter、DOUBLE sort。</p>
+<p><code>loom_execution_provider.cpp</code> 将 row-window 与 whole-input 分开：前者逐 chunk reserve/run/publish，后者保留完整输入，final 用 remaining limits 执行一次并仅成功后发布。二者均验证 actual backend，execution error 不回 SQL。</p>
+<h3>5.3 原四字段 Lance sidecar</h3>
+<p><code>indexed_scan.rs:193-505</code> 递归分析表达式引用，计算 required columns、构造裁剪 RecordInput 并重映射字段。只有实际引用的 required I32/I64 plain fixed spans 进入 packed rows；隐藏不支持列不妨碍裁剪。</p>
+<p><code>LoomIndex::open</code> 仍逐一验证 plan.sources 的 canonical path、文件类型、长度和 BLAKE3，并检查 Lance head/version。测试明确验证 hidden F32/F64 与原文件 identity；把 F32/F64 放入执行表达式则拒绝。</p>
+</div>
+<div>
+<h3>5.4 五维窗口预算与发布</h3>
+<p><code>LoomIndexJitUsage</code> 返回 steps/input/output cells/output bytes/scratch。C++ <code>SidecarScanState</code> 持有 <code>jit_remaining</code> 和 mutex，每个窗口在锁内执行并调用 <code>ChargeScanJitUsage</code> 精确扣减，超限或错误 poison。</p>
+<p>前块输出已经交给 DuckDB 后，后块 overflow 或预算失败不会撤回前块；当前测试保留第二窗口 overflow、后续窗口预算耗尽、空窗口 steps、精确总预算和 zero retained scratch 的语义。</p>
+<h3>5.5 DecodeScan 仍是独立 emitter</h3>
+<p><code>loom_decode_jit.cpp</code> 直接生成 <code>loom_decode_rows</code>，有独立 PHI、cursor、previous 和 overflow。它未经过 <code>substrait_l2core::Program</code> 或共同 <code>jit::Kernel</code>。共享 <code>loom_orc.hpp</code> 只统一编译基础设施。</p>
+<p>共同 L2S1 Fold 形状不能直接替代 DecodeScan 的多读、Previous、Add/Sub/Xor 组合；迁移必须先完成 differential coverage。最终 <code>decode_sql.py --jit</code> 通过，说明独立路径可用，不说明已统一。</p>
+<h3>5.6 Spark / pandas / portable / physical</h3>
+<p>Spark 随 core 获得 grouped：Java 17 实测从 SPARK_NATIVE 变为 LOOM_JIT，且结果匹配；测试契约已更新，并用真实 unsupported 类型保留 explicit JIT fail-closed 验证，最终 Maven gate 36/36 通过。DOUBLE sort 仍 native。</p>
+<p>pandas 没有独立 executor，最终 10 tests 通过。portable-only 11 tests 通过，但没有在本次执行 ARM64/QEMU。physical 独立 JIT 测试收到 SIGSEGV；no-JIT physical interpreter 仍通过。</p>
+</div>
+</div>
+</section>
+
+<section id="control">
+<h2>6. Preflight / cache / limits / backend identity 控制面</h2>
+<div class="tablewrap"><table>
+<thead><tr><th>主题</th><th>最终已统一</th><th>残余边界</th></tr></thead>
+<tbody>
+<tr><td><strong>Preflight</strong></td><td>L2S1 prepare 不执行输入；provider、Spark、Indexed 在执行前检查 JIT。</td><td>DecodeScan bind 读取完整输入；各 adapter 仍有自己的 normalizer/capability 子集。</td></tr>
+<tr><td><strong>Kernel cache</strong></td><td>共同 ORC；prepared kernel OnceLock；IR 字符串 thread-local 16 项 LRU，不含输入指针/digest。</td><td>DecodeScan 每 handle 编译；physical Encoding cache；UDF 另有 32 项 bytes cache；跨线程机器码不共享。</td></tr>
+<tr><td><strong>Provider row windows</strong></td><td>跨 chunk remaining + reserve/actual publish，支持 jit_* 总预算。</td><td>前块可能已发布，后块失败 poison；不提供事务回滚。</td></tr>
+<tr><td><strong>Provider whole-input</strong></td><td>Aggregate/Sort/Fetch 在 final 用 remaining limits 一次执行，完整成功后发布。</td><td>此路径不使用 fixed Filter/Project 的 usage_upper 预约模型；执行 telemetry 形式与 row window 不同。</td></tr>
+<tr><td><strong><code>loom_scan_jit</code></strong></td><td>五项可选总预算；scan-owned remaining + mutex + 每窗口实际 usage 扣账；空窗口也计 steps。</td><td>前块发布语义同上；普通 native reader 是另一套窗口路径。</td></tr>
+<tr><td><strong>Scratch limits</strong></td><td>Indexed JIT 的 scratch_bytes 已返回并累计；group/sort 在 core 内有 materialization/step bounds。</td><td><code>substrait-l2core::RunLimits::portable</code> 仍未映射 max_scratch_bytes；public ABI 字段与内部 Limits 并非完全同构。</td></tr>
+<tr><td><strong>Backend identity</strong></td><td>FFI enum；DuckDB/Indexed 检查 actual JIT；Spark Provider 和 stream event；EXPLAIN L2S1_JIT。</td><td>普通 apply、DecodeScan、physical、DuckDbNative 仍各有字符串/独立 ABI，缺少统一 execution report。</td></tr>
+<tr><td><strong>Host grant / recheck</strong></td><td>每次 run 重新授权和 input 检查；Lance open 校验全部 source identity，不只是裁剪列。</td><td>DecodeScan 在 bind 持有完整输入副本，是 preflight 模型的明确例外。</td></tr>
+</tbody></table></div>
+</section>
+
+<section id="interop">
+<h2>7. Arrow C Data / vector 交接与复制边界</h2>
+<div class="tablewrap"><table>
+<thead><tr><th>链路</th><th>交接方式</th><th>实际复制 / 所有权</th></tr></thead>
+<tbody>
+<tr><td>DuckDB relational</td><td>UnifiedVectorFormat → packed i32 rows → JIT Cells → Arrow C Data → DuckDB vector</td><td>输入逐值打包；Cell→Arrow 新数组；FillVector 再复制。whole-input plan 还保留全部 packed input 到 final。</td></tr>
+<tr><td>Scalar UDF JIT</td><td>DuckDB int64 pointer → host slice → JIT output pointer</td><td>flat non-null 可直接用输入/输出指针，内部仍有 scratch；NULL 分 valid runs，dictionary flatten。</td></tr>
+<tr><td>Indexed JIT</td><td>selected column runs → packed rows → Cells → RecordBatch/C Data → DuckDB</td><td>只读所需 I32/I64 列，但仍有列转行与输出物化；隐藏列在 open 的 digest 验证中覆盖。</td></tr>
+<tr><td>普通 Indexed</td><td>Rust ArrayData → FFI_ArrowArray per column → DuckDB</td><td>Arrow buffers 由 FFI owner 管理，C++ guard release；DuckDB 再复制到 FlatVector/string heap。</td></tr>
+<tr><td>DecodeScan</td><td>完整 input Vec 自持，JIT 直接写 int32 output/scratch</td><td>不经过 Arrow C Data；bind 时已复制完整流。</td></tr>
+<tr><td>Spark IPC / C Data</td><td>RecordBatch → IPC byte[]，或 struct array/schema → Java C Data import</td><td>IPC 完整序列化；C Data 转移所有权并有 Java owner，之后仍可物化为 Rows。</td></tr>
+<tr><td>DuckDbNative VectorKernel</td><td>Record bytes → caller-owned DuckDB C API vectors</td><td>较低层直接 vector 输出，但聚合由 DuckDB，不是 L2S1 relational 输出链。</td></tr>
+</tbody></table></div>
+<div class="callout"><strong>结论：</strong>统一输出目前是 Cell/RecordBatch/C Data 适配层，不是端到端零拷贝。优化前应先记录每条链路的 allocation 和 copy 次数。</div>
+</section>
+
+<section id="gaps">
+<h2>8. 最终真实限制与风险</h2>
+<div class="tablewrap"><table>
+<thead><tr><th>ID / 优先级</th><th>限制</th><th>当前证据</th><th>影响</th></tr></thead>
+<tbody>
+<tr><td><strong>U1</strong> <span class="tag p0">P0</span></td><td>Physical MLIR SIGSEGV</td><td>focused <code>physical</code> JIT 测试运行 5 tests 时直接 signal 11。</td><td>独立 experimental native stack 未通过运行验证；默认 JIT feature 的发布证据不完整。</td></tr>
+<tr><td><strong>U2</strong> <span class="tag p0">P0</span></td><td>DecodeScan 第二套生产 LLVM emitter</td><td><code>LoomDecodeJit::EmitKernel</code> 独立 first/next lowering；--jit suite 通过。</td><td>统一目标仍有例外；preflight/cache/backend report/测试需要双份维护。</td></tr>
+<tr><td><strong>U4</strong> <span class="tag p1">P1</span></td><td>TPC-H 0 JIT</td><td>SF 0.01 22/22 parity，全部 NATIVE。</td><td>join/decimal/date 是主要覆盖缺口；不能把 DuckDB 全 SQL parity 宣称为 JIT coverage。</td></tr>
+<tr><td><strong>U5</strong> <span class="tag p1">P1</span></td><td>Sort O(n²)</td><td><code>sort.rs</code> outer/inner 相邻交换。</td><td>大输入或逆序数据成本高；max_steps/max_sort_rows 是必要保护。</td></tr>
+<tr><td><strong>U6</strong> <span class="tag p1">P1</span></td><td>Group 线性 probe</td><td><code>group.rs</code> 每行从首个组开始比较并扣 steps。</td><td>高基数输入最坏 rows × groups；5000 distinct groups 测试需提高 max_steps。</td></tr>
+<tr><td><strong>U7</strong> <span class="tag p1">P1</span></td><td>窗口失败已发布前块</td><td>provider chunk window 与 Indexed 第二窗口 overflow/预算测试。</td><td>调用方不能把查询失败理解为无任何输出；session poison，无 native retry。</td></tr>
+<tr><td><strong>U8</strong> <span class="tag p1">P1</span></td><td>adapter 能力不一致</td><td>core、DuckDB、Spark、pandas、Indexed 各有 normalizer 和类型限制。</td><td>公共新能力不会自动传播；SUM 在 core 与 provider 的形状也不同。</td></tr>
+<tr><td><strong>U9</strong> <span class="tag p1">P1</span></td><td>普通 scalar 与普通 Indexed 仍独立</td><td>C++ LoomUdfStep 和 Rust LoomIndex::read 保留。</td><td>两套 NULL/类型/窗口/性能行为；native 入口必须保持显式。</td></tr>
+<tr><td><strong>U10</strong> <span class="tag p2">P2</span></td><td>输出、cache 与 limits 观测不完全同构</td><td>多层 Cell/vector ABI、多个 cache；max_scratch_bytes 未映射进 portable Limits。</td><td>复制成本和 cold/warm 行为难比较；控制面字段需统一语义。</td></tr>
+</tbody></table></div>
+</section>
+
+<section id="recommendations">
+<h2>9. 最终建议：P0 / P1 / P2</h2>
+<h3><span class="tag p0">P0 · 发布与统一声明前</span></h3>
+<ol>
+<li><strong>定位并隔离 physical MLIR 崩溃。</strong>在同样 LLVM/MLIR 22 环境用最小 RunEnds/PackedStatus/Fsst3 用例区分 compiler、ExecutionEngine 与 ABI 问题；在修复前不要将 physical JIT 计入可用 backend 或全绿 gate。</li>
+<li><strong>为 DecodeScan 选择明确的迁移终点。</strong>若执行“no second LLVM pipeline”，先将多读、Previous、Add/Sub/Xor、window previous、overflow、digest 和 cache identity 接入共同 L2S1，再删除独立 EmitKernel；在完成前保留“独立路径”标识。</li>
+</ol>
+<h3><span class="tag p1">P1 · 覆盖与算法</span></h3>
+<ol>
+<li><strong>用端到端 backend counts 引导 TPC-H 覆盖。</strong>优先可组合的 join、decimal、date vertical slices，同时实现 normalization、preflight、limits、output mapping 和 differential tests；目标应包含非零 JIT 查询，而非只增加 native parity。</li>
+<li><strong>替换二次排序和线性组查找。</strong>引入有界稳定 merge sort 与 hash/group index，保持 null direction、首次组顺序、AVG 顺序、overflow 和精确 step accounting；以逆序和高基数数据做性能/预算对照。</li>
+<li><strong>把发布语义纳入公共合同。</strong>row-window 明确“失败前已发布块不可撤回”，whole-input final 明确“全部成功才发布”，record stream 保持 EOF-only；在 API 错误中保留已发布 input/output rows。</li>
+<li><strong>收敛 adapter capability。</strong>复用结构化 L2S1 support result，分别记录 core、normalizer、physical input 和 output 的限制；普通 <code>loom_apply</code> 与普通 Indexed reader 保持显式 native 或迁移到共同实现。</li>
+</ol>
+<h3><span class="tag p2">P2 · 性能与维护性</span></h3>
+<ol>
+<li><strong>减少 Cell 和 packed-input 复制。</strong>先测量，再评估共同 Arrow sink 或直接 vector ABI；whole-input final 的完整 packed input 纳入内存核算和性能报告。</li>
+<li><strong>统一 telemetry 与 limits 字段。</strong>报告 plan/IR identity、cache hit、actual backend、fallback reason、各窗口 usage；对齐 max_scratch_bytes 的 ABI、core Limits 与 Indexed usage 语义。</li>
+<li><strong>隔离 experimental physical feature。</strong>保留闭合模板和 differential tests，但避免与生产 L2S1 JIT 共用含混的 capability/文档声明。</li>
+</ol>
+</section>
+
+<section id="evidence">
+<h2>10. 最终真实测试证据与未验证项</h2>
+<div class="callout warn"><strong>证据口径：</strong>以下为本次针对最终工作树实际执行的命令与结果。中间编译错误和已修复的 Spark 旧断言已排除；仍存在的 physical SIGSEGV 如实保留。</div>
+<div class="tablewrap"><table>
+<thead><tr><th>命令 / 场景</th><th>最终结果</th><th>证明范围</th></tr></thead>
+<tbody>
+<tr><td><code>cargo test --release --locked -p substrait-l2core --features jit</code></td><td><span class="pass">34 passed</span><br>3 unit + 14 extended + 11 l2s1 + 3 schema + 3 streaming</td><td>required grouped、多键、Sort/Fetch、空 RecordInput、cache、budget、backend boundaries。</td></tr>
+<tr><td><code>cargo test --release --locked -p loom-duckdb</code></td><td><span class="pass">37 passed</span></td><td>最新 normalizer，包括 grouped/sort/fetch、zero-column count-star 和 native fallback。</td></tr>
+<tr><td><code>cargo test ... -p loom-sql --features jit --test jit --test record_jit --test backend_parity --test prepared</code></td><td><span class="pass">19 passed</span><br>7 jit + 6 record_jit + 6 prepared</td><td>共同 JIT、Sort row budget、Record rebind、overflow、preflight 和 grants。</td></tr>
+<tr><td><code>cargo test ... -p loom-ffi --test indexed_jit --features jit</code></td><td><span class="pass">10 passed</span></td><td>列裁剪、hidden hash、Lance version、五维窗口预算、空窗口 steps、overflow 无 fallback。</td></tr>
+<tr><td>重建 provider-jit 后运行 <code>execution_provider.py</code></td><td><span class="pass">30 comparisons：25 L2S1_JIT + 5 NATIVE</span></td><td>真实 DuckDB native / loom_query / loom_plan parity，含 aggregate/sort/fetch/empty/limits。</td></tr>
+<tr><td><code>execution_provider.py --tpch-only</code></td><td><span class="pass">22/22 parity</span><br><strong>L2S1_JIT=0，NATIVE=22</strong></td><td>TPC-H SF 0.01 全查询结果一致，同时证明 JIT 覆盖仍为零。</td></tr>
+<tr><td><code>indexed_jit.py</code> + provider-jit</td><td><span class="pass">全部通过</span></td><td>原四字段 Lance sidecar 选择 I32/I64，hidden F32/F64/整文件校验、跨窗口预算、external access。</td></tr>
+<tr><td><code>decode_sql.py --jit</code> + provider-jit</td><td><span class="pass">全部通过</span></td><td>foozip/subtract/xor、2201 rows、partition state、digest、bounds、overflow、native fallback。</td></tr>
+<tr><td><code>uv run --project contrib/pandas-ext python -m unittest discover ...</code></td><td><span class="pass">10 passed</span></td><td>pandas frontend、required i32 JIT、join/group/sort native、授权和 reuse。</td></tr>
+<tr><td><code>cargo test ... -p loom-ffi --no-default-features</code></td><td><span class="pass">90 passed</span></td><td>native sidecar、physical interpreter、no-JIT refusals；不证明 LLVM。</td></tr>
+<tr><td><code>cargo test ... -p loom-sql --no-default-features --features portable</code></td><td><span class="pass">11 passed</span></td><td>portable-only load/inspect/preflight/refusal；非 ARM64 实机证据。</td></tr>
+<tr><td>Java 17：<code>mvn -f contrib/spark-ext/pom.xml test</code></td><td><span class="pass">36/36 passed，0 skipped</span></td><td>NativeProgram/CArray/ArrowBatch/Stream、grouped LOOM_JIT parity、真实 unsupported 类型 fail-closed 全部通过。</td></tr>
+<tr><td><code>cargo test ... -p loom-ffi --features jit --test physical --test physical_duckdb</code></td><td><span class="fail">physical 进程 SIGSEGV</span></td><td>physical MLIR/LLVM 未通过运行验证。</td></tr>
+</tbody></table></div>
+<h3>仍未验证或限定范围</h3>
+<ul class="checklist">
+<li><strong>ARM64：</strong>portable host tests 通过；本次未构建/运行 ARM64 package，未运行 QEMU。</li>
+<li><strong>TPC-H：</strong>仅 SF 0.01；未跑 SF 0.1 或更大规模，且当前 22 查询全为 NATIVE。</li>
+<li><strong>Physical：</strong>no-JIT interpreter 通过，但 MLIR JIT/direct-vector 因 SIGSEGV 无通过证据。</li>
+<li><strong>Spark：</strong>Java 17 完整 Maven gate 已重跑并 36/36 通过；未覆盖多 executor 集群或 ARM64 Spark。</li>
+<li><strong>全工作区 / clippy / formatting：</strong><code>cargo check --locked --workspace --all-targets</code>、<code>cargo fmt --all -- --check</code> 和 <code>git diff --check</code> 已通过；未运行 clippy。</li>
+<li><strong>HTML：</strong>已通过静态结构、内部锚点和外部依赖校验，并在内置浏览器以窄视口实际渲染检查；无外部资源，可离线打开。</li>
+</ul>
+</section>
+
+<section id="deleted">
+<h2>11. 已删除路径与仍保留的兼容/实验代码</h2>
+<p>“删除”指当前工作树相对 HEAD 的未提交状态。最终快照约 74 个 tracked 文件变化，其中 30 个删除路径；HEAD 仍是 2026-12-19 的 <code>1ab6976</code>，能力与证据来自工作树。</p>
+<div class="twocol">
+<div>
+<h3>当前工作树已删除</h3>
+<ul>
+<li>旧 DuckDB scalar JIT：<code>loom_udf_jit.cpp/.hpp</code>，由 L2S1 ScalarProgram 取代。</li>
+<li>旧扩展私有 ORC：<code>contrib/duckdb-ext/loom_orc.hpp</code>，迁至 <code>contrib/jit/loom_orc.hpp</code>。</li>
+<li>旧 production Arrow semantic/native pipeline：<code>native_arrow_semantic.rs</code>、<code>production_native_lowering.rs</code>、<code>arrow_semantic*.rs</code>、<code>artifact_types.rs</code>、<code>runtime_abi.rs</code> 等。</li>
+<li>旧 FFI JIT backend/pipeline/report/toolchain：<code>crates/loom-ffi/src/jit/{backend,jit,pipeline,report,toolchain}.rs</code>。</li>
+<li>LoomDecode MLIR dialect/manifest 与对应 production/e2e/soak/toolchain tests。</li>
+<li>Rust Interpreter 执行：兼容标签仍存在，但 Query、prepare、stream 和 Spark Java 明确拒绝。</li>
+</ul>
+</div>
+<div>
+<h3>不能误报为已删除</h3>
+<ul>
+<li><code>loom-ffi/src/interp</code> 仍存在，承载 layout/model/FSST/physical 等代码。</li>
+<li><code>interp::physical::Program::interpret</code> 仍存在，服务 experimental benchmark。</li>
+<li><code>jit::physical</code> 的 MLIR/LLVM 与 DuckDB direct-vector kernels 仍存在，且当前 JIT test SIGSEGV。</li>
+<li>DecodeScan 独立 LLVM JIT 仍存在，只是共享 ORC helper。</li>
+<li>普通 <code>loom_apply</code> 和普通 <code>loom_scan</code> 仍是 native 入口。</li>
+<li>DuckDB/Spark native fallback 是明确产品行为，尤其 TPC-H 当前 22/22 全部依赖它。</li>
+</ul>
+</div>
+</div>
+</section>
+
+<section id="method">
+<h2>12. 范围、工作树与方法</h2>
+<div class="toc">
+<ul>
+<li>阅读 <code>AGENTS.md</code> 与 <code>.planning/quick/261220-expand-duckdb-jit/PLAN.md</code>。</li>
+<li>走查 L2S1 Program、portable prepare/runtime、JIT emitter/group/sort/engine/record/stream、scalar。</li>
+<li>走查 DuckDB binder、provider、UDF、DecodeScan、普通/JIT Indexed scan、Rust normalizer 与 host adapters。</li>
+<li>走查 Spark JNI/Java、SparkPlanRunner、pandas、Arrow C Data import/export。</li>
+<li>走查 portable packaging/CI、physical MLIR kernels 及实际引用方。</li>
+<li>用 <code>git status</code> / <code>git diff</code> 识别未提交修改与删除；未以 HEAD 代替工作树。</li>
+<li>重新构建 provider-jit 并执行 core、DuckDB、TPC-H、Lance、DecodeScan、Spark/pandas、portable 和 physical focused tests。</li>
+<li>只重写本 HTML；未修改生产代码，未创建额外交付笔记，未执行 git commit。</li>
+</ul>
+</div>
+<h3>快照说明</h3>
+<p>HEAD：<code>1ab6976 feat: add Spark and pandas execution provider paths</code>（2026-12-19 21:17:37 +0800）。最终复核日期：2026-12-20。工作树含大量未提交修改和 untracked 文件；本报告按最终磁盘内容与上述实际测试，不包含此前中间编译状态。</p>
+<p class="muted">代码行号以最终走查时内容为准。HTML 无外部 CSS、脚本、字体或图片依赖，可直接离线打开。</p>
+</section>
+<div class="footer">Loom JIT unification audit · final worktree review · 2026-12-20</div>
+</main>
+</body>
+</html>

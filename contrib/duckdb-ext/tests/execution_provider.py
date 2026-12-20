@@ -4,8 +4,9 @@
 # ///
 """Compare native DuckDB and the explicit L2S1 JIT execution provider.
 
-Each input chunk is an independent row window. Earlier rows may be published
-before a later window fails; execution errors never retry through native SQL.
+Scalar input chunks are independent row windows. Aggregate, Sort and Fetch
+plans consume all input and finish once through DuckDB's in-out final callback.
+Execution errors never retry through native SQL. Use --tpch for backend coverage.
 """
 
 import argparse
@@ -29,6 +30,7 @@ class Suite:
         self.work = work
         self.plans = 0
         self.comparisons = 0
+        self.backends = {"L2S1_JIT": 0, "NATIVE": 0}
 
     @staticmethod
     def query(sql, tables=("orders",), **limits):
@@ -50,8 +52,9 @@ class Suite:
             named += f", {name} := {value}"
         return f"SELECT * FROM loom_plan({quote(path)}, {named})"
 
-    def rows(self, statement):
-        result = self.con.execute(f"SELECT * FROM ({statement}) AS compared ORDER BY ALL")
+    def rows(self, statement, ordered=False):
+        order = "" if ordered else " ORDER BY ALL"
+        result = self.con.execute(f"SELECT * FROM ({statement}) AS compared{order}")
         names = tuple(column[0] for column in result.description)
         types = tuple(str(column[1]) for column in result.description)
         return names, types, result.fetchall()
@@ -59,14 +62,20 @@ class Suite:
     def explain(self, statement):
         return "\n".join(str(row) for row in self.con.execute("EXPLAIN " + statement).fetchall())
 
-    def compare(self, sql, tables=("orders",), jit=True):
+    def compare(self, sql, tables=("orders",), jit=True, ordered=None, **limits):
+        if ordered is None:
+            ordered = "ORDER BY" in sql.upper()
         path = self.export(sql)
-        expected = self.rows(sql)
-        for statement in (self.query(sql, tables), self.replay(path, tables)):
+        expected = self.rows(sql, ordered=ordered)
+        for statement in (
+            self.query(sql, tables, **limits),
+            self.replay(path, tables, **limits),
+        ):
             plan = self.explain(statement)
             assert ("L2S1_JIT" in plan) == jit, (statement, plan)
-            assert self.rows(statement) == expected, statement
+            assert self.rows(statement, ordered=ordered) == expected, statement
         self.comparisons += 1
+        self.backends["L2S1_JIT" if jit else "NATIVE"] += 1
 
     def rejected(self, statement, *fragments):
         try:
@@ -87,9 +96,44 @@ class Suite:
         self.compare("SELECT customer FROM orders WHERE customer > 100")
         self.con.execute("CREATE TEMP TABLE jit_empty(i INTEGER NOT NULL)")
         self.compare("SELECT i FROM jit_empty WHERE i >= 0", ("jit_empty",))
+        self.compare("SELECT COUNT(*) AS n FROM orders")
+        count_budget = self.query("SELECT COUNT(*) AS n FROM orders", jit_max_steps=1)
+        assert "L2S1_JIT" in self.explain(count_budget)
+        self.rejected(count_budget, "loom_jit[execution]", "resource_limit/step_budget")
+        self.compare("SELECT MIN(customer) AS lo, MAX(customer) AS hi FROM orders")
         self.compare(
-            "SELECT customer FROM orders WHERE customer > 1 ORDER BY customer", jit=False
+            "SELECT MIN(customer) AS lo FROM orders WHERE customer > 100 "
+            "ORDER BY lo NULLS FIRST"
         )
+        self.compare(
+            "SELECT MIN(customer) AS lo FROM orders WHERE customer > 100 "
+            "ORDER BY lo NULLS LAST"
+        )
+        self.compare("SELECT customer, COUNT(*) AS n FROM orders GROUP BY customer")
+        self.compare(
+            "SELECT customer + 1 AS k, COUNT(customer) AS n, MIN(customer) AS lo, "
+            "MAX(customer) AS hi FROM orders WHERE customer > 1 GROUP BY customer + 1"
+        )
+        self.compare("SELECT SUM(customer) AS total FROM orders", jit=False)
+        self.compare(
+            "SELECT customer, COUNT(*) AS n FROM orders GROUP BY customer ORDER BY customer"
+        )
+        self.compare(
+            "SELECT customer, COUNT(*) AS n FROM orders GROUP BY customer "
+            "ORDER BY n DESC NULLS LAST, customer ASC NULLS FIRST LIMIT 2 OFFSET 1"
+        )
+        self.compare("SELECT customer FROM orders WHERE customer > 1 ORDER BY customer")
+        self.compare(
+            "SELECT customer FROM orders WHERE customer > 0 "
+            "ORDER BY customer DESC NULLS LAST LIMIT 2 OFFSET 1"
+        )
+        self.compare(
+            "SELECT customer FROM orders ORDER BY customer ASC NULLS FIRST LIMIT 0"
+        )
+        self.compare(
+            "SELECT customer FROM orders ORDER BY customer DESC NULLS FIRST LIMIT 3 OFFSET 100"
+        )
+        self.compare("SELECT customer FROM orders LIMIT 3 OFFSET 2")
         self.compare(
             "SELECT o.customer FROM orders o JOIN customers c ON o.customer = c.id "
             "WHERE o.customer > 1",
@@ -98,6 +142,7 @@ class Suite:
         )
         self.compare("SELECT amount FROM orders WHERE customer > 1", jit=False)
         self.compare("SELECT customer FROM orders WHERE amount > 1", jit=False)
+        self.compare("SELECT customer FROM orders ORDER BY amount", jit=False)
 
         path = self.export(SUPPORTED)
         self.rejected(self.query(SUPPORTED, ()), "denied")
@@ -131,11 +176,49 @@ class Suite:
         self.con.execute("CREATE TEMP TABLE jit_numbers(i INTEGER NOT NULL)")
         self.con.execute("INSERT INTO jit_numbers SELECT i FROM range(5000) AS t(i)")
         self.compare("SELECT i FROM jit_numbers WHERE i >= 0", ("jit_numbers",))
+        self.compare(
+            "SELECT COUNT(*) AS n, MIN(i) AS lo, MAX(i) AS hi FROM jit_numbers",
+            ("jit_numbers",),
+        )
+        self.compare(
+            "SELECT i, COUNT(*) AS n FROM jit_numbers GROUP BY i",
+            ("jit_numbers",),
+            jit_max_steps=100_000_000,
+        )
+        self.compare(
+            "SELECT i FROM jit_numbers ORDER BY i DESC LIMIT 3000 OFFSET 100",
+            ("jit_numbers",),
+            jit_max_steps=100_000_000,
+        )
+        aggregate_overflow = "SELECT MIN(i + 2147483647) AS n FROM jit_numbers"
+        for statement in (
+            self.query(aggregate_overflow, ("jit_numbers",)),
+            self.replay(self.export(aggregate_overflow), ("jit_numbers",)),
+        ):
+            assert "L2S1_JIT" in self.explain(statement)
+            self.rejected(statement, "loom_jit[execution]", "overflow")
         self.con.execute("CREATE TEMP TABLE jit_pairs(a INTEGER NOT NULL, b INTEGER NOT NULL)")
         self.con.execute("INSERT INTO jit_pairs VALUES (1, 10), (2, 20), (3, -5)")
         self.compare(
             "SELECT a + b AS total FROM jit_pairs WHERE a > 0", ("jit_pairs",)
         )
+        self.compare(
+            "SELECT a, b FROM jit_pairs "
+            "ORDER BY a DESC NULLS LAST, b ASC NULLS FIRST LIMIT 2 OFFSET 1",
+            ("jit_pairs",),
+        )
+        sort_overflow = "SELECT i FROM jit_numbers ORDER BY i + 2147483647"
+        for statement in (
+            self.query(sort_overflow, ("jit_numbers",)),
+            self.replay(self.export(sort_overflow), ("jit_numbers",)),
+        ):
+            assert "L2S1_JIT" in self.explain(statement)
+            self.rejected(statement, "loom_jit[execution]", "overflow")
+        sort_budget = self.query(
+            "SELECT i FROM jit_numbers ORDER BY i", ("jit_numbers",), jit_max_steps=1
+        )
+        assert "L2S1_JIT" in self.explain(sort_budget)
+        self.rejected(sort_budget, "loom_jit[execution]", "resource_limit/step_budget")
 
         overflow = "SELECT customer + 2147483647 AS customer FROM orders WHERE customer > 1"
         overflow_path = self.export(overflow)
@@ -192,7 +275,48 @@ class Suite:
             "loom_jit[resource_limit/output_cells]",
             "after 1048576 input rows and 1048576 output rows",
         )
+        self.compare(
+            "SELECT COUNT(*) AS n, MIN(i) AS lo, MAX(i) AS hi FROM jit_empty",
+            ("jit_empty",),
+        )
+        self.compare("SELECT i, COUNT(*) AS n FROM jit_empty GROUP BY i", ("jit_empty",))
         assert self.rows(SUPPORTED) == native
+
+
+def tpch(suite, scale):
+    from audit import tpch_fixture
+
+    setup, queries, _, expected_reads = tpch_fixture()
+    suite.con.execute(setup)
+    suite.con.execute("SET threads=1")
+    suite.con.execute(f"CALL dbgen(sf={scale})")
+    counts = {"L2S1_JIT": 0, "NATIVE": 0}
+    for item in queries:
+        nr = item["query_nr"]
+        sql = item["query"].strip().rstrip(";")
+        tables = expected_reads[nr].split()
+        with suite.con.cursor() as isolated:
+            query_suite = Suite(isolated, suite.work)
+            query_suite.plans = nr
+            query_suite.con.execute("SET threads=1")
+            path = query_suite.export(sql)
+            expected = query_suite.rows(sql)
+            statements = (query_suite.query(sql, tables), query_suite.replay(path, tables))
+            plans = [query_suite.explain(statement) for statement in statements]
+            selected = ["L2S1_JIT" if "L2S1_JIT" in plan else "NATIVE" for plan in plans]
+            assert selected[0] == selected[1], (nr, selected)
+            backend = selected[0]
+            for statement in statements:
+                assert query_suite.rows(statement) == expected, (nr, statement)
+        counts[backend] += 1
+        suite.comparisons += 1
+        suite.backends[backend] += 1
+        print(f"Q{nr:02} backend={backend} parity=native/loom_query/loom_plan")
+    print(
+        f"TPC-H SF {scale}: L2S1_JIT={counts['L2S1_JIT']} "
+        f"NATIVE={counts['NATIVE']} total={sum(counts.values())}"
+    )
+    return counts
 
 
 if __name__ == "__main__":
@@ -203,6 +327,9 @@ if __name__ == "__main__":
         default=Path(__file__).resolve().parents[1]
         / "build/provider-jit/loom.duckdb_extension",
     )
+    parser.add_argument("--tpch", action="store_true", help="run and count all 22 TPC-H queries")
+    parser.add_argument("--tpch-only", action="store_true", help="skip the focused provider suite")
+    parser.add_argument("--scale", choices=("0.01", "0.1"), default="0.01")
     args = parser.parse_args()
     if sys.platform == "darwin":
         sys.setdlopenflags(sys.getdlopenflags() | os.RTLD_GLOBAL)
@@ -213,5 +340,11 @@ if __name__ == "__main__":
             connection.execute("LOAD " + quote(args.extension.resolve()))
             connection.execute((ROOT / "assets/plans/orders.sql").read_text())
             suite = Suite(connection, Path(directory))
-            suite.run()
-    print(f"PASS {suite.comparisons} native/loom_query/loom_plan execution-provider comparisons")
+            if not args.tpch_only:
+                suite.run()
+            if args.tpch or args.tpch_only:
+                tpch(suite, args.scale)
+    print(
+        f"PASS {suite.comparisons} native/loom_query/loom_plan execution-provider comparisons; "
+        f"L2S1_JIT={suite.backends['L2S1_JIT']} NATIVE={suite.backends['NATIVE']}"
+    )

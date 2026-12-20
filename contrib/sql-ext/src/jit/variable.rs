@@ -54,7 +54,11 @@ pub(super) fn scan(input: &Input, e: &mut Emitter) -> Result<(Layout, Vec<Slot>)
                 } else {
                     SlotType::Integer
                 };
-                fields.push(Slot { value, ty });
+                fields.push(Slot {
+                    value,
+                    ty,
+                    required: true,
+                });
             }
             continue;
         }
@@ -95,6 +99,7 @@ pub(super) fn scan(input: &Input, e: &mut Emitter) -> Result<(Layout, Vec<Slot>)
             fields.push(Slot {
                 value: String::new(),
                 ty: SlotType::SkippedBytes,
+                required: false,
             });
         }
     }

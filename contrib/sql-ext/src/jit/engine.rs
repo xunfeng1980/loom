@@ -69,6 +69,12 @@ pub(super) fn invoke(
     match (code, &kernel.layout) {
         (0, _) => {}
         (1, _) => bail!("JIT INTEGER overflow"),
+        (group::GROUP_LIMIT, _) if kernel.group_keys != 0 => {
+            bail!("group or materialization byte budget exceeded")
+        }
+        (group::STEP_LIMIT, _) if kernel.group_keys != 0 || kernel.post => {
+            bail!("step budget exceeded")
+        }
         (_, Layout::Records(layout)) => {
             record::failure(layout, code, offset + usize::try_from(out[0])?)?
         }

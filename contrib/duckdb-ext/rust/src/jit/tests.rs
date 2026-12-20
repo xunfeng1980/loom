@@ -75,12 +75,17 @@ fn root(plan: &Plan) -> &RelRoot {
     root
 }
 
-fn normalized(plan: &[u8]) -> Plan {
+fn normalized_wire(plan: &[u8]) -> Plan {
     assert!((1..=MAX_PLAN_BYTES).contains(&plan.len()));
     let decoded = Plan::decode(plan).unwrap();
     assert_eq!(decoded.encode_to_vec(), plan);
     assert_eq!(decoded.version.as_ref().unwrap().producer, PRODUCER);
     assert_eq!(decoded.expected_type_urls, [record::URL]);
+    decoded
+}
+
+fn normalized(plan: &[u8]) -> Plan {
+    let decoded = normalized_wire(plan);
     validate_portable_plan(plan).unwrap();
     decoded
 }
@@ -108,6 +113,10 @@ fn normalizes_customer_filter_project_and_prunes_input() {
     }));
     let (status, bytes, sql) = prepared(&source);
     assert_eq!(status, 0);
+    assert_eq!(
+        unsafe { loom_duckdb_jit_needs_finalization(bytes.as_ptr(), bytes.len()) },
+        0
+    );
     let plan = normalized(&bytes);
     let root = root(&plan);
     assert_eq!(root.names, ["customer"]);
@@ -281,6 +290,254 @@ fn nested_project_prunes_unused_overflow_and_remaps_sparse_outputs() {
 }
 
 #[test]
+fn normalizes_grouped_count_min_max_and_marks_whole_input_finalization() {
+    let source = audited(json!({
+        "names": ["k", "rows", "present", "low", "high"],
+        "types": ["INTEGER", "BIGINT", "BIGINT", "INTEGER", "INTEGER"],
+        "grants": ["temp.main.orders"],
+        "root": {
+            "op": "aggregate",
+            "input": {
+                "op": "filter",
+                "input": read("orders", &[("customer", false), ("unused", false)]),
+                "condition": call("gt", "BOOLEAN", vec![col(0), int(0)]),
+            },
+            "groups": [call("add", "INTEGER", vec![col(0), int(1)])],
+            "measures": [
+                {"op": "measure", "name": "count_star", "ty": "BIGINT", "distinct": false, "args": []},
+                {"op": "measure", "name": "count", "ty": "BIGINT", "distinct": false, "args": [col(0)]},
+                {"op": "measure", "name": "min", "ty": "INTEGER", "distinct": false, "args": [col(0)]},
+                {"op": "measure", "name": "max", "ty": "INTEGER", "distinct": false, "args": [col(0)]},
+            ],
+        },
+    }));
+    let (status, bytes, sql) = prepared(&source);
+    assert_eq!(status, 0);
+    assert_eq!(
+        unsafe { loom_duckdb_jit_needs_finalization(bytes.as_ptr(), bytes.len()) },
+        1
+    );
+    let plan = normalized(&bytes);
+    let Some(RelType::Aggregate(aggregate)) = &root(&plan).input.as_ref().unwrap().rel_type else {
+        panic!("expected aggregate")
+    };
+    assert_eq!(aggregate.grouping_expressions.len(), 1);
+    assert_eq!(aggregate.groupings.len(), 1);
+    assert_eq!(aggregate.groupings[0].expression_references, [0]);
+    assert_eq!(aggregate.measures.len(), 4);
+    let Some(EmitKind::Emit(emit)) = &aggregate.common.as_ref().unwrap().emit_kind else {
+        panic!("expected aggregate emit")
+    };
+    assert_eq!(emit.output_mapping, [0, 1, 2, 3, 4]);
+    let signatures = aggregate
+        .measures
+        .iter()
+        .map(|measure| {
+            let function = measure.measure.as_ref().unwrap();
+            function_definition(&plan, function.function_reference).unwrap()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        signatures,
+        [
+            ("aggregate_generic", "count:"),
+            ("aggregate_generic", "count:any"),
+            ("arithmetic", "min:i32"),
+            ("arithmetic", "max:i32"),
+        ]
+    );
+    assert_eq!(
+        aggregate.measures[2].measure.as_ref().unwrap().output_type,
+        Some(ScalarType::Integer.nullable())
+    );
+    let Some(RelType::Filter(filter)) = &aggregate.input.as_ref().unwrap().rel_type else {
+        panic!("expected filtered aggregate input")
+    };
+    let Some(RelType::Read(read)) = &filter.input.as_ref().unwrap().rel_type else {
+        panic!("expected pruned record read")
+    };
+    assert_eq!(read.base_schema.as_ref().unwrap().names, ["customer"]);
+    assert!(!sql.contains("unused"));
+}
+
+#[test]
+fn zero_column_count_star_uses_a_dummy_input_and_collapses_identity_project() {
+    let source = audited(json!({
+        "names": ["rows"],
+        "types": ["BIGINT"],
+        "grants": ["temp.main.orders"],
+        "root": {
+            "op": "project",
+            "input": {
+                "op": "aggregate",
+                "input": read("orders", &[]),
+                "groups": [],
+                "measures": [{
+                    "op": "measure", "name": "count_star", "ty": "BIGINT", "distinct": false, "args": []
+                }],
+            },
+            "exprs": [col(0)],
+        },
+    }));
+    let (status, bytes, sql) = prepared(&source);
+    assert_eq!(status, 0);
+    let plan = normalized(&bytes);
+    let Some(RelType::Aggregate(aggregate)) = &root(&plan).input.as_ref().unwrap().rel_type else {
+        panic!("expected aggregate without an identity project")
+    };
+    assert!(aggregate.grouping_expressions.is_empty());
+    assert!(aggregate.groupings.is_empty());
+    let Some(RelType::Read(read)) = &aggregate.input.as_ref().unwrap().rel_type else {
+        panic!("expected dummy record read")
+    };
+    assert_eq!(read.base_schema.as_ref().unwrap().names, ["__loom_count"]);
+    let Some(EmitKind::Emit(emit)) = &aggregate.common.as_ref().unwrap().emit_kind else {
+        panic!("expected aggregate emit")
+    };
+    assert_eq!(emit.output_mapping, [0]);
+    assert!(sql.contains("0") && sql.contains("__loom_count"));
+}
+
+#[test]
+fn normalizes_multi_key_sort_and_fetch_without_executing_target() {
+    let source = audited(json!({
+        "names": ["customer"],
+        "types": ["INTEGER"],
+        "grants": ["temp.main.orders"],
+        "root": {
+            "op": "fetch",
+            "input": {
+                "op": "sort",
+                "input": {
+                    "op": "project",
+                    "input": {
+                        "op": "filter",
+                        "input": read("orders", &[("customer", false), ("unused", false)]),
+                        "condition": call("gt", "BOOLEAN", vec![col(0), int(0)]),
+                    },
+                    "exprs": [col(0)],
+                },
+                "keys": [
+                    {"expr": col(0), "asc": false, "nulls_first": false},
+                    {"expr": call("add", "INTEGER", vec![col(0), int(1)]), "asc": true, "nulls_first": true},
+                ],
+            },
+            "count": 2,
+            "offset": 1,
+        },
+    }));
+    let prepared = prepare_without_target_check(&source).unwrap().unwrap();
+    assert_eq!(
+        unsafe { loom_duckdb_jit_needs_finalization(prepared.plan.as_ptr(), prepared.plan.len()) },
+        1
+    );
+    let plan = normalized_wire(&prepared.plan);
+    let Some(RelType::Fetch(fetch)) = &root(&plan).input.as_ref().unwrap().rel_type else {
+        panic!("expected fetch")
+    };
+    assert_eq!(
+        fetch.count_expr.as_deref().and_then(bare_bigint_literal),
+        Some(2)
+    );
+    assert_eq!(
+        fetch.offset_expr.as_deref().and_then(bare_bigint_literal),
+        Some(1)
+    );
+    let Some(RelType::Project(post)) = &fetch.input.as_ref().unwrap().rel_type else {
+        panic!("expected post-sort projection")
+    };
+    assert_eq!(post.expressions.len(), 1);
+    assert_eq!(direct_field(&post.expressions[0]), Some(0));
+    let Some(RelType::Sort(sort)) = &post.input.as_ref().unwrap().rel_type else {
+        panic!("expected sort")
+    };
+    assert_eq!(sort.sorts.len(), 2);
+    assert_eq!(
+        sort.sorts[0].sort_kind,
+        Some(SortKind::Direction(SortDirection::DescNullsLast as i32))
+    );
+    assert_eq!(
+        sort.sorts[1].sort_kind,
+        Some(SortKind::Direction(SortDirection::AscNullsFirst as i32))
+    );
+    assert_eq!(direct_field(sort.sorts[1].expr.as_ref().unwrap()), Some(1));
+    let Some(RelType::Project(helper)) = &sort.input.as_ref().unwrap().rel_type else {
+        panic!("expected helper project below sort")
+    };
+    assert_eq!(helper.expressions.len(), 2);
+    assert!(matches!(
+        helper.expressions[1].rex_type,
+        Some(RexType::ScalarFunction(_))
+    ));
+    let Some(RelType::Project(project)) = &helper.input.as_ref().unwrap().rel_type else {
+        panic!("expected project below helper")
+    };
+    let Some(RelType::Filter(filter)) = &project.input.as_ref().unwrap().rel_type else {
+        panic!("expected filter below project")
+    };
+    let Some(RelType::Read(read)) = &filter.input.as_ref().unwrap().rel_type else {
+        panic!("expected pruned read")
+    };
+    assert_eq!(read.base_schema.as_ref().unwrap().names, ["customer"]);
+}
+
+#[test]
+fn normalizes_grouped_sort_fetch_and_collapses_identity_project() {
+    let source = audited(json!({
+        "names": ["customer", "rows"],
+        "types": ["INTEGER", "BIGINT"],
+        "grants": ["temp.main.orders"],
+        "root": {
+            "op": "fetch",
+            "input": {
+                "op": "sort",
+                "input": {
+                    "op": "project",
+                    "input": {
+                        "op": "aggregate",
+                        "input": read("orders", &[("customer", false)]),
+                        "groups": [col(0)],
+                        "measures": [{
+                            "op": "measure", "name": "count_star", "ty": "BIGINT", "distinct": false, "args": []
+                        }],
+                    },
+                    "exprs": [col(0), col(1)],
+                },
+                "keys": [
+                    {"expr": col(1), "asc": false, "nulls_first": true},
+                    {"expr": col(0), "asc": true, "nulls_first": false},
+                ],
+            },
+            "count": 3,
+            "offset": 1,
+        },
+    }));
+    let prepared = prepare_without_target_check(&source).unwrap().unwrap();
+    let plan = normalized_wire(&prepared.plan);
+    let Some(RelType::Fetch(fetch)) = &root(&plan).input.as_ref().unwrap().rel_type else {
+        panic!("expected fetch")
+    };
+    let Some(RelType::Sort(sort)) = &fetch.input.as_ref().unwrap().rel_type else {
+        panic!("expected sort")
+    };
+    assert_eq!(
+        sort.sorts[0].sort_kind,
+        Some(SortKind::Direction(SortDirection::DescNullsFirst as i32))
+    );
+    assert_eq!(
+        sort.sorts[1].sort_kind,
+        Some(SortKind::Direction(SortDirection::AscNullsLast as i32))
+    );
+    assert_eq!(direct_field(sort.sorts[0].expr.as_ref().unwrap()), Some(1));
+    assert_eq!(direct_field(sort.sorts[1].expr.as_ref().unwrap()), Some(0));
+    let Some(RelType::Aggregate(aggregate)) = &sort.input.as_ref().unwrap().rel_type else {
+        panic!("expected aggregate below sort")
+    };
+    assert_eq!(aggregate.grouping_expressions.len(), 1);
+    assert_eq!(aggregate.measures.len(), 1);
+}
+
+#[test]
 fn aggregate_join_and_nullable_plans_fall_back() {
     let sum = audited(json!({
         "names": ["total"],
@@ -300,6 +557,21 @@ fn aggregate_join_and_nullable_plans_fall_back() {
         },
     }));
     assert_eq!(prepared(&sum).0, 1);
+
+    let distinct = audited(json!({
+        "names": ["customer", "rows"],
+        "types": ["INTEGER", "BIGINT"],
+        "grants": ["temp.main.orders"],
+        "root": {
+            "op": "aggregate",
+            "input": read("orders", &[("customer", false)]),
+            "groups": [col(0)],
+            "measures": [{
+                "op": "measure", "name": "count", "ty": "BIGINT", "distinct": true, "args": [col(0)]
+            }],
+        },
+    }));
+    assert_eq!(prepared(&distinct).0, 1);
 
     let join = audited(json!({
         "names": ["order_id", "customer_id"],
@@ -334,7 +606,9 @@ fn ffi_rejects_null_and_unverified_inputs() {
         assert_eq!(loom_duckdb_jit_prepare(ptr::null(), 0, ptr::null_mut()), 2);
         assert_eq!(loom_duckdb_jit_prepare(ptr::null(), 0, &mut out), 2);
         assert!(out.bytes.is_null() && out.text.is_null());
+        assert_eq!(loom_duckdb_jit_needs_finalization(ptr::null(), 0), -1);
         let invalid = [0xff];
+        assert_eq!(loom_duckdb_jit_needs_finalization(invalid.as_ptr(), 1), -1);
         assert_eq!(loom_duckdb_jit_prepare(invalid.as_ptr(), 1, &mut out), 2);
         assert!(out.bytes.is_null() && out.text.is_null());
         assert_eq!(

@@ -2,17 +2,15 @@
 name = "loom-ffi"
 version = "0.1.0"
 edition = "2021"
-description = "Loom sidecar and L2S1 FFI — staticlib/cdylib, Arrow IPC materialization, and optional melior/LLVM/JIT backend"
+description = "Loom sidecar and L2S1 FFI — staticlib/cdylib, Arrow IPC materialization, and optional LLVM JIT backends"
 
 [lib]
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [features]
-# `jit` pulls in melior/LLVM (the offline JIT verification backend). On by
-# default so the full test suite exercises the JIT differential checks. The
-# DuckDB sidecar extension builds with `--no-default-features` so the staticlib
-# it links carries no LLVM symbols (the extension only needs the interp decode
-# path). See contrib/duckdb-ext/CMakeLists.txt.
+# `jit` enables L2S1 LLVM execution and the physical MLIR kernels used by the
+# decoder benchmarks. The DuckDB sidecar extension builds with
+# `--no-default-features` so its staticlib carries no LLVM symbols.
 default = ["jit"]
 jit = ["dep:melior", "substrait-l2core/jit"]
 
@@ -51,40 +49,3 @@ cbindgen = { workspace = true }
 tempfile = { workspace = true }
 arrow-array = { workspace = true }
 arrow-schema = { workspace = true }
-
-# These integration targets import modules compiled only with the jit feature.
-[[test]]
-name = "decode_dialect_manifest"
-required-features = ["jit"]
-
-[[test]]
-name = "native_arrow_semantic_shape_disable"
-required-features = ["jit"]
-
-[[test]]
-name = "production_arrow_semantic_jit"
-required-features = ["jit"]
-
-[[test]]
-name = "production_arrow_semantic_route"
-required-features = ["jit"]
-
-[[test]]
-name = "production_arrow_semantic_soak"
-required-features = ["jit"]
-
-[[test]]
-name = "production_backend_contract"
-required-features = ["jit"]
-
-[[test]]
-name = "production_backend_pipeline"
-required-features = ["jit"]
-
-[[test]]
-name = "production_pipeline"
-required-features = ["jit"]
-
-[[test]]
-name = "toolchain"
-required-features = ["jit"]

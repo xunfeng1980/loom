@@ -83,7 +83,6 @@ if(LOOM_UDF_JIT)
     endif()
     message(STATUS "Loom scalar JIT: ${llvm_library}")
     target_sources(loom_loadable_extension PRIVATE
-        loom_udf_jit.cpp
         loom_decode_jit.cpp
         loom_execution_provider.cpp
     )

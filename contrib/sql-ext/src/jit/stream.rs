@@ -18,7 +18,10 @@ pub(crate) struct Stream<'a> {
 
 impl Kernel {
     pub(crate) fn supports_streaming(&self) -> bool {
-        self.aggregate && matches!(self.layout, Layout::Records(_) | Layout::Variable(_))
+        self.aggregate
+            && !self.post
+            && self.group_keys == 0
+            && matches!(self.layout, Layout::Records(_) | Layout::Variable(_))
     }
 }
 

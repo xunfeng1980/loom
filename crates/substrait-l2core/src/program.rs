@@ -1106,10 +1106,15 @@ fn inspect_relation(rel: Option<&Rel>) -> Result<Source> {
                     Error::validate("invalid_relation", "SortRel is missing its input")
                 })?;
             }
+            Some(RelType::Fetch(fetch)) => {
+                current = fetch.input.as_deref().ok_or_else(|| {
+                    Error::validate("invalid_relation", "FetchRel is missing its input")
+                })?;
+            }
             Some(_) => {
                 return Err(Error::validate(
                     "unsupported_relation",
-                    "L2S1 accepts only ReadRel, ProjectRel, FilterRel, AggregateRel and SortRel",
+                    "L2S1 accepts only ReadRel, ProjectRel, FilterRel, AggregateRel, SortRel and FetchRel",
                 ))
             }
             None => {
@@ -1320,6 +1325,7 @@ fn retained_state(rel: Option<&Rel>) -> Option<bool> {
         RelType::Aggregate(_) | RelType::Sort(_) => Some(true),
         RelType::Filter(filter) => retained_state(filter.input.as_deref()),
         RelType::Project(project) => retained_state(project.input.as_deref()),
+        RelType::Fetch(fetch) => retained_state(fetch.input.as_deref()),
         _ => None,
     }
 }
@@ -1335,6 +1341,7 @@ fn global_aggregate(rel: Option<&Rel>) -> Option<bool> {
         RelType::Filter(filter) => global_aggregate(filter.input.as_deref()),
         RelType::Project(project) => global_aggregate(project.input.as_deref()),
         RelType::Sort(sort) => global_aggregate(sort.input.as_deref()),
+        RelType::Fetch(fetch) => global_aggregate(fetch.input.as_deref()),
         _ => None,
     }
 }

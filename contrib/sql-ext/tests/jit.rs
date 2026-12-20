@@ -34,7 +34,12 @@ fn standalone_pipelines_match() {
         "SELECT sum(x) FROM (VALUES (2147483647),(2147483647)) AS t(x)",
         "SELECT avg(x), avg(y), count(*) FROM (VALUES(1,NULL),(NULL,3),(2,9)) AS t(x,y)",
         "SELECT avg(x) FROM (VALUES(1),(2)) AS t(x) WHERE FALSE",
-        "SELECT TRUE IS NULL, NOT NULL, NULL IS NOT NULL"
+        "SELECT TRUE IS NULL, NOT NULL, NULL IS NOT NULL",
+        "SELECT 5 ORDER BY 1 LIMIT 1",
+        "SELECT x FROM (VALUES(2),(NULL),(1),(2)) AS t(x) ORDER BY x ASC NULLS FIRST LIMIT 3",
+        "SELECT x FROM (VALUES(2),(NULL),(1),(2)) AS t(x) ORDER BY x DESC NULLS LAST LIMIT 2",
+        "SELECT x FROM (VALUES(2),(NULL),(1),(2)) AS t(x) WHERE x IS NOT NULL ORDER BY x LIMIT 2",
+        "SELECT x, avg(x) AS a FROM (VALUES(2),(1),(2)) AS t(x) GROUP BY x ORDER BY a DESC LIMIT 1"
     ]{compare(sql,None)}
     for a in ["TRUE", "FALSE", "NULL"] {
         for b in ["TRUE", "FALSE", "NULL"] {
@@ -128,12 +133,31 @@ fn overflow_and_resource_limits_do_not_retry() {
         }
     }
 }
+
+#[test]
+fn native_sort_has_an_independent_row_budget() {
+    let q = compile("SELECT x FROM (VALUES(3),(1),(2)) AS t(x) ORDER BY x", None).unwrap();
+    let error = q
+        .run(
+            Backend::Jit,
+            &Limits {
+                max_sort_rows: 2,
+                ..Limits::default()
+            },
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("sort row budget"), "{error}");
+    assert_eq!(
+        json!(q.run(Backend::Jit, &Limits::default()).unwrap().rows),
+        json!([[1], [2], [3]])
+    );
+}
+
 #[test]
 fn auto_rejects_other_verified_plans_without_fallback() {
     for sql in [
         include_str!("../examples/report.sql"),
         "SELECT 2147483648",
-        "SELECT 5 ORDER BY 1 LIMIT 1",
         "SELECT avg(x) FROM (VALUES(1.5),(2.5)) AS t(x)",
     ] {
         let q = compile(sql, None).unwrap();

@@ -1,7 +1,7 @@
 // loom_extension.cpp — Loom DuckDB extension
 //
 // Exports: loom_duckdb_cpp_init (via DUCKDB_CPP_EXTENSION_ENTRY macro)
-// Registers loom_plan, loom_compile, loom_query, loom_scan, loom_apply, the SQL service controls and optionally loom_apply_jit.
+// Registers loom_plan, loom_compile, loom_query, loom_scan, loom_apply, the SQL service controls and optionally loom_apply_jit/loom_scan_jit.
 //
 // Verified Indexed plans stream projected windows into DuckDB vectors.
 // Bounded DecodeScan programs use the typed decoder path.
@@ -32,6 +32,7 @@ extern "C" {
 #include <cstddef>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -151,11 +152,23 @@ bool ArrowFormatToLogicalType(const ArrowSchema &schema, LogicalType &out) {
     return false;
 }
 
+static LoomRunLimits ScanJitLimits() {
+    return LoomRunLimits {
+        8 * 1024 * 1024,
+        64ULL * 1024 * 1024,
+        1ULL << 20,
+        128ULL * 1024 * 1024,
+        0,
+    };
+}
+
 struct SidecarBindData : TableFunctionData {
     string file_path;
     shared_ptr<ScanSource> decoded;
     vector<LogicalType> col_types;
     idx_t row_count = 0;
+    bool jit = false;
+    LoomRunLimits jit_limits = ScanJitLimits();
 
     unique_ptr<FunctionData> Copy() const override {
         auto copy = make_uniq<SidecarBindData>();
@@ -163,12 +176,19 @@ struct SidecarBindData : TableFunctionData {
         copy->decoded = decoded;  // shared ownership
         copy->col_types = col_types;
         copy->row_count = row_count;
+        copy->jit = jit;
+        copy->jit_limits = jit_limits;
         return std::move(copy);
     }
 
     bool Equals(const FunctionData &other_p) const override {
         auto &other = other_p.Cast<SidecarBindData>();
-        return file_path == other.file_path && decoded == other.decoded;
+        return file_path == other.file_path && decoded == other.decoded &&
+               jit_limits.max_steps == other.jit_limits.max_steps &&
+               jit_limits.max_input_bytes == other.jit_limits.max_input_bytes &&
+               jit_limits.max_output_cells == other.jit_limits.max_output_cells &&
+               jit_limits.max_output_bytes == other.jit_limits.max_output_bytes &&
+               jit_limits.max_scratch_bytes == other.jit_limits.max_scratch_bytes;
     }
 };
 
@@ -178,6 +198,9 @@ struct SidecarScanState : GlobalTableFunctionState {
     std::atomic<idx_t> next {0};
     vector<column_t> columns;
     idx_t partitions;
+    std::atomic<bool> jit_poisoned {false};
+    std::mutex jit_budget_mutex;
+    LoomRunLimits jit_remaining = ScanJitLimits();
 
     idx_t MaxThreads() const override {
         return partitions;
@@ -289,44 +312,64 @@ void FillVector(Vector &vec, const LogicalType &type, const ArrowArray *child,
 // profile, including unregistered physical types, is a bind error.
 static shared_ptr<ScanSource> OpenBoundPlan(const string &path, uint64_t version,
                                             const uint8_t *overlay_bytes, uintptr_t overlay_len,
-                                            uint64_t &rows) {
+                                            uint64_t &rows, const uint8_t *execution_bytes = nullptr,
+                                            uintptr_t execution_len = 0) {
+    const bool jit = execution_bytes != nullptr;
+    const char *entry = jit ? "loom_scan_jit" : "loom_scan";
     auto decoded = make_shared_ptr<ScanSource>();
-    int32_t rc = loom_index_open(path.c_str(), version, overlay_bytes, overlay_len,
-                                 &decoded->index, &rows, &decoded->schema);
+    int32_t rc = jit ? loom_index_open_jit(path.c_str(), version, overlay_bytes, overlay_len,
+                                           execution_bytes, execution_len, &decoded->index, &rows,
+                                           &decoded->schema)
+                     : loom_index_open(path.c_str(), version, overlay_bytes, overlay_len,
+                                       &decoded->index, &rows, &decoded->schema);
     if (rc == 2) {
-        throw IOException("loom_scan[host/read-failed]: cannot read '%s'", path);
+        throw IOException("%s[host/read-failed]: cannot read '%s'", entry, path);
     }
     if (rc == 6) {
-        throw BinderException("loom_scan[verification/HashMismatch]: invalid Indexed plan or host binding for '%s'",
-                              path);
+        throw BinderException("%s[verification/HashMismatch]: invalid Indexed plan or host binding for '%s'",
+                              entry, path);
+    }
+    if (jit && rc == 7) {
+        throw BinderException("%s[backend/unsupported]: explicit JIT rejected the plan (code %d)", entry, rc);
     }
     if (rc != 0 || !decoded->index) {
-        throw BinderException("loom_scan[plan/failed]: code %d for '%s'", rc, path);
+        throw BinderException("%s[plan/failed]: code %d for '%s'", entry, rc, path);
     }
     return decoded;
 }
 
-static shared_ptr<ScanSource> OpenEmbedded(const string &path, uint64_t &rows) {
+static shared_ptr<ScanSource> OpenEmbedded(const string &path, uint64_t &rows,
+                                           const uint8_t *execution_bytes = nullptr,
+                                           uintptr_t execution_len = 0) {
     uint8_t *bytes = nullptr;
     uintptr_t len = 0;
     int32_t rc = loom_extract(path.c_str(), &bytes, &len);
     auto release = [len](uint8_t *ptr) { loom_free_bytes(ptr, len); };
     std::unique_ptr<uint8_t, decltype(release)> owned(bytes, release);
+    const bool jit = execution_bytes != nullptr;
+    const char *entry = jit ? "loom_scan_jit" : "loom_scan";
     if (rc == 5) {
+        if (jit) {
+            throw BinderException("%s[sidecar/NoSidecar]: no bound Indexed plan for '%s'", entry, path);
+        }
         throw BinderException("loom_scan[sidecar/NoSidecar]: no Substrait plan for '%s'. "
                               "Use DuckDB's native reader for this file.", path);
     }
     if (rc != 0 || !owned || !len) {
-        throw BinderException("loom_scan[sidecar/extract-failed]: code %d for '%s'", rc, path);
+        throw BinderException("%s[sidecar/extract-failed]: code %d for '%s'", entry, rc, path);
     }
-    return OpenBoundPlan(path, 0, bytes, len, rows);
+    return OpenBoundPlan(path, 0, bytes, len, rows, execution_bytes, execution_len);
 }
 
 static shared_ptr<ScanSource> OpenSubstrait(ClientContext &context, const string &path, uint64_t version,
                                            const string &plan_path, bool explicit_path,
-                                           const string *plan_bytes, uint64_t &rows) {
+                                           const string *plan_bytes, uint64_t &rows,
+                                           const uint8_t *execution_bytes = nullptr,
+                                           uintptr_t execution_len = 0) {
+    const bool jit = execution_bytes != nullptr;
+    const char *entry = jit ? "loom_scan_jit" : "loom_scan";
     if (!IsLocalPath(path) || (!plan_bytes && !IsLocalPath(plan_path))) {
-        throw BinderException("loom_scan requires local file paths");
+        throw BinderException("%s requires local file paths", entry);
     }
     // Enforce DuckDB access policy on the plan and host for both lookup modes.
     auto &fs = FileSystem::GetFileSystem(context);
@@ -334,10 +377,10 @@ static shared_ptr<ScanSource> OpenSubstrait(ClientContext &context, const string
     const auto optional_read = FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_NULL_IF_NOT_EXISTS;
     auto host = dataset ? nullptr : fs.OpenFile(path, optional_read);
     if (!dataset && !host) {
-        throw IOException("loom_scan[host/read-failed]: cannot read '%s'", path);
+        throw IOException("%s[host/read-failed]: cannot read '%s'", entry, path);
     }
     if (host && host->GetType() != FileType::FILE_TYPE_REGULAR) {
-        throw BinderException("loom_scan requires a regular file or Lance dataset");
+        throw BinderException("%s requires a regular file or Lance dataset", entry);
     }
     // A BLOB supplies the same wire bytes as a sidecar. It never triggers
     // discovery and does not bypass host, schema, digest or version checks.
@@ -347,17 +390,17 @@ static shared_ptr<ScanSource> OpenSubstrait(ClientContext &context, const string
         if (!plan) {
             // Missing implicit paths alone permit probing Parquet metadata.
             if (explicit_path || dataset || version) {
-                throw BinderException("loom_scan[sidecar/NoSidecar]: no Substrait plan at '%s'", plan_path);
+                throw BinderException("%s[sidecar/NoSidecar]: no Substrait plan at '%s'", entry, plan_path);
             }
-            return OpenEmbedded(path, rows);
+            return OpenEmbedded(path, rows, execution_bytes, execution_len);
         }
         if (plan->GetType() != FileType::FILE_TYPE_REGULAR) {
-            throw BinderException("loom_scan requires a regular plan file");
+            throw BinderException("%s requires a regular plan file", entry);
         }
     }
     const auto size = plan_bytes ? plan_bytes->size() : plan->GetFileSize();
     if (!size || size > 128 * 1024 * 1024) {
-        throw BinderException("loom_scan[substrait/rejected]: invalid plan size");
+        throw BinderException("%s[substrait/rejected]: invalid plan size", entry);
     }
     std::vector<uint8_t> buffer;
     if (plan) {
@@ -366,7 +409,10 @@ static shared_ptr<ScanSource> OpenSubstrait(ClientContext &context, const string
     }
     const auto *bytes = plan_bytes ? reinterpret_cast<const uint8_t *>(plan_bytes->data()) : buffer.data();
     if (loom_substrait_is_bound(bytes, size)) {
-        return OpenBoundPlan(path, version, bytes, size, rows);
+        return OpenBoundPlan(path, version, bytes, size, rows, execution_bytes, execution_len);
+    }
+    if (jit) {
+        throw BinderException("loom_scan_jit[substrait/rejected]: a bound Indexed sidecar is required");
     }
     if (version || dataset) {
         throw BinderException("loom_scan requires a file without version for this Substrait profile");
@@ -410,18 +456,42 @@ static shared_ptr<ScanSource> OpenSubstrait(ClientContext &context, const string
     return decoded;
 }
 
-static unique_ptr<FunctionData> SidecarBind(
+static unique_ptr<FunctionData> SidecarBindImpl(
     ClientContext &context,
     TableFunctionBindInput &input,
     vector<LogicalType> &return_types,
-    vector<string> &names)
+    vector<string> &names,
+    bool jit)
 {
+    const char *entry = jit ? "loom_scan_jit" : "loom_scan";
     if (input.inputs.empty() || input.inputs[0].IsNull()) {
-        throw BinderException("loom_scan requires a non-null file path");
+        throw BinderException("%s requires a non-null file path", entry);
+    }
+    if (jit && (input.inputs.size() != 2 || input.inputs[1].IsNull() ||
+                input.inputs[1].type().id() != LogicalTypeId::BLOB)) {
+        throw BinderException("loom_scan_jit requires a non-null execution Plan BLOB");
     }
 
     auto bind_data = make_uniq<SidecarBindData>();
+    bind_data->jit = jit;
     bind_data->file_path = input.inputs[0].GetValue<string>();
+    if (jit) {
+        auto set_limit = [&](const char *name, uint64_t LoomRunLimits::*field) {
+            auto entry = input.named_parameters.find(name);
+            if (entry == input.named_parameters.end()) {
+                return;
+            }
+            if (entry->second.IsNull()) {
+                throw BinderException("loom_scan_jit requires a non-null %s", name);
+            }
+            bind_data->jit_limits.*field = entry->second.GetValue<uint64_t>();
+        };
+        set_limit("jit_max_steps", &LoomRunLimits::max_steps);
+        set_limit("jit_max_input_bytes", &LoomRunLimits::max_input_bytes);
+        set_limit("jit_max_output_cells", &LoomRunLimits::max_output_cells);
+        set_limit("jit_max_output_bytes", &LoomRunLimits::max_output_bytes);
+        set_limit("jit_max_scratch_bytes", &LoomRunLimits::max_scratch_bytes);
+    }
 
     auto &path = bind_data->file_path;
     while (path.size() > 1 && path.back() == '/') path.pop_back();
@@ -429,7 +499,7 @@ static unique_ptr<FunctionData> SidecarBind(
     auto arg = input.named_parameters.find("version");
     if (arg != input.named_parameters.end()) {
         if (arg->second.IsNull() || !(version = arg->second.GetValue<uint64_t>())) {
-            throw BinderException("loom_scan requires a positive snapshot version");
+            throw BinderException("%s requires a positive snapshot version", entry);
         }
     }
     uint64_t rows = 0;
@@ -438,16 +508,19 @@ static unique_ptr<FunctionData> SidecarBind(
     bool explicit_path = substrait != input.named_parameters.end();
     bool explicit_bytes = blob != input.named_parameters.end();
     if (explicit_path && explicit_bytes) {
-        throw BinderException("loom_scan cannot combine substrait and substrait_bytes");
+        throw BinderException("%s cannot combine substrait and substrait_bytes", entry);
     }
     if ((explicit_path && substrait->second.IsNull()) || (explicit_bytes && blob->second.IsNull())) {
-        throw BinderException("loom_scan requires a non-null Substrait plan");
+        throw BinderException("%s requires a non-null Substrait plan", entry);
     }
     auto plan_path = explicit_path ? substrait->second.GetValue<string>()
                                    : path + (version ? ".v" + std::to_string(version) : "") + ".substrait";
     auto plan_bytes = explicit_bytes ? &StringValue::Get(blob->second) : nullptr;
+    const string *execution = jit ? &StringValue::Get(input.inputs[1]) : nullptr;
+    auto execution_bytes = execution ? reinterpret_cast<const uint8_t *>(execution->data()) : nullptr;
     auto decoded = OpenSubstrait(context, path, version, explicit_bytes ? "<BLOB>" : plan_path,
-                                 explicit_path, plan_bytes, rows);
+                                 explicit_path, plan_bytes, rows, execution_bytes,
+                                 execution ? execution->size() : 0);
 
 #ifdef LOOM_UDF_JIT
     if (decoded->decode) {
@@ -462,8 +535,8 @@ static unique_ptr<FunctionData> SidecarBind(
         const ArrowSchema *child = decoded->schema.children[c];
         LogicalType type;
         if (!ArrowFormatToLogicalType(*child, type)) {
-            throw BinderException("loom_scan[decode/unsupported-type]: column '%s' has Arrow format '%s'",
-                                  CStringOrEmpty(child->name), CStringOrEmpty(child->format));
+            throw BinderException("%s[decode/unsupported-type]: column '%s' has Arrow format '%s'",
+                                  entry, CStringOrEmpty(child->name), CStringOrEmpty(child->format));
         }
         bind_data->col_types.push_back(type);
         return_types.push_back(type);
@@ -476,6 +549,16 @@ static unique_ptr<FunctionData> SidecarBind(
     return std::move(bind_data);
 }
 
+static unique_ptr<FunctionData> SidecarBind(ClientContext &context, TableFunctionBindInput &input,
+                                            vector<LogicalType> &return_types, vector<string> &names) {
+    return SidecarBindImpl(context, input, return_types, names, false);
+}
+
+static unique_ptr<FunctionData> SidecarJitBind(ClientContext &context, TableFunctionBindInput &input,
+                                               vector<LogicalType> &return_types, vector<string> &names) {
+    return SidecarBindImpl(context, input, return_types, names, true);
+}
+
 static unique_ptr<GlobalTableFunctionState> SidecarInit(
     ClientContext & /*ctx*/,
     TableFunctionInitInput &input)
@@ -483,6 +566,14 @@ static unique_ptr<GlobalTableFunctionState> SidecarInit(
     auto state = make_uniq<SidecarScanState>();
     auto &bind = input.bind_data->Cast<SidecarBindData>();
     state->columns = input.column_ids;
+    if (bind.jit) {
+        state->jit_remaining = bind.jit_limits;
+        for (auto id : state->columns) {
+            if (id == COLUMN_IDENTIFIER_ROW_ID) {
+                throw BinderException("loom_scan_jit does not support WITH ORDINALITY on filtered windows");
+            }
+        }
+    }
     // Stateful decode programs use a single ordered worker across all partitions.
     state->partitions = bind.row_count && bind.decoded->index
         ? (bind.row_count + PARTITION_ROWS - 1) / PARTITION_ROWS : 1;
@@ -560,6 +651,129 @@ static void SidecarScan(ClientContext &, TableFunctionInput &data, DataChunk &ou
     local.pos += n;
 }
 
+struct OwnedScanJitResult {
+    ArrowArray array {};
+    ArrowSchema schema {};
+    ~OwnedScanJitResult() {
+        loom_l2s1_free_carray(&array, &schema);
+    }
+};
+
+static void ValidateScanJitResult(const SidecarBindData &bind, const OwnedScanJitResult &result,
+                                  idx_t input_rows) {
+    auto &array = result.array;
+    auto &schema = result.schema;
+    if (!array.release || !schema.release || !schema.format || string(schema.format) != "+s" ||
+        array.offset != 0 || array.length < 0 || static_cast<uint64_t>(array.length) > input_rows ||
+        array.null_count != 0 || array.n_children != schema.n_children ||
+        schema.n_children != static_cast<int64_t>(bind.col_types.size()) || !array.children ||
+        !schema.children || array.n_buffers < 1 || !array.buffers) {
+        throw IOException("loom_scan_jit[execution/invalid-result]: invalid Arrow struct result");
+    }
+    for (int64_t c = 0; c < array.n_children; c++) {
+        auto child = array.children[c];
+        auto child_schema = schema.children[c];
+        auto expected = bind.decoded->schema.children[c];
+        if (!child || !child_schema || !expected || !child->release || !child_schema->release ||
+            !child_schema->format || !expected->format ||
+            string(child_schema->format) != string(expected->format) ||
+            CStringOrEmpty(child_schema->name) != CStringOrEmpty(expected->name) ||
+            child->n_children != 0 || child_schema->n_children != 0 || child->offset != 0 ||
+            child->length != array.length || child->null_count < -1 || child->null_count > child->length ||
+            child->n_buffers < 2 || !child->buffers ||
+            (array.length > 0 && !child->buffers[1]) ||
+            (child->null_count > 0 && !child->buffers[0])) {
+            throw IOException("loom_scan_jit[execution/invalid-result]: invalid Arrow column %llu",
+                              static_cast<unsigned long long>(c));
+        }
+    }
+}
+
+static void ChargeScanJitUsage(LoomRunLimits &remaining, const LoomIndexJitUsage &usage) {
+    auto charge = [](uint64_t &available, uint64_t used, const char *name) {
+        if (used > available) {
+            throw IOException("loom_scan_jit[limits/usage]: %s exceeds the remaining scan budget", name);
+        }
+        available -= used;
+    };
+    charge(remaining.max_steps, usage.steps, "steps");
+    charge(remaining.max_input_bytes, usage.input_bytes, "input bytes");
+    charge(remaining.max_output_cells, usage.output_cells, "output cells");
+    charge(remaining.max_output_bytes, usage.output_bytes, "output bytes");
+    charge(remaining.max_scratch_bytes, usage.scratch_bytes, "scratch bytes");
+}
+
+static void SidecarJitScan(ClientContext &, TableFunctionInput &data, DataChunk &output) {
+    auto &state = data.global_state->Cast<SidecarScanState>();
+    auto &local = data.local_state->Cast<SidecarLocalState>();
+    auto &bind = data.bind_data->Cast<SidecarBindData>();
+    try {
+        while (true) {
+            if (state.jit_poisoned.load()) {
+                throw IOException("loom_scan_jit[execution/failed]: scan is poisoned");
+            }
+            if (local.pos == local.end) {
+                local.pos = state.next.fetch_add(PARTITION_ROWS);
+                if (local.pos >= bind.row_count) {
+                    output.SetCardinality(0);
+                    return;
+                }
+                local.batch_index = local.pos / PARTITION_ROWS;
+                local.end = MinValue<idx_t>(local.pos + PARTITION_ROWS, bind.row_count);
+            }
+            idx_t n = MinValue<idx_t>(local.end - local.pos, STANDARD_VECTOR_SIZE);
+            OwnedScanJitResult result;
+            {
+                std::lock_guard<std::mutex> guard(state.jit_budget_mutex);
+                try {
+                    if (state.jit_poisoned.load()) {
+                        throw IOException("loom_scan_jit[execution/failed]: scan is poisoned");
+                    }
+                    LoomIndexJitUsage usage {};
+                    auto rc = loom_index_read_jit_usage(bind.decoded->index, local.pos, n,
+                                                        &state.jit_remaining, &result.array,
+                                                        &result.schema, &usage);
+                    if (rc != 0) {
+                        if (rc == 2) {
+                            throw IOException("loom_scan_jit[host/read-failed]: '%s'", bind.file_path);
+                        }
+                        if (rc == 6) {
+                            throw IOException("loom_scan_jit[verification/failed]: '%s'", bind.file_path);
+                        }
+                        throw IOException("loom_scan_jit[execution/failed]: '%s' (code %d)",
+                                          bind.file_path, rc);
+                    }
+                    ChargeScanJitUsage(state.jit_remaining, usage);
+                } catch (...) {
+                    state.jit_poisoned = true;
+                    throw;
+                }
+            }
+            ValidateScanJitResult(bind, result, n);
+            local.pos += n;
+            auto count = static_cast<idx_t>(result.array.length);
+            if (count == 0) {
+                continue;
+            }
+            for (idx_t c = 0; c < state.columns.size(); ++c) {
+                auto id = state.columns[c];
+                if (id == COLUMN_IDENTIFIER_EMPTY) {
+                    continue;
+                }
+                if (id == COLUMN_IDENTIFIER_ROW_ID || id >= bind.col_types.size()) {
+                    throw InternalException("loom_scan_jit invalid projected column");
+                }
+                FillVector(output.data[c], bind.col_types[id], result.array.children[id], 0, count);
+            }
+            output.SetCardinality(count);
+            return;
+        }
+    } catch (...) {
+        state.jit_poisoned = true;
+        throw;
+    }
+}
+
 void RegisterLoomUdf(ExtensionLoader &loader);
 void RegisterLoomService(ExtensionLoader &loader);
 
@@ -611,6 +825,29 @@ static void LoadInternal(ExtensionLoader &loader) {
         return OperatorPartitionData(input.local_state->Cast<SidecarLocalState>().batch_index);
     };
     loader.RegisterFunction(fn);
+#ifdef LOOM_UDF_JIT
+    TableFunction jit("loom_scan_jit", {LogicalType::VARCHAR, LogicalType::BLOB},
+                      SidecarJitScan, SidecarJitBind, SidecarInit, SidecarLocalInit);
+    jit.projection_pushdown = true;
+    jit.named_parameters["substrait"] = LogicalType::VARCHAR;
+    jit.named_parameters["substrait_bytes"] = LogicalType::BLOB;
+    jit.named_parameters["version"] = LogicalType::UBIGINT;
+    jit.named_parameters["jit_max_steps"] = LogicalType::UBIGINT;
+    jit.named_parameters["jit_max_input_bytes"] = LogicalType::UBIGINT;
+    jit.named_parameters["jit_max_output_cells"] = LogicalType::UBIGINT;
+    jit.named_parameters["jit_max_output_bytes"] = LogicalType::UBIGINT;
+    jit.named_parameters["jit_max_scratch_bytes"] = LogicalType::UBIGINT;
+    jit.to_string = [](TableFunctionToStringInput &) {
+        InsertionOrderPreservingMap<string> result;
+        result["Function"] = "LOOM_SCAN_JIT";
+        result["Backend"] = "L2S1_JIT";
+        return result;
+    };
+    jit.get_partition_data = [](ClientContext &, TableFunctionGetPartitionInput &input) {
+        return OperatorPartitionData(input.local_state->Cast<SidecarLocalState>().batch_index);
+    };
+    loader.RegisterFunction(jit);
+#endif
 }
 
 // Extension entry point — exported C symbol looked up by DuckDB v1.5.3.

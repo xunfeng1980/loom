@@ -2,6 +2,7 @@
 //! reader knows typed ranges and FSST symbols. Layout discovery is offline.
 //! Every input is pinned and checked before any rows are visible.
 use crate::ffi::LoomSidecarError::{self as Error, *};
+use crate::l2s1::{l2s1_carray::export_batch, record_batch, result_schema, LoomRunLimits};
 use crate::scan::{check_snapshot, read_at, status};
 use arrow::ffi::{FFI_ArrowArray, FFI_ArrowSchema};
 use arrow_buffer::{Buffer, NullBuffer};
@@ -9,6 +10,8 @@ use arrow_data::ArrayData;
 use arrow_schema::{DataType, Field, Schema};
 use loom_ir_core::indexed::{Extra, Kind, Plan, Span, FSST_TABLE_SIZE, MAX_VECTOR_BYTES};
 use loom_ir_core::sidecar::SidecarOverlay;
+use loom_substrait_scan::record::{record_field, record_input, RecordField, RecordInput};
+use prost::Message;
 use std::{
     collections::HashMap,
     ffi::{c_char, c_void, CStr},
@@ -16,6 +19,17 @@ use std::{
     panic::{catch_unwind, AssertUnwindSafe},
     path::Path,
     sync::Arc,
+};
+use substrait_l2core::{
+    builder,
+    proto::{
+        expression::{field_reference, reference_segment, FieldReference, RexType},
+        function_argument, plan_rel,
+        rel::RelType,
+        rel_common::EmitKind,
+        ExecutionBehavior, Expression, Plan as SubstraitPlan, ReadRel, Rel, RelCommon, Version,
+    },
+    Backend, HostCatalog, Program, RunLimits,
 };
 
 type Result<T> = std::result::Result<T, Error>;
@@ -86,10 +100,410 @@ struct Column {
     width: Option<u64>,
 }
 
+struct IndexedJit {
+    program: Program,
+    columns: Vec<usize>,
+    row_width: usize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct LoomIndexJitUsage {
+    pub steps: u64,
+    pub input_bytes: u64,
+    pub output_cells: u64,
+    pub output_bytes: u64,
+    pub scratch_bytes: u64,
+}
+
+struct RemappedRelation {
+    fields: Vec<Option<i32>>,
+    width: usize,
+}
+
 pub struct LoomIndex {
     files: Vec<(File, Metadata)>,
     columns: Vec<Column>,
     rows: u64,
+    jit: Option<IndexedJit>,
+}
+
+fn indexed_read_mut(rel: &mut Rel) -> Result<&mut ReadRel> {
+    match rel.rel_type.as_mut() {
+        Some(RelType::Read(read)) => Ok(read),
+        Some(RelType::Filter(filter)) => {
+            indexed_read_mut(filter.input.as_deref_mut().ok_or(BackendUnavailable)?)
+        }
+        Some(RelType::Project(project)) => {
+            indexed_read_mut(project.input.as_deref_mut().ok_or(BackendUnavailable)?)
+        }
+        _ => Err(BackendUnavailable),
+    }
+}
+
+fn require_direct(common: Option<&RelCommon>) -> Result<()> {
+    match common.and_then(|common| common.emit_kind.as_ref()) {
+        None | Some(EmitKind::Direct(_)) => Ok(()),
+        Some(EmitKind::Emit(_)) => Err(BackendUnavailable),
+    }
+}
+
+fn require_project_mapping(
+    common: Option<&RelCommon>,
+    input_width: usize,
+    expression_count: usize,
+) -> Result<()> {
+    let Some(EmitKind::Emit(emit)) = common.and_then(|common| common.emit_kind.as_ref()) else {
+        return Err(BackendUnavailable);
+    };
+    let input_width = i32::try_from(input_width).map_err(|_| BackendUnavailable)?;
+    let expression_count = i32::try_from(expression_count).map_err(|_| BackendUnavailable)?;
+    let end = input_width
+        .checked_add(expression_count)
+        .ok_or(BackendUnavailable)?;
+    if emit.output_mapping.iter().copied().eq(input_width..end) {
+        Ok(())
+    } else {
+        Err(BackendUnavailable)
+    }
+}
+
+fn root_field(reference: &FieldReference, input_width: usize) -> Result<usize> {
+    if !matches!(
+        reference.root_type,
+        Some(field_reference::RootType::RootReference(_))
+    ) {
+        return Err(BackendUnavailable);
+    }
+    let Some(field_reference::ReferenceType::DirectReference(segment)) = &reference.reference_type
+    else {
+        return Err(BackendUnavailable);
+    };
+    let Some(reference_segment::ReferenceType::StructField(field)) = &segment.reference_type else {
+        return Err(BackendUnavailable);
+    };
+    if field.child.is_some() {
+        return Err(BackendUnavailable);
+    }
+    usize::try_from(field.field)
+        .ok()
+        .filter(|&field| field < input_width)
+        .ok_or(BackendUnavailable)
+}
+
+fn require_expression(
+    expression: &Expression,
+    input: &[Option<usize>],
+    required: &mut [bool],
+) -> Result<()> {
+    match expression.rex_type.as_ref().ok_or(BackendUnavailable)? {
+        RexType::Literal(_) => Ok(()),
+        RexType::Selection(reference) => {
+            let field = root_field(reference, input.len())?;
+            if let Some(source) = input[field] {
+                *required.get_mut(source).ok_or(BackendUnavailable)? = true;
+            }
+            Ok(())
+        }
+        RexType::Cast(cast) => require_expression(
+            cast.input.as_deref().ok_or(BackendUnavailable)?,
+            input,
+            required,
+        ),
+        RexType::IfThen(if_then) => {
+            require_expression(
+                if_then.r#else.as_deref().ok_or(BackendUnavailable)?,
+                input,
+                required,
+            )?;
+            for branch in &if_then.ifs {
+                require_expression(
+                    branch.r#if.as_ref().ok_or(BackendUnavailable)?,
+                    input,
+                    required,
+                )?;
+                require_expression(
+                    branch.then.as_ref().ok_or(BackendUnavailable)?,
+                    input,
+                    required,
+                )?;
+            }
+            Ok(())
+        }
+        RexType::ScalarFunction(function) => {
+            for argument in &function.arguments {
+                let Some(function_argument::ArgType::Value(expression)) = &argument.arg_type else {
+                    return Err(BackendUnavailable);
+                };
+                require_expression(expression, input, required)?;
+            }
+            Ok(())
+        }
+        _ => Err(BackendUnavailable),
+    }
+}
+
+fn required_fields(
+    rel: &Rel,
+    input_width: usize,
+    required: &mut [bool],
+) -> Result<Vec<Option<usize>>> {
+    match rel.rel_type.as_ref().ok_or(BackendUnavailable)? {
+        RelType::Read(read) => {
+            require_direct(read.common.as_ref())?;
+            Ok((0..input_width).map(Some).collect())
+        }
+        RelType::Filter(filter) => {
+            require_direct(filter.common.as_ref())?;
+            let input = required_fields(
+                filter.input.as_deref().ok_or(BackendUnavailable)?,
+                input_width,
+                required,
+            )?;
+            require_expression(
+                filter.condition.as_deref().ok_or(BackendUnavailable)?,
+                &input,
+                required,
+            )?;
+            Ok(input)
+        }
+        RelType::Project(project) => {
+            let input = required_fields(
+                project.input.as_deref().ok_or(BackendUnavailable)?,
+                input_width,
+                required,
+            )?;
+            require_project_mapping(
+                project.common.as_ref(),
+                input.len(),
+                project.expressions.len(),
+            )?;
+            for expression in &project.expressions {
+                require_expression(expression, &input, required)?;
+            }
+            Ok(vec![None; project.expressions.len()])
+        }
+        _ => Err(BackendUnavailable),
+    }
+}
+
+fn remap_expression(expression: &mut Expression, input: &[Option<i32>]) -> Result<()> {
+    match expression.rex_type.as_mut().ok_or(BackendUnavailable)? {
+        RexType::Literal(_) => Ok(()),
+        RexType::Selection(reference) => {
+            let field = root_field(reference, input.len())?;
+            let mapped = input[field].ok_or(BackendUnavailable)?;
+            let Some(field_reference::ReferenceType::DirectReference(segment)) =
+                &mut reference.reference_type
+            else {
+                return Err(BackendUnavailable);
+            };
+            let Some(reference_segment::ReferenceType::StructField(field)) =
+                &mut segment.reference_type
+            else {
+                return Err(BackendUnavailable);
+            };
+            field.field = mapped;
+            Ok(())
+        }
+        RexType::Cast(cast) => {
+            remap_expression(cast.input.as_deref_mut().ok_or(BackendUnavailable)?, input)
+        }
+        RexType::IfThen(if_then) => {
+            remap_expression(
+                if_then.r#else.as_deref_mut().ok_or(BackendUnavailable)?,
+                input,
+            )?;
+            for branch in &mut if_then.ifs {
+                remap_expression(branch.r#if.as_mut().ok_or(BackendUnavailable)?, input)?;
+                remap_expression(branch.then.as_mut().ok_or(BackendUnavailable)?, input)?;
+            }
+            Ok(())
+        }
+        RexType::ScalarFunction(function) => {
+            for argument in &mut function.arguments {
+                let Some(function_argument::ArgType::Value(expression)) = &mut argument.arg_type
+                else {
+                    return Err(BackendUnavailable);
+                };
+                remap_expression(expression, input)?;
+            }
+            Ok(())
+        }
+        _ => Err(BackendUnavailable),
+    }
+}
+
+fn remap_relation(
+    rel: &mut Rel,
+    read_fields: &[Option<i32>],
+    physical: &ReadRel,
+) -> Result<RemappedRelation> {
+    match rel.rel_type.as_mut().ok_or(BackendUnavailable)? {
+        RelType::Read(read) => {
+            require_direct(read.common.as_ref())?;
+            **read = physical.clone();
+            Ok(RemappedRelation {
+                fields: read_fields.to_vec(),
+                width: read_fields.iter().flatten().count(),
+            })
+        }
+        RelType::Filter(filter) => {
+            require_direct(filter.common.as_ref())?;
+            let input = remap_relation(
+                filter.input.as_deref_mut().ok_or(BackendUnavailable)?,
+                read_fields,
+                physical,
+            )?;
+            remap_expression(
+                filter.condition.as_deref_mut().ok_or(BackendUnavailable)?,
+                &input.fields,
+            )?;
+            Ok(input)
+        }
+        RelType::Project(project) => {
+            let input = remap_relation(
+                project.input.as_deref_mut().ok_or(BackendUnavailable)?,
+                read_fields,
+                physical,
+            )?;
+            require_project_mapping(
+                project.common.as_ref(),
+                input.fields.len(),
+                project.expressions.len(),
+            )?;
+            for expression in &mut project.expressions {
+                remap_expression(expression, &input.fields)?;
+            }
+            let input_width = i32::try_from(input.width).map_err(|_| BackendUnavailable)?;
+            let expression_count =
+                i32::try_from(project.expressions.len()).map_err(|_| BackendUnavailable)?;
+            let end = input_width
+                .checked_add(expression_count)
+                .ok_or(BackendUnavailable)?;
+            let Some(EmitKind::Emit(emit)) = project
+                .common
+                .as_mut()
+                .and_then(|common| common.emit_kind.as_mut())
+            else {
+                return Err(BackendUnavailable);
+            };
+            emit.output_mapping = (input_width..end).collect();
+            Ok(RemappedRelation {
+                fields: (0..expression_count).map(Some).collect(),
+                width: project.expressions.len(),
+            })
+        }
+        _ => Err(BackendUnavailable),
+    }
+}
+
+fn fixed_record_layout(
+    index: &LoomIndex,
+    schema: &Schema,
+    columns: &[usize],
+) -> Result<(RecordInput, usize)> {
+    let mut row = Vec::with_capacity(columns.len());
+    let mut row_width = 0usize;
+    for &id in columns {
+        let field = schema.fields().get(id).ok_or(VerificationFailed)?;
+        let column = index.columns.get(id).ok_or(VerificationFailed)?;
+        let kind = match (field.data_type(), field.is_nullable(), column.width) {
+            (DataType::Int32, false, Some(4)) => record_field::Kind::S4le,
+            (DataType::Int64, false, Some(8)) => record_field::Kind::S8le,
+            _ => return Err(BackendUnavailable),
+        };
+        let width = column.width.ok_or(BackendUnavailable)?;
+        if column.runs.iter().any(|run| {
+            run.offset.is_none() || run.width != width || !run.tail.is_empty() || run.fsst.is_some()
+        }) {
+            return Err(BackendUnavailable);
+        }
+        row_width = row_width
+            .checked_add(width as usize)
+            .ok_or(BackendUnavailable)?;
+        row.push(RecordField {
+            name: field.name().clone(),
+            kind: kind as i32,
+            ..Default::default()
+        });
+    }
+    Ok((
+        RecordInput {
+            row,
+            repeat: record_input::Repeat::Eos as i32,
+            ..Default::default()
+        },
+        row_width,
+    ))
+}
+
+fn prepare_jit(
+    index: &LoomIndex,
+    schema: &Schema,
+    indexed_plan: &SubstraitPlan,
+    execution_bytes: &[u8],
+) -> Result<IndexedJit> {
+    let mut execution = SubstraitPlan::decode(execution_bytes).map_err(|_| DecodeFailed)?;
+    if execution.encode_to_vec() != execution_bytes {
+        return Err(DecodeFailed);
+    }
+    let expected = loom_ir_core::substrait::read_table(indexed_plan).ok_or(VerificationFailed)?;
+    let [relation] = execution.relations.as_mut_slice() else {
+        return Err(BackendUnavailable);
+    };
+    let Some(plan_rel::RelType::Root(root)) = relation.rel_type.as_mut() else {
+        return Err(BackendUnavailable);
+    };
+    let input = root.input.as_mut().ok_or(BackendUnavailable)?;
+    if indexed_read_mut(input)? != expected {
+        return Err(VerificationFailed);
+    }
+    let mut required = vec![false; schema.fields().len()];
+    let output = required_fields(input, schema.fields().len(), &mut required)?;
+    for source in output.into_iter().flatten() {
+        *required.get_mut(source).ok_or(BackendUnavailable)? = true;
+    }
+    let columns = required
+        .iter()
+        .enumerate()
+        .filter_map(|(field, &required)| required.then_some(field))
+        .collect::<Vec<_>>();
+    let (layout, row_width) = fixed_record_layout(index, schema, &columns)?;
+    let physical = builder::record(&layout).map_err(|_| BackendUnavailable)?;
+    let Some(RelType::Read(physical)) = physical.rel_type else {
+        return Err(BackendUnavailable);
+    };
+    let mut read_fields = vec![None; schema.fields().len()];
+    for (packed, &source) in columns.iter().enumerate() {
+        read_fields[source] = Some(i32::try_from(packed).map_err(|_| BackendUnavailable)?);
+    }
+    let output = remap_relation(input, &read_fields, &physical)?;
+    if output.fields.iter().any(Option::is_none) {
+        return Err(BackendUnavailable);
+    }
+    execution.version = Some(Version {
+        minor_number: 110,
+        producer: builder::PRODUCER.into(),
+        ..Default::default()
+    });
+    execution.execution_behavior = Some(ExecutionBehavior {
+        variable_eval_mode:
+            substrait_l2core::proto::execution_behavior::VariableEvaluationMode::PerPlan as i32,
+    });
+    execution.expected_type_urls = vec![loom_substrait_scan::record::URL.into()];
+    let program = Program::load(&execution.encode_to_vec()).map_err(|_| BackendUnavailable)?;
+    let selected = program
+        .preflight(&HostCatalog::new().with_input(Vec::new()), Backend::Jit)
+        .map_err(|_| BackendUnavailable)?;
+    if selected != Backend::Jit {
+        return Err(BackendUnavailable);
+    }
+    Ok(IndexedJit {
+        program,
+        columns,
+        row_width,
+    })
 }
 
 fn latest(root: &Path) -> Result<u64> {
@@ -232,8 +646,128 @@ impl LoomIndex {
                 files,
                 columns,
                 rows,
+                jit: None,
             },
             Schema::new(fields),
+        ))
+    }
+
+    fn open_jit(
+        path: &Path,
+        version: u64,
+        overlay: SidecarOverlay,
+        execution_bytes: &[u8],
+    ) -> Result<(Self, Schema)> {
+        let indexed_plan =
+            SubstraitPlan::decode(overlay.ir_bytes.as_slice()).map_err(|_| DecodeFailed)?;
+        let (mut index, base_schema) = Self::open(path, version, overlay)?;
+        let jit = prepare_jit(&index, &base_schema, &indexed_plan, execution_bytes)?;
+        let output_schema = result_schema(&jit.program).map_err(|_| BackendUnavailable)?;
+        index.jit = Some(jit);
+        Ok((index, output_schema))
+    }
+
+    fn pack_fixed(&self, row: u64, n: u64, columns: &[usize], row_width: usize) -> Result<Vec<u8>> {
+        let end = row
+            .checked_add(n)
+            .filter(|&end| end <= self.rows && n <= 65536)
+            .ok_or(VerificationFailed)?;
+        let count = n as usize;
+        let input_bytes = row_width
+            .checked_mul(count)
+            .filter(|&bytes| bytes <= MAX_VECTOR_BYTES as usize)
+            .ok_or(VerificationFailed)?;
+        let mut packed = vec![0; input_bytes];
+        let mut column_offset = 0usize;
+        for &id in columns {
+            let column = self.columns.get(id).ok_or(VerificationFailed)?;
+            let width = column.width.ok_or(BackendUnavailable)? as usize;
+            let mut values = vec![0; width.checked_mul(count).ok_or(VerificationFailed)?];
+            let mut row = row;
+            let first = column.runs.partition_point(|run| run.end <= row);
+            let mut written = 0usize;
+            let mut last_file = None;
+            for run in &column.runs[first..] {
+                if row == end {
+                    break;
+                }
+                if run.offset.is_none()
+                    || run.width != width as u64
+                    || !run.tail.is_empty()
+                    || run.fsst.is_some()
+                {
+                    return Err(BackendUnavailable);
+                }
+                if last_file != Some(run.file) {
+                    if let Some(file) = last_file {
+                        self.check(file)?;
+                    }
+                    last_file = Some(run.file);
+                }
+                let take = end.min(run.end) - row;
+                let len = width.checked_mul(take as usize).ok_or(VerificationFailed)?;
+                let offset = (row - run.start)
+                    .checked_mul(width as u64)
+                    .and_then(|offset| run.offset.and_then(|base| base.checked_add(offset)))
+                    .ok_or(VerificationFailed)?;
+                read_at(
+                    &self.files[run.file].0,
+                    &mut values[written..written + len],
+                    offset,
+                )?;
+                written += len;
+                row += take;
+            }
+            if let Some(file) = last_file {
+                self.check(file)?;
+            }
+            if row != end || written != values.len() {
+                return Err(VerificationFailed);
+            }
+            for (index, value) in values.chunks_exact(width).enumerate() {
+                let start = index * row_width + column_offset;
+                packed[start..start + width].copy_from_slice(value);
+            }
+            column_offset = column_offset.checked_add(width).ok_or(VerificationFailed)?;
+        }
+        if column_offset != row_width {
+            return Err(VerificationFailed);
+        }
+        Ok(packed)
+    }
+
+    fn read_jit(
+        &self,
+        row: u64,
+        count: u64,
+        limits: RunLimits,
+    ) -> Result<(FFI_ArrowArray, FFI_ArrowSchema, LoomIndexJitUsage)> {
+        let jit = self.jit.as_ref().ok_or(BackendUnavailable)?;
+        let input = self.pack_fixed(row, count, &jit.columns, jit.row_width)?;
+        let input_bytes = u64::try_from(input.len()).map_err(|_| ExecutionFailed)?;
+        let catalog = HostCatalog::new().with_input(input);
+        let bound = jit.program.bind(&catalog).map_err(|_| ExecutionFailed)?;
+        let execution = bound
+            .run_with_backend(Backend::Jit, &limits)
+            .map_err(|_| ExecutionFailed)?;
+        if execution.backend != Backend::Jit {
+            return Err(ExecutionFailed);
+        }
+        let usage = bound
+            .execution_usage(&execution)
+            .map_err(|_| ExecutionFailed)?;
+        let batch = record_batch(&jit.program, &execution.rows).map_err(|_| ExecutionFailed)?;
+        let (array, schema) = export_batch(batch).map_err(|_| ExecutionFailed)?;
+        Ok((
+            array,
+            schema,
+            LoomIndexJitUsage {
+                steps: u64::try_from(usage.steps).map_err(|_| ExecutionFailed)?,
+                input_bytes,
+                output_cells: u64::try_from(usage.output_cells).map_err(|_| ExecutionFailed)?,
+                output_bytes: u64::try_from(usage.output_bytes).map_err(|_| ExecutionFailed)?,
+                scratch_bytes: 0,
+            },
         ))
     }
 
@@ -439,6 +973,137 @@ pub unsafe extern "C" fn loom_index_open(
         out.write(Box::into_raw(Box::new(index)));
         Ok(())
     })
+}
+
+/// Open an explicit L2S1 JIT adapter for required scalar I32/I64 Indexed spans.
+/// `execution_bytes` is a canonical Substrait plan containing only Project/Filter
+/// above the exact Indexed read in the bound sidecar. Only referenced columns are
+/// packed; unselected fields retain full sidecar, span and source-file validation.
+/// Unsupported referenced layouts and JIT capabilities are rejected before a
+/// handle is returned.
+/// # Safety
+/// Provide valid C strings, readable plan bytes and disjoint writable outputs.
+/// Release the Arrow schema and returned index independently.
+#[no_mangle]
+pub unsafe extern "C" fn loom_index_open_jit(
+    path: *const c_char,
+    version: u64,
+    bytes: *const u8,
+    len: usize,
+    execution_bytes: *const u8,
+    execution_len: usize,
+    out: *mut *mut LoomIndex,
+    rows: *mut u64,
+    schema: *mut c_void,
+) -> i32 {
+    status(|| {
+        if path.is_null()
+            || bytes.is_null()
+            || execution_bytes.is_null()
+            || out.is_null()
+            || rows.is_null()
+            || schema.is_null()
+        {
+            return Err(NullPointer);
+        }
+        out.write(std::ptr::null_mut());
+        let bytes = std::slice::from_raw_parts(bytes, len);
+        let execution_bytes = std::slice::from_raw_parts(execution_bytes, execution_len);
+        let path = Path::new(CStr::from_ptr(path).to_str().map_err(|_| IoError)?);
+        let overlay = SidecarOverlay::decode(bytes).map_err(|_| DecodeFailed)?;
+        if !loom_ir_core::substrait::is_indexed(&overlay.ir_bytes) {
+            return Err(VerificationFailed);
+        }
+        let (index, fields) = LoomIndex::open_jit(path, version, overlay, execution_bytes)?;
+        let arrow = FFI_ArrowSchema::try_from(&fields).map_err(|_| DecodeFailed)?;
+        schema.cast::<FFI_ArrowSchema>().write(arrow);
+        rows.write(index.rows);
+        out.write(Box::into_raw(Box::new(index)));
+        Ok(())
+    })
+}
+
+unsafe fn read_jit_status(
+    index: *const LoomIndex,
+    row: u64,
+    count: u64,
+    limits: *const LoomRunLimits,
+    out_array: *mut FFI_ArrowArray,
+    out_schema: *mut FFI_ArrowSchema,
+    out_usage: *mut LoomIndexJitUsage,
+) -> i32 {
+    status(|| {
+        if !out_array.is_null() {
+            out_array.write(FFI_ArrowArray::empty());
+        }
+        if !out_schema.is_null() {
+            out_schema.write(FFI_ArrowSchema::empty());
+        }
+        if !out_usage.is_null() {
+            out_usage.write(LoomIndexJitUsage::default());
+        }
+        if index.is_null() || limits.is_null() || out_array.is_null() || out_schema.is_null() {
+            return Err(NullPointer);
+        }
+        let limits = limits.read().into_core().map_err(|_| VerificationFailed)?;
+        let (array, schema, usage) = (*index).read_jit(row, count, limits)?;
+        out_array.write(array);
+        out_schema.write(schema);
+        if !out_usage.is_null() {
+            out_usage.write(usage);
+        }
+        Ok(())
+    })
+}
+
+/// Execute one row window through the explicit L2S1 JIT adapter. Errors are
+/// returned without invoking the native Indexed reader or publishing output.
+/// # Safety
+/// The index must be a live handle from `loom_index_open_jit`; limits and
+/// disjoint Arrow outputs must be valid. Release both roots with
+/// `loom_l2s1_free_carray` after success.
+#[no_mangle]
+pub unsafe extern "C" fn loom_index_read_jit(
+    index: *const LoomIndex,
+    row: u64,
+    count: u64,
+    limits: *const LoomRunLimits,
+    out_array: *mut FFI_ArrowArray,
+    out_schema: *mut FFI_ArrowSchema,
+) -> i32 {
+    read_jit_status(
+        index,
+        row,
+        count,
+        limits,
+        out_array,
+        out_schema,
+        std::ptr::null_mut(),
+    )
+}
+
+/// Execute one row window and return its exact L2S1 budget charges. Scratch is
+/// zero for the supported fixed Record Filter/Project pipeline. The host can
+/// subtract all five charges from a scan-owned remaining budget before the next
+/// window, including when the returned Arrow array contains no rows.
+/// # Safety
+/// The index must be a live handle from `loom_index_open_jit`; limits, usage and
+/// disjoint Arrow outputs must be valid. Release both Arrow roots with
+/// `loom_l2s1_free_carray` after success.
+#[no_mangle]
+pub unsafe extern "C" fn loom_index_read_jit_usage(
+    index: *const LoomIndex,
+    row: u64,
+    count: u64,
+    limits: *const LoomRunLimits,
+    out_array: *mut FFI_ArrowArray,
+    out_schema: *mut FFI_ArrowSchema,
+    out_usage: *mut LoomIndexJitUsage,
+) -> i32 {
+    if out_usage.is_null() {
+        return NullPointer.code();
+    }
+    read_jit_status(index, row, count, limits, out_array, out_schema, out_usage)
 }
 
 /// Read one projected range as a caller-owned Arrow C Data Interface array.

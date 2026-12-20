@@ -356,6 +356,47 @@ fn fixed_record_empty_input_uses_jit_or_reports_unavailable() {
 
 #[cfg(feature = "jit")]
 #[test]
+fn fixed_record_empty_aggregates_finish_with_sql_semantics() {
+    let read = builder::record(&record_layout()).unwrap();
+    let mut global_builder = PlanBuilder::new();
+    let count = global_builder.measure("aggregate_generic", "count:", vec![], integer64());
+    let min = global_builder.measure("arithmetic", "min:i32", vec![field(0)], integer32(true));
+    let max = global_builder.measure("arithmetic", "max:i32", vec![field(0)], integer32(true));
+    let global = global_builder.root(
+        builder::aggregate(read.clone(), vec![], vec![count, min, max]).unwrap(),
+        names(&["n", "lo", "hi"]),
+    );
+    let mut grouped_builder = PlanBuilder::new();
+    let count = grouped_builder.measure("aggregate_generic", "count:", vec![], integer64());
+    let grouped = grouped_builder.root(
+        builder::aggregate(read, vec![field(0)], vec![count]).unwrap(),
+        names(&["n", "count"]),
+    );
+    let empty = HostCatalog::new().with_input([]);
+    assert_eq!(
+        Program::load(&encoded(&global))
+            .unwrap()
+            .run(&empty, &RunLimits::default())
+            .unwrap(),
+        [[Cell::Int(0), Cell::Null, Cell::Null]]
+    );
+    assert!(Program::load(&encoded(&grouped))
+        .unwrap()
+        .run(&empty, &RunLimits::default())
+        .unwrap()
+        .is_empty());
+
+    let truncated = HostCatalog::new().with_input([0, 0, 0]);
+    for plan in [&global, &grouped] {
+        assert!(Program::load(&encoded(plan))
+            .unwrap()
+            .run(&truncated, &RunLimits::default())
+            .is_err());
+    }
+}
+
+#[cfg(feature = "jit")]
+#[test]
 fn decode_input_executes_stateful_rows() {
     use Op::*;
     let plan = PlanBuilder::new().root(
@@ -449,7 +490,6 @@ fn named_table_schema_mismatch_fails_before_execution() {
 fn unsupported_relations_and_sources_are_rejected() {
     for relation in [
         RelType::Join(Default::default()),
-        RelType::Fetch(Default::default()),
         RelType::Set(Default::default()),
         RelType::Window(Default::default()),
     ] {

@@ -2,7 +2,9 @@
 //! The SQL parser never accepts native code, LLVM text or symbol names.
 mod emit;
 mod engine;
+mod group;
 mod record;
+mod sort;
 mod stream;
 mod variable;
 pub(crate) use stream::Stream;
@@ -20,7 +22,11 @@ use loom_substrait_scan::{
     record::FixedLayout,
 };
 use substrait_prost::{
-    r#type::Kind, read_rel::ReadType, rel::RelType as R, AggregateRel, Expression, Rel, Type,
+    r#type::{Kind, Nullability},
+    read_rel::ReadType,
+    rel::RelType as R,
+    sort_field::{SortDirection, SortKind},
+    AggregateRel, Expression, FetchRel, ProjectRel, Rel, SortRel, Type,
 };
 #[cfg(feature = "duckdb-native")]
 pub(crate) use vectors::VectorKernel;
@@ -31,19 +37,12 @@ pub(crate) struct Unsupported;
 impl std::fmt::Display for Unsupported {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(
-            "JIT supports INTEGER/BOOLEAN scans, filters, projections and global SUM/COUNT/MIN/MAX/AVG",
+            "JIT supports INTEGER/BOOLEAN scans, filters, projections, global or required-key grouped SUM/COUNT/MIN/MAX/AVG, stable sorts and fetch windows",
         )
     }
 }
 impl std::error::Error for Unsupported {}
 
-fn narrow_type(t: &Type) -> Result<SlotType> {
-    match t.kind {
-        Some(Kind::Bool(_)) => Ok(SlotType::Boolean),
-        Some(Kind::I32(_)) => Ok(SlotType::Integer),
-        _ => Err(Unsupported.into()),
-    }
-}
 enum Source<'a> {
     Bytes(&'a [u8]),
     Words(&'a [u8]),
@@ -65,11 +64,7 @@ fn scan(q: &Query, rel: &Rel, e: &mut Emitter) -> Result<(Layout, Vec<Slot>)> {
         return Err(Unsupported.into());
     };
     match &r.read_type {
-        Some(ReadType::VirtualTable(t)) => {
-            // The emitted loop enters unconditionally and needs at least one row.
-            if t.expressions.is_empty() {
-                return Err(Unsupported.into());
-            }
+        Some(ReadType::VirtualTable(_)) => {
             let types = &r
                 .base_schema
                 .as_ref()
@@ -84,7 +79,8 @@ fn scan(q: &Query, rel: &Rel, e: &mut Emitter) -> Result<(Layout, Vec<Slot>)> {
                 let p = e.temp(format!("getelementptr i64, ptr %data, i64 {idx}"));
                 fields.push(Slot {
                     value: e.temp(format!("load i64, ptr {p}, align 8")),
-                    ty: narrow_type(ty)?,
+                    ty: e.narrow_type(ty)?,
+                    required: e.required_type(ty),
                 });
             }
             Ok((Layout::Values(n), fields))
@@ -185,7 +181,7 @@ fn bind<'a>(
             let n = *n;
             // Borrow VALUES from the checked tree without cloning the table
             // or evaluating expressions during preflight.
-            let (_, rel) = pipeline(q, |_| {})?;
+            let (_, _, _, _, rel) = pipeline(q, |_| {})?;
             let Some(R::Read(r)) = &rel.rel_type else {
                 bail!("missing VALUES input")
             };
@@ -193,6 +189,12 @@ fn bind<'a>(
                 bail!("missing VALUES table")
             };
             let rows = t.expressions.len();
+            let types = &r
+                .base_schema
+                .as_ref()
+                .and_then(|s| s.r#struct.as_ref())
+                .context("missing schema")?
+                .types;
             ensure!(
                 rows * n * 8 <= limits.max_bytes,
                 "materialization byte budget exceeded"
@@ -200,9 +202,10 @@ fn bind<'a>(
             let mut data = Vec::with_capacity(rows * n);
             for row in &t.expressions {
                 ensure!(row.fields.len() == n, "VALUES width mismatch");
-                for expr in &row.fields {
+                for (expr, ty) in row.fields.iter().zip(types) {
                     data.push(match q.eval(expr, &[])? {
                         Cell::Null => i64::MIN,
+                        Cell::Int(i) if matches!(ty.kind, Some(Kind::I64(_))) => i,
                         Cell::Int(i) => i32::try_from(i)? as i64,
                         Cell::Bool(b) => i64::from(b),
                         _ => return Err(Unsupported.into()),
@@ -255,7 +258,7 @@ fn bind<'a>(
 
 fn cell(v: i64, ty: SlotType) -> Cell {
     match ty {
-        SlotType::RequiredBigInt => Cell::Int(v),
+        SlotType::BigInt | SlotType::RequiredBigInt => Cell::Int(v),
         _ if v == i64::MIN => Cell::Null,
         SlotType::Boolean => Cell::Bool(v != 0),
         SlotType::Integer => Cell::Int(v),
@@ -269,20 +272,123 @@ pub(crate) struct Kernel {
     width: usize,
     types: Vec<SlotType>,
     aggregate: bool,
+    post: bool,
+    sorted: bool,
+    fetch: Option<sort::Fetch>,
+    group_keys: usize,
+    key_types: Vec<SlotType>,
     averages: Vec<usize>,
     initial: Vec<i64>,
+    output_mapping: Option<Vec<usize>>,
+}
+
+/// A reusable one-column BIGINT projection over host-owned values.
+pub struct ScalarKernel {
+    kernel: Kernel,
+}
+
+impl ScalarKernel {
+    pub fn lower(plan: &[u8]) -> Result<Self> {
+        let checked = loom_substrait_scan::validate_plan(plan, 0).map_err(anyhow::Error::msg)?;
+        let query = Query {
+            checked: std::sync::Arc::new(checked),
+            decoder: None,
+            kernel: None,
+            #[cfg(feature = "duckdb-native")]
+            native: None,
+            input: None,
+        };
+        let kernel = preflight_with(&query, true)?;
+        ensure!(
+            matches!(kernel.layout, Layout::Values(1))
+                && !kernel.aggregate
+                && !kernel.post
+                && kernel.width == 1
+                && kernel.types == [SlotType::BigInt],
+            "expected one required BIGINT VALUES projection"
+        );
+        Ok(Self { kernel })
+    }
+
+    pub fn run(&self, input: &[i64], output: &mut [i64]) -> Result<bool> {
+        ensure!(
+            !input.is_empty() && input.len() == output.len(),
+            "scalar input and output must have the same nonzero length"
+        );
+        let size = input
+            .len()
+            .checked_mul(2)
+            .context("scalar output size overflow")?;
+        let byte_len = input
+            .len()
+            .checked_mul(std::mem::size_of::<i64>())
+            .context("scalar input size overflow")?;
+        // SAFETY: input is initialized and readable for byte_len bytes. The JIT
+        // reads exactly one native i64 per row and retains no pointers.
+        let bytes = unsafe { std::slice::from_raw_parts(input.as_ptr().cast::<u8>(), byte_len) };
+        let mut scratch = vec![0_i64; size];
+        let hit = engine::invoke(
+            &self.kernel,
+            &Source::Words(bytes),
+            input.len(),
+            &mut scratch,
+            0,
+        )?;
+        for (row, out) in scratch.chunks_exact(2).zip(output) {
+            ensure!(row[0] == 1, "scalar projection filtered an input row");
+            *out = row[1];
+        }
+        Ok(hit)
+    }
 }
 
 fn pipeline<'a>(
     q: &'a Query,
     mut stage: impl FnMut(&'a R),
-) -> Result<(Option<&'a AggregateRel>, &'a Rel)> {
+) -> Result<(
+    Option<&'a ProjectRel>,
+    Option<&'a AggregateRel>,
+    Option<&'a SortRel>,
+    Option<&'a FetchRel>,
+    &'a Rel,
+)> {
     let mut rel = q
         .checked
         .root()
         .input
         .as_ref()
         .context("missing relation")?;
+    let mut post_project = None;
+    if let Some(R::Project(p)) = &rel.rel_type {
+        if matches!(
+            p.input.as_deref().and_then(|input| input.rel_type.as_ref()),
+            Some(R::Sort(_) | R::Fetch(_))
+        ) {
+            post_project = Some(p.as_ref());
+            rel = p.input.as_deref().context("missing projection input")?;
+        }
+    }
+    let fetch = if let Some(R::Fetch(f)) = &rel.rel_type {
+        rel = f.input.as_deref().context("missing fetch input")?;
+        Some(f.as_ref())
+    } else {
+        None
+    };
+    if let Some(R::Project(p)) = &rel.rel_type {
+        if matches!(
+            p.input.as_deref().and_then(|input| input.rel_type.as_ref()),
+            Some(R::Sort(_))
+        ) {
+            post_project = Some(p.as_ref());
+            rel = p.input.as_deref().context("missing projection input")?;
+        }
+    }
+    let sort = if let Some(R::Sort(s)) = &rel.rel_type {
+        rel = s.input.as_deref().context("missing sort input")?;
+        Some(s.as_ref())
+    } else {
+        None
+    };
     let aggregate = if let Some(R::Aggregate(a)) = &rel.rel_type {
         rel = a.input.as_deref().context("missing aggregate input")?;
         Some(a.as_ref())
@@ -292,7 +398,7 @@ fn pipeline<'a>(
     loop {
         let node = rel.rel_type.as_ref().context("missing node")?;
         rel = match node {
-            R::Read(_) => return Ok((aggregate, rel)),
+            R::Read(_) => return Ok((post_project, aggregate, sort, fetch, rel)),
             R::Filter(f) => f.input.as_deref(),
             R::Project(p) => p.input.as_deref(),
             _ => return Err(Unsupported.into()),
@@ -302,19 +408,107 @@ fn pipeline<'a>(
     }
 }
 
+fn sort_keys(rel: Option<&SortRel>) -> Result<Vec<sort::Key>> {
+    let Some(rel) = rel else {
+        return Ok(vec![]);
+    };
+    if rel.sorts.is_empty() {
+        return Err(Unsupported.into());
+    }
+    rel.sorts
+        .iter()
+        .map(|field| {
+            let column = index(field.expr.as_ref().context("missing sort expression")?)?;
+            let Some(SortKind::Direction(direction)) = field.sort_kind else {
+                return Err(Unsupported.into());
+            };
+            let direction = SortDirection::try_from(direction).map_err(|_| Unsupported)?;
+            if !matches!(
+                direction,
+                SortDirection::AscNullsFirst
+                    | SortDirection::AscNullsLast
+                    | SortDirection::DescNullsFirst
+                    | SortDirection::DescNullsLast
+            ) {
+                return Err(Unsupported.into());
+            }
+            Ok(sort::Key { column, direction })
+        })
+        .collect()
+}
+
+fn fetch_bound(expression: Option<&Expression>) -> Result<u64> {
+    use substrait_prost::expression::{literal::LiteralType, RexType};
+    let Some(RexType::Literal(literal)) =
+        expression.and_then(|expression| expression.rex_type.as_ref())
+    else {
+        return Err(Unsupported.into());
+    };
+    let Some(LiteralType::I64(value)) = literal.literal_type.as_ref() else {
+        return Err(Unsupported.into());
+    };
+    u64::try_from(*value).map_err(|_| Unsupported.into())
+}
+
+fn fetch_window(rel: Option<&FetchRel>) -> Result<Option<sort::Fetch>> {
+    rel.map(|rel| {
+        Ok(sort::Fetch {
+            count: fetch_bound(rel.count_expr.as_deref())?,
+            offset: rel
+                .offset_expr
+                .as_deref()
+                .map(|expression| fetch_bound(Some(expression)))
+                .transpose()?
+                .unwrap_or(0),
+        })
+    })
+    .transpose()
+}
+
+fn post_mapping(
+    rel: Option<&ProjectRel>,
+    width: usize,
+    output_width: usize,
+) -> Result<Option<Vec<usize>>> {
+    let Some(rel) = rel else {
+        return Ok(None);
+    };
+    ensure!(
+        rel.expressions.len() == output_width,
+        "post projection width mismatch"
+    );
+    let mapping = rel
+        .expressions
+        .iter()
+        .map(|expression| {
+            let column = index(expression)?;
+            ensure!(column < width, "post projection column is out of range");
+            Ok(column)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Some(mapping))
+}
+
 /// Run the emitter once, without binding a buffer or entering LLVM.
 pub(crate) fn preflight(q: &Query) -> Result<Kernel> {
+    preflight_with(q, false)
+}
+
+fn preflight_with(q: &Query, allow_bigint: bool) -> Result<Kernel> {
     let mut stages = vec![];
-    let (aggregate, rel) = pipeline(q, |stage| stages.push(stage))?;
+    let (post_project, aggregate, sort, fetch, rel) = pipeline(q, |stage| stages.push(stage))?;
+    let sort_keys = sort_keys(sort)?;
+    let fetch = fetch_window(fetch)?;
+    let post = sort.is_some() || fetch.is_some();
     let mut measures = vec![];
     if let Some(a) = aggregate {
         // Native output slots are in measure order. A foreign Emit can
         // reorder, omit or repeat measures even at the same result width.
-        if !a.grouping_expressions.is_empty()
+        if a.measures.is_empty()
             || !crate::runtime::mapping(a)?
                 .iter()
                 .copied()
-                .eq(0..a.measures.len() as i32)
+                .eq(0..(a.grouping_expressions.len() + a.measures.len()) as i32)
         {
             return Err(Unsupported.into());
         }
@@ -343,7 +537,11 @@ pub(crate) fn preflight(q: &Query) -> Result<Kernel> {
     }
 
     let mut e = Emitter::default();
+    e.allow_bigint = allow_bigint;
     let (layout, mut fields) = scan(q, rel, &mut e)?;
+    if aggregate.is_some() && fields.iter().any(|field| field.ty == SlotType::BigInt) {
+        return Err(Unsupported.into());
+    }
     let mut start = String::new();
     let mut phis = String::new();
     if matches!(layout, Layout::Delta(_)) {
@@ -376,13 +574,50 @@ pub(crate) fn preflight(q: &Query) -> Result<Kernel> {
             _ => unreachable!(),
         }
     }
-    let width = q.columns()?.len();
+    let output_width = q.columns()?.len();
+    if post_project.is_some() && aggregate.is_some() {
+        return Err(Unsupported.into());
+    }
+    let width = if post_project.is_some() {
+        fields.len()
+    } else {
+        output_width
+    };
+    let output_mapping = post_mapping(post_project, width, output_width)?;
     let mut end = String::new();
+    let grouping = aggregate.map_or(&[][..], |a| a.grouping_expressions.as_slice());
     let aggregate = !measures.is_empty();
     let mut averages = Vec::new();
     let mut initial = Vec::new();
+    let mut key_types = Vec::new();
     let cursor = matches!(layout, Layout::Variable(_));
-    if aggregate {
+    if (post && cursor) || sort_keys.iter().any(|key| key.column >= width) {
+        return Err(Unsupported.into());
+    }
+    let measure_ops = measures.iter().map(|(op, _)| *op).collect::<Vec<_>>();
+    if !grouping.is_empty() {
+        if cursor {
+            return Err(Unsupported.into());
+        }
+        let keys = grouping
+            .iter()
+            .map(|key| {
+                let key = e.expr(q, key, &fields, &live)?;
+                if !key.required || !matches!(key.ty, SlotType::Integer | SlotType::Boolean) {
+                    return Err(Unsupported.into());
+                }
+                Ok(key)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        ensure!(
+            keys.len() + measures.len() == width,
+            "aggregate width mismatch"
+        );
+        key_types = keys.iter().map(|key| key.ty).collect();
+        let emitted = group::emit(&mut e, q, measures, keys, &fields, &live)?;
+        start.push_str(&emitted.start);
+        averages = emitted.averages;
+    } else if aggregate {
         ensure!(measures.len() == width, "aggregate width mismatch");
         for (i, (op, arg)) in measures.into_iter().enumerate() {
             initial.push(if matches!(op, "count" | "avg") {
@@ -473,6 +708,28 @@ pub(crate) fn preflight(q: &Query) -> Result<Kernel> {
                 .push_str(&format!("  store i64 {v}, ptr {p}, align 8\n"));
         }
     }
+    let types = if aggregate {
+        key_types
+            .iter()
+            .copied()
+            .chain(measure_ops.into_iter().map(|_| SlotType::Integer))
+            .collect::<Vec<_>>()
+    } else {
+        fields.iter().map(|field| field.ty).collect::<Vec<_>>()
+    };
+    if post && (!aggregate || !grouping.is_empty()) {
+        let output_averages = averages
+            .iter()
+            .map(|index| grouping.len() + index)
+            .collect::<Vec<_>>();
+        end.push_str(&sort::emit(
+            &types,
+            &output_averages,
+            !grouping.is_empty(),
+            &sort_keys,
+            fetch,
+        ));
+    }
     let body = e.body;
     let intrinsics = if matches!(layout, Layout::Records(_)) {
         record::INTRINSICS
@@ -488,10 +745,16 @@ pub(crate) fn preflight(q: &Query) -> Result<Kernel> {
         layout,
         ir,
         width,
-        types: fields.into_iter().map(|f| f.ty).collect(),
+        types,
         aggregate,
+        post,
+        sorted: sort.is_some(),
+        fetch,
+        group_keys: grouping.len(),
+        key_types,
         averages,
         initial,
+        output_mapping,
     })
 }
 
@@ -550,36 +813,80 @@ pub(super) fn run(q: &Query, limits: &Limits) -> Result<Execution> {
             &local
         }
     };
-    let (source, rows) = bind(q, &kernel.layout, limits, !kernel.aggregate)?;
+    let (source, rows) = bind(q, &kernel.layout, limits, true)?;
     if !matches!(kernel.layout, Layout::Variable(_)) {
         ensure!(
-            (rows > 0 || matches!(kernel.layout, Layout::Records(_))) && rows <= limits.max_steps,
+            (rows > 0
+                || kernel.aggregate
+                || matches!(kernel.layout, Layout::Records(_) | Layout::Values(_)))
+                && rows <= limits.max_steps,
             "step budget exceeded"
         );
     }
+    ensure!(
+        !kernel.sorted
+            || (kernel.aggregate && kernel.group_keys == 0)
+            || rows <= limits.max_sort_rows,
+        "sort row budget exceeded"
+    );
     let width = kernel.width;
     let aggregate = kernel.aggregate;
-    let size = if aggregate {
+    let grouped = kernel.group_keys != 0;
+    let source_bytes = match &source {
+        Source::Values(v) => v.len().checked_mul(8).context("input size overflow")?,
+        _ => 0,
+    };
+    let mut capacity = rows.min(limits.max_groups);
+    if grouped {
+        let stride = width
+            .checked_add(kernel.averages.len())
+            .context("group stride overflow")?;
+        let bytes_per_group = stride.checked_mul(8).context("group size overflow")?;
+        let available = limits
+            .max_bytes
+            .saturating_sub(source_bytes)
+            .saturating_sub(group::METADATA * 8);
+        capacity = capacity.min(available / bytes_per_group);
+    }
+    let size = if grouped {
+        capacity
+            .checked_mul(width + kernel.averages.len())
+            .and_then(|size| size.checked_add(group::METADATA))
+            .context("output size overflow")?
+    } else if aggregate {
         width + kernel.averages.len()
     } else {
-        rows.checked_mul(width + 1)
-            .context("output size overflow")?
-            .max(1)
+        let size = rows
+            .checked_mul(width + 1)
+            .context("output size overflow")?;
+        if kernel.post {
+            size.checked_add(sort::ROW_METADATA)
+                .context("output size overflow")?
+        } else {
+            size.max(1)
+        }
     };
-    let scratch = size * 8
-        + match &source {
-            Source::Values(v) => v.len() * 8,
-            _ => 0,
-        };
+    let scratch = size
+        .checked_mul(8)
+        .and_then(|size| size.checked_add(source_bytes))
+        .context("materialization size overflow")?;
     ensure!(
         scratch <= limits.max_bytes,
         "materialization byte budget exceeded"
     );
-    let mut out = if aggregate {
+    let mut out = if grouped {
+        let mut out = vec![0_i64; size];
+        out[0] = if rows == 0 { 0 } else { capacity as i64 };
+        out[1] = (limits.max_steps - rows).min(i64::MAX as usize) as i64;
+        out
+    } else if aggregate {
         kernel.initial.clone()
     } else {
         vec![0_i64; size]
     };
+    if kernel.post && !aggregate {
+        out[rows * (width + 1)] = (limits.max_steps - rows).min(i64::MAX as usize) as i64;
+    }
     let hit = if let (Layout::Variable(layout), Source::Bytes(data)) = (&kernel.layout, &source) {
         let mut budget = variable::Budget {
             rows: (program::MAX_ROWS as usize).min(limits.max_steps / layout.row_steps),
@@ -598,7 +905,7 @@ pub(super) fn run(q: &Query, limits: &Limits) -> Result<Execution> {
             out.truncate(progress.rows * (width + 1));
         }
         progress.hit
-    } else if rows == 0 && matches!(kernel.layout, Layout::Records(_)) {
+    } else if rows == 0 && matches!(kernel.layout, Layout::Records(_) | Layout::Values(_)) {
         false
     } else {
         engine::invoke(kernel, &source, rows, &mut out, 0)?
@@ -615,13 +922,74 @@ fn finish(
 ) -> Result<Execution> {
     let width = kernel.width;
     let aggregate = kernel.aggregate;
-    let accepted = if aggregate {
-        1
+    let grouped = kernel.group_keys != 0;
+    let stride = width + kernel.averages.len();
+    let groups = if grouped {
+        let groups = usize::try_from(out[2]).context("invalid native group count")?;
+        ensure!(
+            groups <= (out.len() - group::METADATA) / stride,
+            "invalid native group count"
+        );
+        groups
     } else {
-        out.chunks_exact(width + 1).filter(|r| r[0] != 0).count()
+        0
     };
-    limits.check_output(accepted, width, scratch)?;
-    let rows = if aggregate {
+    let global_count = if aggregate && !grouped {
+        fetched_rows(1, kernel.fetch)
+    } else {
+        0
+    };
+    let row_count = if kernel.post && !aggregate {
+        let count = usize::try_from(*out.last().context("missing native row count")?)
+            .context("invalid native row count")?;
+        ensure!(
+            count <= (out.len() - sort::ROW_METADATA) / (width + 1),
+            "invalid native row count"
+        );
+        count
+    } else {
+        usize::MAX
+    };
+    let accepted = if grouped {
+        groups
+    } else if aggregate {
+        global_count
+    } else {
+        out.chunks_exact(width + 1)
+            .take(row_count)
+            .filter(|r| r[0] != 0)
+            .count()
+    };
+    let output_width = kernel.output_mapping.as_ref().map_or(width, Vec::len);
+    limits.check_output(accepted, output_width, scratch)?;
+    let rows = if grouped {
+        (0..groups)
+            .map(|group| {
+                let base = group::METADATA + group * stride;
+                let mut row = out[base..base + kernel.group_keys]
+                    .iter()
+                    .zip(&kernel.key_types)
+                    .map(|(&v, &ty)| cell(v, ty))
+                    .chain(
+                        out[base + kernel.group_keys..base + width]
+                            .iter()
+                            .map(|&v| cell(v, SlotType::Integer)),
+                    )
+                    .collect::<Vec<_>>();
+                for (j, &i) in kernel.averages.iter().enumerate() {
+                    let count = out[base + width + j];
+                    row[kernel.group_keys + i] = if count == 0 {
+                        Cell::Null
+                    } else {
+                        Cell::double(
+                            f64::from_bits(out[base + kernel.group_keys + i] as u64) / count as f64,
+                        )?
+                    };
+                }
+                Ok(row)
+            })
+            .collect::<Result<Vec<_>>>()?
+    } else if aggregate {
         let mut row = out[..width]
             .iter()
             .map(|&v| cell(v, SlotType::Integer))
@@ -634,16 +1002,28 @@ fn finish(
                 Cell::double(f64::from_bits(out[i] as u64) / count as f64)?
             };
         }
-        vec![row]
+        if global_count == 0 {
+            vec![]
+        } else {
+            vec![row]
+        }
     } else {
         out.chunks_exact(width + 1)
+            .take(row_count)
             .filter(|r| r[0] != 0)
             .map(|r| {
-                r[1..]
-                    .iter()
-                    .zip(&kernel.types)
-                    .map(|(&v, &ty)| cell(v, ty))
-                    .collect()
+                if let Some(mapping) = &kernel.output_mapping {
+                    mapping
+                        .iter()
+                        .map(|&index| cell(r[index + 1], kernel.types[index]))
+                        .collect()
+                } else {
+                    r[1..]
+                        .iter()
+                        .zip(&kernel.types)
+                        .map(|(&v, &ty)| cell(v, ty))
+                        .collect()
+                }
             })
             .collect()
     };
@@ -652,6 +1032,15 @@ fn finish(
         backend: Backend::Jit,
         cache_hit: Some(hit),
     })
+}
+
+fn fetched_rows(rows: usize, fetch: Option<sort::Fetch>) -> usize {
+    let Some(fetch) = fetch else {
+        return rows;
+    };
+    let offset = usize::try_from(fetch.offset).unwrap_or(usize::MAX);
+    let count = usize::try_from(fetch.count).unwrap_or(usize::MAX);
+    rows.saturating_sub(offset).min(count)
 }
 
 #[cfg(test)]

@@ -5,8 +5,8 @@
 #include <vector>
 
 struct LoomDecodeProgram;
-namespace llvm::orc {
-class LLJIT;
+namespace loom_orc {
+class Engine;
 }
 
 // A bound scan pins the verified input and native code. Each execution
@@ -19,7 +19,7 @@ public:
 
 private:
     using Entry = int32_t (*)(const uint8_t *, int32_t *, uint64_t, int32_t, uint32_t);
-    std::unique_ptr<llvm::orc::LLJIT> engine;
+    std::unique_ptr<loom_orc::Engine> engine;
     const std::vector<uint8_t> bytes;
     const uint64_t rows;
     uint64_t head = 0, stride = 0;

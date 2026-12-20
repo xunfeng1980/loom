@@ -155,17 +155,20 @@ CREATE TEMP MACRO score_jit(x) AS loom_apply_jit('assets/udf/clip.substrait', x)
 SELECT i, score_jit(i) FROM range(-3, 4) t(i);
 ```
 
-Both entry points share the Rust validation and lowering code. On a cache miss the
-[JIT backend](../contrib/duckdb-ext/loom_udf_jit.cpp) translates the
-validated instruction sequence into LLVM IR using IRBuilder, verifies the
-module and compiles it with ORC. The generated loop checks overflow at each
-step and keeps intermediate results in SSA values. Only DuckDB supplies
-input and output pointers and the row count. No user-provided LLVM text
-is accepted. JIT errors fail the query. There is no silent fallback.
+Both entry points share the Rust validation and lowering code. The JIT entry
+point normalizes the validated `ExtendedExpression` to a one-column Substrait
+Project and executes it through the shared L2S1 scalar kernel. Host batch values
+are bound at execution time, so they do not become part of the plan or native
+cache key. The L2S1 emitter checks overflow at each step and keeps intermediate
+results in SSA values; the shared ORC infrastructure verifies and compiles the
+module. Only DuckDB supplies input and output pointers and the row count. No
+user-provided LLVM text is accepted. JIT errors fail the query. There is no
+silent fallback.
 
-The two backends have separate 32-entry connection caches. A bound function
-retains its executable code even if the cache is cleared. Flat non-null data
-uses one call per vector. Nullable chunks use contiguous runs of valid rows.
+Each DuckDB backend has a 32-entry connection cache for bound plans, while the
+L2S1 JIT reuses its bounded native-code cache. A bound function retains its
+executable code even if the connection cache is cleared. Flat non-null data uses
+one call per vector. Nullable chunks use contiguous runs of valid rows.
 The adapter materializes selected rows before evaluating a dictionary vector.
 Those cases have different costs from the dense benchmark. Differential tests
 check that the JIT follows the same arithmetic contract.
