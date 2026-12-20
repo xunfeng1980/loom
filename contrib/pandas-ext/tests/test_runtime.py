@@ -100,6 +100,16 @@ class NativeHost(unittest.TestCase):
                 [[1, 8]],
             )
 
+    def test_rebind_arrow_backed_frame(self):
+        f = lp.read_table("x", {"a": "i32", "b": "i64"})
+        df = pd.DataFrame({"a": pd.Series([42], dtype="int32"), "b": [2**53 + 1]})
+        first = f.execute(tables={"x": df})
+        second = f.execute(tables={"x": first})
+        pd.testing.assert_frame_equal(second, first, check_exact=True)
+        first.loc[0, "b"] = pd.NA
+        with self.assertRaisesRegex(ValueError, "non-null i64"):
+            f.execute(tables={"x": first})
+
     def test_wide_integer_does_not_pass_through_float(self):
         df = pd.DataFrame({"x": [2**53 + 1, -(2**63)]}, dtype="int64")
         f = lp.read_table("numbers", {"x": "i64"})

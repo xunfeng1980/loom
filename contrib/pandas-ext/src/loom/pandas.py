@@ -11,8 +11,10 @@ from ._plan import Builder, Field, column, identifier
 _DTYPES = {
     "int32": "i32",
     "Int32": "i32",
+    "int32[pyarrow]": "i32",
     "int64": "i64",
     "Int64": "i64",
+    "int64[pyarrow]": "i64",
     "bool": "bool",
     "boolean": "bool",
     "string": "string",
