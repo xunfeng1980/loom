@@ -22,9 +22,9 @@ use substrait_l2core::proto::rel::RelType;
 use substrait_l2core::proto::{Plan, ReadRel, Rel, RelRoot};
 use substrait_l2core::record::{record_field, record_input, RecordField, RecordInput};
 use substrait_l2core::{
-    Backend as CoreBackend, BoundProgram, Cell, HostCatalog, InputStream, PhysicalInput, Program,
-    PublicationError, PublicationProgress, RunLimits, StreamEvent, StreamOptions, SupportComponent,
-    SupportResult, SupportStatus,
+    Backend as CoreBackend, BoundProgram, Cell, HostCatalog, HostPolicy, InputStream,
+    PhysicalInput, Program, PublicationError, PublicationProgress, RunLimits, StreamEvent,
+    StreamOptions, SupportComponent, SupportResult, SupportStatus,
 };
 
 pub const LOOM_L2S1_ABI_VERSION: u32 = 1;
@@ -302,6 +302,7 @@ impl From<RunLimits> for LoomRunLimits {
 pub(crate) struct FfiError {
     code: i32,
     message: String,
+    unsupported_layout: bool,
 }
 
 impl FfiError {
@@ -309,11 +310,19 @@ impl FfiError {
         Self {
             code,
             message: message.into(),
+            unsupported_layout: false,
         }
     }
 
     fn invalid(message: impl Into<String>) -> Self {
         Self::new(LOOM_L2S1_INVALID_ARGUMENT, message)
+    }
+
+    fn unsupported_layout(message: &str) -> Self {
+        Self {
+            unsupported_layout: true,
+            ..Self::invalid(message)
+        }
     }
 
     fn run(message: impl Into<String>) -> Self {
@@ -367,8 +376,25 @@ fn entry<T>(f: impl FnOnce() -> Result<T, FfiError>) -> Result<T, i32> {
     }
 }
 
-fn programs() -> &'static Mutex<HashMap<usize, Arc<Program>>> {
-    static PROGRAMS: OnceLock<Mutex<HashMap<usize, Arc<Program>>>> = OnceLock::new();
+// Per-handle restrictions are separate from the compiled kernel cache.
+struct LoadedProgram {
+    program: Program,
+    policy: HostPolicy,
+}
+impl std::ops::Deref for LoadedProgram {
+    type Target = Program;
+    fn deref(&self) -> &Program {
+        &self.program
+    }
+}
+impl LoadedProgram {
+    fn catalog(&self) -> HostCatalog {
+        HostCatalog::new().with_policy(self.policy.clone())
+    }
+}
+
+fn programs() -> &'static Mutex<HashMap<usize, Arc<LoadedProgram>>> {
+    static PROGRAMS: OnceLock<Mutex<HashMap<usize, Arc<LoadedProgram>>>> = OnceLock::new();
     PROGRAMS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -380,11 +406,11 @@ fn buffers() -> &'static Mutex<HashMap<usize, usize>> {
 struct StreamOwners {
     bound: *mut BoundProgram<'static>,
     catalog: *mut HostCatalog,
-    program: *mut Arc<Program>,
+    program: *mut Arc<LoadedProgram>,
 }
 
 impl StreamOwners {
-    fn new(program: Arc<Program>, catalog: HostCatalog) -> Self {
+    fn new(program: Arc<LoadedProgram>, catalog: HostCatalog) -> Self {
         Self {
             bound: std::ptr::null_mut(),
             catalog: Box::into_raw(Box::new(catalog)),
@@ -392,7 +418,7 @@ impl StreamOwners {
         }
     }
 
-    fn program(&self) -> Arc<Program> {
+    fn program(&self) -> Arc<LoadedProgram> {
         unsafe { (&*self.program).clone() }
     }
 
@@ -495,7 +521,33 @@ pub unsafe extern "C" fn loom_l2s1_load(
     plan_bytes: *const u8,
     plan_len: usize,
 ) -> *mut LoomL2S1Handle {
+    unsafe { loom_l2s1_load_with_policy(plan_bytes, plan_len, std::ptr::null(), 0) }
+}
+
+/// Load a fresh handle with optional UTF-8 JSON host restrictions. The host
+/// controls the policy. Missing lists use portable defaults, empty lists deny.
+/// This never grants access to an input. Close the handle when grants change.
+///
+/// # Safety
+/// Both slices must be readable for their lengths. A NULL policy requires
+/// zero policy length. Close the returned handle with loom_l2s1_close.
+#[no_mangle]
+pub unsafe extern "C" fn loom_l2s1_load_with_policy(
+    plan_bytes: *const u8,
+    plan_len: usize,
+    policy_bytes: *const u8,
+    policy_len: usize,
+) -> *mut LoomL2S1Handle {
     entry(|| {
+        let policy = if policy_bytes.is_null() && policy_len == 0 {
+            HostPolicy::portable()
+        } else {
+            if policy_len == 0 || policy_len > 65536 {
+                return Err(FfiError::invalid("expected 1..65536 host policy bytes"));
+            }
+            let data = unsafe { input_slice(policy_bytes, policy_len, "policy_bytes") }?;
+            parse_policy(data)?
+        };
         let bytes = unsafe { input_slice(plan_bytes, plan_len, "plan_bytes") }?;
         let program = Program::load(bytes)
             .map_err(|error| FfiError::new(LOOM_L2S1_LOAD_ERROR, error.to_string()))?;
@@ -514,10 +566,50 @@ pub unsafe extern "C" fn loom_l2s1_load(
                 "handle space exhausted",
             ));
         }
-        programs.insert(token, Arc::new(program));
+        policy
+            .authorize(&program)
+            .map_err(|e| FfiError::run(format!("bind_input/policy_denied: {e}")))?;
+        programs.insert(token, Arc::new(LoadedProgram { program, policy }));
         Ok(token as *mut LoomL2S1Handle)
     })
     .unwrap_or(std::ptr::null_mut())
+}
+
+fn parse_policy(data: &[u8]) -> Result<HostPolicy, FfiError> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Restrictions {
+        #[serde(default, deserialize_with = "list")]
+        capabilities: Option<Vec<String>>,
+        #[serde(default, deserialize_with = "list")]
+        functions: Option<Vec<String>>,
+        #[serde(default, deserialize_with = "list")]
+        columns: Option<Vec<String>>,
+    }
+    // Explicit JSON null is invalid, never the same as an omitted restriction.
+    fn list<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Vec<String>>, D::Error> {
+        serde::Deserialize::deserialize(d).map(Some)
+    }
+    fn names(v: &[String]) -> Vec<&str> {
+        v.iter().map(String::as_str).collect()
+    }
+    let r: Restrictions =
+        serde_json::from_slice(data).map_err(|e| FfiError::invalid(e.to_string()))?;
+    let mut policy = match r.capabilities {
+        None => HostPolicy::portable(),
+        Some(v) => HostPolicy::only(&names(&v)).map_err(|e| FfiError::invalid(e.to_string()))?,
+    };
+    if let Some(v) = r.functions {
+        policy = policy
+            .with_functions(&names(&v))
+            .map_err(|e| FfiError::invalid(e.to_string()))?;
+    }
+    if let Some(v) = r.columns {
+        policy = policy
+            .with_columns(&names(&v))
+            .map_err(|e| FfiError::invalid(e.to_string()))?;
+    }
+    Ok(policy)
 }
 
 fn root(plan: &Plan) -> Result<&RelRoot, FfiError> {
@@ -597,12 +689,12 @@ fn named_record_layout(program: &Program) -> Result<RecordInput, FfiError> {
                 Some(Kind::I64(ty)) => (record_field::Kind::S8le, ty.nullability),
                 Some(Kind::Fp32(ty)) => (record_field::Kind::F4le, ty.nullability),
                 Some(Kind::Fp64(ty)) => (record_field::Kind::F8le, ty.nullability),
-                _ => return Err(FfiError::invalid(
+                _ => return Err(FfiError::unsupported_layout(
                     "NamedTable direct input supports only Bool/I32/I64/Fp32/Fp64 scalar fields",
                 )),
             };
         if nullability != Nullability::Required as i32 {
-            return Err(FfiError::invalid(
+            return Err(FfiError::unsupported_layout(
                 "NamedTable direct input does not define a nullable wire representation",
             ));
         }
@@ -619,15 +711,24 @@ fn named_record_layout(program: &Program) -> Result<RecordInput, FfiError> {
     })
 }
 
+fn check_input_budget(input: Option<&[u8]>, limits: &RunLimits) -> Result<(), FfiError> {
+    if input.is_some_and(|bytes| bytes.len() > limits.max_input_bytes) {
+        return Err(FfiError::run(
+            "resource_limit/input_budget: input exceeds RunLimits.max_input_bytes",
+        ));
+    }
+    Ok(())
+}
+
 fn catalog(
-    program: &Program,
+    program: &LoadedProgram,
     table_name: *const c_char,
     input: Option<&[u8]>,
 ) -> Result<HostCatalog, FfiError> {
     if table_name.is_null() {
         return Ok(match input {
-            Some(bytes) => HostCatalog::new().with_input(bytes.to_vec()),
-            None => HostCatalog::new(),
+            Some(bytes) => program.catalog().with_input(bytes.to_vec()),
+            None => program.catalog(),
         });
     }
     let name = unsafe { CStr::from_ptr(table_name) }
@@ -642,7 +743,7 @@ fn catalog(
     let layout = named_record_layout(program)?;
     let physical = PhysicalInput::record(&layout, input.unwrap_or_default().to_vec())
         .map_err(|error| FfiError::invalid(format!("invalid NamedTable input: {error}")))?;
-    let mut catalog = HostCatalog::new();
+    let mut catalog = program.catalog();
     catalog.insert_named(names, physical);
     Ok(catalog)
 }
@@ -846,6 +947,7 @@ fn run_impl(
         .get(&(handle as usize))
         .cloned()
         .ok_or_else(|| FfiError::new(LOOM_L2S1_INVALID_HANDLE, "handle is closed or invalid"))?;
+    check_input_budget(input, &limits)?;
     let catalog = catalog(&program, table_name, input)?;
     let execution = program
         .bind(&catalog)?
@@ -965,7 +1067,7 @@ pub unsafe extern "C" fn loom_l2s1_preflight_buffer(
             .ok_or_else(|| {
                 FfiError::new(LOOM_L2S1_INVALID_HANDLE, "handle is closed or invalid")
             })?;
-        let catalog = HostCatalog::new().with_input(Vec::new());
+        let catalog = program.catalog().with_input(Vec::new());
         let bound = program.bind(&catalog)?;
         bound.preflight(CoreBackend::Jit)?;
         result_schema(&program)?;
@@ -1065,6 +1167,15 @@ fn support_impl(
         },
     ) {
         Ok(catalog) => catalog,
+        Err(error) if !error.unsupported_layout => {
+            return Ok(SupportResult::limited(
+                substrait_l2core::SupportLimitation::error(
+                    SupportComponent::PhysicalInput,
+                    "invalid_binding",
+                    error.message,
+                ),
+            ))
+        }
         Err(error) => {
             return Ok(SupportResult::unsupported(
                 SupportComponent::PhysicalInput,

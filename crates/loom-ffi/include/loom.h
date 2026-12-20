@@ -381,6 +381,20 @@ uint32_t loom_l2s1_abi_version(void);
 struct LoomL2S1Handle *loom_l2s1_load(const uint8_t *plan_bytes, uintptr_t plan_len);
 
 /**
+ * Load a fresh handle with optional UTF-8 JSON host restrictions. The host
+ * controls the policy. Missing lists use portable defaults, empty lists deny.
+ * This never grants access to an input. Close the handle when grants change.
+ *
+ * # Safety
+ * Both slices must be readable for their lengths. A NULL policy requires
+ * zero policy length. Close the returned handle with loom_l2s1_close.
+ */
+struct LoomL2S1Handle *loom_l2s1_load_with_policy(const uint8_t *plan_bytes,
+                                                  uintptr_t plan_len,
+                                                  const uint8_t *policy_bytes,
+                                                  uintptr_t policy_len);
+
+/**
  * Execute with automatic JIT selection and return one complete Arrow IPC stream.
  * Plans without JIT support fail with `backend_unavailable`.
  *
@@ -681,6 +695,18 @@ int32_t loom_l2s1_export_schema(const struct LoomL2S1Handle *handle, FFI_ArrowSc
  * Arrow consumer. Passing any other pointer is invalid.
  */
 int32_t loom_l2s1_free_carray(FFI_ArrowArray *array, FFI_ArrowSchema *schema);
+
+/**
+ * Consume a global aggregate stream at EOF. Export its single final batch
+ * only after the entire stream has succeeded. The token is consumed on error.
+ *
+ * # Safety
+ * Both outputs must be writable, uninitialized and disjoint. Import or free
+ * both Arrow roots after success. Never use a consumed stream again.
+ */
+int32_t loom_l2s1_stream_finish_carray(struct LoomL2S1StreamHandle *handle,
+                                       FFI_ArrowArray *out_array,
+                                       FFI_ArrowSchema *out_schema);
 
 /**
  * Compile a Substrait Plan with host-granted table names and optional input.

@@ -94,6 +94,7 @@ fn run_carray_impl(
         .get(&(handle as usize))
         .cloned()
         .ok_or_else(|| FfiError::new(LOOM_L2S1_INVALID_HANDLE, "handle is closed or invalid"))?;
+    super::check_input_budget(input, &limits)?;
     let catalog = catalog(&program, table_name, input)?;
     let bound = program.bind(&catalog)?;
     let execution = bound.run_with_backend(backend.into_core(), &limits)?;
@@ -371,6 +372,64 @@ pub unsafe extern "C" fn loom_l2s1_free_carray(
     entry(|| {
         release_array(array);
         release_schema(schema);
+        Ok(())
+    })
+    .map(|_| LOOM_L2S1_OK)
+    .unwrap_or_else(|code| code)
+}
+
+/// Consume a global aggregate stream at EOF. Export its single final batch
+/// only after the entire stream has succeeded. The token is consumed on error.
+///
+/// # Safety
+/// Both outputs must be writable, uninitialized and disjoint. Import or free
+/// both Arrow roots after success. Never use a consumed stream again.
+#[no_mangle]
+pub unsafe extern "C" fn loom_l2s1_stream_finish_carray(
+    handle: *mut super::LoomL2S1StreamHandle,
+    out_array: *mut FFI_ArrowArray,
+    out_schema: *mut FFI_ArrowSchema,
+) -> i32 {
+    entry(|| {
+        if !out_array.is_null() {
+            unsafe { out_array.write(FFI_ArrowArray::empty()) };
+        }
+        if !out_schema.is_null() {
+            unsafe { out_schema.write(FFI_ArrowSchema::empty()) };
+        }
+        let session = lock(super::streams())
+            .remove(&(handle as usize))
+            .ok_or_else(|| {
+                FfiError::new(
+                    LOOM_L2S1_INVALID_HANDLE,
+                    "stream handle is closed or invalid",
+                )
+            })?;
+        if out_array.is_null() || out_schema.is_null() {
+            return Err(FfiError::invalid("output pointers must not be NULL"));
+        }
+        let mut session = lock(&session);
+        if session.poisoned {
+            return Err(FfiError::run("stream is poisoned"));
+        }
+        let program = session.owners.program();
+        let stream = session
+            .stream
+            .take()
+            .ok_or_else(|| FfiError::run("stream already consumed"))?;
+        let mut rows = None;
+        stream.finish(|execution| {
+            if rows.replace(execution.rows).is_some() {
+                return Err(std::io::Error::other("expected one final aggregate"));
+            }
+            Ok(())
+        })?;
+        let rows = rows.ok_or_else(|| FfiError::run("missing final aggregate"))?;
+        let (array, schema) = export_batch(record_batch(&program, &rows)?)?;
+        unsafe {
+            out_array.write(array);
+            out_schema.write(schema);
+        }
         Ok(())
     })
     .map(|_| LOOM_L2S1_OK)
