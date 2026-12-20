@@ -29,6 +29,7 @@ FROM loom_scan(
 
 ## 继续探索
 
+- [独立运行编译好的计划](docs/program-distribution.md#standalone-runtime)，或[提交给本机数据节点](docs/compute-node.md)。
 - [用 Kaitai 描述二进制记录，再用 SQL 查询](docs/kaitai.md)。
 - [把 SQL 编译成唯一的 `substrait-l2core/1` 计划](docs/program-distribution.md)，由同一个 Loom JIT Runtime 执行支持的完整计划。
 - JIT 尚未实现的计划在规划阶段[明确交给宿主执行](docs/runtime.md#what-runs)，显式 JIT 或执行失败不回退。

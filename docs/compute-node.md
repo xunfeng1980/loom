@@ -11,8 +11,8 @@ Use the LLVM 22 build environment described in [runtime.md](runtime.md).
 In a shell with an unused loopback port, run
 
 ```sh
-cargo build --release --locked -p loom-cli -p loom-runtime -p loom-compute-node \
-  --features loom-runtime/jit
+cargo build --release --locked -p loom-cli -p loom-compute-node --features loom-cli/jit
+cargo build --release --locked -p loom-runtime --features jit
 bin="${CARGO_TARGET_DIR:-target}/release"
 tmp=$(mktemp -d)
 export LOOM_NODE_TOKEN=$(openssl rand -hex 32)
@@ -99,7 +99,12 @@ Success returns 200. Errors have empty bodies. Expect 401 for a bad token,
 or worker failure and 504 for the execution deadline. Worker diagnostics
 stay off the wire.
 
-Run the end-to-end tests after building both executables above. These include
+Run `python3 scripts/compute-pushdown.py` for a self-contained 8 MB test.
+Add `--ten-gb` on a sparse filesystem to scan 2.5 billion four-byte records
+over a logical 10 GB extent. This checks plan and response sizes and the
+aggregate result. Sparse reads cannot measure physical disk throughput.
+
+Run the end-to-end tests after building the executables above. These include
 buffered and streaming results, fresh binding, denial, ambiguous framing,
 budget exhaustion, deadline enforcement and recovery.
 

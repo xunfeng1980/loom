@@ -31,6 +31,47 @@ keeps readings of at least 20. The CLI returns a JSON object with `columns` and
 | [sensor.bin](../assets/program-distribution/sensor.bin) | 3 | 20 | 31 | 75 | 25.0 |
 | [sensor2.bin](../assets/program-distribution/sensor2.bin) | 4 | 21 | 50 | 132 | 33.0 |
 
+## Standalone runtime
+
+Build the target host separately from the compiler. It needs the native LLVM
+runtime libraries. Its normal dependencies exclude the SQL and YAML parsers,
+Python and DuckDB. Transfer the plan bytes unchanged and bind a local input
+for each invocation. From the repository root, try the committed sensor plan.
+
+```sh
+cargo build --locked --release -p loom-runtime --features jit
+runtime=target/release/loom-runtime
+plan=conformance/v1/plans/sensor.substrait
+"$runtime" inspect "$plan"
+"$runtime" run "$plan" --input assets/program-distribution/sensor.bin
+"$runtime" run "$plan" --input assets/program-distribution/sensor2.bin
+python3 scripts/portable-runtime.py
+```
+
+The last command is a test harness. It compares successful results, rejections
+and budgets against frozen expectations. The [platform workflow](../.github/workflows/runtime-portability.yml)
+compares the evidence on ARM64 macOS, ARM64 Linux and x86-64 Linux.
+
+## Stream files and pipes
+
+```sh
+target/release/loom-runtime run conformance/v1/plans/packets.substrait \
+  --input - --stream --chunk-bytes 1 < assets/program-distribution/kaitai/packets.bin
+```
+
+This returns `[[3,25.0,31]]`. A supported global aggregate can resume a partial
+header or record across chunks and emits a result only after a successful EOF.
+The host bounds the total input, pending record, steps, scratch and output.
+Even skipped byte fields count toward the cumulative decoding budget.
+Full-row queries, row windows and layouts requiring the total length cannot
+use this path. Inspect `anonymous_input_access` and request streaming explicitly.
+Unsupported streaming fails before opening a file.
+
+Long-lived Rust hosts share up to 16 compiled kernels per process, keyed by
+the exact lowered LLVM IR. Concurrent cold callers for a resident entry share
+compilation. Each invocation binds its own grants, data and limits. Separate
+CLI invocations and [local compute node workers](compute-node.md) start cold.
+
 ## Compile a Kaitai Struct schema
 
 [Sensor.ksy](../assets/program-distribution/sensor.ksy) describes a sequence of

@@ -31,8 +31,8 @@ fall back to another backend.
 - The standalone SQL and Kaitai Struct frontends implement documented subsets,
   not complete SQL or Kaitai compatibility.
 - Streaming supports sequential JIT global record aggregates without row
-  windows, with explicitly documented support boundaries. Header-prefixed record
-  layouts remain buffered-only. Explicit streaming has host-owned total input
+  windows, including bounded headers. Total-length-dependent fields and
+  full-row output require buffering. Explicit streaming has host-owned total input
   and per-record budgets instead of the buffered 64 MiB whole-input ceiling.
 - Record JIT supports independent NULL validity, finite FP32/FP64, UTF-8/bytes,
   mixed-endian nested and conditional fields, bounded substreams and owned
@@ -120,7 +120,9 @@ points; see the rationale in `Cargo.toml` and `crates/loom-ffi`.
 | `crates/loom-ir-core` | Shared Substrait relational validation, Indexed types and checks, execution control types and host-neutral runtime ABI; no alternate physical execution |
 | `crates/loom-substrait-scan` | Typed physical scan extensions, checked Record layouts, buffered and resumable decoding |
 | `crates/loom-ffi` | Supported Indexed/Arrow readers, scalar lowering and C ABI without alternate physical fallback |
-| `crates/loom-cli` | Plan generation, validation, inspection and DuckDB-facing CLI |
+| `crates/loom-cli` | Plan generation, validation, inspection, submission and DuckDB-facing CLI |
+| `crates/loom-runtime` | Standalone L2S1 run and inspect host, built without the frontend |
+| `contrib/compute-node` | Authenticated loopback supervisor for per-request runtime workers |
 | `contrib/sql-ext` | SQL/Kaitai L2S1 producers, common JIT lowering, execution and streaming |
 | `contrib/duckdb-ext` | C++ DuckDB extension and its thin Rust boundary |
 | `conformance` | Versioned L2S1 fixtures, JIT differential checks and real-producer Kaitai samples |

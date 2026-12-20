@@ -28,7 +28,7 @@ A 先冻结报告字段和错误分类。B、C 负责布局及取值，D 负责�
 
 ## A　让“执行成功”可核实
 
-入口为 [check.cjs](../conformance/kaitai/check.cjs)、[real-check.cjs](../conformance/kaitai/real-check.cjs)、[support.rs](../crates/substrait-l2core/src/support.rs) 和 [execute.rs](../crates/loom-cli/src/execute.rs)。
+入口为 [check.cjs](../conformance/kaitai/check.cjs)、[real-check.cjs](../conformance/kaitai/real-check.cjs)、[support.rs](../crates/substrait-l2core/src/support.rs) 和 [loom-runtime](../crates/loom-runtime/src/lib.rs)。
 
 1. 每个用例按原始或裁剪布局、样本来源、整块或流式分行记录。字段至少包括计划哈希、编译状态、预检状态、实际执行后端、执行结果、比对结果、错误阶段与错误码。未运行填 `not_run`。
 2. 使用现有 `SupportResult` 的状态和组件。对匿名输入，CLI 用空绑定做能力预检，确认支持后再打开文件或读取 stdin。真实绑定、授权和限额每次重查。缺目录授权的命名表单独报告，不能虚构授权。预检通过不能算执行成功。
@@ -73,7 +73,7 @@ LLVM 负责循环、分支、边界检查和表达式。复杂 UTF-8 校验及�
 
 ## D　拆分整块上限和流式会话预算
 
-入口为 [Program 绑定与流式预检](../crates/substrait-l2core/src/program.rs)、[JIT 流式内核](../contrib/sql-ext/src/jit/stream.rs)、[CLI](../crates/loom-cli/src/execute.rs) 和[大文件脚本](../scripts/stream-input.py)。
+入口为 [Program 绑定与流式预检](../crates/substrait-l2core/src/program.rs)、[JIT 流式内核](../contrib/sql-ext/src/jit/stream.rs)、[CLI](../crates/loom-runtime/src/lib.rs) 和[大文件脚本](../scripts/stream-input.py)。
 
 当前 `BoundProgram::stream` 将 `StreamOptions`、`RunLimits` 和 `self.bounds.max_input_bytes` 三者取最小值。最后一项继承整块读取的 64 MiB 上限。因此单独提高调用者预算仍无法恢复大文件能力。
 

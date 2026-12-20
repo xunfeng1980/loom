@@ -2,7 +2,10 @@
 
 From the repository root, use the [pinned Rust toolchain](../rust-toolchain.toml).
 The standalone CLI validates and inspects L2S1 plans without DuckDB or LLVM.
-Executing a supported plan requires a JIT build.
+Executing a supported plan requires a JIT build. For a deployment without
+the SQL and Kaitai frontends, build [loom-runtime](program-distribution.md#standalone-runtime)
+separately. To execute beside data managed by a local host, use
+[`loom submit`](compute-node.md).
 
 ```sh
 cargo build --release --locked -p loom-cli --features jit
@@ -31,7 +34,10 @@ work=$(mktemp -d)
 ```
 
 The inspect report contains the profile, BLAKE3 plan hash, ordered columns,
-requirements, fallibility and static bounds. Compilation and inspection do not
+requirements, fallibility, static bounds and `anonymous_input_access`.
+The latter reports `sequential`, `buffered`, `unavailable` or null when
+anonymous binding does not apply. Use [`--stream`](program-distribution.md#stream-files-and-pipes)
+to require sequential execution. Compilation and inspection do not
 open an anonymous input or start an executor. See
 [program distribution](program-distribution.md) and the
 [Kaitai producer](kaitai.md) for complete examples.

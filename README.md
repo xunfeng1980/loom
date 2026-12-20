@@ -37,6 +37,7 @@ The result is **30,522 tokens × 384 dimensions**. You can now use SQL to
 
 ## Explore Loom
 
+- [Run a plan without a SQL parser](docs/program-distribution.md#standalone-runtime) or [submit it to a local dataset](docs/compute-node.md).
 - [Query binary records with SQL and a Kaitai schema](docs/kaitai.md).
 - [Compile SQL once into `substrait-l2core/1`](docs/program-distribution.md) and execute supported plans with the same LLVM JIT runtime on a native host.
 - Run one [checked L2S1 plan](docs/runtime.md#what-runs) on Loom JIT, or delegate unsupported plans to the host during planning with explicit backend reporting.

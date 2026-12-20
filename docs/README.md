@@ -14,7 +14,10 @@ or [build the DuckDB extension](duckdb.md) to query files with SQL.
 
 ## Run computations
 
-- [Compile a Kaitai Struct layout with SQL](kaitai.md) and [inspect its requirements](program-distribution.md#check-host-permissions-and-data-errors).
+- [Run or stream a precompiled plan](program-distribution.md#standalone-runtime) with the parser-free runtime.
+- [Submit a plan to a loopback dataset](compute-node.md) with a host-controlled worker.
+
+- [Compile a Kaitai Struct layout with SQL](kaitai.md) and [inspect its requirements](program-distribution.md#inspect-and-apply-host-limits).
 - [Check the L2S1 runtime against the conformance suite](../conformance/README.md).
 - [Compile SQL/Kaitai into `substrait-l2core/1`](program-distribution.md) and execute supported plans with Loom JIT.
 - [Run SQL without a database](../contrib/sql-ext/README.md) covers grouped reports, hash joins, bounded recursion and a verified FooZip decoder with optional LLVM execution.
