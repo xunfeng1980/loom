@@ -5,7 +5,7 @@ use std::{
     collections::VecDeque,
     ffi::{c_char, c_void, CStr, CString},
     ptr::NonNull,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 type Entry = unsafe extern "C" fn(*const c_void, u64, *mut i64) -> i32;
@@ -62,30 +62,29 @@ impl Engine {
 // module rather than a file identity. Plans with the same code can share
 // it without sharing authorization, counters, output or input addresses.
 const CAPACITY: usize = 16;
-static CACHE: Mutex<VecDeque<(String, Arc<Engine>)>> = Mutex::new(VecDeque::new());
+type Compiled = OnceLock<Result<Engine, String>>;
+static CACHE: Mutex<VecDeque<(String, Arc<Compiled>)>> = Mutex::new(VecDeque::new());
 
-fn acquire(ir: &str) -> Result<(Arc<Engine>, bool)> {
-    // Serialize misses so simultaneous first binds compile once. The
-    // invocation itself and the destructor of evicted code run unlocked.
+fn acquire(ir: &str) -> Result<Arc<Compiled>> {
     let mut cache = CACHE
         .lock()
         .map_err(|_| anyhow::anyhow!("JIT cache poisoned"))?;
     if let Some(index) = cache.iter().position(|(key, _)| key == ir) {
         let pair = cache.remove(index).expect("position found under lock");
-        let engine = Arc::clone(&pair.1);
+        let slot = Arc::clone(&pair.1);
         cache.push_front(pair);
-        return Ok((engine, true));
+        return Ok(slot);
     }
-    let engine = Arc::new(Engine::compile(ir)?);
+    let slot = Arc::new(OnceLock::new());
     let evicted = if cache.len() == CAPACITY {
         cache.pop_back()
     } else {
         None
     };
-    cache.push_front((ir.to_owned(), Arc::clone(&engine)));
+    cache.push_front((ir.to_owned(), Arc::clone(&slot)));
     drop(cache);
     drop(evicted);
-    Ok((engine, false))
+    Ok(slot)
 }
 
 pub(super) fn invoke(
@@ -130,7 +129,23 @@ pub(super) unsafe fn call(
     rows: usize,
     out: *mut i64,
 ) -> Result<(i32, bool)> {
-    let (engine, hit) = acquire(ir)?;
+    // Wait for this exact kernel only. Neither compilation nor execution
+    // holds the process-wide LRU lock. Avoid retaining transient errors.
+    let slot = acquire(ir)?;
+    let mut hit = true;
+    let compiled = slot.get_or_init(|| {
+        hit = false;
+        Engine::compile(ir).map_err(|err| err.to_string())
+    });
+    let engine = match compiled {
+        Ok(engine) => engine,
+        Err(error) => {
+            if let Ok(mut cache) = CACHE.lock() {
+                cache.retain(|(_, entry)| !Arc::ptr_eq(entry, &slot));
+            }
+            bail!("{error}")
+        }
+    };
     let p = match data {
         Source::Bytes(b) | Source::Words(b) => b.as_ptr().cast(),
         Source::Values(v) => v.as_ptr().cast(),

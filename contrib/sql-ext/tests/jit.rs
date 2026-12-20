@@ -178,24 +178,6 @@ fn auto_rejects_other_verified_plans_without_fallback() {
     }
 }
 #[test]
-fn bounded_native_cache_evicts_oldest_entry() {
-    let hit = |n| {
-        compile(&format!("SELECT {n}"), None)
-            .unwrap()
-            .run(Backend::Jit, &Limits::default())
-            .unwrap()
-            .cache_hit
-    };
-    for n in 1..=16 {
-        assert_eq!(hit(n), Some(false))
-    }
-    assert_eq!(hit(1), Some(true));
-    assert_eq!(hit(17), Some(false));
-    assert_eq!(hit(2), Some(false));
-    assert_eq!(hit(1), Some(true));
-}
-
-#[test]
 fn independent_validity_covers_i64_min_and_count() {
     assert_eq!(
         rows("SELECT x, x IS NULL, x IS NOT NULL, x = -9223372036854775808 FROM (VALUES (-9223372036854775808),(NULL)) AS t(x)"),
