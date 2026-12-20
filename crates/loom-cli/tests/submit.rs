@@ -79,6 +79,7 @@ mod integration {
             let mut process = Command::new(Path::new(CLI).with_file_name("loom-compute-node"))
                 .arg("--config")
                 .arg(file)
+                .arg("--legacy-all-datasets")
                 .env("LOOM_NODE_TOKEN", TOKEN)
                 .stdout(Stdio::piped())
                 .spawn()
