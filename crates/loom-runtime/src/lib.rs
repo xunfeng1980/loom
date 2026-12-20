@@ -36,9 +36,22 @@ pub fn inspect(args: Vec<String>) -> Result<(), String> {
     let bytes = read_plan(path)?;
     let program = Program::load(&bytes).map_err(|e| e.to_string())?;
     let bounds = program.static_bounds();
+    // Shape-only binding for the anonymous CLI input. No file is opened
+    // or access granted by inspection. The run path repeats preflight.
+    let empty = HostCatalog::new().with_input(Vec::new());
+    let access = program.bind(&empty).ok().map(|bound| {
+        if bound.preflight(Backend::Jit).is_err() {
+            "unavailable"
+        } else if bound.supports_streaming(Backend::Jit) {
+            "sequential"
+        } else {
+            "buffered"
+        }
+    });
     println!(
         "{}",
         serde_json::to_string_pretty(&serde_json::json!({
+            "anonymous_input_access": access,
             "profile": "substrait-l2core/1",
             "hash": program.hash().to_string(),
             "columns": program.schema().names,
@@ -119,8 +132,14 @@ fn run_l2core(program: Program, args: &[String]) -> Result<(), String> {
             return run_stream(&program, stream, reader);
         }
     }
+    // Stop reading at the plan ceiling even if the caller grants more.
+    let max = program
+        .static_bounds()
+        .max_input_bytes
+        .unwrap_or(usize::MAX)
+        .min(limits.max_input_bytes);
     let catalog = match input {
-        Some(path) => HostCatalog::new().with_input(read_input(path, limits.max_input_bytes)?),
+        Some(path) => HostCatalog::new().with_input(read_input(path, max)?),
         None => HostCatalog::new(),
     };
     let rows = program.run(&catalog, &limits).map_err(|e| e.to_string())?;
@@ -228,7 +247,7 @@ fn read_input(path: &str, max: usize) -> Result<Vec<u8>, String> {
             .map_err(|e| format!("read {path}: {e}"))?;
     }
     if bytes.len() > max {
-        return Err("resource_limit/input_budget: input exceeds RunLimits.max_input_bytes".into());
+        return Err("resource_limit/input_budget: input exceeds plan or host byte limit".into());
     }
     Ok(bytes)
 }

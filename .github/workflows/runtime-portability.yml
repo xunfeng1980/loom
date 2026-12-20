@@ -1,0 +1,58 @@
+name: Runtime portability
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, arch: x86_64 }
+          - { os: ubuntu-24.04-arm, arch: aarch64 }
+          - { os: macos-15, arch: arm64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare native LLVM
+        shell: bash
+        run: |
+          test "$(uname -m)" = "${{ matrix.arch }}"
+          if [[ "$RUNNER_OS" = Linux ]]; then
+            sudo apt-get update
+            sudo apt-get install -y llvm-dev
+          else
+            brew list llvm@22 || brew install llvm@22
+            echo "$(brew --prefix llvm@22)/bin" >> "$GITHUB_PATH"
+          fi
+          rustup show active-toolchain
+      - name: Build runtime independently
+        run: |
+          cargo tree --locked -p loom-runtime --features jit -e normal > dependencies.txt
+          if grep -E 'sqlparser|yaml-rust|duckdb|pyo3|loom-cli' dependencies.txt; then exit 1; fi
+          cargo build --locked --release -p loom-runtime --features jit
+          cargo test --locked --release -p loom-runtime --features jit
+      - name: Run the exact committed plans
+        run: python3 scripts/portable-runtime.py > evidence.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: evidence-${{ matrix.os }}
+          path: evidence.json
+  compare:
+    needs: native
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: evidence-*
+      - run: |
+          cat evidence-*/evidence.json
+          cmp evidence-ubuntu-24.04/evidence.json evidence-ubuntu-24.04-arm/evidence.json
+          cmp evidence-ubuntu-24.04/evidence.json evidence-macos-15/evidence.json
