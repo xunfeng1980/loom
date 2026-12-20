@@ -191,6 +191,41 @@ class SparkPlanRunnerTest {
     }
 
     @Test
+    void autoRequiresDefaultLimitsAndPositiveSupportFailure() throws Exception {
+        String view = "loom_restricted_input";
+        stringInput().createOrReplaceTempView(view);
+        Dataset<Row> query = spark.table(view);
+        RunLimits restricted = new RunLimits(8_388_608, 64L << 20, 1L << 20, 128L << 20, 0);
+        byte[] plan = runner.toProtobuf(query, view);
+        assertEquals("unsupported", assertThrows(LoomException.class,
+                () -> runner.run(query, view, restricted)).code());
+        assertThrows(LoomException.class, () -> runner.runLoom(plan, restricted));
+        assertThrows(UnsupportedOperationException.class,
+                () -> runner.run(query.limit(1), view, restricted));
+
+        // Spark accepts the relation shape even though the L2S1 loader rejects the producer.
+        Plan malformed = Plan.parseFrom(plan).toBuilder().clearVersion().build();
+        LoomException load = assertThrows(LoomException.class,
+                () -> runner.runLoom(malformed.toByteArray(), RunLimits.DEFAULT));
+        assertTrue(load.getMessage().contains("loom_l2s1_load"), load.getMessage());
+    }
+
+    @Test
+    void namedTableChecksWholeRowsAndZeroBeforePacking() {
+        String view = "loom_bounded_input";
+        integerInput().createOrReplaceTempView(view);
+        Dataset<Row> query = spark.table(view);
+        for (long bytes : List.of(0L, 3L, 15L)) {
+            RunLimits limits = new RunLimits(8_388_608, bytes, 1024, 1024, 1024);
+            IllegalArgumentException error = assertThrows(IllegalArgumentException.class,
+                    () -> runner.run(query, view, limits));
+            assertTrue(error.getMessage().contains("maxInputBytes"));
+        }
+        RunLimits exact = new RunLimits(8_388_608, 16, 1024, 1024, 1024);
+        assertEquals(query.collectAsList(), runner.run(query, view, exact).result().collectAsList());
+    }
+
+    @Test
     void jitExecutionFailureIsNotRetriedBySparkNativeFallback() {
         String jitView = "loom_jit_failure_input";
         integerInput().createOrReplaceTempView(jitView);
@@ -352,6 +387,10 @@ class SparkPlanRunnerTest {
         Plan plan = localRecordPlan(uri);
         SparkPlanRunner.LocalFilePolicy policy = new SparkPlanRunner.LocalFilePolicy(
                 uri, path, data.length, "0".repeat(64));
+        RunLimits zero = new RunLimits(8_388_608, 0, 1024, 1024, 1024);
+        IllegalArgumentException budget = assertThrows(IllegalArgumentException.class,
+                () -> runner.runLoom(plan.toByteArray(), zero, policy));
+        assertTrue(budget.getMessage().contains("maxInputBytes"));
         IllegalArgumentException digest = assertThrows(
                 IllegalArgumentException.class,
                 () -> runner.runLoom(plan.toByteArray(), RunLimits.defaults(), policy));

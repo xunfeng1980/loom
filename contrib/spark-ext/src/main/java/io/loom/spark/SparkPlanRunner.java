@@ -85,6 +85,22 @@ public final class SparkPlanRunner {
         this.spark = Objects.requireNonNull(spark, "spark");
     }
 
+    private static final class UnsupportedConversion extends UnsupportedOperationException {
+        UnsupportedConversion(String message) {
+            super(message);
+        }
+    }
+
+    private static boolean mayDelegate(NativeProgram.Backend backend, RunLimits limits) {
+        return backend == NativeProgram.Backend.AUTO && limits.equals(RunLimits.DEFAULT);
+    }
+
+    private static boolean unsupportedPlan(LoomException failure) {
+        return failure.stage().equals("preflight")
+                && failure.code().equals("unsupported")
+                && failure.supportComponent() != SupportComponent.NONE;
+    }
+
     public byte[] toProtobuf(Dataset<Row> query, String namedTable) {
         Objects.requireNonNull(query, "query");
         requireAuthorizedTempView(namedTable);
@@ -138,14 +154,14 @@ public final class SparkPlanRunner {
         try {
             program = planLoom(protobuf, Optional.of(tableName), backend);
         } catch (LoomException failure) {
-            if (backend == NativeProgram.Backend.AUTO) {
+            if (mayDelegate(backend, limits) && unsupportedPlan(failure)) {
                 return toSparkDataset(protobuf);
             }
             throw failure;
         }
         byte[] arrowIpc;
         try (program) {
-            byte[] input = packNamedTableInput(validated.read(), tableName, limits);
+            byte[] input = packNamedTableInput(validated.read(), tableName, limits.maxInputBytes());
             arrowIpc = program.run(
                     Optional.of(tableName), input, limits, NativeProgram.Backend.JIT);
         }
@@ -200,7 +216,7 @@ public final class SparkPlanRunner {
         requireAuthorizedTempView(tableName);
         try (NativeProgram program =
                 planLoom(protobuf, Optional.of(tableName), NativeProgram.Backend.AUTO)) {
-            byte[] input = packNamedTableInput(validated.read(), tableName, limits);
+            byte[] input = packNamedTableInput(validated.read(), tableName, limits.maxInputBytes());
             return program.runCArray(
                     Optional.of(tableName), input, limits, allocator, NativeProgram.Backend.JIT);
         }
@@ -230,7 +246,8 @@ public final class SparkPlanRunner {
                         limits,
                         options,
                         NativeProgram.Backend.JIT)) {
-            byte[] input = packNamedTableInput(validated.read(), tableName, limits);
+            byte[] input = packNamedTableInput(
+                    validated.read(), tableName, Math.min(limits.maxInputBytes(), options.maxInputBytes()));
             events.addAll(stream.push(input));
             events.addAll(stream.finish());
         }
@@ -278,8 +295,8 @@ public final class SparkPlanRunner {
         byte[] protobuf;
         try {
             protobuf = toProtobuf(query, namedTable);
-        } catch (UnsupportedOperationException failure) {
-            if (backend == NativeProgram.Backend.AUTO) {
+        } catch (UnsupportedConversion failure) {
+            if (mayDelegate(backend, limits)) {
                 return sparkNative(query, null, failure, SupportComponent.NORMALIZER);
             }
             throw failure;
@@ -289,14 +306,14 @@ public final class SparkPlanRunner {
         try {
             program = planLoom(protobuf, Optional.of(namedTable), backend);
         } catch (LoomException failure) {
-            if (backend == NativeProgram.Backend.AUTO) {
+            if (mayDelegate(backend, limits) && unsupportedPlan(failure)) {
                 return sparkNative(query, protobuf, failure, failure.supportComponent());
             }
             throw failure;
         }
         try (program) {
             ValidatedPlan validated = validatePlan(protobuf);
-            byte[] input = packNamedTableInput(validated.read(), namedTable, limits);
+            byte[] input = packNamedTableInput(validated.read(), namedTable, limits.maxInputBytes());
             byte[] arrowIpc = program.run(
                     Optional.of(namedTable), input, limits, NativeProgram.Backend.JIT);
             Dataset<Row> loom = fromArrowIpc(arrowIpc);
@@ -376,7 +393,7 @@ public final class SparkPlanRunner {
                 protobuf, null, null, query, Provider.SPARK_NATIVE, reason, fallbackComponent);
     }
 
-    private byte[] packNamedTableInput(ReadRel read, String tableName, RunLimits limits) {
+    private byte[] packNamedTableInput(ReadRel read, String tableName, long maxInputBytes) {
         List<String> names = read.getBaseSchema().getNamesList();
         if (names.isEmpty()) {
             throw new UnsupportedOperationException("NamedTable input schema must not be empty");
@@ -394,15 +411,18 @@ public final class SparkPlanRunner {
             rowWidth = Math.addExact(rowWidth, width);
         }
 
-        List<Row> rows = input.collectAsList();
-        long byteCount = Math.multiplyExact((long) rows.size(), (long) rowWidth);
-        if (limits.maxInputBytes() > 0 && byteCount > limits.maxInputBytes()) {
-            throw new IllegalArgumentException("NamedTable input exceeds maxInputBytes");
+        // Ask Spark for at most one overflow row. Reserve space for the array
+        // header and keep the sentinel representable even for one-byte rows.
+        long capacity = Math.min(maxInputBytes, Integer.MAX_VALUE - 8L);
+        int maxRows = (int) (capacity / rowWidth);
+        List<Row> rows = input.takeAsList(maxRows + 1);
+        if (rows.size() > maxRows) {
+            throw new IllegalArgumentException(capacity == maxInputBytes
+                    ? "NamedTable input exceeds maxInputBytes"
+                    : "NamedTable input exceeds the Java buffer limit");
         }
-        if (byteCount > Integer.MAX_VALUE) {
-            throw new IllegalArgumentException("NamedTable input exceeds the Java buffer limit");
-        }
-        ByteBuffer buffer = ByteBuffer.allocate((int) byteCount).order(ByteOrder.LITTLE_ENDIAN);
+        int byteCount = Math.multiplyExact(rows.size(), rowWidth);
+        ByteBuffer buffer = ByteBuffer.allocate(byteCount).order(ByteOrder.LITTLE_ENDIAN);
         for (Row row : rows) {
             for (int column = 0; column < fields.length; column++) {
                 Object value = row.get(column);
@@ -555,7 +575,7 @@ public final class SparkPlanRunner {
         } else if (plan instanceof Sort sort) {
             validateSparkRelation(sort.child());
         } else if (!(plan instanceof LocalRelation) && !(plan instanceof LogicalRDD)) {
-            throw new UnsupportedOperationException(
+            throw new UnsupportedConversion(
                     "Unsupported Spark relation: " + plan.getClass().getSimpleName());
         }
     }
@@ -586,7 +606,7 @@ public final class SparkPlanRunner {
         if (rel.hasRead()) {
             ReadRel read = rel.getRead();
             if (!read.hasVirtualTable()) {
-                throw new UnsupportedOperationException(
+                throw new UnsupportedConversion(
                         "Unsupported Spark read conversion: " + read.getReadTypeCase());
             }
             ReadRel.NamedTable table = ReadRel.NamedTable.newBuilder()
@@ -655,7 +675,7 @@ public final class SparkPlanRunner {
                             .setInput(rebindLocalRead(sort.getInput(), namedTable)))
                     .build();
         }
-        throw new UnsupportedOperationException(
+        throw new UnsupportedConversion(
                 "Unsupported Substrait relation from Spark: " + rel.getRelTypeCase());
     }
 
@@ -815,7 +835,7 @@ public final class SparkPlanRunner {
         if (policy.length() >= Integer.MAX_VALUE) {
             throw new IllegalArgumentException("Authorized LocalFiles input exceeds the Java buffer limit");
         }
-        if (limits.maxInputBytes() > 0 && policy.length() > limits.maxInputBytes()) {
+        if (policy.length() > limits.maxInputBytes()) {
             throw new IllegalArgumentException("Authorized LocalFiles input exceeds maxInputBytes");
         }
         try {

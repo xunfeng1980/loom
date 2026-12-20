@@ -38,6 +38,7 @@ static void throw_loom_structured_status(
     const char *operation,
     int32_t status,
     LoomL2S1SupportComponent component,
+    bool unsupported,
     const LoomPublicationProgress *progress) {
     if ((*env)->ExceptionCheck(env)) {
         return;
@@ -54,7 +55,7 @@ static void throw_loom_structured_status(
         env,
         exception_class,
         "nativeError",
-        "(Ljava/lang/String;Ljava/lang/String;IIZJJJJZZ)Lio/loom/spark/LoomException;");
+        "(Ljava/lang/String;Ljava/lang/String;IIZZJJJJZZ)Lio/loom/spark/LoomException;");
     if (constructor == NULL) {
         (*env)->DeleteLocalRef(env, exception_class);
         return;
@@ -74,6 +75,7 @@ static void throw_loom_structured_status(
         java_detail,
         (jint)status,
         (jint)component,
+        unsupported,
         progress != &empty,
         (jlong)progress->published_input_rows,
         (jlong)progress->published_output_rows,
@@ -443,10 +445,11 @@ JNIEXPORT jint JNICALL Java_io_loom_spark_NativeProgram_nativePreflight(
     }
     if (status != 0) {
         throw_loom_structured_status(
-            env, "loom_l2s1_support", status, support.limitation, NULL);
+            env, "loom_l2s1_support", status, support.limitation,
+            status == LOOM_L2S1_RUN_ERROR && support.status == LOOM_L2S1_SUPPORT_UNSUPPORTED, NULL);
         return LOOM_BACKEND_AUTO;
     }
-    if (selected != LOOM_BACKEND_JIT) {
+    if (support.status != LOOM_L2S1_SUPPORT_SUPPORTED || selected != LOOM_BACKEND_JIT) {
         throw_loom_message(env, "Loom automatic backend selection did not resolve to JIT");
         return LOOM_BACKEND_AUTO;
     }
@@ -887,7 +890,7 @@ static jobject finish_java_stream_call(
     const char *operation,
     const LoomPublicationProgress *progress) {
     if (status != 0) {
-        throw_loom_structured_status(env, operation, status, LOOM_L2S1_SUPPORT_NONE, progress);
+        throw_loom_structured_status(env, operation, status, LOOM_L2S1_SUPPORT_NONE, false, progress);
     }
     (*env)->DeleteLocalRef(env, context->event_class);
     if (status != 0 || (*env)->ExceptionCheck(env)) {

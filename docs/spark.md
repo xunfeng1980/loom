@@ -55,9 +55,10 @@ limitations retain their core, physical-input or output component.
 
 `run(query, view, limits)` uses `AUTO`. It authorizes the temporary view, converts
 the plan and preflights JIT before packing input. A supported plan executes once
-with explicit JIT. An unsupported conversion or preflight returns the caller's
-original `Dataset<Row>` as Spark-native execution. `Backend.JIT` turns either
-kind of planning failure into an error and never selects Spark native. After
+with explicit JIT. With default limits, only a recognized unsupported conversion
+or a structured `LOOM_L2S1_SUPPORT_UNSUPPORTED` preflight result can return the
+original `Dataset<Row>` for Spark-native execution. Nondefault `RunLimits` and
+`Backend.JIT` both require JIT. Load, policy and other errors propagate. After
 preflight succeeds, packing, JNI execution and Arrow decoding failures are also
 returned directly; `AUTO` does not retry a failed execution on Spark.
 
@@ -80,9 +81,10 @@ converted more than once. The caller closes the batch and its allocator.
 final IPC window and source-row counts.
 
 Only the selected Loom JIT path packs the complete temporary view on the Spark
-driver, after preflight. Its `maxInputBytes` check applies to the packed bytes
-before the JNI call; the host must also size driver memory for collection and
-Java/Arrow result materialization. Use `NativeProgram` directly when integrating
+driver, after preflight. Spark collects at most the number of fixed-width rows
+that fit `maxInputBytes` plus one row to detect overflow. Zero permits only an
+empty input. The Java array capacity and any smaller stream input budget also
+apply. The host must size driver memory for Spark rows and Java/Arrow results. Use `NativeProgram` directly when integrating
 a separately partitioned executor data path.
 
 ## Buffers and Arrow IPC

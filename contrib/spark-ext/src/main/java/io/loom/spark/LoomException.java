@@ -75,6 +75,7 @@ public final class LoomException extends RuntimeException {
             String diagnostic,
             int status,
             int component,
+            boolean unsupported,
             boolean hasProgress,
             long publishedInputRows,
             long publishedOutputRows,
@@ -96,7 +97,7 @@ public final class LoomException extends RuntimeException {
                 : null;
         return new LoomException(
                 hasProgress ? "stream" : "preflight",
-                hasProgress ? "error" : "backend_unavailable",
+                unsupported && !hasProgress ? "unsupported" : "error",
                 detail,
                 SupportComponent.fromNativeCode(component),
                 progress);
