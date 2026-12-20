@@ -37,6 +37,7 @@ constexpr const char *JIT_LIMIT_NAMES[] = {
     "jit_max_input_bytes",
     "jit_max_output_cells",
     "jit_max_output_bytes",
+    "jit_max_scratch_bytes",
 };
 
 string ErrorOrEmpty(const char *text) {
@@ -113,7 +114,8 @@ struct JitBindData : TableFunctionData {
                physical_output_types == other.physical_output_types && limits.max_steps == other.limits.max_steps &&
                limits.max_input_bytes == other.limits.max_input_bytes &&
                limits.max_output_cells == other.limits.max_output_cells &&
-               limits.max_output_bytes == other.limits.max_output_bytes && whole_input == other.whole_input;
+               limits.max_output_bytes == other.limits.max_output_bytes &&
+               limits.max_scratch_bytes == other.limits.max_scratch_bytes && whole_input == other.whole_input;
     }
 };
 
@@ -198,7 +200,7 @@ struct JitGlobalState : GlobalTableFunctionState {
         buffered_input_rows += rows;
     }
 
-    LoomRunLimits RemainingLimits(uint64_t input_bytes) {
+    LoomRunLimits RemainingLimits(uint64_t input_bytes, uint64_t scratch_bytes) {
         std::lock_guard<std::mutex> guard(mutex);
         CheckActive();
         return LoomRunLimits {
@@ -206,7 +208,7 @@ struct JitGlobalState : GlobalTableFunctionState {
             input_bytes,
             remaining_output_cells,
             remaining_output_bytes,
-            128ULL * 1024 * 1024,
+            scratch_bytes,
         };
     }
 
@@ -278,22 +280,15 @@ unique_ptr<FunctionData> JitBind(ClientContext &context, TableFunctionBindInput 
     auto data = make_uniq<JitBindData>();
     data->program = make_shared_ptr<JitProgram>();
     data->input_types = input.input_table_types;
-    for (idx_t i = 0; i < 4; i++) {
+    auto &limits = data->limits;
+    uint64_t *fields[] = {&limits.max_steps, &limits.max_input_bytes, &limits.max_output_cells,
+                          &limits.max_output_bytes, &limits.max_scratch_bytes};
+    static_assert(std::size(fields) == std::size(JIT_LIMIT_NAMES));
+    for (idx_t i = 0; i < std::size(fields); ++i) {
         auto entry = input.named_parameters.find(JIT_LIMIT_NAMES[i]);
-        if (entry == input.named_parameters.end()) {
-            continue;
-        }
-        if (entry->second.IsNull()) {
-            throw BinderException("__loom_jit requires a non-null %s", JIT_LIMIT_NAMES[i]);
-        }
-        auto value = entry->second.GetValue<uint64_t>();
-        switch (i) {
-        case 0: data->limits.max_steps = value; break;
-        case 1: data->limits.max_input_bytes = value; break;
-        case 2: data->limits.max_output_cells = value; break;
-        case 3: data->limits.max_output_bytes = value; break;
-        default: throw InternalException("invalid JIT limit");
-        }
+        if (entry == input.named_parameters.end()) continue;
+        if (entry->second.IsNull()) throw BinderException("__loom_jit requires a non-null %s", entry->first);
+        *fields[i] = entry->second.GetValue<uint64_t>();
     }
     auto &plan = StringValue::Get(input.inputs[1]);
     data->program->handle = loom_l2s1_load(reinterpret_cast<const uint8_t *>(plan.data()), plan.size());
@@ -450,7 +445,7 @@ unique_ptr<OwnedCArray> RunJit(const JitBindData &bind, JitGlobalState &global, 
         input.size(),
         reserved.output_cells,
         reserved.output_bytes,
-        128ULL * 1024 * 1024,
+        bind.limits.max_scratch_bytes,
     };
     auto result = make_uniq<OwnedCArray>();
     LoomBackend actual = LOOM_BACKEND_INTERP;
@@ -473,7 +468,7 @@ unique_ptr<OwnedCArray> RunBufferedJit(const JitBindData &bind, JitGlobalState &
                                         const vector<uint8_t> &input, idx_t input_rows) {
     static const uint8_t empty_input = 0;
     auto bytes = input.empty() ? &empty_input : input.data();
-    auto limits = global.RemainingLimits(input.size());
+    auto limits = global.RemainingLimits(input.size(), bind.limits.max_scratch_bytes);
     auto result = make_uniq<OwnedCArray>();
     LoomBackend actual = LOOM_BACKEND_INTERP;
     auto rc = loom_l2s1_run_carray_backend(bind.program->handle, nullptr, bytes, input.size(), LOOM_BACKEND_JIT,
@@ -781,31 +776,39 @@ bool PreflightFallsBack(const uint8_t *plan_bytes, uintptr_t plan_len) {
     if (!probe.handle) {
         throw BinderException("loom_jit[preflight]: %s", ErrorOrEmpty(loom_l2s1_last_error()));
     }
-    LoomBackend selected = LOOM_BACKEND_AUTO;
-    auto rc = loom_l2s1_preflight(probe.handle, nullptr, LOOM_BACKEND_JIT, &selected);
-    if (rc == 0) {
-        if (selected != LOOM_BACKEND_JIT) {
+    LoomL2S1SupportResult support {};
+    auto rc = loom_l2s1_support(probe.handle, nullptr, LOOM_BACKEND_JIT, &support);
+    if (rc == LOOM_L2S1_OK) {
+        if (support.status != LOOM_L2S1_SUPPORT_SUPPORTED || support.backend != LOOM_BACKEND_JIT) {
             throw InternalException("loom_jit preflight selected a different executor");
         }
         return false;
     }
-    auto message = ErrorOrEmpty(loom_l2s1_last_error());
-    if (rc == LOOM_L2S1_RUN_ERROR && message.rfind("execute/backend_unavailable: ", 0) == 0) {
+    if (rc == LOOM_L2S1_RUN_ERROR && support.status == LOOM_L2S1_SUPPORT_UNSUPPORTED &&
+        support.limitation != LOOM_L2S1_SUPPORT_NONE) {
         return true;
     }
-    throw BinderException("loom_jit[preflight]: %s", message);
+    throw BinderException("loom_jit[preflight]: %s", ErrorOrEmpty(loom_l2s1_last_error()));
 }
 
 } // namespace
 
 unique_ptr<TableRef> TryBindLoomJit(ClientContext &context, TableFunctionBindInput &input,
                                     const uint8_t *plan_bytes, uintptr_t plan_len, const char *native_sql) {
+    auto delegate = [&]() {
+        for (auto name : JIT_LIMIT_NAMES) {
+            if (input.named_parameters.find(name) != input.named_parameters.end()) {
+                throw BinderException("loom_jit[unsupported]: native DuckDB cannot enforce %s", name);
+            }
+        }
+        return BindLoomSelect(context, input, native_sql);
+    };
     LoomSqlResult prepared {};
     auto rc = loom_duckdb_jit_prepare(plan_bytes, plan_len, &prepared);
     std::unique_ptr<uint8_t, FreePlanBytes> bytes(prepared.bytes, FreePlanBytes {prepared.len});
     std::unique_ptr<char, decltype(&loom_free_cstr)> text(prepared.text, &loom_free_cstr);
     if (rc == 1) {
-        return BindLoomSelect(context, input, native_sql);
+        return delegate();
     }
     if (rc != 0 || !bytes || !prepared.len || !text) {
         throw BinderException("loom_jit[prepare]: %s", text ? text.get() : "normalization failed");
@@ -814,14 +817,14 @@ unique_ptr<TableRef> TryBindLoomJit(ClientContext &context, TableFunctionBindInp
     auto output_rc = loom_duckdb_jit_output_types(plan_bytes, plan_len, &output_types);
     std::unique_ptr<char, decltype(&loom_free_cstr)> output_text(output_types.text, &loom_free_cstr);
     if (output_rc == 1) {
-        return BindLoomSelect(context, input, native_sql);
+        return delegate();
     }
     if (output_rc != 0 || !output_text) {
         throw BinderException("loom_jit[prepare]: unable to map original output types");
     }
     auto output_descriptors = string(output_text.get());
     if (PreflightFallsBack(bytes.get(), prepared.len)) {
-        return BindLoomSelect(context, input, native_sql);
+        return delegate();
     }
 
     Parser parser(context.GetParserOptions());

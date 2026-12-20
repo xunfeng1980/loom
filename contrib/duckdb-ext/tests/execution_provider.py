@@ -114,7 +114,16 @@ class Suite:
             "SELECT customer + 1 AS k, COUNT(customer) AS n, MIN(customer) AS lo, "
             "MAX(customer) AS hi FROM orders WHERE customer > 1 GROUP BY customer + 1"
         )
-        self.compare("SELECT SUM(customer) AS total FROM orders", jit=False)
+        unsupported = "SELECT SUM(customer) AS total FROM orders"
+        self.compare(unsupported, jit=False)
+        native_plan = self.export(unsupported)
+        for name in ("jit_max_steps", "jit_max_input_bytes", "jit_max_output_cells",
+                     "jit_max_output_bytes", "jit_max_scratch_bytes"):
+            self.rejected(self.query(unsupported, **{name: 0}), "cannot enforce", name)
+            self.rejected(self.replay(native_plan, **{name: 0}), "cannot enforce", name)
+        sorted_sql = "SELECT customer FROM orders ORDER BY customer"
+        self.rejected(self.query(sorted_sql, jit_max_scratch_bytes=0), "scratch byte budget")
+        self.rejected(self.replay(self.export(sorted_sql), jit_max_scratch_bytes=0), "scratch byte budget")
         self.compare(
             "SELECT customer, COUNT(*) AS n FROM orders GROUP BY customer ORDER BY customer"
         )

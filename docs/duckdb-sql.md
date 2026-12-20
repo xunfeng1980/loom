@@ -77,6 +77,13 @@ without executing its input SQL. No community Substrait extension is required.
 | `loom_plan_bytes(blob, tables := [...])` | Checks a Plan in memory. This entry point takes no file input and works with external access disabled. |
 | [Ordinary SQL audit](../contrib/duckdb-ext/README.md) | Logs the decision. DuckDB executes its original statement even on denial. |
 
+With the JIT extension, `loom_query`, `loom_plan` and `loom_plan_bytes` may
+delegate an unsupported plan to DuckDB during planning. Supplying any of
+`jit_max_steps`, `jit_max_input_bytes`, `jit_max_output_cells`,
+`jit_max_output_bytes` or `jit_max_scratch_bytes` requires JIT, even for zero
+or a value equal to the default. DuckDB cannot enforce these Loom budgets.
+Load, authorization and execution failures never cause delegation.
+
 Export requires a trusted caller with catalog and filesystem access.
 A file carries no grants or result rows. It may contain schema names and
 sensitive literals. Keep the outer SQL, grants, destination path and
