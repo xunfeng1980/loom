@@ -555,3 +555,40 @@ fn original_layouts_project_every_column_with_owned_results() {
         )),
     );
 }
+
+#[test]
+fn record_checked_division_modulus_and_short_circuit() {
+    let schema = r#"meta: {id: ratios, endian: le}
+seq:
+  - {id: a, type: s1}
+  - {id: b, type: s1}
+instances:
+  quotient: {value: a / b}
+  remainder: {value: a % b}
+"#;
+    let q = program_with(schema, "SELECT quotient, remainder FROM ratios");
+    let limits = RunLimits::default();
+    assert_eq!(
+        run(&q, &[249, 3], &limits).unwrap()["rows"],
+        json!([[-2, 2]])
+    );
+    for bytes in [[1, 0], [1, 255]] {
+        assert!(run(&q, &bytes, &limits).is_err());
+    }
+    let guarded = r#"meta: {id: guards}
+seq:
+  - {id: n, type: u1}
+instances:
+  a: {value: 'n != 0 and 1 / n == 1'}
+  b: {value: 'n == 0 or 1 / n == 1'}
+"#;
+    let q = program_with(guarded, "SELECT a, b FROM guards");
+    assert_eq!(
+        run(&q, &[0], &limits).unwrap()["rows"],
+        json!([[false, true]])
+    );
+    assert_eq!(
+        run(&q, &[1], &limits).unwrap()["rows"],
+        json!([[true, true]])
+    );
+}

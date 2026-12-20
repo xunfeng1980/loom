@@ -103,7 +103,7 @@ mod tests {
         assert_eq!(output, [i64::MIN, -1, 0]);
     }
 
-    fn fixed_sum_plan() -> (crate::proto::Plan, crate::record::RecordInput) {
+    fn fixed_sum_plan(end_day: i32) -> (crate::proto::Plan, crate::record::RecordInput) {
         use crate::record::{record_field, record_input, RecordField, RecordInput};
         let layout = RecordInput {
             row: vec![
@@ -151,7 +151,7 @@ mod tests {
         let upper = builder.function(
             "comparison",
             "lt:any_any",
-            vec![field(2), builder::literal(LiteralType::I32(10))],
+            vec![field(2), builder::literal(LiteralType::I32(end_day))],
             boolean,
         );
         let filtered = builder::filter(builder::filter(read, lower), upper);
@@ -200,7 +200,7 @@ mod tests {
     #[test]
     fn fixed_bigint_sum_is_checked_and_preserves_output_mapping() {
         use crate::{Backend, Cell, HostCatalog, RunLimits};
-        let (plan, _) = fixed_sum_plan();
+        let (plan, _) = fixed_sum_plan(10);
         let program = Program::load(&plan.encode_to_vec()).unwrap();
         let data = [
             fixed_row(100, 2, 1),
@@ -250,7 +250,8 @@ mod tests {
     #[test]
     fn fixed_bigint_sum_never_falls_back_after_preflight() {
         use crate::{Backend, HostCatalog, RunLimits, Stage};
-        let (plan, _) = fixed_sum_plan();
+        // Use distinct code from the parallel cold-cache assertion.
+        let (plan, _) = fixed_sum_plan(11);
         let program = Program::load(&plan.encode_to_vec()).unwrap();
         let catalog =
             HostCatalog::new().with_input([fixed_row(i64::MAX, 1, 0), fixed_row(1, 1, 1)].concat());

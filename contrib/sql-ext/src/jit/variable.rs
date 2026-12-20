@@ -379,31 +379,28 @@ impl<'a> Compiler<'a> {
                 (value, self.e.both(&both, &ok), Scalar::I64)
             }
             Div | Mod => {
-                let zero = self.e.test("eq", &b.value, "0");
-                let denominator = self.e.choose(&zero, "1", &b.value);
-                let pair = self.e.temp(format!(
-                    "call {{ i64, i1 }} @llvm.sdiv.with.overflow.i64(i64 {}, i64 {})",
-                    a.value, denominator
-                ));
-                let quotient = self.e.temp(format!("extractvalue {{ i64, i1 }} {pair}, 0"));
-                let overflow = self.e.temp(format!("extractvalue {{ i64, i1 }} {pair}, 1"));
-                let safe_a = self.e.choose(&overflow, "0", &a.value);
-                let value = if op == Div {
-                    quotient
+                // LLVM has no signed divide-with-overflow intrinsic. Keep
+                // invalid operands away from sdiv/srem even in a branch
+                // whose value will be discarded by a short-circuit select.
+                let valid = if op == Div {
+                    let nonzero = self.e.test("ne", &b.value, "0");
+                    let min = self.e.test("eq", &a.value, "-9223372036854775808");
+                    let neg_one = self.e.test("eq", &b.value, "-1");
+                    let overflow = self.e.both(&min, &neg_one);
+                    let safe = self.e.temp(format!("xor i1 {overflow}, true"));
+                    self.e.both(&nonzero, &safe)
                 } else {
-                    let rem = self.e.temp(format!("srem i64 {safe_a}, {denominator}"));
+                    self.e.test("sgt", &b.value, "0")
+                };
+                let denominator = self.e.choose(&valid, &b.value, "1");
+                let value = if op == Div {
+                    self.e.temp(format!("sdiv i64 {}, {denominator}", a.value))
+                } else {
+                    let rem = self.e.temp(format!("srem i64 {}, {denominator}", a.value));
                     let negative = self.e.test("slt", &rem, "0");
                     let adjusted = self.e.temp(format!("add i64 {rem}, {denominator}"));
                     self.e.choose(&negative, &adjusted, &rem)
                 };
-                let mut valid = self.e.temp(format!("xor i1 {overflow}, true"));
-                if op == Mod {
-                    let positive = self.e.test("sgt", &b.value, "0");
-                    valid = self.e.both(&valid, &positive);
-                } else {
-                    let nonzero = self.e.temp(format!("xor i1 {zero}, true"));
-                    valid = self.e.both(&valid, &nonzero);
-                }
                 (value, self.e.both(&both, &valid), Scalar::I64)
             }
             Shl | Shr => {
@@ -1533,7 +1530,7 @@ overflow:
 }
 
 fn intrinsics() -> &'static str {
-    "declare { i64, i1 } @llvm.sadd.with.overflow.i64(i64, i64)\ndeclare { i64, i1 } @llvm.ssub.with.overflow.i64(i64, i64)\ndeclare { i64, i1 } @llvm.smul.with.overflow.i64(i64, i64)\ndeclare { i64, i1 } @llvm.sdiv.with.overflow.i64(i64, i64)\n"
+    "declare { i64, i1 } @llvm.sadd.with.overflow.i64(i64, i64)\ndeclare { i64, i1 } @llvm.ssub.with.overflow.i64(i64, i64)\ndeclare { i64, i1 } @llvm.smul.with.overflow.i64(i64, i64)\n"
 }
 
 fn helpers() -> &'static str {
