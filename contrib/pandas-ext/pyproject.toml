@@ -1,9 +1,12 @@
 [project]
-name = "loom-pandas-ext"
+name = "loom-python"
 version = "0.1.0"
-description = "Lazy pandas-style expressions for Loom's Substrait verifier"
+description = "Native Arrow host and deferred pandas frontend for Loom"
 requires-python = ">=3.10"
-dependencies = ["duckdb==1.5.3", "pandas==2.3.3", "substrait-protobuf==0.110.0"]
+dependencies = ["cffi>=1.16", "pyarrow>=18", "pandas==2.3.3", "substrait-protobuf==0.110.0"]
+
+[project.optional-dependencies]
+duckdb = ["duckdb==1.5.3"]
 
 [build-system]
 requires = ["uv_build>=0.9,<0.10"]

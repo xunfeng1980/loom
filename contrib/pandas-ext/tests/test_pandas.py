@@ -1,18 +1,17 @@
 """Run against the real CLI and extension built in this checkout."""
 
 import importlib
+import importlib.util
 import os
-from pathlib import Path
 import sys
 import unittest
-
-import pandas as pd
-from substrait.plan_pb2 import Plan
-from substrait.type_pb2 import Type
+from pathlib import Path
 
 import loom.pandas as lp
+import pandas as pd
 from loom import _plan
-
+from substrait.plan_pb2 import Plan
+from substrait.type_pb2 import Type
 
 ROOT = Path(__file__).resolve().parents[3]
 CLI = os.environ.get("LOOM_CLI", ROOT / "target/release/loom")
@@ -42,6 +41,7 @@ def totals(orders, customers):
     )
 
 
+@unittest.skipUnless(importlib.util.find_spec("duckdb"), "DuckDB extra not installed")
 class Frontend(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -71,7 +71,7 @@ class Frontend(unittest.TestCase):
         grants = ["orders", "customers"]
         lazy.verify(cli=CLI, tables=grants)
         native = totals(orders, customers).reset_index(drop=True)
-        actual = lazy.execute(self.db, tables=grants)
+        actual = lazy.execute(self.db, backend="duckdb", tables=grants)
         # The portable integer aggregate is signed i64. DuckDB can return
         # ordinary NumPy dtypes for columns without any missing values.
         pd.testing.assert_frame_equal(
@@ -179,7 +179,9 @@ class Frontend(unittest.TestCase):
             plan.version.producer = "loom-duckdb"
             root = plan.relations[0].root.input
             read = root.project.input.filter.input.read
-            output_type = root.project.input.filter.condition.scalar_function.output_type
+            output_type = (
+                root.project.input.filter.condition.scalar_function.output_type
+            )
             for wire_type in [*read.base_schema.struct.types, output_type]:
                 kind = wire_type.WhichOneof("kind")
                 getattr(wire_type, kind).nullability = Type.NULLABILITY_REQUIRED
@@ -226,13 +228,14 @@ class Frontend(unittest.TestCase):
             self.assertIn(operator, physical)
 
         native = query(prices, areas).reset_index(drop=True)
-        actual = lazy.execute(self.db, tables=grants)
+        actual = lazy.execute(self.db, backend="duckdb", tables=grants)
         pd.testing.assert_frame_equal(
             actual, native, check_dtype=False, check_exact=True
         )
         for missing in [[], ["prices"], ["areas"]]:
-            with self.subTest(grants=missing), self.assertRaisesRegex(
-                self.duckdb.BinderException, "denied"
+            with (
+                self.subTest(grants=missing),
+                self.assertRaisesRegex(self.duckdb.BinderException, "denied"),
             ):
                 lazy.execute(self.db, tables=missing)
 
@@ -304,7 +307,8 @@ class Frontend(unittest.TestCase):
             lambda: a[a["k"] > 2**80],
             lambda: bool(a["flag"]),
         ]:
-            with self.subTest(invalid=invalid), self.assertRaises(
-                (ValueError, TypeError, KeyError)
+            with (
+                self.subTest(invalid=invalid),
+                self.assertRaises((ValueError, TypeError, KeyError)),
             ):
                 invalid()

@@ -1,13 +1,12 @@
 """A deferred subset of pandas. Each operation builds standard Substrait nodes."""
 
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Callable
 
 from substrait import algebra_pb2 as alg
 
-from . import _plan
+from . import _plan, runtime
 from ._plan import Builder, Field, column, identifier
-
 
 _DTYPES = {
     "int32": "i32",
@@ -26,7 +25,7 @@ def read_table(name, schema):
     fields = tuple(Field(key, kind) for key, kind in schema.items())
     if any(f.kind not in _DTYPES.values() for f in fields):
         raise TypeError("Expected i32, i64, bool or string")
-    return DataFrame(fields, lambda _: _plan.source(name, fields))
+    return DataFrame(fields, lambda b: b.read(name, fields))
 
 
 def register(connection, name, data):
@@ -129,16 +128,24 @@ class DataFrame:
         if isinstance(key, list):
             indices = [self._index(n) for n in key]
             fields = tuple(self._fields[i] for i in indices)
-            return DataFrame(
-                fields,
-                lambda b: alg.Rel(
-                    project=dict(
-                        input=b.lower(self),
-                        common=dict(emit=dict(output_mapping=indices)),
-                    )
-                ),
-                () if self._order is not None else None,
-            )
+
+            def project(b):
+                child = b.lower(self)
+                mapping = indices
+                expressions = []
+                if b.jit:
+                    expressions = [column(i) for i in indices]
+                    start = len(self.columns)
+                    mapping = range(start, start + len(indices))
+                return alg.Rel(
+                    project={
+                        "input": child,
+                        "expressions": expressions,
+                        "common": {"emit": {"output_mapping": mapping}},
+                    }
+                )
+
+            return DataFrame(fields, project, () if self._order is not None else None)
         if not isinstance(key, (_Column, _Predicate)) or key.owner is not self:
             raise ValueError("A filter must use a boolean expression from this frame")
         if isinstance(key, _Column) and self._fields[key.index].kind != "bool":
@@ -147,7 +154,7 @@ class DataFrame:
         def emit(b):
             child = b.lower(self)
             condition = column(key.index) if isinstance(key, _Column) else key.emit(b)
-            return alg.Rel(filter=dict(input=child, condition=condition))
+            return alg.Rel(filter={"input": child, "condition": condition})
 
         return DataFrame(self._fields, emit, () if self._order is not None else None)
 
@@ -178,17 +185,17 @@ class DataFrame:
                 column(len(self._fields) + right_idx),
             )
             return alg.Rel(
-                join=dict(
-                    left=lhs,
-                    right=rhs,
-                    expression=test,
-                    type=(
+                join={
+                    "left": lhs,
+                    "right": rhs,
+                    "expression": test,
+                    "type": (
                         alg.JoinRel.JOIN_TYPE_INNER
                         if how == "inner"
                         else alg.JoinRel.JOIN_TYPE_LEFT
                     ),
-                    common=dict(emit=dict(output_mapping=indices)),
-                )
+                    "common": {"emit": {"output_mapping": indices}},
+                }
             )
 
         return DataFrame(tuple(fields), emit)
@@ -224,7 +231,7 @@ class DataFrame:
         return DataFrame(
             self._fields,
             lambda b: alg.Rel(
-                fetch=dict(input=b.lower(self), count_expr=dict(literal=dict(i64=n)))
+                fetch={"input": b.lower(self), "count_expr": {"literal": {"i64": n}}}
             ),
             (),
         )
@@ -232,14 +239,65 @@ class DataFrame:
     def explain(self):
         return _plan.describe(Builder().finish(self).relations[0].root.input)
 
-    def to_substrait(self):
-        return Builder().finish(self).SerializeToString(deterministic=True)
+    def to_substrait(self, *, backend="duckdb"):
+        return (
+            Builder(backend=backend).finish(self).SerializeToString(deterministic=True)
+        )
 
     def verify(self, *, tables=(), cli="loom"):
         return _plan.verify(self.to_substrait(), cli, tables)
 
-    def execute(self, connection, *, tables=()):
-        return _plan.execute(self.to_substrait(), connection, tables)
+    def execute(self, connection=None, *, tables=(), backend=None, limits=None):
+        """Bind a named DataFrame for JIT or explicitly delegate via a connection."""
+        if backend is None:
+            backend = "duckdb" if connection is not None else "jit"
+        if backend == "duckdb":
+            if connection is None or limits is not None or isinstance(tables, dict):
+                raise ValueError(
+                    "DuckDB requires a connection and table grants, without JIT limits"
+                )
+            return _plan.execute(self.to_substrait(), connection, tables)
+        if backend != "jit" or connection is not None:
+            raise ValueError("Use jit without a connection or duckdb with one")
+        builder = Builder(backend="jit")
+        plan = builder.finish(self).SerializeToString(deterministic=True)
+        name, fields = builder.binding
+        if not isinstance(tables, dict) or set(tables) != {name}:
+            raise ValueError(
+                f"JIT requires a single explicit DataFrame binding for {name}"
+            )
+        if limits is None:
+            limits = runtime.Limits()
+        # Defer reading the frame until the Rust host accepts the entire plan.
+        result = runtime._execute(
+            plan, lambda cap: _pack(tables[name], fields, cap), limits, table=name
+        )
+        return runtime._pandas(result)
+
+
+def _pack(data, fields, cap):
+    import numpy as np
+    import pandas as pd
+
+    if not isinstance(data, pd.DataFrame) or not data.index.equals(
+        pd.RangeIndex(len(data))
+    ):
+        raise ValueError("Expected a DataFrame with a positional index")
+    if tuple(data.columns) != tuple(f.name for f in fields):
+        raise ValueError("JIT input columns must match the declared names and order")
+    # The NamedTable ABI uses packed little-endian rows, with no validity
+    # bits. Check the entire binding and budget before allocating the copy.
+    dtype = np.dtype([(f.name, "<i4" if f.kind == "i32" else "<i8") for f in fields])
+    if dtype.itemsize * len(data) > cap:
+        raise runtime.LoomError("input_budget exceeded")
+    for f in fields:
+        series = data[f.name]
+        if _DTYPES.get(str(series.dtype)) != f.kind or series.hasnans:
+            raise ValueError(f"Expected a non-null {f.kind} column for {f.name}")
+    packed = np.empty(len(data), dtype=dtype)
+    for f in fields:
+        packed[f.name] = data[f.name].to_numpy(dtype=dtype[f.name])
+    return packed.view("uint8")
 
 
 @dataclass(frozen=True)
@@ -272,29 +330,38 @@ class _Group:
 
         def emit(b):
             child = b.lower(self.frame)
-            if self.dropna and key.nullable:
+            if self.dropna and key.nullable and not b.jit:
                 child = alg.Rel(
-                    filter=dict(
-                        input=child,
-                        condition=b.predicate("is_not_null", column(self.index)),
-                    )
+                    filter={
+                        "input": child,
+                        "condition": b.predicate("is_not_null", column(self.index)),
+                    }
                 )
-            measures = [
-                dict(
-                    measure=alg.AggregateFunction(
-                        **b.call(signature, output, *args),
-                        phase=alg.AGGREGATION_PHASE_INITIAL_TO_RESULT,
-                        invocation=alg.AggregateFunction.AGGREGATION_INVOCATION_ALL,
-                    )
+            measures = []
+            for output, signature, args in specs:
+                if b.jit and signature.startswith("arithmetic.sum0:"):
+                    # Every row is required and a group always has a row.
+                    signature = signature.replace("sum0:", "sum:")
+                    output = Field(output.name, "i64", True)
+                measure = alg.AggregateFunction(
+                    **b.call(signature, output, *args),
+                    phase=alg.AGGREGATION_PHASE_INITIAL_TO_RESULT,
                 )
-                for output, signature, args in specs
-            ]
+                if not b.jit:
+                    measure.invocation = (
+                        alg.AggregateFunction.AGGREGATION_INVOCATION_ALL
+                    )
+                measures.append({"measure": measure})
+            extra = {}
+            if b.jit:
+                extra["common"] = {"emit": {"output_mapping": range(len(measures) + 1)}}
             return alg.Rel(
                 aggregate=dict(
                     input=child,
                     grouping_expressions=[column(self.index)],
-                    groupings=[dict(expression_references=[0])],
+                    groupings=[{"expression_references": [0]}],
                     measures=measures,
+                    **extra,
                 )
             )
 

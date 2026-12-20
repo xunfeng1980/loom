@@ -1,11 +1,11 @@
 """Small Substrait 0.110 producer and bindings to the existing Loom entry points."""
 
-from contextlib import contextmanager
-from dataclasses import dataclass
-from pathlib import Path
 import re
 import subprocess
 import tempfile
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
+from pathlib import Path
 
 from substrait import algebra_pb2 as alg
 from substrait.plan_pb2 import ExecutionBehavior, Plan
@@ -40,24 +40,49 @@ def column(index):
 
 
 def source(name, fields):
-    row = dict(types=[f.wire() for f in fields], nullability=Type.NULLABILITY_REQUIRED)
-    schema = dict(names=[f.name for f in fields], struct=row)
-    return alg.Rel(read=dict(named_table=dict(names=[name]), base_schema=schema))
+    row = {
+        "types": [f.wire() for f in fields],
+        "nullability": Type.NULLABILITY_REQUIRED,
+    }
+    schema = {"names": [f.name for f in fields], "struct": row}
+    return alg.Rel(read={"named_table": {"names": [name]}, "base_schema": schema})
 
 
 class Builder:
     """Allocate function anchors once per plan, including both sides of a merge."""
 
-    def __init__(self):
+    def __init__(self, *, backend="duckdb"):
+        if backend not in ("jit", "duckdb"):
+            raise ValueError("backend must be jit or duckdb")
+        self.jit = backend == "jit"
+        self.binding = None
         self.plan = Plan()
         self.plan.version.minor_number = 110
-        self.plan.version.producer = "loom-pandas-ext"
+        self.plan.version.producer = (
+            "substrait-l2core/1" if self.jit else "loom-pandas-ext"
+        )
         self.plan.execution_behavior.variable_eval_mode = (
             ExecutionBehavior.VARIABLE_EVALUATION_MODE_PER_PLAN
         )
         self._urns = {}
         self._functions = {}
         self._nodes = 0
+
+    def read(self, name, fields):
+        if self.jit:
+            if self.binding is not None:
+                raise ValueError(
+                    "JIT dataframe input requires exactly one named source"
+                )
+            if any(f.kind not in ("i32", "i64") for f in fields):
+                raise ValueError(
+                    "JIT dataframe input supports signed i32 and i64 fields"
+                )
+            # A JIT source has a packed, required schema. The binding must
+            # reject missing values before packing, including unused fields.
+            fields = tuple(replace(f, nullable=False) for f in fields)
+            self.binding = name, fields
+        return source(name, fields)
 
     def lower(self, frame):
         self._nodes += 1
@@ -77,7 +102,7 @@ class Builder:
             )
             for index, asc in frame._order
         ]
-        return alg.Rel(sort=dict(input=rel, sorts=sorts))
+        return alg.Rel(sort={"input": rel, "sorts": sorts})
 
     def call(self, signature, output, *args):
         library, name = signature.split(".", 1)
@@ -93,23 +118,27 @@ class Builder:
             fn.extension_urn_reference = self._urns[library]
             fn.function_anchor = self._functions[signature]
             fn.name = name
-        return dict(
-            function_reference=self._functions[signature],
-            arguments=[dict(value=a) for a in args],
-            output_type=output.wire(),
-        )
+        return {
+            "function_reference": self._functions[signature],
+            "arguments": [{"value": a} for a in args],
+            "output_type": output.wire(),
+        }
 
     def predicate(self, name, *args, nullable=False):
         signature = name + ":" + "_".join(["any"] * len(args))
         return alg.Expression(
             scalar_function=self.call(
-                "comparison." + signature, Field("", "bool", nullable), *args
+                "comparison." + signature,
+                Field("", "bool", nullable and not self.jit),
+                *args,
             )
         )
 
     def finish(self, frame):
         root = self.lower(frame)
-        self.plan.relations.add(root=dict(input=root, names=frame.columns))
+        self.plan.relations.add(root={"input": root, "names": frame.columns})
+        if self.jit and self.plan.ByteSize() > 64 << 10:
+            raise ValueError("L2S1 plans are limited to 64 KiB")
         if self.plan.ByteSize() > 1 << 20:
             raise ValueError("Loom plans are limited to 1 MiB")
         return self.plan
@@ -147,7 +176,9 @@ def verify(data, cli, tables):
         args = [cli, "verify-plan", path]
         for name in grants(tables):
             args.extend(["--table", name])
-        result = subprocess.run(args, capture_output=True, text=True, timeout=30)
+        result = subprocess.run(
+            args, check=False, capture_output=True, text=True, timeout=30
+        )
         if result.returncode:
             raise ValueError(result.stderr.strip() or "Loom verification failed")
         return result.stdout.strip()
