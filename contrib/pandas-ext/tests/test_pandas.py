@@ -69,7 +69,7 @@ class Frontend(unittest.TestCase):
         c = lp.register(self.db, "customers", customers)
         lazy = totals(o, c)
         grants = ["orders", "customers"]
-        lazy.verify(cli=CLI, tables=grants)
+        lazy.verify(backend="duckdb", cli=CLI, tables=grants)
         native = totals(orders, customers).reset_index(drop=True)
         actual = lazy.execute(self.db, backend="duckdb", tables=grants)
         # The portable integer aggregate is signed i64. DuckDB can return
@@ -98,7 +98,9 @@ class Frontend(unittest.TestCase):
             self.assertEqual(actual["revenue"].tolist(), [45, 27, 0])
             self.assertIn("Join", lazy.explain())
             self.assertEqual(lazy.explain().count("Sort"), 1)
-            self.assertEqual(lazy.to_substrait(), lazy.to_substrait())
+            self.assertEqual(
+                lazy.to_substrait(backend="duckdb"), lazy.to_substrait(backend="duckdb")
+            )
 
     def test_null_keys_duplicates_and_all_missing_sum(self):
         orders = pd.DataFrame(
@@ -126,7 +128,7 @@ class Frontend(unittest.TestCase):
         a = lp.read_table("a", {"k": "i64", "paid": "bool"})
         b = lp.read_table("b", {"k": "i64", "label": "string"})
         joined = a[a["paid"]].merge(b, on="k")
-        data = joined.to_substrait()
+        data = joined.to_substrait(backend="duckdb")
         plan = Plan.FromString(data)
         self.assertEqual(plan.version.minor_number, 110)
         self.assertEqual(list(plan.relations[0].root.names), ["k", "paid", "label"])
@@ -136,13 +138,13 @@ class Frontend(unittest.TestCase):
             ],
             "a",
         )
-        joined.verify(cli=CLI, tables=["a", "b"])
+        joined.verify(backend="duckdb", cli=CLI, tables=["a", "b"])
         for grants in [[], ["a"], ["b"]]:
             with self.assertRaisesRegex(ValueError, "denied"):
-                joined.verify(cli=CLI, tables=grants)
+                joined.verify(backend="duckdb", cli=CLI, tables=grants)
             with self.assertRaisesRegex(self.duckdb.BinderException, "denied"):
                 joined.execute(self.db, tables=grants)
-        self.assertEqual(data, joined.to_substrait())
+        self.assertEqual(data, joined.to_substrait(backend="duckdb"))
 
     def test_project_and_filter(self):
         df = pd.DataFrame({"k": [1, 2, 3], "n": [5, 15, 25]})
@@ -170,10 +172,11 @@ class Frontend(unittest.TestCase):
             frame = lp.register(db, "numbers", numbers)
             query = frame[frame["n"] > 10][["n", "k"]]
             self.assertNotIn(
-                "L2S1_JIT", self.explain(query.to_substrait(), ["numbers"], db)
+                "L2S1_JIT",
+                self.explain(query.to_substrait(backend="duckdb"), ["numbers"], db),
             )
 
-            plan = Plan.FromString(query.to_substrait())
+            plan = Plan.FromString(query.to_substrait(backend="duckdb"))
             # Probe the provider's supported envelope without claiming that the
             # public pandas producer currently selects JIT on its own.
             plan.version.producer = "loom-duckdb"
@@ -222,7 +225,7 @@ class Frontend(unittest.TestCase):
         right = lp.register(self.db, "areas", areas)
         lazy = query(left, right)
         grants = ["prices", "areas"]
-        physical = self.explain(lazy.to_substrait(), grants)
+        physical = self.explain(lazy.to_substrait(backend="duckdb"), grants)
         self.assertNotIn("L2S1_JIT", physical)
         for operator in ["HASH_JOIN", "HASH_GROUP_BY", "ORDER_BY"]:
             self.assertIn(operator, physical)
@@ -263,14 +266,14 @@ class Frontend(unittest.TestCase):
         # A declared table contains only metadata until the host supplies data.
         q = lp.read_table("amounts", {"id": "i64", "n": "i64"})
         query = q[q["n"] >= 5].sort_values("id").head(2)
-        data = query.to_substrait()
+        data = query.to_substrait(backend="duckdb")
         for n in (4, 5, 10):
             self.db.register("amounts", pd.DataFrame({"id": [1], "n": [n]}))
             self.assertEqual(
                 query.execute(self.db, tables=["amounts"])["n"].tolist(),
                 [n] if n >= 5 else [],
             )
-            self.assertEqual(query.to_substrait(), data)
+            self.assertEqual(query.to_substrait(backend="duckdb"), data)
             with self.assertRaisesRegex(self.duckdb.BinderException, "denied"):
                 query.execute(self.db)
 

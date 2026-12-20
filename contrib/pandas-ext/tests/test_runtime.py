@@ -140,3 +140,65 @@ class NativeHost(unittest.TestCase):
         other = lp.read_table("other", {"k": "i32"})
         with self.assertRaisesRegex(ValueError, "one named source"):
             f.merge(other, on="k").execute(tables={"n": df, "other": df[["k"]]})
+
+    def test_same_plan_for_export_verification_and_execution(self):
+        t = lp.read_table("n", {"k": "i32", "v": "i32"})
+        q = t[t["v"] > 10][["k"]]
+        df = pd.DataFrame({"k": [2, 1], "v": [12, 3]}, dtype="int32")
+        payload = q.to_substrait()
+        self.assertEqual(
+            Plan.FromString(payload).version.producer, "substrait-l2core/1"
+        )
+        with patch(
+            "loom.pandas.Builder.finish", side_effect=AssertionError("rebuilt plan")
+        ):
+            self.assertIn("JIT", q.verify(tables=["n"]))
+            self.assertEqual(q.execute(tables={"n": df})["k"].tolist(), [2])
+            self.assertIs(q.to_substrait(), payload)
+        with self.assertRaises(ValueError):
+            q.verify(tables=["unrelated"])
+        with self.assertRaises(ValueError):
+            lp.read_table("s", {"s": "string"}).verify(tables=["s"])
+        for policy in (
+            loom.Policy(columns=("k",)),
+            loom.Policy(functions=()),
+            loom.Policy(capabilities=("compare",)),
+        ):
+            with self.assertRaisesRegex(loom.LoomError, "policy_denied"):
+                q.verify(tables=["n"], policy=policy)
+            with self.assertRaisesRegex(loom.LoomError, "policy_denied"):
+                q.execute(tables={"n": df}, policy=policy)
+        self.assertEqual(
+            q.execute(tables={"n": df}, policy=loom.Policy(columns=("k", "v")))[
+                "k"
+            ].tolist(),
+            [2],
+        )
+
+    def test_stream_final_batch_and_denial(self):
+        want = loom.run_arrow(PACKETS, SAMPLE)
+        for n in [1, 7, 4096]:
+            result = loom.run_arrow(PACKETS, SAMPLE, stream=loom.Stream(chunk_bytes=n))
+            self.assertEqual(result, want)
+        with self.assertRaises(loom.LoomError):
+            loom.run(
+                PACKETS, SAMPLE.read_bytes()[:-1], stream=loom.Stream(chunk_bytes=3)
+            )
+        for stream in (None, loom.Stream()):
+            with self.assertRaisesRegex(loom.LoomError, "policy_denied"):
+                loom.run(
+                    PACKETS,
+                    DATA / "missing",
+                    stream=stream,
+                    policy=loom.Policy(capabilities=()),
+                )
+            with self.assertRaisesRegex(loom.LoomError, "input_budget"):
+                loom.run(
+                    PACKETS,
+                    SAMPLE,
+                    stream=stream,
+                    limits=loom.Limits(max_input_bytes=5),
+                )
+        with self.assertRaises(loom.LoomError):
+            loom.run(PLANS / "sensor.substrait", DATA / "missing", stream=loom.Stream())
+        self.assertEqual(loom.run_arrow(PACKETS, SAMPLE, stream=loom.Stream()), want)

@@ -1,5 +1,6 @@
-"""Bounded, buffered L2S1 execution through the native Arrow C Data ABI."""
+"""Bounded L2S1 execution through the native Arrow C Data ABI."""
 
+import json
 import os
 import stat
 import sys
@@ -27,6 +28,34 @@ class Limits:
             value = getattr(self, field.name)
             if type(value) is not int or not 0 <= value < 1 << 64:
                 raise ValueError(f"{field.name} must be an unsigned 64-bit integer")
+
+
+@dataclass(frozen=True)
+class Policy:
+    """Optional host allowlists. Omitted lists allow the portable profile."""
+
+    capabilities: tuple[str, ...] | None = None
+    functions: tuple[str, ...] | None = None
+    columns: tuple[str, ...] | None = None
+
+    def encode(self):
+        return json.dumps(
+            {k: v for k, v in vars(self).items() if v is not None}
+        ).encode()
+
+
+@dataclass(frozen=True)
+class Stream:
+    """Global record aggregates only. No early output windows."""
+
+    chunk_bytes: int = 65536
+    max_record_bytes: int = 1 << 20
+
+    def __post_init__(self):
+        for key, cap in (("chunk_bytes", 16 << 20), ("max_record_bytes", 64 << 20)):
+            value = getattr(self, key)
+            if type(value) is not int or not 1 <= value <= cap:
+                raise ValueError(f"{key} must be between 1 and {cap}")
 
 
 _JIT = 1
@@ -68,6 +97,15 @@ def _native(path):
         uint32_t loom_l2s1_abi_version(void);
         const char *loom_l2s1_last_error(void);
         LoomL2S1Handle *loom_l2s1_load(const uint8_t *, uintptr_t);
+        LoomL2S1Handle *loom_l2s1_load_with_policy(const uint8_t *, uintptr_t, const uint8_t *, uintptr_t);
+        typedef struct LoomL2S1StreamHandle LoomL2S1StreamHandle;
+        typedef struct LoomStreamEvent LoomStreamEvent;
+        typedef struct { uint64_t chunk_bytes, max_record_bytes, max_input_bytes, window_rows; } LoomStreamOptions;
+        typedef int32_t (*LoomStreamEmit)(void *, const LoomStreamEvent *);
+        int32_t loom_l2s1_stream_open(const LoomL2S1Handle *,const char *, const LoomRunLimits *, const LoomStreamOptions *, int, LoomL2S1StreamHandle **);
+        int32_t loom_l2s1_stream_push(const LoomL2S1StreamHandle *, const uint8_t *, uintptr_t, LoomStreamEmit, void *);
+        int32_t loom_l2s1_stream_finish_carray(LoomL2S1StreamHandle *, struct ArrowArray *, struct ArrowSchema *);
+        void loom_l2s1_stream_close(LoomL2S1StreamHandle *);
         void loom_l2s1_close(LoomL2S1Handle *);
         int32_t loom_l2s1_preflight_buffer(const LoomL2S1Handle *, uint64_t *);
         int32_t loom_l2s1_preflight(const LoomL2S1Handle *, const char *, int, int *);
@@ -79,7 +117,7 @@ def _native(path):
     try:
         lib = ffi.dlopen(str(path))
         if lib.loom_l2s1_abi_version() != 1 or not hasattr(
-            lib, "loom_l2s1_preflight_buffer"
+            lib, "loom_l2s1_load_with_policy"
         ):
             raise LoomError(
                 "Incompatible Loom ABI. Rebuild loom-ffi with --features jit"
@@ -110,7 +148,34 @@ def _read(source, cap, label):
     return data
 
 
-def _execute(plan, source, limits, *, table=None):
+def _chunks(source, size, cap):
+    if isinstance(source, bytes):
+        if len(source) > cap:
+            raise LoomError("input_budget exceeded")
+        for start in range(0, len(source), size):
+            yield source[start : start + size]
+        return
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    with os.fdopen(os.open(Path(source), flags), "rb") as f:
+        info = os.fstat(f.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise LoomError("stream input requires a regular file")
+        if info.st_size > cap:
+            raise LoomError("input_budget exceeded")
+        remaining = info.st_size
+        while remaining:
+            data = f.read(min(size, remaining))
+            if not data:
+                raise LoomError("input size changed while reading")
+            remaining -= len(data)
+            yield data
+        if f.read(1):
+            raise LoomError("input size changed while reading")
+
+
+def _execute(
+    plan, source, limits, *, table=None, policy=None, stream=None, verify=False
+):
     import pyarrow as pa
 
     if not isinstance(limits, Limits):
@@ -128,7 +193,12 @@ def _execute(plan, source, limits, *, table=None):
     grants = ffi.new("LoomRunLimits *", vars(limits))
     actual = ffi.new("int *")
     array, schema = ffi.new("struct ArrowArray *"), ffi.new("struct ArrowSchema *")
-    handle = lib.loom_l2s1_load(payload, len(payload))
+    if policy is not None and not isinstance(policy, Policy):
+        raise TypeError("policy must be a loom.Policy")
+    restriction = b"" if policy is None else policy.encode()
+    handle = lib.loom_l2s1_load_with_policy(
+        payload, len(payload), restriction or ffi.NULL, len(restriction)
+    )
     if handle == ffi.NULL:
         raise error()
     try:
@@ -140,27 +210,60 @@ def _execute(plan, source, limits, *, table=None):
             cap = min(cap, ceiling[0])
         elif lib.loom_l2s1_preflight(handle, name, _JIT, actual):
             raise error()
-        if table is None:
-            data = None if source is None else _read(source, cap, "input_budget")
+        if verify:
+            return "Verified L2S1 JIT plan and current input binding"
+        if stream is not None:
+            if not isinstance(stream, Stream) or table is not None or source is None:
+                raise ValueError("expected a loom.Stream and an anonymous input")
+            session = ffi.new("LoomL2S1StreamHandle **")
+            options = ffi.new(
+                "LoomStreamOptions *",
+                [
+                    stream.chunk_bytes,
+                    stream.max_record_bytes,
+                    limits.max_input_bytes,
+                    0,
+                ],
+            )
+            # Any unexpected early publication poisons the request.
+            reject = ffi.callback("LoomStreamEmit", lambda _ctx, _event: 1, error=1)
+            if lib.loom_l2s1_stream_open(handle, name, grants, options, _JIT, session):
+                raise error()
+            try:
+                for chunk in _chunks(
+                    source, stream.chunk_bytes, limits.max_input_bytes
+                ):
+                    if lib.loom_l2s1_stream_push(
+                        session[0], chunk, len(chunk), reject, ffi.NULL
+                    ):
+                        raise error()
+            except BaseException:
+                lib.loom_l2s1_stream_close(session[0])
+                raise
+            if lib.loom_l2s1_stream_finish_carray(session[0], array, schema):
+                raise error()
         else:
-            # Only the internal NamedTable adapter supplies this packer.
-            data = source(cap)
-        # A present empty buffer is distinct from an absent binding.
-        buf = ffi.NULL if data is None else ffi.from_buffer("const uint8_t[]", data)
-        if lib.loom_l2s1_run_carray_backend(
-            handle,
-            name,
-            buf,
-            len(buf) if data is not None else 0,
-            _JIT,
-            grants,
-            array,
-            schema,
-            actual,
-        ):
-            raise error()
+            if table is None:
+                data = None if source is None else _read(source, cap, "input_budget")
+            else:
+                # Only the internal NamedTable adapter supplies this packer.
+                data = source(cap)
+            # A present empty buffer is distinct from an absent binding.
+            buf = ffi.NULL if data is None else ffi.from_buffer("const uint8_t[]", data)
+            if lib.loom_l2s1_run_carray_backend(
+                handle,
+                name,
+                buf,
+                len(buf) if data is not None else 0,
+                _JIT,
+                grants,
+                array,
+                schema,
+                actual,
+            ):
+                raise error()
         try:
-            if actual[0] != _JIT:
+            if stream is None and actual[0] != _JIT:
                 raise LoomError("Unexpected execution backend")
             batch = pa.RecordBatch._import_from_c(
                 int(ffi.cast("uintptr_t", array)), int(ffi.cast("uintptr_t", schema))
@@ -174,9 +277,9 @@ def _execute(plan, source, limits, *, table=None):
         lib.loom_l2s1_close(handle)
 
 
-def run_arrow(plan, input=None, *, limits=Limits()):
+def run_arrow(plan, input=None, *, limits=Limits(), policy=None, stream=None):
     """Return a PyArrow Table. Plan and optional input are paths or immutable bytes."""
-    return _execute(plan, input, limits)
+    return _execute(plan, input, limits, policy=policy, stream=stream)
 
 
 def _pandas(result):
@@ -185,6 +288,6 @@ def _pandas(result):
     return result.to_pandas(types_mapper=pd.ArrowDtype)
 
 
-def run(plan, input=None, *, limits=Limits()):
+def run(plan, input=None, *, limits=Limits(), policy=None, stream=None):
     """Run L2S1 on the native JIT and return an Arrow-backed pandas DataFrame."""
-    return _pandas(run_arrow(plan, input, limits=limits))
+    return _pandas(run_arrow(plan, input, limits=limits, policy=policy, stream=stream))

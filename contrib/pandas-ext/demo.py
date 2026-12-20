@@ -80,7 +80,7 @@ def run(duckdb, directory, rows):
         c = lp.register(db, "customers", customers)
         query = top_regions(o, c)
         print(query.explain())
-        print(query.verify(cli=CLI, tables=GRANTS))
+        print(query.verify(backend="duckdb", cli=CLI, tables=GRANTS))
 
         try:
             query.execute(db, tables=["orders"])
@@ -95,7 +95,7 @@ def run(duckdb, directory, rows):
         # the second connection, which holds the registered pandas views.
         source.execute("CALL loom_compile(?, ?)", [SQL, str(sql_path)])
         with python_path.open("xb") as f:
-            f.write(query.to_substrait())
+            f.write(query.to_substrait(backend="duckdb"))
 
         def eager():
             return top_regions(orders, customers).reset_index(drop=True)

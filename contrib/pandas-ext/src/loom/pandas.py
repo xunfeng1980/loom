@@ -2,6 +2,7 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import cached_property
 
 from substrait import algebra_pb2 as alg
 
@@ -241,29 +242,60 @@ class DataFrame:
     def explain(self):
         return _plan.describe(Builder().finish(self).relations[0].root.input)
 
-    def to_substrait(self, *, backend="duckdb"):
+    @cached_property
+    def _jit(self):
+        builder = Builder(backend="jit")
+        payload = builder.finish(self).SerializeToString(deterministic=True)
+        return payload, builder.binding
+
+    @cached_property
+    def _duckdb(self):
         return (
-            Builder(backend=backend).finish(self).SerializeToString(deterministic=True)
+            Builder(backend="duckdb").finish(self).SerializeToString(deterministic=True)
         )
 
-    def verify(self, *, tables=(), cli="loom"):
-        return _plan.verify(self.to_substrait(), cli, tables)
+    def to_substrait(self, *, backend="jit"):
+        if backend == "jit":
+            return self._jit[0]
+        if backend == "duckdb":
+            return self._duckdb
+        raise ValueError("Use jit or duckdb")
 
-    def execute(self, connection=None, *, tables=(), backend=None, limits=None):
+    def verify(self, *, tables=(), cli="loom", backend="jit", policy=None):
+        data = self.to_substrait(backend=backend)
+        if backend == "duckdb":
+            if policy is not None:
+                raise ValueError("JIT policy cannot be delegated to DuckDB")
+            return _plan.verify(data, cli, tables)
+        name, _ = self._jit[1]
+        if _plan.grants(tables) != [name]:
+            raise ValueError(f"JIT requires a single grant for {name}")
+        return runtime._execute(
+            data, None, runtime.Limits(), table=name, policy=policy, verify=True
+        )
+
+    def execute(
+        self, connection=None, *, tables=(), backend=None, limits=None, policy=None
+    ):
         """Bind a named DataFrame for JIT or explicitly delegate via a connection."""
         if backend is None:
             backend = "duckdb" if connection is not None else "jit"
         if backend == "duckdb":
-            if connection is None or limits is not None or isinstance(tables, dict):
+            if (
+                connection is None
+                or limits is not None
+                or policy is not None
+                or isinstance(tables, dict)
+            ):
                 raise ValueError(
-                    "DuckDB requires a connection and table grants, without JIT limits"
+                    "DuckDB requires a connection and table grants, without JIT limits or policy"
                 )
-            return _plan.execute(self.to_substrait(), connection, tables)
+            return _plan.execute(
+                self.to_substrait(backend="duckdb"), connection, tables
+            )
         if backend != "jit" or connection is not None:
             raise ValueError("Use jit without a connection or duckdb with one")
-        builder = Builder(backend="jit")
-        plan = builder.finish(self).SerializeToString(deterministic=True)
-        name, fields = builder.binding
+        plan, (name, fields) = self._jit
         if not isinstance(tables, dict) or set(tables) != {name}:
             raise ValueError(
                 f"JIT requires a single explicit DataFrame binding for {name}"
@@ -272,7 +304,11 @@ class DataFrame:
             limits = runtime.Limits()
         # Defer reading the frame until the Rust host accepts the entire plan.
         result = runtime._execute(
-            plan, lambda cap: _pack(tables[name], fields, cap), limits, table=name
+            plan,
+            lambda cap: _pack(tables[name], fields, cap),
+            limits,
+            table=name,
+            policy=policy,
         )
         return runtime._pandas(result)
 
