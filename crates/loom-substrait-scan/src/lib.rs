@@ -1,7 +1,7 @@
 //! Single-root Substrait 0.110.0 extension tables for fixed-width ranges
 //! and bounded integer stream programs.
 use loom_ir_core::indexed::{Field, Group, Kind, Plan as Ranges, Span, MAX_VECTOR_BYTES};
-pub use loom_ir_core::substrait::plan::{duckdb, ValidatedPlan};
+pub use loom_ir_core::substrait::plan::ValidatedPlan;
 use loom_ir_core::substrait::{detail, envelope, read_table};
 use prost::Message;
 use prost_types::Any;
@@ -204,17 +204,6 @@ impl PortableInput {
             Err("physical input must be an anonymous typed decoder".into())
         }
     }
-}
-
-/// Check all relational branches, including physical programs in unselected
-/// roots. The binder still checks live files and their digests when opened.
-pub fn compile_plan(
-    bytes: &[u8],
-    tables: &[String],
-    input: Option<&str>,
-    root: usize,
-) -> Result<String, String> {
-    duckdb::bind(&validate_plan(bytes, root)?, tables, input)
 }
 
 fn verify_leaf(bytes: &[u8]) -> Result<(), String> {

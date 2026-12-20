@@ -7,10 +7,11 @@ description = "Parser-free L2S1 lowering, LLVM execution and streaming"
 [features]
 default = []
 jit = ["dep:cc"]
-duckdb = ["dep:serde_json"]
+duckdb = ["dep:serde_json", "dep:loom-duckdb-plan"]
 duckdb-native = []
 
 [dependencies]
+loom-duckdb-plan = { path = "../../contrib/duckdb-ext/plan", optional = true }
 anyhow = "1"
 blake3.workspace = true
 loom-ir-core = { path = "../loom-ir-core" }

@@ -207,7 +207,10 @@ mod tests {
             ..Default::default()
         };
         let valid = crate::substrait::plan::validate(&plan.encode_to_vec(), 0, |_| Ok(()))?;
-        assert!(valid.check_capabilities().is_err());
+        assert!(valid
+            .requirements()
+            .iter()
+            .any(|r| matches!(r.need, Need::Mutation(_))));
         assert!(valid.authorize(&["db.dst".into()], None).is_err());
         Ok(valid.has_opaque_extensions())
     }

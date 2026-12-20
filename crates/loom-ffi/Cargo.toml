@@ -14,6 +14,7 @@ default = ["jit"]
 jit = ["substrait-l2core/jit"]
 
 [dependencies]
+loom-duckdb-plan = { path = "../../contrib/duckdb-ext/plan" }
 constant_time_eq = "=0.4.2"
 getrandom = "=0.3.4"
 http-body-util = "=0.1.3"

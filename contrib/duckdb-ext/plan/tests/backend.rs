@@ -1,4 +1,5 @@
-use loom_substrait_scan::{duckdb, program, validate_plan};
+use loom_duckdb_plan::{self as duckdb, DuckDbPlan};
+use loom_substrait_scan::{program, validate_plan};
 use program::Op::ReadI32Le;
 use prost::Message;
 use substrait_prost::{plan_rel, Plan};
@@ -26,7 +27,7 @@ fn buffer_does_not_authorize_unselected_catalog_reads() {
     let data = program::encode_input(&[ReadI32Le], &[ReadI32Le]).unwrap();
     let mut p = Plan::decode(data.as_slice()).unwrap();
     let mut other =
-        Plan::decode(&include_bytes!("../../../assets/plans/orders.substrait")[..]).unwrap();
+        Plan::decode(&include_bytes!("../../../../assets/plans/orders.substrait")[..]).unwrap();
     assert!(matches!(
         other.relations[0].rel_type,
         Some(plan_rel::RelType::Root(_))

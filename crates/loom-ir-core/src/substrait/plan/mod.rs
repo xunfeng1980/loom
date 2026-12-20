@@ -24,12 +24,43 @@ fn ident(s: &str) -> Result<String> {
 }
 
 mod compiler;
-pub mod duckdb;
+pub use compiler::lower;
 mod expr;
 mod policy;
 mod wire;
 
-pub use policy::ValidatedPlan;
+pub use policy::{Need, Requirement, ValidatedPlan};
+
+/// Row-preserving schema operations passed to the backend after type checks.
+pub enum RowOp {
+    Filter(String),
+    Sort(String),
+    Fetch {
+        count: Option<String>,
+        offset: Option<String>,
+    },
+    TopN {
+        sorts: String,
+        count: Option<String>,
+        offset: Option<String>,
+        with_ties: bool,
+    },
+}
+
+/// A host adapter for a second walk of a checked tree. Validation never
+/// has access to a renderer, bound path, backend catalog or executable SQL.
+pub trait Renderer {
+    fn rows(&self, input: &str, alias: &str, op: RowOp) -> String;
+    fn entry(&mut self, index: usize, relation: &str) -> Result<String>;
+    fn fields(&mut self, fields: Vec<String>);
+    fn local(
+        &mut self,
+        file: &substrait_prost::read_rel::local_files::FileOrFiles,
+        schema: &substrait_prost::NamedStruct,
+    ) -> Result<String>;
+    fn physical(&mut self, url: &str, bytes: &[u8]) -> Result<String>;
+    fn source(&self, field: &str, expected: &str, nullable: bool) -> String;
+}
 
 /// The portable runtime supplies a buffer after validation. DuckDB requires
 /// a file-bound scan and must never turn this into a generic file grant.
@@ -55,16 +86,4 @@ pub fn validate(
         }
     };
     Ok(ValidatedPlan { plan, root, facts })
-}
-
-/// Compile an entire bounded, read-only Plan for the DuckDB binder. The
-/// caller, never the Plan, grants catalog and file access.
-pub fn compile(
-    bytes: &[u8],
-    tables: &[String],
-    input: Option<&str>,
-    root: usize,
-    verify_leaf: fn(&[u8]) -> Result<()>,
-) -> Result<String> {
-    duckdb::bind(&validate(bytes, root, verify_leaf)?, tables, input)
 }

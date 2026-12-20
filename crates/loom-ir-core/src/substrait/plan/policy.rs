@@ -4,7 +4,7 @@ use super::Result;
 use substrait_prost::{plan_rel, Plan, RelRoot, Type};
 
 #[derive(Debug, PartialEq)]
-pub(super) enum Need {
+pub enum Need {
     Table(Vec<String>),
     File(Option<String>),
     FolderOrGlob,
@@ -21,9 +21,9 @@ pub(super) enum Need {
 }
 
 #[derive(Debug, PartialEq)]
-pub(super) struct Requirement {
-    pub(super) entry: usize,
-    pub(super) need: Need,
+pub struct Requirement {
+    pub entry: usize,
+    pub need: Need,
 }
 
 impl Requirement {
@@ -88,6 +88,13 @@ pub struct ValidatedPlan {
 }
 
 impl ValidatedPlan {
+    pub fn requirements(&self) -> &[Requirement] {
+        &self.facts.requirements
+    }
+    pub fn result_entry(&self) -> usize {
+        self.facts.entry
+    }
+
     /// Normalized by the wire verifier. Backends must consume this exact tree.
     pub fn plan(&self) -> &Plan {
         &self.plan

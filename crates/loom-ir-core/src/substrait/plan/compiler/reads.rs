@@ -83,25 +83,19 @@ impl Planner<'_> {
                     }
                     ReadType::VirtualTable(_) => unreachable!(),
                 };
-                let mut cols = Vec::new();
-                for (field, ty) in fields.iter().zip(&types) {
-                    let expected = expr::sql_type(ty)?;
-                    let check = if expr::nullable(ty)? {
-                        String::new()
-                    } else {
-                        format!(" OR {field} IS NULL")
-                    };
-                    // Bind actual host columns by name. Do not silently coerce a stale schema.
-                    let sql = format!(
-                        "CASE WHEN typeof({field}) <> typeof(NULL::{expected}){check} \
-                         THEN error('Substrait source schema mismatch') ELSE {field} END"
-                    );
-                    cols.push(Expr {
-                        sql,
-                        ty: ty.clone(),
-                    });
+                if let Pass::Render(renderer) = &self.pass {
+                    let mut cols = Vec::new();
+                    for (field, ty) in fields.iter().zip(&types) {
+                        let sql = renderer.source(field, &expr::sql_type(ty)?, expr::nullable(ty)?);
+                        cols.push(Expr {
+                            sql,
+                            ty: ty.clone(),
+                        });
+                    }
+                    Query::select(cols, format!("FROM {source} AS {alias}"))?
+                } else {
+                    Query::schema(types)
                 }
-                Query::select(cols, format!("FROM {source} AS {alias}"))?
             }
         };
         let cols = q.cols(alias);
@@ -250,46 +244,7 @@ impl Planner<'_> {
         let Pass::Render(renderer) = &mut self.pass else {
             return Ok(String::new());
         };
-        let path = renderer.path()?;
-        match &file.file_format {
-            Some(FileFormat::Parquet(_)) => {
-                Ok(format!("read_parquet({path},hive_partitioning=false)"))
-            }
-            Some(FileFormat::Text(t)) => {
-                let columns = schema
-                    .names
-                    .iter()
-                    .map(|n| Ok(format!("{}:'VARCHAR'", quote(n)?)))
-                    .collect::<Result<Vec<_>>>()?
-                    .join(",");
-                let nulls = match &t.value_treated_as_null {
-                    Some(s) => format!("nullstr={}", quote(s)?),
-                    None => format!(
-                        "force_not_null=[{}]",
-                        schema
-                            .names
-                            .iter()
-                            .map(|n| quote(n))
-                            .collect::<Result<Vec<_>>>()?
-                            .join(",")
-                    ),
-                };
-                let max_line_size = if t.max_line_size == 0 {
-                    2_000_000
-                } else {
-                    t.max_line_size
-                };
-                Ok(format!(
-                    "read_csv({path},columns={{{columns}}},auto_detect=false,header=false,\
-                     delim={},quote={},escape={},skip={},max_line_size={max_line_size},{nulls})",
-                    quote(&t.field_delimiter)?,
-                    quote(&t.quote)?,
-                    quote(&t.escape)?,
-                    t.header_lines_to_skip
-                ))
-            }
-            _ => Ok(String::new()), // capability recorded above
-        }
+        renderer.local(file, schema)
     }
 
     fn physical(&mut self, schema: &NamedStruct, ext: &read_rel::ExtensionTable) -> Result<String> {
@@ -346,30 +301,13 @@ impl Planner<'_> {
             self.require(Need::File(None));
         }
         let bytes = leaf.encode_to_vec();
-        let path = match &mut self.pass {
+        match &mut self.pass {
             Pass::Check(verify) => {
                 verify(&bytes)?;
-                return Ok(String::new());
+                Ok(String::new())
             }
-            Pass::Render(renderer) if url == super::super::DECODE_INPUT => {
-                return renderer
-                    .buffer
-                    .take()
-                    .ok_or_else(|| "missing decoded input".into());
-            }
-            Pass::Render(_) if url == super::super::RECORD_INPUT => {
-                return Err("record input requires a bound L2S1 input (use loom verify or loom_run)".into());
-            }
-            Pass::Render(renderer) => renderer.path()?,
-        };
-        let hex = bytes.into_iter().fold(String::new(), |mut out, b| {
-            use std::fmt::Write;
-            write!(out, "{b:02x}").unwrap();
-            out
-        });
-        Ok(format!(
-            "system.main.loom_scan({path},substrait_bytes := system.main.from_hex('{hex}'))"
-        ))
+            Pass::Render(renderer) => renderer.physical(url, &bytes),
+        }
     }
 }
 

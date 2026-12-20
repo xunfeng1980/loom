@@ -193,9 +193,10 @@ mod tests {
     fn validates_every_branch_and_the_host_grant() {
         let p = fixture();
         let compile = |p: &Plan, tables: &[String]| {
-            super::super::compile(&p.encode_to_vec(), tables, None, 0, |_| {
+            super::super::validate(&p.encode_to_vec(), 0, |_| {
                 panic!("unexpected physical read")
             })
+            .and_then(|checked| checked.authorize(tables, None))
         };
         assert!(compile(&p, &["orders".into()])
             .unwrap_err()

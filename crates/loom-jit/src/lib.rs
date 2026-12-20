@@ -451,7 +451,7 @@ fn check_input_len(
     };
     #[cfg(feature = "duckdb")]
     let row_limit = if backend == Backend::DuckDb {
-        row_limit.min(loom_substrait_scan::duckdb::MAX_BUFFER_ROWS)
+        row_limit.min(loom_duckdb_plan::MAX_BUFFER_ROWS)
     } else {
         row_limit
     };

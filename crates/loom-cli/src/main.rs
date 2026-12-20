@@ -1,3 +1,4 @@
+use loom_ffi::plan::DuckDbPlan;
 mod compile;
 use loom_runtime as execute;
 mod report;

@@ -5,7 +5,6 @@ edition = "2021"
 description = "Independent Loom decode IR — Indexed Substrait physical extensions, sidecar overlay, and runtime ABI — zero container or Arrow-builder dependencies"
 
 [dependencies]
-fnv = { workspace = true }
 blake3 = { workspace = true }
 serde = { workspace = true }
 

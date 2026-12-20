@@ -247,7 +247,10 @@ mod tests {
             ..Default::default()
         };
         let checked = crate::substrait::plan::validate(&plan.encode_to_vec(), 0, |_| Ok(()))?;
-        assert!(checked.check_capabilities().is_err());
+        assert!(checked
+            .requirements()
+            .iter()
+            .any(|r| matches!(r.need, Need::Exchange | Need::Extension(_))));
         assert!(checked.authorize(&[], None).is_err());
         Ok(checked.has_opaque_extensions())
     }

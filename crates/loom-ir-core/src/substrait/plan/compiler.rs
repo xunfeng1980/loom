@@ -1,11 +1,10 @@
 //! Relational lowering uses ordinal columns throughout. User names enter SQL
 //! only at the authorized catalog boundary and at the final projection.
 use super::{
-    duckdb::Renderer,
     expr::{self, Functions},
     ident,
     policy::{Facts, Need, Requirement},
-    quote, Expr, Result, ValidatedPlan,
+    Expr, Renderer, Result, RowOp, ValidatedPlan,
 };
 use std::collections::HashSet;
 use substrait_prost::{expression::RexType, plan_rel, r#type as ty, rel::RelType as R, *};
@@ -177,7 +176,7 @@ struct Planner<'a> {
 // backend request may assemble a query or supply a quoted path.
 enum Pass<'a> {
     Check(&'a mut dyn FnMut(&[u8]) -> Result<()>),
-    Render(&'a mut Renderer),
+    Render(&'a mut dyn Renderer),
 }
 
 pub(super) enum Analysis {
@@ -193,12 +192,12 @@ pub(super) fn analyze(
     walk(plan, root, Pass::Check(&mut verify_leaf))
 }
 
-pub(super) fn lower(checked: &ValidatedPlan, renderer: &mut Renderer) -> Result<()> {
+pub fn lower(checked: &ValidatedPlan, renderer: &mut dyn Renderer) -> Result<()> {
     // The physical verifier already checked this exact immutable tree.
     // Reject any divergence between the two passes before exposing SQL.
     match walk(checked.plan(), checked.root, Pass::Render(renderer))? {
         Analysis::Checked(facts) if facts == checked.facts => Ok(()),
-        _ => Err("DuckDB lowering changed the validated plan requirements or result".into()),
+        _ => Err("backend lowering changed the validated plan requirements or result".into()),
     }
 }
 
@@ -268,7 +267,7 @@ fn walk<'a>(plan: &'a Plan, root: usize, pass: Pass<'a>) -> Result<Analysis> {
             };
             if root_count == root {
                 if let Pass::Render(renderer) = &mut planner.pass {
-                    renderer.fields = fields;
+                    renderer.fields(fields);
                 }
                 selected = Some((i, query.types));
             }
@@ -406,7 +405,7 @@ impl Planner<'_> {
                     &cols,
                     &x.common,
                 )?;
-                let sql = format!("SELECT * FROM ({}) {alias} WHERE {}", q.sql, boolean(cond)?);
+                let sql = self.rows(&q, &alias, RowOp::Filter(boolean(cond)?));
                 (Query::known(sql, q.types), &x.common)
             }
             R::Project(x) => {
@@ -462,36 +461,35 @@ impl Planner<'_> {
             R::Sort(x) => {
                 let mut q = self.rel(x.input.as_deref())?;
                 let sorts = self.sorts(&x.sorts, &q.cols(&alias), &x.common)?;
-                q.sql = format!("SELECT * FROM ({}) {alias} ORDER BY {sorts}", q.sql);
+                q.sql = self.rows(&q, &alias, RowOp::Sort(sorts));
                 (q, &x.common)
             }
             R::Fetch(x) => {
                 let mut q = self.rel(x.input.as_deref())?;
                 let (count, offset) =
                     self.bounds(x.count_expr.as_deref(), x.offset_expr.as_deref())?;
-                q.sql = format!(
-                    "SELECT * FROM ({}) {alias} LIMIT {count} OFFSET {offset}",
-                    q.sql
-                );
+                q.sql = self.rows(&q, &alias, RowOp::Fetch { count, offset });
                 (q, &x.common)
             }
             R::TopN(x) => {
                 let mut q = self.rel(x.input.as_deref())?;
                 let sorts = self.sorts(&x.sorts, &q.cols(&alias), &x.common)?;
                 let (count, offset) = self.bounds(x.count.as_deref(), x.offset.as_deref())?;
-                q.sql = match x.mode() {
-                    FetchMode::RowsOnly => format!(
-                        "SELECT * FROM ({}) {alias} ORDER BY {sorts} LIMIT {count} OFFSET {offset}",
-                        q.sql
-                    ),
-                    FetchMode::WithTies => format!(
-                        "SELECT * FROM ({}) {alias} QUALIFY {count} > 0 \
-                         AND rank() OVER (ORDER BY {sorts}) <= ({offset})::HUGEINT + ({count}) \
-                         ORDER BY {sorts} OFFSET {offset}",
-                        q.sql
-                    ),
+                let with_ties = match x.mode() {
+                    FetchMode::RowsOnly => false,
+                    FetchMode::WithTies => true,
                     _ => return Err("missing TopN mode".into()),
                 };
+                q.sql = self.rows(
+                    &q,
+                    &alias,
+                    RowOp::TopN {
+                        sorts,
+                        count,
+                        offset,
+                        with_ties,
+                    },
+                );
                 (q, &x.common)
             }
             R::Aggregate(x) => (self.group(x, &alias)?, &x.common),
@@ -555,15 +553,19 @@ impl Planner<'_> {
         }
         self.functions.order(sorts, cols)
     }
+    fn rows(&self, q: &Query, alias: &str, op: RowOp) -> String {
+        match &self.pass {
+            Pass::Check(_) => String::new(),
+            Pass::Render(renderer) => renderer.rows(&q.sql, alias, op),
+        }
+    }
+
     fn bounds(
         &self,
         count: Option<&Expression>,
         offset: Option<&Expression>,
-    ) -> Result<(String, String)> {
-        let limit = |value: Option<&Expression>, fallback: &str| -> Result<String> {
-            let Some(e) = value else {
-                return Ok(fallback.to_string());
-            };
+    ) -> Result<(Option<String>, Option<String>)> {
+        let limit = |e: &Expression| -> Result<String> {
             let val = self.functions.expr(e, &[])?;
             if !matches!(
                 val.ty.kind,
@@ -571,8 +573,11 @@ impl Planner<'_> {
             ) {
                 return Err("fetch requires integer expressions".into());
             }
-            Ok(format!("coalesce(({})::BIGINT,{fallback})", val.sql))
+            Ok(val.sql)
         };
-        Ok((limit(count, "9223372036854775807")?, limit(offset, "0")?))
+        Ok((
+            count.map(limit).transpose()?,
+            offset.map(limit).transpose()?,
+        ))
     }
 }

@@ -3,7 +3,8 @@
 //! source SQL, extension loading, or catalog grants cross this boundary.
 use crate::{runtime::decode, value::argument, Backend, Cell, Execution, Limits, Query};
 use anyhow::{bail, ensure, Context, Result};
-use loom_substrait_scan::{duckdb, PortableInput as Decoder};
+use loom_duckdb_plan as duckdb;
+use loom_substrait_scan::PortableInput as Decoder;
 use std::{
     io::Write,
     process::{Command, Stdio},
@@ -190,7 +191,10 @@ fn lower(q: &Query, limits: &Limits) -> Result<(String, usize)> {
         }
         Source::Values(rows) => {
             ensure!(rows <= limits.max_steps, "step budget exceeded");
-            Ok((q.checked.bind(&[], None).map_err(anyhow::Error::msg)?, 1))
+            Ok((
+                duckdb::bind(&q.checked, &[], None).map_err(anyhow::Error::msg)?,
+                1,
+            ))
         }
     }
 }

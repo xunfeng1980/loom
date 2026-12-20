@@ -17,6 +17,7 @@ members = [
     "crates/substrait-l2core",
     "contrib/compute-node",
     "contrib/duckdb-ext/rust",
+    "contrib/duckdb-ext/plan",
     "contrib/sql-ext",
 ]
 exclude = ["fuzz"]
@@ -36,9 +37,6 @@ arrow-schema = { version = "=58.3.0" }
 arrow-data   = { version = "=58.3.0" }
 arrow-ipc    = { version = "=58.3.0" }
 
-fsst = { package = "fsst-rs", version = "=0.5.11" }
-ron = { version = "=0.10.1" }
-fnv = { version = "=1.0.7" }
 blake3 = { version = "1" }
 serde = { version = "=1.0.228", features = ["derive"] }
 serde_json = { version = "=1.0.150" }
