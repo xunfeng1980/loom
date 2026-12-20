@@ -193,6 +193,11 @@ impl<'a> Parser<'a> {
                 }
             }
             "" | "and" | "or" => bail!("expected an operand in Kaitai expression"),
+            "_io.eof" => {
+                self.emit(Kind::Op(Position.into()))?;
+                self.emit(Kind::Op(Length.into()))?;
+                self.emit(Kind::Op(Eq.into()))?;
+            }
             _ if starts_number(token) => self.emit(Kind::Integer(integer(token, false)?))?,
             _ if name_start(token.as_bytes()[0]) => {
                 // A nested field named to_i is a field access.
@@ -237,6 +242,30 @@ impl<'a> Parser<'a> {
         }
         Ok(())
     }
+}
+
+/// Scan with the same token boundaries used by the parser. A nested field
+/// named like a local instance must never trigger an unrelated evaluation.
+pub(super) fn names(text: &str) -> Result<Vec<&str>> {
+    ensure!(
+        text.is_ascii() && text.len() <= MAX_BYTES,
+        "invalid Kaitai expression text or length"
+    );
+    let mut parser = Parser {
+        rest: text,
+        token: "",
+        terms: vec![],
+        resolve: &|_| None,
+    };
+    let mut names = Vec::new();
+    while !parser.rest.trim_start().is_empty() {
+        parser.advance()?;
+        let token = parser.token;
+        if name_start(token.as_bytes()[0]) {
+            names.push(token.strip_suffix(".to_i").unwrap_or(token));
+        }
+    }
+    Ok(names)
 }
 
 pub(super) fn parse(

@@ -61,6 +61,8 @@ impl<'a> Definitions<'a> {
             "types",
             "enums",
             "instances",
+            "to-string",
+            "-webide-representation",
             "doc",
             "doc-ref",
             "-orig-id",
@@ -69,6 +71,7 @@ impl<'a> Definitions<'a> {
         if meta.present() {
             meta.keys(&[
                 "id",
+                "imports",
                 "endian",
                 "bit-endian",
                 "encoding",
@@ -81,8 +84,8 @@ impl<'a> Definitions<'a> {
                 "ks-version",
             ])?;
             ensure!(
-                !name.contains("::") || !meta["id"].present(),
-                "nested meta.id"
+                !name.contains("::") || (!meta["id"].present() && !meta["imports"].present()),
+                "nested meta.id or meta.imports"
             );
             if meta["ks-version"].present() {
                 // YAML retains the spelling of real scalars (0.10 != 0.1).
@@ -105,7 +108,7 @@ impl<'a> Definitions<'a> {
         let seq = body["seq"].as_vec().context("expected a Kaitai seq list")?;
         ensure!(!seq.is_empty(), "expected at least one seq field");
         let mut ids = BTreeSet::new();
-        for field in seq {
+        for (index, field) in seq.iter().enumerate() {
             field.keys(&[
                 "id",
                 "type",
@@ -123,6 +126,8 @@ impl<'a> Definitions<'a> {
                 "repeat-until",
                 "if",
                 "valid",
+                "-webide-representation",
+                "-affected-by",
                 "enum",
                 "doc",
                 "doc-ref",
@@ -134,7 +139,12 @@ impl<'a> Definitions<'a> {
             } else {
                 ensure!(field["contents"].present(), "missing seq field id");
             }
-            match field["repeat"].optional_str()? {
+            let repeat = field["repeat"].optional_str()?;
+            ensure!(
+                repeat != Some("eos") || index + 1 == seq.len(),
+                "repeat: eos must end its containing sequence"
+            );
+            match repeat {
                 Some("expr") => ensure!(
                     field["repeat-expr"].present() && !field["repeat-until"].present(),
                     "expected repeat-expr"
@@ -154,7 +164,16 @@ impl<'a> Definitions<'a> {
             for (id, instance) in body["instances"].map()? {
                 let id = id.id()?;
                 ensure!(ids.insert(id), "duplicate Kaitai instance {id}");
-                instance.keys(&["value", "if", "enum", "doc", "doc-ref", "-orig-id"])?;
+                instance.keys(&[
+                    "value",
+                    "if",
+                    "enum",
+                    "doc",
+                    "doc-ref",
+                    "-orig-id",
+                    "-webide-representation",
+                    "-affected-by",
+                ])?;
                 ensure!(instance["value"].present(), "expected a value instance");
             }
         }
@@ -164,7 +183,7 @@ impl<'a> Definitions<'a> {
                 for (value, label) in variants.map()? {
                     let value = value.as_i64().context("expected an integer enum key")?;
                     let label = if label.as_hash().is_some() {
-                        label.keys(&["id", "doc", "doc-ref", "-orig-id"])?;
+                        label.keys(&["id", "doc", "doc-ref", "-orig-id", "-affected-by"])?;
                         label["id"].id()?
                     } else {
                         label.id()?

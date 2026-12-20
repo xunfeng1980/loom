@@ -1,7 +1,8 @@
 //! Convert Kaitai's expression contexts and validation shorthands to one
 //! verified postfix form. Only fields already lowered can be referenced.
 use super::{
-    expression, types::Enum, yaml::Node, Lower, RecordExpr, RecordOp as Op, RecordTerm, Scope, Term,
+    expression, types::Enum, yaml::Node, Kind, Lower, RecordExpr, RecordField, RecordOp as Op,
+    RecordTerm, Scope, Term,
 };
 use anyhow::{bail, ensure, Context, Result};
 use loom_substrait_scan::record::expression::MAX_TERMS;
@@ -64,7 +65,7 @@ impl Lower<'_> {
         let mut key = name;
         if let Some(root) = name.strip_prefix("_root.") {
             key = root;
-            base = "";
+            base = &scope.root;
         } else if name == "_" || name.starts_with("_.") {
             let Usage::Until(row) = usage else {
                 return None;
@@ -73,10 +74,17 @@ impl Lower<'_> {
             return self.fields.get(&path).copied().map(Term::Field);
         } else {
             while let Some(rest) = key.strip_prefix("_parent.") {
+                if base == scope.root {
+                    return None;
+                }
                 let path = base.strip_suffix('.')?;
                 base = path.rfind('.').map_or("", |i| &path[..=i]);
                 key = rest;
             }
+        }
+        if let Some(field) = key.strip_suffix("._sizeof") {
+            let index = *self.fields.get(&format!("{base}{field}"))?;
+            return fixed_width(&self.out[index as usize]).map(Term::Integer);
         }
         self.fields
             .get(&format!("{base}{key}"))
@@ -84,8 +92,15 @@ impl Lower<'_> {
             .map(Term::Field)
     }
 
-    pub fn expr(&self, scope: &Scope<'_>, node: &Yaml, usage: Usage<'_>) -> Result<RecordExpr> {
+    pub fn expr(&mut self, scope: &Scope<'_>, node: &Yaml, usage: Usage<'_>) -> Result<RecordExpr> {
         let text = node.scalar()?;
+        if scope.class.instances.present() {
+            for name in expression::names(&text)? {
+                if scope.class.instances[name].present() {
+                    self.instance(scope, name)?;
+                }
+            }
+        }
         let parsed = expression::parse(&text, &|id| {
             self.resolve(scope, id, usage)
                 .map(|kind| RecordTerm { kind: Some(kind) })
@@ -106,7 +121,7 @@ impl Lower<'_> {
         Ok(parsed)
     }
 
-    pub fn guard(&self, scope: &Scope<'_>, node: &Yaml) -> Result<Option<RecordExpr>> {
+    pub fn guard(&mut self, scope: &Scope<'_>, node: &Yaml) -> Result<Option<RecordExpr>> {
         node["if"]
             .present()
             .then(|| self.expr(scope, &node["if"], Usage::Normal))
@@ -124,14 +139,14 @@ impl Lower<'_> {
             .transpose()
     }
 
-    pub fn validate(&self, scope: &Scope<'_>, node: &Yaml) -> Result<Option<RecordExpr>> {
-        let en = self.enumeration(scope, node)?;
+    pub fn validate(&mut self, scope: &Scope<'_>, node: &Yaml) -> Result<Option<RecordExpr>> {
+        self.enumeration(scope, node)?;
         let valid = &node["valid"];
         if !valid.present() {
             return Ok(None);
         }
-        let parse = |rhs| self.expr(scope, rhs, Usage::Normal);
-        let check = |rhs, op| combine(single(Term::Op(Op::Current.into())), parse(rhs)?, op);
+        let mut parse = |rhs| self.expr(scope, rhs, Usage::Normal);
+        let mut check = |rhs, op| combine(single(Term::Op(Op::Current.into())), parse(rhs)?, op);
         if valid.as_hash().is_none() {
             return Ok(Some(check(valid, Op::Eq)?));
         }
@@ -164,7 +179,8 @@ impl Lower<'_> {
             )?
         } else if valid["in-enum"].as_bool() == Some(true) {
             alternatives(
-                en.context("in-enum requires enum")?
+                self.enumeration(scope, node)?
+                    .context("in-enum requires enum")?
                     .values()
                     .map(|&v| Ok(single(Term::Integer(v)))),
             )?
@@ -173,4 +189,26 @@ impl Lower<'_> {
         };
         Ok(Some(expr))
     }
+}
+
+// _sizeof is the declared byte width, never the post-terminator text length.
+fn fixed_width(field: &RecordField) -> Option<i64> {
+    use Kind::*;
+    Some(match field.kind() {
+        U1 | S1 => 1,
+        U2le | U2be | S2le | S2be => 2,
+        U4le | U4be | S4le | S4be | F4le | F4be => 4,
+        U8le | U8be | S8le | S8be | F8le | F8be => 8,
+        Bytes if !field.contents.is_empty() => field.contents.len() as i64,
+        Bytes | Ascii | Utf8 => {
+            let [RecordTerm {
+                kind: Some(Term::Integer(n)),
+            }] = field.size.as_ref()?.terms.as_slice()
+            else {
+                return None;
+            };
+            *n
+        }
+        _ => return None,
+    })
 }

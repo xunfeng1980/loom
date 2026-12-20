@@ -126,7 +126,13 @@ pub(super) fn primitive(
 }
 
 fn reject_byte_options(node: &Yaml) -> Result<()> {
-    for option in ["size", "size-eos", "terminator", "pad-right", "encoding"] {
+    if !node["contents"].present() {
+        ensure!(
+            !node["size"].present(),
+            "unsupported size on this Kaitai type"
+        );
+    }
+    for option in ["size-eos", "terminator", "pad-right", "encoding"] {
         ensure!(
             !node[option].present(),
             "unsupported {option} on this Kaitai type"

@@ -1,13 +1,181 @@
 #![cfg(feature = "frontend")]
 
 use loom_sql::{
-    distribution::{compile as compile_sql, compile_with_schema, kaitai::compile},
+    distribution::{
+        compile as compile_sql, compile_with_schema,
+        kaitai::{compile, MAX_KSY},
+    },
     MAX_SQL,
 };
 use prost::Message;
 use substrait_prost::Plan;
 
 const SCHEMA: &str = include_str!("../../../assets/program-distribution/sensor.ksy");
+
+fn decoded(source: &str) -> loom_substrait_scan::record::Input {
+    let mut plan = Plan::decode(compile(source).unwrap().as_slice()).unwrap();
+    plan.execution_behavior = None;
+    loom_substrait_scan::record::verify_input(&plan.encode_to_vec()).unwrap()
+}
+
+#[test]
+fn ksy_budget_is_independent_and_display_metadata_is_inert() {
+    let annotated = format!(
+        "{SCHEMA}to-string: temperature.to_s\n-webide-representation: '{{temperature}}'\n#{}",
+        "k".repeat(MAX_SQL)
+    );
+    assert_eq!(compile(SCHEMA).unwrap(), compile(&annotated).unwrap());
+    assert!(compile(&annotated.replace("to-string", "to-runtime")).is_err());
+    assert!(compile(&format!("{SCHEMA}#{}", "k".repeat(MAX_KSY))).is_err());
+}
+
+#[test]
+fn a_switched_integer_can_size_the_next_field() {
+    use loom_substrait_scan::record::Value::{Int, Null, Text};
+    let source = r#"
+meta: {id: sample}
+seq:
+  - {id: tag, type: u1}
+  - id: count
+    type:
+      switch-on: tag
+      cases: {1: u1, _: u2be}
+  - {id: body, size: count}
+"#;
+    let input = decoded(source);
+    for (data, expected) in [
+        (&[1, 1, 2][..], [Int(1), Int(1), Null, Text("02".into())]),
+        (&[2, 0, 1, 3][..], [Int(2), Null, Int(1), Text("03".into())]),
+    ] {
+        let mut rows = vec![];
+        input
+            .visit(data, 1, 4, |row| {
+                rows.push(row.to_vec());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(rows, [expected]);
+        assert!(input
+            .visit(&data[..data.len() - 1], 1, 4, |_| Ok(()))
+            .is_err());
+    }
+}
+
+#[test]
+fn sizeof_and_forward_instances_are_checked_at_first_use() {
+    use loom_substrait_scan::record::Value::{Int, Text};
+    let source = r#"
+meta: {id: sample}
+seq:
+  - {id: magic, size: 2, contents: "AB"}
+  - {id: len, type: u1}
+  - {id: text, type: str, encoding: ASCII, size: payload}
+instances:
+  payload: {value: len - header}
+  header: {value: magic._sizeof + len._sizeof}
+"#;
+    let layout = decoded(source);
+    layout
+        .visit(b"AB\x05hi", 1, 20, |row| {
+            assert_eq!(
+                row,
+                &[
+                    Text("4142".into()),
+                    Int(5),
+                    Int(3),
+                    Int(2),
+                    Text("hi".into())
+                ]
+            );
+            Ok(())
+        })
+        .unwrap();
+    for bad in [
+        source.replace("size: 2", "size: 3"),
+        source.replace("len - header", "text._sizeof"),
+        source.replace("len - header", "payload"),
+        source.replace("magic._sizeof", "payload"),
+        source.replace("magic._sizeof", "_io.pos"),
+    ] {
+        assert!(compile(&bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn nested_repeats_null_pad_and_reject_overflow_including_unread_substream_bytes() {
+    use loom_substrait_scan::record::Value::{Int, Null};
+    let base = r#"
+meta: {id: example}
+seq:
+  - {id: len, type: u1}
+  - {id: group, type: numbers, size: len}
+  - {id: tail, type: u1}
+types:
+  numbers:
+    seq:
+      - {id: xs, type: u1, repeat: eos}
+"#;
+    for mode in [
+        "eos",
+        "expr, repeat-expr: _parent.len",
+        "until, repeat-until: _ == 0",
+    ] {
+        let layout = decoded(&base.replace("repeat: eos", &format!("repeat: {mode}")));
+        let mut rows = vec![];
+        layout
+            .visit(&[2, 7, 0, 9], 1, 0, |row| {
+                rows.push(row.to_vec());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(rows, [[Int(2), Int(7), Int(0), Null, Null, Int(9)]]);
+        assert!(layout
+            .visit(&[5, 1, 2, 3, 4, 0, 9], 1, 0, |_| Ok(()))
+            .is_err());
+        assert!(layout.visit(&[2, 7], 1, 0, |_| Ok(())).is_err());
+    }
+}
+
+#[test]
+fn explicit_imports_are_bounded_and_never_reach_the_wire() {
+    use loom_sql::distribution::kaitai::{compile_with_imports, MAX_IMPORTS};
+    use std::collections::BTreeMap;
+    let schema = "meta: {id: demo, imports: [/lib/container]}\nseq: [{id: packet, type: packet}]";
+    let container = "meta: {id: packet, imports: [value]}\nseq: [{id: part, type: leaf}]";
+    let leaf = "meta: {id: leaf, endian: be}\nseq: [{id: n, type: u2, valid: 42}]";
+    let imports = BTreeMap::from([
+        ("lib/container".to_owned(), container.to_owned()),
+        ("lib/value".to_owned(), leaf.to_owned()),
+    ]);
+    let plan = compile_with_imports(schema, &imports, None).unwrap();
+    let inline = "meta: {id: demo}\nseq: [{id: packet, type: packet}]\ntypes:\n  packet:\n    seq: [{id: part, type: leaf}]\n  leaf:\n    seq: [{id: n, type: u2be, valid: 42}]";
+    assert_eq!(plan, compile(inline).unwrap());
+    assert!(!String::from_utf8_lossy(&plan).contains("lib/container"));
+    assert!(compile_with_imports(schema, &imports, Some("SELECT packet_part_n FROM demo")).is_ok());
+    for bad in [
+        "../value",
+        "a//b",
+        "x\\y",
+        "https://host/secret",
+        "/lib/missing",
+    ] {
+        assert!(
+            compile_with_imports(&schema.replace("/lib/container", bad), &imports, None).is_err()
+        );
+    }
+    for bad in [
+        container.replace("packet", "demo"),
+        container.replace("value", "container"),
+    ] {
+        let mut invalid = imports.clone();
+        invalid.insert("lib/container".into(), bad);
+        assert!(compile_with_imports(schema, &invalid, None).is_err());
+    }
+    let many = (0..=MAX_IMPORTS)
+        .map(|i| (i.to_string(), leaf.to_owned()))
+        .collect();
+    assert!(compile_with_imports(schema, &many, None).is_err());
+}
 
 #[test]
 fn repeated_sensor_field_compiles_deterministically_to_l2s1() {
@@ -96,7 +264,7 @@ fn rejects_unsupported_or_ambiguous_schemas() {
         format!("{SCHEMA}meta: {{id: other}}\n"),
         format!("{SCHEMA}---\n{SCHEMA}"),
         format!("{SCHEMA}\0"),
-        format!("{SCHEMA}#{}", "a".repeat(MAX_SQL)),
+        format!("{SCHEMA}#{}", "a".repeat(MAX_KSY)),
         "[".repeat(MAX_SQL),
     ] {
         assert!(
