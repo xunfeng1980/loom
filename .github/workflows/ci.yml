@@ -231,6 +231,7 @@ jobs:
           cargo build --release --locked -p loom-mcp
           cargo test --release --locked -p loom-mcp
           python scripts/mcp-orders.py
+          python scripts/mcp-l2s1.py
 
       - name: Check Lance snapshots and nullable AI columns in DuckDB
         run: python scripts/duckdb-ai.py

@@ -104,6 +104,62 @@ def check(db, path, plan, case, columns):
         assert canonical(actual) == canonical(expected), (case["id"], actual, expected)
 
 
+def check_large_stream(db, path):
+    """Force mid-record splits and exceed the buffered file ceiling."""
+    plan = CORPUS / "plans/variable.substrait"
+    batch = (ROOT / "assets/program-distribution/kaitai/variable.bin").read_bytes()
+    batch *= 10_000
+    with path.open("wb") as writer:
+        for _ in range(192):
+            writer.write(batch)
+    size = path.stat().st_size
+    assert size > 64 << 20
+    steps = 80 * 1_920_000
+    chunk = 65_533
+    cli = subprocess.run(
+        [
+            CLI,
+            "run",
+            plan,
+            "--input",
+            path,
+            "--stream",
+            "--chunk-bytes",
+            str(chunk),
+            "--max-input-bytes",
+            str(size),
+            "--max-steps",
+            str(steps),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert cli.returncode == 0, cli.stderr
+    expected = json.loads(cli.stdout)
+    assert expected["rows"] == [[5_760_000, 67.0, 150]], expected
+    table = loom.run_arrow(
+        plan,
+        path,
+        stream=loom.Stream(chunk_bytes=chunk),
+        limits=loom.Limits(max_input_bytes=size, max_steps=steps),
+    )
+    arrow = db.execute(
+        "SELECT * FROM loom_run(?, ?, stream := true, chunk_bytes := ?, "
+        "max_input_bytes := ?, max_steps := ?)",
+        [str(plan), str(path), chunk, size, steps],
+    ).to_arrow_table()
+    # DuckDB exports all result fields as nullable. Check the type, value
+    # and actual NULL bitmap of each column independently of that metadata.
+    assert table.schema.types == arrow.schema.types
+    assert table.column_names == arrow.column_names == expected["columns"]
+    for left, right in zip(table.columns, arrow.columns, strict=True):
+        assert left.equals(right), (left, right)
+    assert [list(row.values()) for row in table.to_pylist()] == expected["rows"]
+    print("PASS three-host stream", size, "bytes", expected["rows"])
+
+
 def main():
     corpus = json.loads((CORPUS / "cases.json").read_bytes())
     with (
@@ -123,6 +179,7 @@ def main():
             check(db, path, plan, {"id": bad["plan"], "expect": bad}, [])
             counts["denials"] += 1
         print("PASS Python, DuckDB loom_run and CLI", counts)
+        check_large_stream(db, path)
 
 
 if __name__ == "__main__":
