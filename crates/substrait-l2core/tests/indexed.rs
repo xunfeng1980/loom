@@ -263,8 +263,10 @@ fn empty_filter_charges_steps_and_later_errors_preserve_progress() {
 fn five_budget_dimensions_are_cumulative_and_scratch_is_zero() {
     let (program, catalog, _) = setup(0);
     let bound = program.bind(&catalog).unwrap();
-    let mut limits = RunLimits::default();
-    limits.max_steps = 3;
+    let limits = RunLimits {
+        max_steps: 3,
+        ..Default::default()
+    };
     let mut session = bound.indexed_windows(limits).unwrap();
     assert_eq!(session.run(0, 2).unwrap().usage.steps, 2);
     assert!(session.run(2, 2).is_err());
@@ -293,8 +295,10 @@ fn five_budget_dimensions_are_cumulative_and_scratch_is_zero() {
         assert_eq!(error.progress().published_input_rows, 0);
     }
 
-    let mut limits = RunLimits::default();
-    limits.max_scratch_bytes = 0;
+    let limits = RunLimits {
+        max_scratch_bytes: 0,
+        ..Default::default()
+    };
     let mut session = bound.indexed_windows(limits).unwrap();
     assert_eq!(session.run(0, 2).unwrap().usage.scratch_bytes, 0);
 }

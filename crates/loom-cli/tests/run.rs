@@ -59,6 +59,10 @@ fn reject(output: Output, message: &str) {
 }
 
 #[test]
+#[expect(
+    clippy::approx_constant,
+    reason = "the frozen quickstart score is 2.718, not Euler’s number"
+)]
 fn quickstart_executes_with_jit_and_inspects() {
     let output = run(QUICKSTART, &[], b"");
     assert!(output.status.success(), "{output:?}");

@@ -671,7 +671,6 @@ mod tests {
                             literal_type: Some(LiteralType::I64(offset)),
                             ..Default::default()
                         })),
-                        ..Default::default()
                     }));
                     return true;
                 }
