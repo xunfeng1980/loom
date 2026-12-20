@@ -31,12 +31,14 @@ def run(work, size):
     examples = ROOT / "assets/program-distribution"
     subprocess.run([BIN / "loom", "compile", examples / "kaitai/analyze.sql",
                     "--schema", examples / "kaitai/telemetry.ksy", "-o", plan], check=True)
+    digest = json.loads(subprocess.check_output([BIN / "loom-runtime", "inspect", plan]))["hash"]
     config = work / "node.json"
     config.write_text(json.dumps({
         "listen": "127.0.0.1:0", "runtime": str(BIN / "loom-runtime"),
         "timeout_ms": 180000, "max_steps": size * 5, "max_cells": 3,
         "max_bytes": 1048576, "max_response_bytes": 1024,
-        "datasets": [{"id": "sensor", "path": str(dataset), "max_input_bytes": size,
+        "principals": [{"token_env": "LOOM_NODE_TOKEN", "datasets": ["sensor"]}],
+        "datasets": [{"id": "sensor", "plans": [{"hash": digest}], "path": str(dataset), "max_input_bytes": size,
                       "stream": {"chunk_bytes": 65533, "max_record_bytes": 4}}],
     }))
     env = {**os.environ, "LOOM_NODE_TOKEN": secrets.token_hex(32)}

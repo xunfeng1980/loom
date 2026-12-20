@@ -3178,6 +3178,7 @@ dependencies = [
 name = "loom-compute-node"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "httparse",
  "rustix",
  "serde",

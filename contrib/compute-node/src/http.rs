@@ -4,13 +4,13 @@ use std::time::{Duration, Instant};
 
 use subtle::ConstantTimeEq;
 
-use crate::{worker, Config};
+use crate::Credential;
+use loom_compute_node::{worker, Config, MAX_PLAN_BYTES};
 
 const BAD_REQUEST: &str = "400 Bad Request";
 const TIMEOUT: &str = "408 Request Timeout";
-const MAX_PLAN_BYTES: usize = 64 << 10;
 
-pub fn serve(mut socket: TcpStream, auth: &[u8], config: &Config) {
+pub fn serve(mut socket: TcpStream, auth: &[Credential<'_>], config: &Config) {
     let (status, body) = match request(&mut socket, auth, config) {
         Ok(bytes) => ("200 OK", bytes),
         Err(status) => (status, Vec::new()),
@@ -36,7 +36,11 @@ pub fn serve(mut socket: TcpStream, auth: &[u8], config: &Config) {
     }
 }
 
-fn request(socket: &mut TcpStream, auth: &[u8], config: &Config) -> Result<Vec<u8>, &'static str> {
+fn request(
+    socket: &mut TcpStream,
+    auth: &[Credential<'_>],
+    config: &Config,
+) -> Result<Vec<u8>, &'static str> {
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut read = |buf: &mut [u8]| {
         socket
@@ -82,9 +86,12 @@ fn request(socket: &mut TcpStream, auth: &[u8], config: &Config) -> Result<Vec<u
         }
         Ok(first)
     };
-    if !bool::from(header("Authorization")?.unwrap_or_default().ct_eq(auth)) {
-        return Err("401 Unauthorized");
-    }
+    let bearer = header("Authorization")?.unwrap_or_default();
+    let principal = auth
+        .iter()
+        .find(|c| bool::from(bearer.ct_eq(&c.header)))
+        .ok_or("401 Unauthorized")?
+        .principal;
     if header("Transfer-Encoding")?.is_some() || header("Content-Encoding")?.is_some() {
         return Err(BAD_REQUEST);
     }
@@ -95,7 +102,7 @@ fn request(socket: &mut TcpStream, auth: &[u8], config: &Config) -> Result<Vec<u
         .path
         .and_then(|p| p.strip_prefix("/v1/datasets/"))
         .and_then(|p| p.strip_suffix("/execute"))
-        .and_then(|id| config.datasets.iter().find(|d| d.id == id))
+        .and_then(|id| config.dataset(principal, id))
         .ok_or("403 Forbidden")?;
     let len = header("Content-Length")?
         .filter(|v| v.iter().all(u8::is_ascii_digit))
@@ -114,6 +121,7 @@ fn request(socket: &mut TcpStream, auth: &[u8], config: &Config) -> Result<Vec<u
         offset += read(&mut bytes[offset..])?;
     }
     worker::execute(config, dataset, &bytes).map_err(|e| match e.kind() {
+        io::ErrorKind::PermissionDenied => "403 Forbidden",
         io::ErrorKind::TimedOut => "504 Gateway Timeout",
         io::ErrorKind::InvalidData => "422 Unprocessable Entity",
         _ => "500 Internal Server Error",
