@@ -29,6 +29,39 @@ fn ksy_budget_is_independent_and_display_metadata_is_inert() {
     assert!(compile(&format!("{SCHEMA}#{}", "k".repeat(MAX_KSY))).is_err());
 }
 
+#[cfg(feature = "jit")]
+#[test]
+fn boolean_guards_require_exactly_the_operands_they_evaluate() {
+    use substrait_l2core::{HostCatalog, Program, RunLimits};
+    for (op, left, expected) in [("and", "n != 0", false), ("or", "n == 0", true)] {
+        let source = format!(
+            r#"
+meta: {{id: example}}
+seq:
+  - {{id: n, type: u1}}
+  - {{id: extra, type: u1, if: n > 1}}
+instances:
+  answer: {{value: '{left} {op} extra == 0'}}
+"#
+        );
+        let plan = Program::load(&compile(&source).unwrap()).unwrap();
+        let run =
+            |input: &[u8]| plan.run(&HostCatalog::new().with_input(input), &RunLimits::default());
+        assert_eq!(
+            serde_json::json!(run(&[0]).unwrap()),
+            serde_json::json!([[0, null, expected]])
+        );
+        assert_eq!(
+            serde_json::json!(run(&[2, 0]).unwrap()),
+            serde_json::json!([[2, 0, true]])
+        );
+        assert!(run(&[1])
+            .unwrap_err()
+            .to_string()
+            .contains("record expression failed"));
+    }
+}
+
 #[test]
 fn a_switched_integer_can_size_the_next_field() {
     use loom_substrait_scan::record::Value::{Int, Null, Text};
@@ -115,6 +148,10 @@ types:
     seq:
       - {id: xs, type: u1, repeat: eos}
 "#;
+    assert!(compile(&base.replace("type: u1, repeat", "type: b4, repeat")).is_err());
+    assert!(
+        compile("meta: {id: bits}\nseq: [{id: flag, type: b1, valid: {expr: _io.eof}}]").is_err()
+    );
     for mode in [
         "eos",
         "expr, repeat-expr: _parent.len",
@@ -133,6 +170,25 @@ types:
             .visit(&[5, 1, 2, 3, 4, 0, 9], 1, 0, |_| Ok(()))
             .is_err());
         assert!(layout.visit(&[2, 7], 1, 0, |_| Ok(())).is_err());
+        #[cfg(feature = "jit")]
+        {
+            use substrait_l2core::{HostCatalog, Program, RunLimits};
+            let bytes = compile_with_schema(
+                "SELECT tail FROM example",
+                &base.replace("repeat: eos", &format!("repeat: {mode}")),
+            )
+            .unwrap();
+            let program = Program::load(&bytes).unwrap();
+            let run = |input: &[u8]| {
+                program.run(&HostCatalog::new().with_input(input), &RunLimits::default())
+            };
+            assert_eq!(
+                serde_json::json!(run(&[2, 7, 0, 9]).unwrap()),
+                serde_json::json!([[9]])
+            );
+            let failure = run(&[5, 1, 2, 3, 4, 0, 9]).unwrap_err().to_string();
+            assert!(failure.contains("validation"), "{mode}: {failure}");
+        }
     }
 }
 
