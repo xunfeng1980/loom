@@ -5,6 +5,10 @@ physical reads and scalar expressions. Physical plans use typed read extensions.
 The current execution model is policy-governed and bounded, with host-owned
 grants and limits on every run.
 
+Quick task 261221-aob completed on 2026-12-21. [Shared execution and host policy](quick/261221-aob-converge-l2s1-policies-hosts-and-runtime/261221-aob-SUMMARY.md)
+covers L2S1 binding, scoped MCP and compute workers, the separate JIT and
+DuckDB adapter, and final-only record streaming across three hosts.
+
 Quick task 261221-0d6 completed on 2026-12-21. [Native Python and DuckDB](../contrib/pandas-ext/README.md)
 execute the same bounded L2S1 files as the JIT CLI. Python only needs DuckDB
 for explicit relational delegation. See the [host comparison](quick/261221-0d6-arrow-hosts-python-and-duckdb/261221-0d6-SUMMARY.md).
@@ -197,3 +201,4 @@ scalar wire format. Regenerate old artifacts using the [producer guide](../docs/
 | 261220-skp | Plan L2S1 JIT P0 coverage, types, records and streaming | 2026-12-20 | 1f9aae0 | [Summary](quick/261220-skp-plan-l2s1-jit-p0-coverage-types-records-/261220-skp-SUMMARY.md) |
 | 261220-ww5 | Stream complex L2S1 aggregates, extend Kaitai, share process JIT kernels and distribute plans to a standalone runtime or loopback worker | 2026-12-21 | f22bd7b, 5e28780, c9960ae, 45db125, 3e6eca7, d83aa8e, 4d500a5 | [Summary](quick/261220-ww5-l2s1-streaming-and-distributed-compute/261220-ww5-SUMMARY.md) |
 | 261221-0d6 | Execute L2S1 directly in Python and DuckDB with Arrow C Data and test parity with the CLI | 2026-12-21 | 33b53c0, 37fdcd6, 19f01d9, 6d01961, b381b74, d99b765 | [Summary](quick/261221-0d6-arrow-hosts-python-and-duckdb/261221-0d6-SUMMARY.md) |
+| 261221-aob | Converge host policy, JIT dependencies, DuckDB rendering and stream publication | 2026-12-21 | 6081da1, 46e86e3, 6f24912, d62e7b1, 79039c8, 7a5aa75, 6df4107 | [Summary](quick/261221-aob-converge-l2s1-policies-hosts-and-runtime/261221-aob-SUMMARY.md) |
