@@ -12,6 +12,7 @@ path = "src/main.rs"
 jit = ["substrait-l2core/jit"]
 
 [dependencies]
+loom-runtime = { path = "../loom-runtime" }
 loom-sql = { path = "../../contrib/sql-ext", features = ["frontend"] }
 substrait-l2core = { path = "../substrait-l2core" }
 loom-sensor = { path = "../loom-sensor" }

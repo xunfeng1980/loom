@@ -1,0 +1,21 @@
+[package]
+name = "loom-runtime"
+version = "0.1.0"
+edition = "2021"
+description = "Parser-free L2S1 execution host shared by the developer CLI and the standalone runtime"
+
+[features]
+default = []
+jit = ["substrait-l2core/jit"]
+
+[[bin]]
+name = "loom-runtime"
+path = "src/main.rs"
+required-features = ["jit"]
+
+[dependencies]
+substrait-l2core = { path = "../substrait-l2core" }
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+
+[dev-dependencies]
+serde.workspace = true

@@ -211,7 +211,7 @@ fn read_input(path: &str, max: usize) -> Result<Vec<u8>, String> {
     if path == "-" {
         io::stdin()
             .lock()
-            .take(max as u64 + 1)
+            .take((max as u64).saturating_add(1))
             .read_to_end(&mut bytes)
             .map_err(|e| format!("read stdin: {e}"))?;
     } else {
@@ -223,7 +223,7 @@ fn read_input(path: &str, max: usize) -> Result<Vec<u8>, String> {
         {
             return Err("expected regular file".into());
         }
-        file.take(max as u64 + 1)
+        file.take((max as u64).saturating_add(1))
             .read_to_end(&mut bytes)
             .map_err(|e| format!("read {path}: {e}"))?;
     }

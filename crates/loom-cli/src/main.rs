@@ -1,5 +1,5 @@
 mod compile;
-mod execute;
+use loom_runtime as execute;
 mod report;
 
 use std::env;

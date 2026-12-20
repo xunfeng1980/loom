@@ -3162,6 +3162,7 @@ dependencies = [
  "loom-ir-core",
  "loom-lance-layout",
  "loom-parquet-ingress",
+ "loom-runtime",
  "loom-safetensors-layout",
  "loom-sensor",
  "loom-sql",
@@ -3288,6 +3289,15 @@ dependencies = [
  "parquet",
  "tempfile",
  "thrift",
+]
+
+[[package]]
+name = "loom-runtime"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "substrait-l2core",
 ]
 
 [[package]]

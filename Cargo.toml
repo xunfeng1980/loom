@@ -4,6 +4,7 @@ members = [
     "crates/loom-ir-core",
     "crates/loom-ffi",
     "crates/loom-cli",
+    "crates/loom-runtime",
     "crates/loom-mcp",
     "crates/loom-sensor",
     "crates/loom-source-ingress",
