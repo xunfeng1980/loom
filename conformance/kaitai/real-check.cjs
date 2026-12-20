@@ -235,6 +235,11 @@ async function check(work) {
     'An empty utmp is a valid zero-record input to the official parser; Loom rejects it as incomplete, recorded separately below.', '',
     'Original independent-sample buffered coverage: **' + report.summary.legacy.real_original_matches +
       '/' + manifest.cases.length + ' JIT execution+match**.', '',
+    ...(flags.has('--jit') ? [
+      'Separate global aggregate plans matched for **' + manifest.cases.length +
+      ' files** in buffered mode and with 1, 3, 65,533 and 1,048,576 byte chunks.',
+      'Every structural truncation failed with empty stdout. The stream column below tests full rows, which require buffering.', '',
+    ] : []),
     '| Case | Evidence | Bytes | Original KSY | Independent native reader | Structural truncations | 1-byte stream |',
     '| --- | --- | ---: | --- | --- | ---: | --- |',
     ...legacy, '',

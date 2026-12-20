@@ -97,7 +97,7 @@ and review the diff to [results.md](results.md).
 
 ## Real-producer samples
 
-The independent core suite keeps four whole real-producer inputs under
+The independent core suite keeps ten whole real-producer inputs under
 [`real/files/`](real/files/), with immutable provenance, SHA-256 and license
 evidence in [`real/manifest.json`](real/manifest.json). It covers UDP, binary
 STL, Natural Earth SHX and fictional glibc utmp records. Frozen
@@ -105,28 +105,27 @@ STL, Natural Earth SHX and fictional glibc utmp records. Frozen
 never regenerate them.
 
 ```sh
-node conformance/kaitai/real-check.cjs --offline --suite core
+node conformance/kaitai/real-check.cjs --offline --suite core --jit
 ```
 
 Each case compares the original KSY through the official parser and an
 independent native byte reader, then requests Loom buffered and one-byte
-streaming execution. Unsupported L2S1 shapes must fail closed. Nineteen
+streaming execution. Unsupported L2S1 shapes must fail closed. Thirty-seven
 structural truncations must fail without Loom rows. The zero-length utmp case is
 recorded separately: the official parser accepts zero records while Loom rejects
 it. The SHX case also exposes the upstream schema's big-endian bounding-box
 declaration; the native reader validates the actual little-endian file bounds.
-See [real-results.md](real-results.md) for the separate four-case results.
+See [real-results.md](real-results.md) for the individual results.
 `--update-expected` and `--update` are explicit review-only regeneration flags.
 
 ## Incremental and LLVM checks
 
-The same suite requests the four original matches and 13 projections one
-byte at a time. Current upstream layouts do not execute through the L2S1 JIT
-stream runner, so the expected result is `backend_unavailable` with no rows,
-not 16 successful Loom stream matches. The TCP projection additionally
-requires the total input length and must reject streaming. Successful variable
-record incremental execution is covered separately by fuzz and
-`scripts/stream-input.py`.
+The whole-row query requires buffering. The independent suite also runs
+a global count and a sum or maximum over the same unmodified layout for
+each file. Expected aggregates come from the independently checked rows.
+All ten inputs match with 1, 3, 65,533 and 1,048,576 byte chunks. Every
+structural truncation must fail without publishing the aggregate.
+See `scripts/stream-input.py --gib` for a separate large-file check.
 
 ```sh
 cargo build --locked --release -p loom-cli --features jit

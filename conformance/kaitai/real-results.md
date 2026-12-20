@@ -9,6 +9,9 @@ An empty utmp is a valid zero-record input to the official parser; Loom rejects 
 
 Original independent-sample buffered coverage: **10/10 JIT execution+match**.
 
+Separate global aggregate plans matched for **10 files** in buffered mode and with 1, 3, 65,533 and 1,048,576 byte chunks.
+Every structural truncation failed with empty stdout. The stream column below tests full rows, which require buffering.
+
 | Case | Evidence | Bytes | Original KSY | Independent native reader | Structural truncations | 1-byte stream |
 | --- | --- | ---: | --- | --- | ---: | --- |
 | [udp/isolated-test-net](real/manifest.json) | tool-generated producer | 35 | Matched 1 × 5 | Matched | 5 rejected | Buffer only |

@@ -5,32 +5,32 @@ Only an actual JIT execution whose ordered output matches the independent oracle
 Compile or preflight support, host execution, expected rejection and invalid-input rejection are separate.
 A truncation or stream is `not_run` until its complete buffered input executes on JIT and matches.
 
-- original / synthetic / buffered: **4/19 JIT execution+match**.
+- original / synthetic / buffered: **6/19 JIT execution+match**.
 - original / synthetic / stream: **0/19 JIT execution+match**.
-- reduced / synthetic / buffered: **11/13 JIT execution+match**.
+- reduced / synthetic / buffered: **13/13 JIT execution+match**.
 - reduced / synthetic / stream: **0/13 JIT execution+match**.
 
-Legacy summary: 4 original matches, 11 reduced-layout matches, 0 matching streams.
+Legacy summary: 6 original matches, 13 reduced-layout matches, 0 matching streams.
 
 | Upstream schema | KSY bytes | Sample bytes | Original KSY | Projection | 1-byte stream |
 | --- | ---: | ---: | --- | --- | --- |
 | [network/udp_datagram](https://github.com/kaitai-io/kaitai_struct_formats/blob/dec30633bf27276ce2135e1bf294a1eeb9c716a7/network/udp_datagram.ksy) | 568 | 35 | Matched 1 × 5 | — | Buffer only |
-| [network/tcp_segment](https://github.com/kaitai-io/kaitai_struct_formats/blob/dec30633bf27276ce2135e1bf294a1eeb9c716a7/network/tcp_segment.ksy) | 2024 | 20 | `unsupported Kaitai key to-string` | [No JIT (1 × 19)](projections/tcp_segment.ksy) on 20 B | — |
+| [network/tcp_segment](https://github.com/kaitai-io/kaitai_struct_formats/blob/dec30633bf27276ce2135e1bf294a1eeb9c716a7/network/tcp_segment.ksy) | 2024 | 20 | Matched 1 × 19 | [Matched 1 × 19](projections/tcp_segment.ksy) on 20 B | Buffer only |
 | [network/dns_packet](https://github.com/kaitai-io/kaitai_struct_formats/blob/dec30633bf27276ce2135e1bf294a1eeb9c716a7/network/dns_packet.ksy) | 5215 | 27 | `unsupported Kaitai key io` | [Matched 1 × 6](projections/dns_packet.ksy) on 12 B | Buffer only |
-| [network/pcap](https://github.com/kaitai-io/kaitai_struct_formats/blob/dec30633bf27276ce2135e1bf294a1eeb9c716a7/network/pcap.ksy) | 8089 | 151 | `unsupported Kaitai key imports` | [Matched 2 × 11](projections/pcap.ksy) on 151 B | Buffer only |
-| [archive/gzip](https://github.com/kaitai-io/kaitai_struct_formats/blob/dec30633bf27276ce2135e1bf294a1eeb9c716a7/archive/gzip.ksy) | 4613 | 36 | `invalid Kaitai field extras: invalid Kaitai field subfields: only the final top-level field can repeat dynamically` | [Matched 1 × 4](projections/gzip.ksy) on 10 B | Buffer only |
-| [archive/zip](https://github.com/kaitai-io/kaitai_struct_formats/blob/dec30633bf27276ce2135e1bf294a1eeb9c716a7/archive/zip.ksy) | 9815 | 129 | `unsupported Kaitai key imports` | [Matched 1 × 12](projections/zip.ksy) on 52 B | Buffer only |
-| [database/sqlite3](https://github.com/kaitai-io/kaitai_struct_formats/blob/dec30633bf27276ce2135e1bf294a1eeb9c716a7/database/sqlite3.ksy) | 6594 | 512 | `unsupported Kaitai key imports` | [Matched 1 × 22](projections/sqlite3.ksy) on 100 B | Buffer only |
-| [executable/elf](https://github.com/kaitai-io/kaitai_struct_formats/blob/dec30633bf27276ce2135e1bf294a1eeb9c716a7/executable/elf.ksy) | 123598 | 128 | `file exceeds byte budget` | [Matched 1 × 18](projections/elf.ksy) on 64 B | Buffer only |
-| [image/png](https://github.com/kaitai-io/kaitai_struct_formats/blob/dec30633bf27276ce2135e1bf294a1eeb9c716a7/image/png.ksy) | 46185 | 72 | `file exceeds byte budget` | [Matched 2 × 13](projections/png.ksy) on 72 B | Buffer only |
-| [image/bmp](https://github.com/kaitai-io/kaitai_struct_formats/blob/dec30633bf27276ce2135e1bf294a1eeb9c716a7/image/bmp.ksy) | 21405 | 58 | `file exceeds byte budget` | [Matched 1 × 9](projections/bmp.ksy) on 30 B | Buffer only |
-| [image/gif](https://github.com/kaitai-io/kaitai_struct_formats/blob/dec30633bf27276ce2135e1bf294a1eeb9c716a7/image/gif.ksy) | 5389 | 35 | `unsupported Kaitai key -webide-representation` | [Matched 1 × 6](projections/gif.ksy) on 13 B | Buffer only |
-| [media/au](https://github.com/kaitai-io/kaitai_struct_formats/blob/dec30633bf27276ce2135e1bf294a1eeb9c716a7/media/au.ksy) | 4940 | 32 | `invalid Kaitai field header: invalid Kaitai expression "ofs_data - magic._sizeof - ofs_data._sizeof": unknown or unsupported Kaitai reference magic._sizeof` | [No JIT (1 × 6)](projections/au.ksy) on 28 B | — |
+| [network/pcap](https://github.com/kaitai-io/kaitai_struct_formats/blob/dec30633bf27276ce2135e1bf294a1eeb9c716a7/network/pcap.ksy) | 8089 | 151 | `invalid Kaitai import protocol_body: unsupported Kaitai key params` | [Matched 2 × 11](projections/pcap.ksy) on 151 B | Buffer only |
+| [archive/gzip](https://github.com/kaitai-io/kaitai_struct_formats/blob/dec30633bf27276ce2135e1bf294a1eeb9c716a7/archive/gzip.ksy) | 4613 | 36 | Matched 1 × 30 | [Matched 1 × 4](projections/gzip.ksy) on 10 B | Buffer only |
+| [archive/zip](https://github.com/kaitai-io/kaitai_struct_formats/blob/dec30633bf27276ce2135e1bf294a1eeb9c716a7/archive/zip.ksy) | 9815 | 129 | `unsupported Kaitai key pos` | [Matched 1 × 12](projections/zip.ksy) on 52 B | Buffer only |
+| [database/sqlite3](https://github.com/kaitai-io/kaitai_struct_formats/blob/dec30633bf27276ce2135e1bf294a1eeb9c716a7/database/sqlite3.ksy) | 6594 | 512 | `unsupported Kaitai key pos` | [Matched 1 × 22](projections/sqlite3.ksy) on 100 B | Buffer only |
+| [executable/elf](https://github.com/kaitai-io/kaitai_struct_formats/blob/dec30633bf27276ce2135e1bf294a1eeb9c716a7/executable/elf.ksy) | 123598 | 128 | `unsupported Kaitai key params` | [Matched 1 × 18](projections/elf.ksy) on 64 B | Buffer only |
+| [image/png](https://github.com/kaitai-io/kaitai_struct_formats/blob/dec30633bf27276ce2135e1bf294a1eeb9c716a7/image/png.ksy) | 46185 | 72 | `invalid Kaitai import exif: expected a Kaitai string` | [Matched 2 × 13](projections/png.ksy) on 72 B | Buffer only |
+| [image/bmp](https://github.com/kaitai-io/kaitai_struct_formats/blob/dec30633bf27276ce2135e1bf294a1eeb9c716a7/image/bmp.ksy) | 21405 | 58 | `expected a Kaitai seq list` | [Matched 1 × 9](projections/bmp.ksy) on 30 B | Buffer only |
+| [image/gif](https://github.com/kaitai-io/kaitai_struct_formats/blob/dec30633bf27276ce2135e1bf294a1eeb9c716a7/image/gif.ksy) | 5389 | 35 | `invalid Kaitai field body: invalid Kaitai field image_data: invalid Kaitai field subblocks: invalid Kaitai repeat entries: invalid Kaitai field len_bytes: Kaitai type expansion exceeds 128 fields` | [Matched 1 × 6](projections/gif.ksy) on 13 B | Buffer only |
+| [media/au](https://github.com/kaitai-io/kaitai_struct_formats/blob/dec30633bf27276ce2135e1bf294a1eeb9c716a7/media/au.ksy) | 4940 | 32 | `execute/execution: record 0 field len_data: trailing bytes after last record` | [Matched 1 × 6](projections/au.ksy) on 28 B | — |
 | [media/stl](https://github.com/kaitai-io/kaitai_struct_formats/blob/dec30633bf27276ce2135e1bf294a1eeb9c716a7/media/stl.ksy) | 1944 | 134 | Matched 1 × 15 | — | Buffer only |
-| [media/wav](https://github.com/kaitai-io/kaitai_struct_formats/blob/dec30633bf27276ce2135e1bf294a1eeb9c716a7/media/wav.ksy) | 16547 | 48 | `file exceeds byte budget` | [Matched 1 × 10](projections/wav.ksy) on 48 B | Buffer only |
-| [serialization/bson](https://github.com/kaitai-io/kaitai_struct_formats/blob/dec30633bf27276ce2135e1bf294a1eeb9c716a7/serialization/bson.ksy) | 7531 | 12 | `invalid Kaitai field fields: only the final top-level field can repeat dynamically` | — | — |
-| [serialization/msgpack](https://github.com/kaitai-io/kaitai_struct_formats/blob/dec30633bf27276ce2135e1bf294a1eeb9c716a7/serialization/msgpack.ksy) | 5933 | 4 | `invalid Kaitai expression "is_float_32": unknown or unsupported Kaitai reference is_float_32` | — | — |
-| [ml/gguf](https://github.com/kaitai-io/kaitai_struct_formats/blob/dec30633bf27276ce2135e1bf294a1eeb9c716a7/ml/gguf.ksy) | 22502 | 96 | `file exceeds byte budget` | [Matched 1 × 3](projections/gguf.ksy) on 24 B | Buffer only |
+| [media/wav](https://github.com/kaitai-io/kaitai_struct_formats/blob/dec30633bf27276ce2135e1bf294a1eeb9c716a7/media/wav.ksy) | 16547 | 48 | `invalid Kaitai import riff: unsupported Kaitai key io` | [Matched 1 × 10](projections/wav.ksy) on 48 B | Buffer only |
+| [serialization/bson](https://github.com/kaitai-io/kaitai_struct_formats/blob/dec30633bf27276ce2135e1bf294a1eeb9c716a7/serialization/bson.ksy) | 7531 | 12 | `invalid Kaitai field fields: invalid Kaitai repeat elements: invalid Kaitai field content: recursive or too deeply nested Kaitai type bson` | — | — |
+| [serialization/msgpack](https://github.com/kaitai-io/kaitai_struct_formats/blob/dec30633bf27276ce2135e1bf294a1eeb9c716a7/serialization/msgpack.ksy) | 5933 | 4 | `invalid Kaitai repeat array_elements: recursive or too deeply nested Kaitai type msgpack` | — | — |
+| [ml/gguf](https://github.com/kaitai-io/kaitai_struct_formats/blob/dec30633bf27276ce2135e1bf294a1eeb9c716a7/ml/gguf.ksy) | 22502 | 96 | `unsupported Kaitai key pos` | [Matched 1 × 3](projections/gguf.ksy) on 24 B | Buffer only |
 | [geospatial/shapefile_index](https://github.com/kaitai-io/kaitai_struct_formats/blob/dec30633bf27276ce2135e1bf294a1eeb9c716a7/geospatial/shapefile_index.ksy) | 1804 | 116 | Matched 2 × 19 | — | Buffer only |
 | [log/glibc_utmp](https://github.com/kaitai-io/kaitai_struct_formats/blob/dec30633bf27276ce2135e1bf294a1eeb9c716a7/log/glibc_utmp.ksy) | 1527 | 384 | Matched 1 × 12 | — | Buffer only |
 
@@ -40,21 +40,23 @@ Legacy summary: 4 original matches, 11 reduced-layout matches, 0 matching stream
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | network/udp_datagram | original | synthetic | complete | buffered | `85550d9b5713348393674cecee7ae0b51ed1aea7ecda2dabc25c39f42447889c` | succeeded | supported | jit | succeeded | matched | — | jit_matched | no |
 | network/udp_datagram | original | synthetic | complete | stream | `85550d9b5713348393674cecee7ae0b51ed1aea7ecda2dabc25c39f42447889c` | succeeded | unsupported | none | not_run | not_run | execute/backend_unavailable | expected_rejection | preflight_failed |
-| network/udp_datagram | original | synthetic | truncated | buffered | `85550d9b5713348393674cecee7ae0b51ed1aea7ecda2dabc25c39f42447889c` | succeeded | supported | jit | failed | not_run | execute/execution | invalid_input | no |
-| network/tcp_segment | original | synthetic | complete | buffered | — | failed | not_run | not_run | not_run | not_run | compile/unsupported_kaitai | expected_rejection | compile_failed |
-| network/tcp_segment | original | synthetic | complete | stream | — | failed | not_run | not_run | not_run | not_run | compile/unsupported_kaitai | not_run | compile_failed |
-| network/tcp_segment | reduced | synthetic | complete | buffered | `509ab393ae0ad0f5ee0db12a7609270542e1c0dd9dcf5e736771f17dec03c492` | succeeded | unsupported | none | not_run | not_run | execute/backend_unavailable | expected_rejection | preflight_failed |
-| network/tcp_segment | reduced | synthetic | complete | stream | `509ab393ae0ad0f5ee0db12a7609270542e1c0dd9dcf5e736771f17dec03c492` | succeeded | not_run | not_run | not_run | not_run | — | not_run | complete_buffered_input_not_jit_matched |
+| network/udp_datagram | original | synthetic | truncated@34 | buffered | `85550d9b5713348393674cecee7ae0b51ed1aea7ecda2dabc25c39f42447889c` | succeeded | supported | jit | failed | not_run | execute/execution | invalid_input | no |
+| network/tcp_segment | original | synthetic | complete | buffered | `2e4875e38e4d758ef62a2b1b14ce8d097a80e3a930b3f22407eede85a4d52e3a` | succeeded | supported | jit | succeeded | matched | — | jit_matched | no |
+| network/tcp_segment | original | synthetic | complete | stream | `2e4875e38e4d758ef62a2b1b14ce8d097a80e3a930b3f22407eede85a4d52e3a` | succeeded | unsupported | none | not_run | not_run | execute/backend_unavailable | expected_rejection | preflight_failed |
+| network/tcp_segment | original | synthetic | truncated@19 | buffered | `2e4875e38e4d758ef62a2b1b14ce8d097a80e3a930b3f22407eede85a4d52e3a` | succeeded | supported | jit | failed | not_run | execute/execution | invalid_input | no |
+| network/tcp_segment | reduced | synthetic | complete | buffered | `509ab393ae0ad0f5ee0db12a7609270542e1c0dd9dcf5e736771f17dec03c492` | succeeded | supported | jit | succeeded | matched | — | jit_matched | no |
+| network/tcp_segment | reduced | synthetic | complete | stream | `509ab393ae0ad0f5ee0db12a7609270542e1c0dd9dcf5e736771f17dec03c492` | succeeded | unsupported | none | not_run | not_run | execute/backend_unavailable | expected_rejection | preflight_failed |
 | network/dns_packet | original | synthetic | complete | buffered | — | failed | not_run | not_run | not_run | not_run | compile/unsupported_kaitai | expected_rejection | compile_failed |
 | network/dns_packet | original | synthetic | complete | stream | — | failed | not_run | not_run | not_run | not_run | compile/unsupported_kaitai | not_run | compile_failed |
 | network/dns_packet | reduced | synthetic | complete | buffered | `99220840dca81fec1d701c5fb1e1ad5bb7c8e53fd39ff67ef55613875927f825` | succeeded | supported | jit | succeeded | matched | — | jit_matched | no |
 | network/dns_packet | reduced | synthetic | complete | stream | `99220840dca81fec1d701c5fb1e1ad5bb7c8e53fd39ff67ef55613875927f825` | succeeded | unsupported | none | not_run | not_run | execute/backend_unavailable | expected_rejection | preflight_failed |
-| network/pcap | original | synthetic | complete | buffered | — | failed | not_run | not_run | not_run | not_run | compile/unsupported_kaitai | expected_rejection | compile_failed |
-| network/pcap | original | synthetic | complete | stream | — | failed | not_run | not_run | not_run | not_run | compile/unsupported_kaitai | not_run | compile_failed |
+| network/pcap | original | synthetic | complete | buffered | — | failed | not_run | not_run | not_run | not_run | compile/invalid_kaitai | expected_rejection | compile_failed |
+| network/pcap | original | synthetic | complete | stream | — | failed | not_run | not_run | not_run | not_run | compile/invalid_kaitai | not_run | compile_failed |
 | network/pcap | reduced | synthetic | complete | buffered | `b1c6691052a63db95a5e5ba20c5d443babdd5c4b2fc41c7c31df9a7498240ee3` | succeeded | supported | jit | succeeded | matched | — | jit_matched | no |
 | network/pcap | reduced | synthetic | complete | stream | `b1c6691052a63db95a5e5ba20c5d443babdd5c4b2fc41c7c31df9a7498240ee3` | succeeded | unsupported | none | not_run | not_run | execute/backend_unavailable | expected_rejection | preflight_failed |
-| archive/gzip | original | synthetic | complete | buffered | — | failed | not_run | not_run | not_run | not_run | compile/invalid_kaitai | expected_rejection | compile_failed |
-| archive/gzip | original | synthetic | complete | stream | — | failed | not_run | not_run | not_run | not_run | compile/invalid_kaitai | not_run | compile_failed |
+| archive/gzip | original | synthetic | complete | buffered | `b26e32bc03428f140c72a5055d389cba97a956da6dc77fba7824d08b5413aa82` | succeeded | supported | jit | succeeded | matched | — | jit_matched | no |
+| archive/gzip | original | synthetic | complete | stream | `b26e32bc03428f140c72a5055d389cba97a956da6dc77fba7824d08b5413aa82` | succeeded | unsupported | none | not_run | not_run | execute/backend_unavailable | expected_rejection | preflight_failed |
+| archive/gzip | original | synthetic | truncated@9 | buffered | `b26e32bc03428f140c72a5055d389cba97a956da6dc77fba7824d08b5413aa82` | succeeded | supported | jit | failed | not_run | execute/execution | invalid_input | no |
 | archive/gzip | reduced | synthetic | complete | buffered | `a72e789c64318f4eab7ce91fda9ed818522e078e1143388985b75cb0f0d4c1da` | succeeded | supported | jit | succeeded | matched | — | jit_matched | no |
 | archive/gzip | reduced | synthetic | complete | stream | `a72e789c64318f4eab7ce91fda9ed818522e078e1143388985b75cb0f0d4c1da` | succeeded | unsupported | none | not_run | not_run | execute/backend_unavailable | expected_rejection | preflight_failed |
 | archive/zip | original | synthetic | complete | buffered | — | failed | not_run | not_run | not_run | not_run | compile/unsupported_kaitai | expected_rejection | compile_failed |
@@ -65,44 +67,45 @@ Legacy summary: 4 original matches, 11 reduced-layout matches, 0 matching stream
 | database/sqlite3 | original | synthetic | complete | stream | — | failed | not_run | not_run | not_run | not_run | compile/unsupported_kaitai | not_run | compile_failed |
 | database/sqlite3 | reduced | synthetic | complete | buffered | `25a94e05e25be380f2ceb6b710f79ab9dfd81a94fee47c28512ab7bdfe862be5` | succeeded | supported | jit | succeeded | matched | — | jit_matched | no |
 | database/sqlite3 | reduced | synthetic | complete | stream | `25a94e05e25be380f2ceb6b710f79ab9dfd81a94fee47c28512ab7bdfe862be5` | succeeded | unsupported | none | not_run | not_run | execute/backend_unavailable | expected_rejection | preflight_failed |
-| executable/elf | original | synthetic | complete | buffered | — | failed | not_run | not_run | not_run | not_run | compile/source_byte_budget | expected_rejection | compile_failed |
-| executable/elf | original | synthetic | complete | stream | — | failed | not_run | not_run | not_run | not_run | compile/source_byte_budget | not_run | compile_failed |
+| executable/elf | original | synthetic | complete | buffered | — | failed | not_run | not_run | not_run | not_run | compile/unsupported_kaitai | expected_rejection | compile_failed |
+| executable/elf | original | synthetic | complete | stream | — | failed | not_run | not_run | not_run | not_run | compile/unsupported_kaitai | not_run | compile_failed |
 | executable/elf | reduced | synthetic | complete | buffered | `902622fcaad3f34aca52bf2fcdaf737100362cb8e440cb4a0fbe961d3ccf1b12` | succeeded | supported | jit | succeeded | matched | — | jit_matched | no |
 | executable/elf | reduced | synthetic | complete | stream | `902622fcaad3f34aca52bf2fcdaf737100362cb8e440cb4a0fbe961d3ccf1b12` | succeeded | unsupported | none | not_run | not_run | execute/backend_unavailable | expected_rejection | preflight_failed |
-| image/png | original | synthetic | complete | buffered | — | failed | not_run | not_run | not_run | not_run | compile/source_byte_budget | expected_rejection | compile_failed |
-| image/png | original | synthetic | complete | stream | — | failed | not_run | not_run | not_run | not_run | compile/source_byte_budget | not_run | compile_failed |
+| image/png | original | synthetic | complete | buffered | — | failed | not_run | not_run | not_run | not_run | compile/invalid_kaitai | expected_rejection | compile_failed |
+| image/png | original | synthetic | complete | stream | — | failed | not_run | not_run | not_run | not_run | compile/invalid_kaitai | not_run | compile_failed |
 | image/png | reduced | synthetic | complete | buffered | `b313f7252ecaa653009d806c92b8767c15c28a11340bafa82013a23900e27944` | succeeded | supported | jit | succeeded | matched | — | jit_matched | no |
 | image/png | reduced | synthetic | complete | stream | `b313f7252ecaa653009d806c92b8767c15c28a11340bafa82013a23900e27944` | succeeded | unsupported | none | not_run | not_run | execute/backend_unavailable | expected_rejection | preflight_failed |
-| image/bmp | original | synthetic | complete | buffered | — | failed | not_run | not_run | not_run | not_run | compile/source_byte_budget | expected_rejection | compile_failed |
-| image/bmp | original | synthetic | complete | stream | — | failed | not_run | not_run | not_run | not_run | compile/source_byte_budget | not_run | compile_failed |
+| image/bmp | original | synthetic | complete | buffered | — | failed | not_run | not_run | not_run | not_run | compile/compile_failed | expected_rejection | compile_failed |
+| image/bmp | original | synthetic | complete | stream | — | failed | not_run | not_run | not_run | not_run | compile/compile_failed | not_run | compile_failed |
 | image/bmp | reduced | synthetic | complete | buffered | `adb604a04dd9fc01ca034f3ccf7144242833e54779c0297f3d48ff81f6a49c85` | succeeded | supported | jit | succeeded | matched | — | jit_matched | no |
 | image/bmp | reduced | synthetic | complete | stream | `adb604a04dd9fc01ca034f3ccf7144242833e54779c0297f3d48ff81f6a49c85` | succeeded | unsupported | none | not_run | not_run | execute/backend_unavailable | expected_rejection | preflight_failed |
-| image/gif | original | synthetic | complete | buffered | — | failed | not_run | not_run | not_run | not_run | compile/unsupported_kaitai | expected_rejection | compile_failed |
-| image/gif | original | synthetic | complete | stream | — | failed | not_run | not_run | not_run | not_run | compile/unsupported_kaitai | not_run | compile_failed |
+| image/gif | original | synthetic | complete | buffered | — | failed | not_run | not_run | not_run | not_run | compile/invalid_kaitai | expected_rejection | compile_failed |
+| image/gif | original | synthetic | complete | stream | — | failed | not_run | not_run | not_run | not_run | compile/invalid_kaitai | not_run | compile_failed |
 | image/gif | reduced | synthetic | complete | buffered | `610a2b523f8e2ac3b8f0ff37cc6c1300ee1b674a8922d9202c9d8160c450dba6` | succeeded | supported | jit | succeeded | matched | — | jit_matched | no |
 | image/gif | reduced | synthetic | complete | stream | `610a2b523f8e2ac3b8f0ff37cc6c1300ee1b674a8922d9202c9d8160c450dba6` | succeeded | unsupported | none | not_run | not_run | execute/backend_unavailable | expected_rejection | preflight_failed |
-| media/au | original | synthetic | complete | buffered | — | failed | not_run | not_run | not_run | not_run | compile/invalid_kaitai | expected_rejection | compile_failed |
-| media/au | original | synthetic | complete | stream | — | failed | not_run | not_run | not_run | not_run | compile/invalid_kaitai | not_run | compile_failed |
-| media/au | reduced | synthetic | complete | buffered | `da537103a78876d033b9826da93bad37fc80ae19e82417d9c9424c759029c228` | succeeded | unsupported | none | not_run | not_run | execute/backend_unavailable | expected_rejection | preflight_failed |
-| media/au | reduced | synthetic | complete | stream | `da537103a78876d033b9826da93bad37fc80ae19e82417d9c9424c759029c228` | succeeded | not_run | not_run | not_run | not_run | — | not_run | complete_buffered_input_not_jit_matched |
+| media/au | original | synthetic | complete | buffered | `dca8b08ce524f1189d031edc4dfca49fd1a2517676edcc7bbc0b251295e0f8f6` | succeeded | supported | jit | failed | not_run | execute/execution | expected_rejection | no |
+| media/au | original | synthetic | complete | stream | `dca8b08ce524f1189d031edc4dfca49fd1a2517676edcc7bbc0b251295e0f8f6` | succeeded | not_run | not_run | not_run | not_run | — | not_run | complete_buffered_input_not_jit_matched |
+| media/au | original | synthetic | truncated@27 | buffered | `dca8b08ce524f1189d031edc4dfca49fd1a2517676edcc7bbc0b251295e0f8f6` | succeeded | not_run | not_run | not_run | not_run | — | not_run | complete_input_not_jit_matched |
+| media/au | reduced | synthetic | complete | buffered | `da537103a78876d033b9826da93bad37fc80ae19e82417d9c9424c759029c228` | succeeded | supported | jit | succeeded | matched | — | jit_matched | no |
+| media/au | reduced | synthetic | complete | stream | `da537103a78876d033b9826da93bad37fc80ae19e82417d9c9424c759029c228` | succeeded | unsupported | none | not_run | not_run | execute/backend_unavailable | expected_rejection | preflight_failed |
 | media/stl | original | synthetic | complete | buffered | `b78db157ec097e59cbb4dcf65c6f359eb13f0cc97d3dc77fd9c3fb16ab576b01` | succeeded | supported | jit | succeeded | matched | — | jit_matched | no |
 | media/stl | original | synthetic | complete | stream | `b78db157ec097e59cbb4dcf65c6f359eb13f0cc97d3dc77fd9c3fb16ab576b01` | succeeded | unsupported | none | not_run | not_run | execute/backend_unavailable | expected_rejection | preflight_failed |
-| media/stl | original | synthetic | truncated | buffered | `b78db157ec097e59cbb4dcf65c6f359eb13f0cc97d3dc77fd9c3fb16ab576b01` | succeeded | supported | jit | failed | not_run | execute/execution | invalid_input | no |
-| media/wav | original | synthetic | complete | buffered | — | failed | not_run | not_run | not_run | not_run | compile/source_byte_budget | expected_rejection | compile_failed |
-| media/wav | original | synthetic | complete | stream | — | failed | not_run | not_run | not_run | not_run | compile/source_byte_budget | not_run | compile_failed |
+| media/stl | original | synthetic | truncated@133 | buffered | `b78db157ec097e59cbb4dcf65c6f359eb13f0cc97d3dc77fd9c3fb16ab576b01` | succeeded | supported | jit | failed | not_run | execute/execution | invalid_input | no |
+| media/wav | original | synthetic | complete | buffered | — | failed | not_run | not_run | not_run | not_run | compile/invalid_kaitai | expected_rejection | compile_failed |
+| media/wav | original | synthetic | complete | stream | — | failed | not_run | not_run | not_run | not_run | compile/invalid_kaitai | not_run | compile_failed |
 | media/wav | reduced | synthetic | complete | buffered | `134eba8f3062bbf06fbe17e046793d7638b31dcaaa9fb484b4aea2c5493609cd` | succeeded | supported | jit | succeeded | matched | — | jit_matched | no |
 | media/wav | reduced | synthetic | complete | stream | `134eba8f3062bbf06fbe17e046793d7638b31dcaaa9fb484b4aea2c5493609cd` | succeeded | unsupported | none | not_run | not_run | execute/backend_unavailable | expected_rejection | preflight_failed |
 | serialization/bson | original | synthetic | complete | buffered | — | failed | not_run | not_run | not_run | not_run | compile/invalid_kaitai | expected_rejection | compile_failed |
 | serialization/bson | original | synthetic | complete | stream | — | failed | not_run | not_run | not_run | not_run | compile/invalid_kaitai | not_run | compile_failed |
 | serialization/msgpack | original | synthetic | complete | buffered | — | failed | not_run | not_run | not_run | not_run | compile/invalid_kaitai | expected_rejection | compile_failed |
 | serialization/msgpack | original | synthetic | complete | stream | — | failed | not_run | not_run | not_run | not_run | compile/invalid_kaitai | not_run | compile_failed |
-| ml/gguf | original | synthetic | complete | buffered | — | failed | not_run | not_run | not_run | not_run | compile/source_byte_budget | expected_rejection | compile_failed |
-| ml/gguf | original | synthetic | complete | stream | — | failed | not_run | not_run | not_run | not_run | compile/source_byte_budget | not_run | compile_failed |
+| ml/gguf | original | synthetic | complete | buffered | — | failed | not_run | not_run | not_run | not_run | compile/unsupported_kaitai | expected_rejection | compile_failed |
+| ml/gguf | original | synthetic | complete | stream | — | failed | not_run | not_run | not_run | not_run | compile/unsupported_kaitai | not_run | compile_failed |
 | ml/gguf | reduced | synthetic | complete | buffered | `c001ae7e90acf339148967238491aa04210038e032992abe9e770847aebb20c5` | succeeded | supported | jit | succeeded | matched | — | jit_matched | no |
 | ml/gguf | reduced | synthetic | complete | stream | `c001ae7e90acf339148967238491aa04210038e032992abe9e770847aebb20c5` | succeeded | unsupported | none | not_run | not_run | execute/backend_unavailable | expected_rejection | preflight_failed |
 | geospatial/shapefile_index | original | synthetic | complete | buffered | `410a0a431a6ec74479b23b87a57d7a7554fe5d128f8e24f665fcd2321e3a9d77` | succeeded | supported | jit | succeeded | matched | — | jit_matched | no |
 | geospatial/shapefile_index | original | synthetic | complete | stream | `410a0a431a6ec74479b23b87a57d7a7554fe5d128f8e24f665fcd2321e3a9d77` | succeeded | unsupported | none | not_run | not_run | execute/backend_unavailable | expected_rejection | preflight_failed |
-| geospatial/shapefile_index | original | synthetic | truncated | buffered | `410a0a431a6ec74479b23b87a57d7a7554fe5d128f8e24f665fcd2321e3a9d77` | succeeded | supported | jit | failed | not_run | execute/execution | invalid_input | no |
+| geospatial/shapefile_index | original | synthetic | truncated@115 | buffered | `410a0a431a6ec74479b23b87a57d7a7554fe5d128f8e24f665fcd2321e3a9d77` | succeeded | supported | jit | failed | not_run | execute/execution | invalid_input | no |
 | log/glibc_utmp | original | synthetic | complete | buffered | `0af7d6661bc191c9638a24f325277a0bc043e5d9f0dc7561c855bdb90080e372` | succeeded | supported | jit | succeeded | matched | — | jit_matched | no |
 | log/glibc_utmp | original | synthetic | complete | stream | `0af7d6661bc191c9638a24f325277a0bc043e5d9f0dc7561c855bdb90080e372` | succeeded | unsupported | none | not_run | not_run | execute/backend_unavailable | expected_rejection | preflight_failed |
-| log/glibc_utmp | original | synthetic | truncated | buffered | `0af7d6661bc191c9638a24f325277a0bc043e5d9f0dc7561c855bdb90080e372` | succeeded | supported | jit | failed | not_run | execute/execution | invalid_input | no |
+| log/glibc_utmp | original | synthetic | truncated@383 | buffered | `0af7d6661bc191c9638a24f325277a0bc043e5d9f0dc7561c855bdb90080e372` | succeeded | supported | jit | failed | not_run | execute/execution | invalid_input | no |
