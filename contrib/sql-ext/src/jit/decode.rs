@@ -153,7 +153,7 @@ impl DecodeKernel {
         );
         ensure!(phis != layout.phis, "failed to bind window previous");
         let value = e.temp(format!("trunc i64 {} to i32", field.value));
-        let address = e.temp(format!("getelementptr i32, ptr %values, i64 %i"));
+        let address = e.temp("getelementptr i32, ptr %values, i64 %i".to_string());
         e.body
             .push_str(&format!("  store i32 {value}, ptr {address}, align 4\n"));
         Ok(Self {

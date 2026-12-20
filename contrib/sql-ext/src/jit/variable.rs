@@ -1091,7 +1091,7 @@ fn min_block(fields: &[RecordField]) -> usize {
                 Kind::U4le | Kind::U4be | Kind::S4le | Kind::S4be | Kind::F4le | Kind::F4be => 4,
                 Kind::U8le | Kind::U8be | Kind::S8le | Kind::S8be | Kind::F8le | Kind::F8be => 8,
                 Kind::Bytes | Kind::Utf8 | Kind::Ascii => {
-                    constant_size(&f.size).unwrap_or_else(|| f.contents.len())
+                    constant_size(&f.size).unwrap_or(f.contents.len())
                 }
                 Kind::BitsBe | Kind::BitsLe | Kind::Value | Kind::Group | Kind::Invalid => 0,
             }
@@ -1225,8 +1225,15 @@ pub(super) fn scan(input: &Input, e: &mut Emitter) -> Result<(Layout, Vec<Slot>)
         .map(|value| value.as_ref().map(|value| value.scalar))
         .collect::<Vec<_>>();
     c.slots.clear();
-    for i in 0..layout.prefix.len() {
-        let Some(scalar) = prefix_scalars[i] else {
+    if prefix_scalars.len() < layout.prefix.len() {
+        return Err(Unsupported.into());
+    }
+    for (i, scalar) in prefix_scalars
+        .into_iter()
+        .take(layout.prefix.len())
+        .enumerate()
+    {
+        let Some(scalar) = scalar else {
             c.slots.push(None);
             continue;
         };

@@ -312,9 +312,9 @@ fn sort(
          post_sort_copy_loop:\n\
            %post_sort_copy_word = phi i64 [ 0, %post_sort_copy_entry ], [ %post_sort_copy_word_next, %post_sort_copy_body ]\n",
     );
-    let source_pointer = w.temp(format!(
-        "getelementptr i64, ptr %post_sort_copy_source, i64 %post_sort_copy_word"
-    ));
+    let source_pointer = w.temp(
+        "getelementptr i64, ptr %post_sort_copy_source, i64 %post_sort_copy_word".to_string(),
+    );
     let destination_pointer = w.temp(format!(
         "getelementptr i64, ptr {output_row}, i64 %post_sort_copy_word"
     ));

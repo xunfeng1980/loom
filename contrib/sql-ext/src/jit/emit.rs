@@ -202,7 +202,7 @@ impl Emitter {
             "{name} = private unnamed_addr constant [{storage_len} x i8] c\"{encoded}\"\n"
         ));
         self.text(
-            name.into(),
+            name,
             bytes.len().to_string(),
             TextEncoding::Utf8,
             bytes.len(),

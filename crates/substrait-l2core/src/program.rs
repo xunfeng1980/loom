@@ -1107,7 +1107,7 @@ impl BoundProgram<'_> {
             let kernel = self
                 .query(None)
                 .prepare_jit()
-                .map_err(|error| backend_unavailable(&format!("{error:#}")))?;
+                .map_err(|error| backend_unavailable(format!("{error:#}")))?;
             let _ = self.kernel.set(kernel);
         }
         Ok(self.kernel.get().expect("initialized JIT preflight"))
@@ -1213,7 +1213,16 @@ impl BoundProgram<'_> {
             let to_u64 = |value| u64::try_from(value).unwrap_or(u64::MAX);
             options.max_input_bytes = options.max_input_bytes.min(to_u64(limits.max_input_bytes));
             let mut inner = DirectStream::new(self.query(None), kernel, &limits.sql(), options)
-                .map_err(|error| backend_unavailable(&format!("{error:#}")))?;
+                .map_err(|error| {
+                    // Header steps and the first output allocation are charged at open.
+                    let detail = format!("{error:#}");
+                    let mapped = execution_error(&detail);
+                    if mapped.stage() == Stage::ResourceLimit {
+                        mapped
+                    } else {
+                        backend_unavailable(detail)
+                    }
+                })?;
             if let Some(input) = self.input {
                 inner
                     .push_events(input, |_| Ok(()))

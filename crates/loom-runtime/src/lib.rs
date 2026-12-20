@@ -112,7 +112,7 @@ fn run_l2core(program: Program, args: &[String]) -> Result<(), String> {
         return Err("execute/unsupported_streaming: --stream requires --input FILE|-".into());
     }
 
-    if let Some(path) = input.as_deref() {
+    if let Some(path) = input {
         let empty = HostCatalog::new().with_input(Vec::new());
         let preflight = program.bind(&empty).map_err(|e| e.to_string())?;
         preflight

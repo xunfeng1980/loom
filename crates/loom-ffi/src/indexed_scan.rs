@@ -694,8 +694,7 @@ pub unsafe extern "C" fn loom_index_open_jit(
 
 unsafe fn read_jit_status(
     index: *const LoomIndex,
-    row: u64,
-    count: u64,
+    (row, count): (u64, u64),
     limits: *const LoomRunLimits,
     out_array: *mut FFI_ArrowArray,
     out_schema: *mut FFI_ArrowSchema,
@@ -752,8 +751,7 @@ pub unsafe extern "C" fn loom_index_read_jit(
 ) -> i32 {
     read_jit_status(
         index,
-        row,
-        count,
+        (row, count),
         limits,
         out_array,
         out_schema,
@@ -784,8 +782,7 @@ pub unsafe extern "C" fn loom_index_read_jit_usage(
     }
     read_jit_status(
         index,
-        row,
-        count,
+        (row, count),
         limits,
         out_array,
         out_schema,
@@ -815,8 +812,7 @@ pub unsafe extern "C" fn loom_index_read_jit_usage_progress(
     }
     read_jit_status(
         index,
-        row,
-        count,
+        (row, count),
         limits,
         out_array,
         out_schema,

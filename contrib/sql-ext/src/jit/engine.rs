@@ -241,7 +241,7 @@ impl FixedSum {
         };
         let mut emitter = Emitter::default();
         emitter.allow_bigint = true;
-        let (scan_layout, mut fields) = scan(&query, scan_rel, &mut emitter)?;
+        let (scan_layout, mut fields) = scan(query, scan_rel, &mut emitter)?;
         if !matches!(scan_layout, Layout::Records(_)) {
             return Err(Unsupported.into());
         }
@@ -255,7 +255,7 @@ impl FixedSum {
             match stage {
                 R::Filter(filter) => {
                     let condition = emitter.expr(
-                        &query,
+                        query,
                         filter.condition.as_deref().ok_or(Unsupported)?,
                         &fields,
                         &live,
@@ -269,7 +269,7 @@ impl FixedSum {
                     fields = project
                         .expressions
                         .iter()
-                        .map(|expression| emitter.project(&query, expression, &fields, &live))
+                        .map(|expression| emitter.project(query, expression, &fields, &live))
                         .collect::<Result<Vec<_>>>()?;
                 }
                 _ => return Err(Unsupported.into()),
@@ -291,7 +291,7 @@ impl FixedSum {
                 return Err(Unsupported.into());
             }
             let value =
-                emitter.project(&query, argument(&function.arguments[0])?, &fields, &live)?;
+                emitter.project(query, argument(&function.arguments[0])?, &fields, &live)?;
             let value = if value.ty == SlotType::RequiredBigInt {
                 Slot {
                     ty: SlotType::BigInt,

@@ -76,6 +76,16 @@ def exercise(work):
                       ROOT / "assets/program-distribution" / name)
         assert canonical(result["rows"]) == canonical(rows)
         evidence[name] = result
+    # Replay the same bytes through the bounded cursor, including a split header.
+    for name, rows in [("packets", [[3, 25.0, 31]]), ("variable", [[3, 67.0, 150]])]:
+        plan = CORPUS / "plans" / (name + ".substrait")
+        data = (ROOT / "assets/program-distribution/kaitai" / (name + ".bin")).read_bytes()
+        args = ["run", plan, "--input", "-", "--stream", "--chunk-bytes", "1"]
+        result = call(work, *args, data=data)
+        assert canonical(result["rows"]) == canonical(rows)
+        evidence["stream-" + name] = result
+        call(work, *args, "--max-steps", "0", data=data, failure="step_limit")
+        evidence["denied-" + name] = "step_limit"
     print(canonical({"cases": len(evidence) + len(suite["invalid_plans"]),
                      "sha256": hashlib.sha256(canonical(evidence).encode()).hexdigest()}))
 

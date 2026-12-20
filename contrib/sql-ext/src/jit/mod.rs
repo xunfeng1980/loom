@@ -103,7 +103,7 @@ fn scan(q: &Query, rel: &Rel, e: &mut Emitter) -> Result<(Layout, Vec<Slot>)> {
                     .context("VALUES stride overflow")
             })?;
             let mut text_costs = Vec::with_capacity(n);
-            for column in 0..n {
+            for (column, ty) in types.iter().enumerate() {
                 let mut cost = 0usize;
                 for row in &table.expressions {
                     let expression = row.fields.get(column).context("VALUES width mismatch")?;
@@ -117,7 +117,7 @@ fn scan(q: &Query, rel: &Rel, e: &mut Emitter) -> Result<(Layout, Vec<Slot>)> {
                             text.len()
                         }
                         Some(substrait_prost::expression::literal::LiteralType::Null(_)) => 0,
-                        _ if !matches!(types[column].kind, Some(Kind::String(_))) => 0,
+                        _ if !matches!(ty.kind, Some(Kind::String(_))) => 0,
                         _ => return Err(Unsupported.into()),
                     };
                     cost = cost.max(len);
@@ -560,16 +560,15 @@ impl ScalarKernel {
     }
 }
 
-fn pipeline<'a>(
-    q: &'a Query,
-    mut stage: impl FnMut(&'a R),
-) -> Result<(
+type Pipeline<'a> = (
     Option<&'a ProjectRel>,
     Option<&'a AggregateRel>,
     Option<&'a SortRel>,
     Option<&'a FetchRel>,
     &'a Rel,
-)> {
+);
+
+fn pipeline<'a>(q: &'a Query, mut stage: impl FnMut(&'a R)) -> Result<Pipeline<'a>> {
     let mut rel = q
         .checked
         .root()
@@ -1358,7 +1357,8 @@ pub(super) fn run(q: &Query, limits: &Limits) -> Result<Execution> {
         } else {
             size
         };
-        let size = if kernel.post {
+
+        if kernel.post {
             size.checked_add(sort::ROW_METADATA)
                 .context("output size overflow")?
         } else {
@@ -1375,8 +1375,7 @@ pub(super) fn run(q: &Query, limits: &Limits) -> Result<Execution> {
             size.checked_add(text_words)
                 .context("output size overflow")?
                 .max(1)
-        };
-        size
+        }
     };
     let scratch = size
         .checked_mul(8)
@@ -1559,7 +1558,7 @@ fn finish_with_rows(
             .iter()
             .enumerate()
             .map(|(i, &v)| {
-                let valid = kernel.present[i].map_or(true, |slot| out[slot] != 0);
+                let valid = kernel.present[i].is_none_or(|slot| out[slot] != 0);
                 cell(v, valid, SlotType::Integer)
             })
             .collect::<Result<Vec<_>>>()?;

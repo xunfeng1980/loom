@@ -272,22 +272,28 @@ mod tests {
             .contains("BIGINT overflow"));
 
         let catalog = HostCatalog::new().with_input(fixed_row(100, 2, 1));
-        let mut limits = RunLimits::default();
-        limits.max_output_cells = 0;
+        let limits = RunLimits {
+            max_output_cells: 0,
+            ..Default::default()
+        };
         let error = program
             .run_with_backend(&catalog, Backend::Jit, &limits)
             .unwrap_err();
         assert_eq!(error.stage(), Stage::ResourceLimit);
         assert_eq!(error.code(), "output_cell_budget");
-        let mut limits = RunLimits::default();
-        limits.max_output_bytes = 0;
+        let limits = RunLimits {
+            max_output_bytes: 0,
+            ..Default::default()
+        };
         let error = program
             .run_with_backend(&catalog, Backend::Jit, &limits)
             .unwrap_err();
         assert_eq!(error.stage(), Stage::ResourceLimit);
         assert_eq!(error.code(), "output_byte_budget");
-        let mut limits = RunLimits::default();
-        limits.max_steps = 0;
+        let limits = RunLimits {
+            max_steps: 0,
+            ..Default::default()
+        };
         assert!(program
             .run_with_backend(&catalog, Backend::Jit, &limits)
             .is_err());
