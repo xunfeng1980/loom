@@ -114,9 +114,5 @@ module.exports = {
       return f.records.map(r => ({ header, ...r }))
     },
   },
-  'log/mcap': {
-    slice: input => input.subarray(8, -8),
-    project: f => f.records.map(r => ({ op: r.op, lenBody: r.lenBody, body: r._raw_body })),
-  },
   'log/glibc_utmp': { full: f => f.records },
 }

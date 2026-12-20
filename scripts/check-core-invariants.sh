@@ -2,7 +2,7 @@
 # Check the generic runtime in isolation from engine adapters.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-export CARGO_TARGET_DIR="$PWD/target"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
 work=$(mktemp -d "${TMPDIR:-/tmp}/loom-invariants.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 header=crates/loom-ffi/include/loom.h
@@ -17,8 +17,8 @@ dependencies() {
 }
 dependencies loom-ir-core > "$work/ir"
 dependencies loom-ffi > "$work/ffi"
-if grep -E '^(arrow|parquet|vortex|lance|sqlparser)(-| )' "$work/ir" ||
-   grep -E '^(vortex|lance|melior|llvm-sys|sqlparser)(-| )' "$work/ffi"; then
+if grep -E '^(arrow|parquet|lance|sqlparser)(-| )' "$work/ir" ||
+   grep -E '^(lance|melior|llvm-sys|sqlparser)(-| )' "$work/ffi"; then
     echo "Unexpected dependency in IR or no-JIT FFI" >&2
     exit 1
 fi
@@ -26,8 +26,8 @@ awk '/^arrow(-| )/ && seen[$1]++ {print "Conflicting Arrow versions for", $1; ba
 
 grep -Eq '^panic *= *"unwind"' Cargo.toml
 grep -A1 '^#\[global_allocator\]' crates/loom-ffi/src/lib.rs | grep -Eq ': System = System;'
-nm -g target/release/libloom_ffi.a > "$work/symbols" 2>"$work/nm.log" || { cat "$work/nm.log" >&2; exit 1; }
-for name in loom_extract loom_free_bytes loom_free_cstr loom_udf_compile loom_plan_compile \
+nm -g "$CARGO_TARGET_DIR/release/libloom_ffi.a" > "$work/symbols" 2>"$work/nm.log" || { cat "$work/nm.log" >&2; exit 1; }
+for name in loom_extract loom_free_bytes loom_free_cstr loom_plan_compile \
             loom_http_start loom_http_stop \
             loom_decode_verify loom_decode_matches \
             loom_index_open loom_substrait_is_bound loom_substrait_open loom_index_read loom_index_close; do
@@ -36,10 +36,10 @@ for name in loom_extract loom_free_bytes loom_free_cstr loom_udf_compile loom_pl
     grep -Eq "[[:space:]]T[[:space:]]_?$name$" "$work/symbols"
 done
 for name in loom_verify loom_verify_json loom_route loom_decode loom_decode_carray \
-            loom_scan_open loom_scan_read loom_scan_close; do
+            loom_scan_open loom_scan_read loom_scan_close loom_udf_compile; do
     if grep -Eq "^[[:alpha:]][[:alnum:]_ ]*[ *]${name}[(]" "$header" ||
        grep -Eq "[[:space:]]T[[:space:]]_?$name$" "$work/symbols"; then
-        echo "Retired physical ABI is still exported: $name" >&2
+        echo "Retired ABI is still exported: $name" >&2
         exit 1
     fi
 done

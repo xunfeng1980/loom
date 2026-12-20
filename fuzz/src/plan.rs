@@ -3,7 +3,8 @@ use crate::case::{
     ValuesCase, ValuesExpr, VariableCase,
 };
 use anyhow::{Context, Result};
-use loom_sql::distribution::{compile, compile_with_schema, Program};
+use loom_sql::distribution::{compile, compile_with_schema};
+use substrait_l2core::Program;
 
 const FIXED: &str = include_str!("../../assets/program-distribution/kaitai/fixed.ksy");
 const VARIABLE: &str = include_str!("../../assets/program-distribution/kaitai/variable.ksy");

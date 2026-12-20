@@ -34,8 +34,6 @@ typedef struct ArrowSchema FFI_ArrowSchema;
 
 #define LOOM_UDF_MAX_BYTES 4096
 
-#define LOOM_UDF_MAX_OPS 16
-
 typedef enum LoomDecodeOp {
   LoomDecodeEnd,
   LoomReadI8,
@@ -73,14 +71,6 @@ typedef enum LoomStreamEventKind {
   LOOM_STREAM_WINDOW = 0,
   LOOM_STREAM_END = 1,
 } LoomStreamEventKind;
-
-typedef enum LoomUdfOp {
-  LoomUdfAdd,
-  LoomUdfSub,
-  LoomUdfMul,
-  LoomUdfMin,
-  LoomUdfMax,
-} LoomUdfOp;
 
 typedef struct LoomHttp LoomHttp;
 
@@ -184,17 +174,6 @@ typedef struct LoomStreamEvent {
 typedef int32_t (*LoomStreamEmit)(void *context, const struct LoomStreamEvent *event);
 
 /**
- * Operands are 0 for the input, 1..N for earlier results, -1 for the
- * immediate. At least one operand always depends on the input.
- */
-typedef struct LoomUdfStep {
-  enum LoomUdfOp op;
-  int32_t left;
-  int32_t right;
-  int64_t immediate;
-} LoomUdfStep;
-
-/**
  * Verify a Substrait integer stream, returning zero on success.
  * # Safety
  * Provide len readable bytes and one disjoint writable output.
@@ -285,8 +264,8 @@ int32_t loom_substrait_open(const char *path,
 bool loom_substrait_is_bound(const uint8_t *bytes, uintptr_t len);
 
 /**
- * Open an indexed plan for a local host. Version zero selects the head.
- * Every non-Indexed or invalid plan is rejected; no fallback handle is returned.
+ * Open an explicit HOST_NATIVE Indexed adapter for a local host. Version zero
+ * selects the head. Every non-Indexed or invalid plan is rejected.
  * # Safety
  * Provide a valid C string, readable bytes and disjoint writable outputs.
  * Release a returned Arrow schema and index independently.
@@ -300,11 +279,10 @@ int32_t loom_index_open(const char *path,
                         void *schema);
 
 /**
- * Open an explicit L2S1 JIT adapter for required scalar I32/I64 Indexed spans.
- * `execution_bytes` is a canonical Substrait plan containing only Project/Filter
- * above the exact Indexed read in the bound sidecar. Only referenced columns are
- * packed; unselected fields retain full sidecar, span and source-file validation.
- * Unsupported referenced layouts and JIT capabilities are rejected before a
+ * Open an explicit L2S1 JIT adapter for a canonical Plan containing the exact
+ * Indexed ExtensionTable ReadRel from the bound sidecar. Only the L2S1 envelope
+ * is normalized; the relation tree and typed physical payload are preserved.
+ * The common Program loader and preflight reject unsupported reads before a
  * handle is returned.
  * # Safety
  * Provide valid C strings, readable plan bytes and disjoint writable outputs.
@@ -321,9 +299,10 @@ int32_t loom_index_open_jit(const char *path,
                             void *schema);
 
 /**
- * Execute one independent row window through the explicit L2S1 JIT adapter.
- * Errors do not invoke the native Indexed reader or publish the current
- * window; earlier successful windows remain published and cannot be retracted.
+ * Execute one independent row window through the common L2S1 runtime.
+ * The first call's limits initialize one cumulative Indexed window session;
+ * later calls retain that session's remaining limits. Errors never invoke the
+ * HOST_NATIVE reader and poison the common session.
  * # Safety
  * The index must be a live handle from `loom_index_open_jit`; limits and
  * disjoint Arrow outputs must be valid. Release both roots with
@@ -337,11 +316,9 @@ int32_t loom_index_read_jit(const struct LoomIndex *index,
                             FFI_ArrowSchema *out_schema);
 
 /**
- * Execute one row window and return its exact L2S1 budget charges. Scratch is
- * zero for the supported fixed Record Filter/Project pipeline. The host can
- * subtract all five charges from a scan-owned remaining budget before the next
- * window, including when the returned Arrow array contains no rows. Windows
- * are independent; a later failure does not retract earlier output.
+ * Execute one row window and return its exact per-window L2S1 usage. The
+ * common session owns cumulative charges across all five budget dimensions.
+ * Errors return zero usage while retaining the session's publication counts.
  * # Safety
  * The index must be a live handle from `loom_index_open_jit`; limits, usage and
  * disjoint Arrow outputs must be valid. Release both Arrow roots with
@@ -356,11 +333,8 @@ int32_t loom_index_read_jit_usage(const struct LoomIndex *index,
                                   struct LoomIndexJitUsage *out_usage);
 
 /**
- * Execute one row window and additionally retain publication counts on error.
- * Earlier successful windows remain valid after any later failure. On failure,
- * current-window input is known after packing succeeds and output is known
- * after execution succeeds; neither flag implies that the current window was
- * published.
+ * Execute one row window and return the common session's publication counts,
+ * including current-window knowledge and counts retained after an error.
  * # Safety
  * The same requirements as `loom_index_read_jit_usage` apply. `out_progress`
  * must be writable and disjoint from every other argument.
@@ -375,7 +349,8 @@ int32_t loom_index_read_jit_usage_progress(const struct LoomIndex *index,
                                            struct LoomPublicationProgress *out_progress);
 
 /**
- * Read one projected range as a caller-owned Arrow C Data Interface array.
+ * Read one projected range through the explicit HOST_NATIVE adapter as a
+ * caller-owned Arrow C Data Interface array. JIT handles are rejected.
  * # Safety
  * The index must stay live and the caller must release the returned array.
  */
@@ -712,16 +687,6 @@ int32_t loom_plan_compile(const uint8_t *bytes,
                           const char *input,
                           uintptr_t root,
                           char **out);
-
-/**
- * Validate a Substrait ExtendedExpression and write its vector program.
- * Returns the instruction count (zero for identity), or -1 on rejection.
- *
- * # Safety
- * Supply len readable bytes and space for LOOM_UDF_MAX_OPS output steps.
- * The output must not overlap the input.
- */
-int32_t loom_udf_compile(const uint8_t *bytes, uintptr_t len, struct LoomUdfStep *out);
 
 /**
  * Validate and normalize an ExtendedExpression for the shared L2S1 scalar JIT.

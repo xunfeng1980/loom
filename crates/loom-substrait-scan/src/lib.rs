@@ -171,8 +171,8 @@ pub fn validate_plan(bytes: &[u8], root: usize) -> Result<ValidatedPlan, String>
     loom_ir_core::substrait::plan::validate(bytes, root, verify_leaf)
 }
 
-/// A single anonymous input. The plan and the typed decoder are validated
-/// together, so loading a portable program never has to reassemble its leaf.
+/// A single anonymous typed physical input. This is decoder metadata used by
+/// the L2S1 runtime, not a separate program representation.
 pub enum PortableInput {
     Fold(program::Input),
     Record(record::Input),
@@ -201,25 +201,9 @@ impl PortableInput {
         } else if detail(read, record::URL).is_ok() {
             record::verify_input_plan(plan).map(Self::Record)
         } else {
-            Err("portable input must be an anonymous decoder".into())
+            Err("physical input must be an anonymous typed decoder".into())
         }
     }
-}
-
-/// Check the relational plan and capture the only permitted physical leaf.
-/// Callers must still check the portable operator profile and host grants.
-pub fn validate_portable_plan(
-    bytes: &[u8],
-) -> Result<(ValidatedPlan, Option<PortableInput>), String> {
-    let mut input = None;
-    let checked = loom_ir_core::substrait::plan::validate(bytes, 0, |leaf| {
-        if input.is_some() {
-            return Err("multiple portable inputs".into());
-        }
-        input = Some(PortableInput::verify(&parse(leaf)?)?);
-        Ok(())
-    })?;
-    Ok((checked, input))
 }
 
 /// Check all relational branches, including physical programs in unselected

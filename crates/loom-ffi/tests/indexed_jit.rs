@@ -10,8 +10,8 @@ use arrow_array::{Int32Array, Int64Array};
 use arrow_schema::DataType;
 #[cfg(feature = "jit")]
 use loom_ffi::indexed_scan::{
-    loom_index_close, loom_index_read, loom_index_read_jit, loom_index_read_jit_usage,
-    loom_index_read_jit_usage_progress, LoomIndexJitUsage,
+    loom_index_close, loom_index_open, loom_index_read, loom_index_read_jit,
+    loom_index_read_jit_usage, loom_index_read_jit_usage_progress, LoomIndexJitUsage,
 };
 use loom_ffi::indexed_scan::{loom_index_open_jit, LoomIndex};
 #[cfg(feature = "jit")]
@@ -332,7 +332,7 @@ fn pruned_fixture() -> (tempfile::NamedTempFile, Vec<u8>) {
 
 #[cfg(feature = "jit")]
 #[test]
-fn indexed_jit_packs_only_required_fields_and_remaps_original_indices() {
+fn indexed_jit_read_rel_lowering_preserves_original_field_identity() {
     let (file, encoded) = pruned_fixture();
     let execution = pruned_filter_project_execution(&encoded);
     let (status, index, rows, mut output_schema) =
@@ -498,12 +498,35 @@ fn indexed_i32_i64_spans_match_native_reader_with_filter_and_projection() {
     assert_eq!(rows, 4);
     assert_eq!(output_schema.n_children, 2);
 
+    let path = CString::new(file.path().to_str().unwrap()).unwrap();
+    let mut native = std::ptr::null_mut();
+    let mut native_rows = 0;
+    let mut native_schema = FFI_ArrowSchema::empty();
     let mut native_ids = FFI_ArrowArray::empty();
     let mut native_scores = FFI_ArrowArray::empty();
     unsafe {
         assert_eq!(
+            loom_index_open(
+                path.as_ptr(),
+                0,
+                encoded.as_ptr(),
+                encoded.len(),
+                &mut native,
+                &mut native_rows,
+                std::ptr::from_mut(&mut native_schema).cast::<c_void>(),
+            ),
+            0
+        );
+        assert_eq!(native_rows, rows);
+        let mut rejected = FFI_ArrowArray::empty();
+        assert_eq!(
+            loom_index_read(index, 0, 0, 1, std::ptr::from_mut(&mut rejected).cast()),
+            BACKEND_UNAVAILABLE
+        );
+        assert!(rejected.release.is_none());
+        assert_eq!(
             loom_index_read(
-                index,
+                native,
                 0,
                 1,
                 3,
@@ -513,7 +536,7 @@ fn indexed_i32_i64_spans_match_native_reader_with_filter_and_projection() {
         );
         assert_eq!(
             loom_index_read(
-                index,
+                native,
                 1,
                 1,
                 3,
@@ -559,6 +582,11 @@ fn indexed_i32_i64_spans_match_native_reader_with_filter_and_projection() {
             loom_l2s1_free_carray(std::ptr::null_mut(), &mut output_schema),
             0
         );
+        assert_eq!(
+            loom_l2s1_free_carray(std::ptr::null_mut(), &mut native_schema),
+            0
+        );
+        loom_index_close(native);
         loom_index_close(index);
     }
 }
@@ -685,6 +713,27 @@ fn jit_execution_overflow_publishes_no_native_fallback_rows() {
     assert_eq!(progress.published_output_rows, 1);
     assert!(progress.current_window_input_known);
     assert_eq!(progress.current_window_input_rows, 1);
+    assert!(!progress.current_window_output_known);
+
+    let status = unsafe {
+        loom_index_read_jit_usage_progress(
+            index,
+            0,
+            1,
+            &limits(),
+            &mut array,
+            &mut schema,
+            &mut usage,
+            &mut progress,
+        )
+    };
+    assert_eq!(status, EXECUTION_FAILED);
+    assert!(array.release.is_none());
+    assert!(schema.release.is_none());
+    assert_eq!(usage, LoomIndexJitUsage::default());
+    assert_eq!(progress.published_input_rows, 1);
+    assert_eq!(progress.published_output_rows, 1);
+    assert!(progress.current_window_input_known);
     assert!(!progress.current_window_output_known);
     unsafe {
         assert_eq!(

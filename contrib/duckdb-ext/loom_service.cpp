@@ -1,4 +1,4 @@
-// Connection-local SQL control plane. HTTP invokes only verified vector plans.
+// Connection-local SQL control plane. HTTP invokes only compiled L2S1 JIT plans.
 #include "loom_service.hpp"
 extern "C" {
 #include "loom.h"
@@ -9,11 +9,7 @@ extern "C" {
 using namespace duckdb;
 
 namespace {
-#ifdef LOOM_UDF_JIT
-constexpr auto BACKEND = "jit";
-#else
-constexpr auto BACKEND = "vector";
-#endif
+constexpr auto BACKEND = "LOOM_L2S1_JIT";
 
 struct Service {
     LoomBatch apply;
@@ -55,7 +51,6 @@ extern "C" int32_t InvokeLoomBatch(void *context, const char *name, int64_t *src
             Vector input(LogicalTypeId::BIGINT, reinterpret_cast<data_ptr_t>(src));
             Vector output(LogicalTypeId::BIGINT);
             it->second.apply(input, output, count);
-            // Identity programs may reference the input directly.
             std::copy_n(FlatVector::GetData<int64_t>(output), count, dst);
         }
         ++it->second.calls;
@@ -129,6 +124,10 @@ void Execute(ClientContext &context, TableFunctionInput &input, DataChunk &out) 
         return;
     }
 
+#ifndef LOOM_UDF_JIT
+    throw BinderException("backend_unavailable: LOOM_L2S1_JIT is required; rebuild with LOOM_UDF_JIT=ON");
+#endif
+
     Value external;
     if (!context.TryGetCurrentSetting("enable_external_access", external) || !external.GetValue<bool>()) {
         throw PermissionException("Loom service requires external access");
@@ -145,7 +144,7 @@ void Execute(ClientContext &context, TableFunctionInput &input, DataChunk &out) 
             if (registry.entries.count(name)) throw InvalidInputException("Loom service already registered");
             if (registry.entries.size() >= 32) throw InvalidInputException("Loom service registry full");
         }
-        // Hold only the control lock during file I/O, verification and optional JIT.
+        // Hold only the control lock during file I/O, normalization and JIT.
         auto apply = BindLoomBatch(context, command.args[1].GetValue<string>());
         lock_guard<mutex> guard(registry.lock);
         registry.entries.emplace(name, Service {std::move(apply)});

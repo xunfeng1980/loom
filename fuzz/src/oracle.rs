@@ -3,9 +3,8 @@ use crate::{
     plan::{load_buffer, load_stream, LoadedCase},
 };
 use anyhow::{bail, ensure, Context, Result};
-use loom_sql::{
-    distribution::{HostPolicy, PreparedProgram, StreamOptions},
-    Backend, Cell, Execution, Limits,
+use substrait_l2core::{
+    Backend, BoundProgram, Cell, Execution, HostCatalog, RunLimits, StreamOptions,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,7 +57,7 @@ pub struct NormalizedError {
 }
 
 impl NormalizedError {
-    pub fn new(error: &anyhow::Error) -> Self {
+    pub fn new(error: &dyn std::fmt::Display) -> Self {
         let message = format!("{error:#}");
         let class = classify(&message);
         let (row, field) = location(&message);
@@ -73,19 +72,31 @@ impl NormalizedError {
 
 pub fn run_buffer(case: &Case) -> Result<Comparison> {
     let loaded = load_buffer(case)?;
-    let limits = Limits {
-        max_steps: case.budgets.steps.resolve(Limits::default().max_steps),
-        max_cells: case.budgets.cells.resolve(Limits::default().max_cells),
-        max_bytes: case.budgets.bytes.resolve(Limits::default().max_bytes),
-        ..Limits::default()
+    let limits = RunLimits {
+        max_steps: case.budgets.steps.resolve(RunLimits::default().max_steps),
+        max_output_cells: case
+            .budgets
+            .cells
+            .resolve(RunLimits::default().max_output_cells),
+        max_output_bytes: case
+            .budgets
+            .bytes
+            .resolve(RunLimits::default().max_output_bytes),
+        ..RunLimits::default()
     };
-    let jit = loaded
+    let catalog = match &loaded.input {
+        Some(input) => HostCatalog::new().with_input(input.clone()),
+        None => HostCatalog::new(),
+    };
+    let bound = loaded
         .program
-        .prepare(Backend::Jit)
+        .bind(&catalog)
+        .context("failed to bind a generated L2S1 plan")?;
+    bound
+        .preflight(Backend::Jit)
         .context("JIT preflight rejected a generated JIT-supported plan")?;
-    let input = loaded.input.as_deref();
-    let actual = buffered_outcome(&jit, input, &limits)?;
-    let warm = match jit.run(input, &limits) {
+    let actual = buffered_outcome(&bound, &limits)?;
+    let warm = match bound.run_with_backend(Backend::Jit, &limits) {
         Ok(execution) => {
             ensure!(
                 execution.backend == Backend::Jit,
@@ -105,15 +116,11 @@ pub fn run_buffer(case: &Case) -> Result<Comparison> {
     Ok(Comparison::Matched)
 }
 
-fn buffered_outcome(
-    prepared: &PreparedProgram<'_>,
-    input: Option<&[u8]>,
-    limits: &Limits,
-) -> Result<Outcome> {
-    match prepared.run(input, limits) {
+fn buffered_outcome(bound: &BoundProgram<'_>, limits: &RunLimits) -> Result<Outcome> {
+    match bound.run_with_backend(Backend::Jit, limits) {
         Ok(execution) => {
             ensure!(
-                execution.backend == prepared.backend(),
+                execution.backend == Backend::Jit,
                 "backend changed during execution"
             );
             Ok(Outcome::Success(canonical_rows(&execution)))
@@ -126,30 +133,55 @@ pub fn run_stream(case: &StreamCase) -> Result<Comparison> {
     let loaded = load_stream(case)?;
     let limits = stream_limits(case);
     let options = stream_options(case);
+    let catalog = HostCatalog::new().with_input(
+        loaded
+            .input
+            .clone()
+            .context("stream differential requires input")?,
+    );
     let buffered = loaded
         .program
-        .prepare(Backend::Jit)
+        .bind(&catalog)
+        .context("failed to bind a generated L2S1 stream plan")?;
+    buffered
+        .preflight(Backend::Jit)
         .context("JIT stream preflight rejected a generated plan")?;
-    let expected = buffered_outcome(&buffered, loaded.input.as_deref(), &limits)?;
+    let expected = buffered_outcome(&buffered, &limits)?;
     let actual = stream_outcome(&loaded, Backend::Jit, &limits, options, case)?;
     reconcile_materialization(&expected, &actual, || {
-        let ample = Limits {
-            max_bytes: Limits::default().max_bytes,
+        let ample = RunLimits {
+            max_output_bytes: RunLimits::default().max_output_bytes,
             ..limits
         };
         Ok((
-            buffered_outcome(&buffered, loaded.input.as_deref(), &ample)?,
+            buffered_outcome(&buffered, &ample)?,
             stream_outcome(&loaded, Backend::Jit, &ample, options, case)?,
         ))
     })
 }
 
-fn stream_limits(case: &StreamCase) -> Limits {
-    Limits {
-        max_steps: case.budgets.sql.steps.resolve(Limits::default().max_steps),
-        max_cells: case.budgets.sql.cells.resolve(Limits::default().max_cells),
-        max_bytes: case.budgets.sql.bytes.resolve(Limits::default().max_bytes),
-        ..Limits::default()
+fn stream_limits(case: &StreamCase) -> RunLimits {
+    RunLimits {
+        max_steps: case
+            .budgets
+            .sql
+            .steps
+            .resolve(RunLimits::default().max_steps),
+        max_input_bytes: case
+            .budgets
+            .input_bytes
+            .resolve(RunLimits::default().max_input_bytes),
+        max_output_cells: case
+            .budgets
+            .sql
+            .cells
+            .resolve(RunLimits::default().max_output_cells),
+        max_output_bytes: case
+            .budgets
+            .sql
+            .bytes
+            .resolve(RunLimits::default().max_output_bytes),
+        ..RunLimits::default()
     }
 }
 
@@ -169,15 +201,17 @@ fn stream_options(case: &StreamCase) -> StreamOptions {
 fn stream_outcome(
     loaded: &LoadedCase,
     backend: Backend,
-    limits: &Limits,
+    limits: &RunLimits,
     options: StreamOptions,
     case: &StreamCase,
 ) -> Result<Outcome> {
     let input = loaded.input.as_deref().context("stream requires input")?;
-    let mut stream = match loaded
+    let catalog = HostCatalog::new().with_input([]);
+    let bound = loaded
         .program
-        .stream(backend, limits, &HostPolicy::portable(), options)
-    {
+        .bind(&catalog)
+        .context("failed to bind empty stream input")?;
+    let mut stream = match bound.stream(backend, limits, options) {
         Ok(stream) => stream,
         Err(error) => return Ok(Outcome::Failure(NormalizedError::new(&error))),
     };
@@ -353,7 +387,9 @@ fn classify(message: &str) -> ErrorClass {
         || message.contains("record input exceeds byte budget")
     {
         ErrorClass::RecordBytesBudget
-    } else if message.contains("stream input byte limit") {
+    } else if message.contains("stream input byte limit")
+        || message.contains("input exceeds RunLimits.max_input_bytes")
+    {
         ErrorClass::InputBytesBudget
     } else if message.contains("result cell budget") {
         ErrorClass::CellBudget

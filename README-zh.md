@@ -30,8 +30,8 @@ FROM loom_scan(
 ## 继续探索
 
 - [用 Kaitai 描述二进制记录，再用 SQL 查询](docs/kaitai.md)。
-- [把 SQL 编译成程序，在 ARM64 Linux 上重复执行](docs/program-distribution.md)。设备只需独立运行时和输入数据。
-- [用解释器、LLVM JIT 和 DuckDB 执行同一份计划](docs/program-distribution.md#choose-an-executor-on-the-development-machine)，对照结果与拒绝条件。
+- [把 SQL 编译成唯一的 `substrait-l2core/1` 计划](docs/program-distribution.md)，由同一个 Loom JIT Runtime 执行支持的完整计划。
+- JIT 尚未实现的计划在规划阶段[明确交给宿主执行](docs/runtime.md#what-runs)，显式 JIT 或执行失败不回退。
 - 用同一个 DuckDB 扩展[读取 Parquet 和 Lance](docs/duckdb.md)。
 - [对一列数据执行标量表达式](docs/duckdb-udf.md)，可选用 LLVM JIT。
 - [运行完整的 Substrait 查询计划](docs/substrait.md#run-a-complete-query-plan)，了解 [Loom 会做哪些检查](docs/runtime.md#what-runs)。

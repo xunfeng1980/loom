@@ -6,7 +6,7 @@ use substrait_l2core::{
         Plan, Type,
     },
     record::{record_field::Kind, record_input::Repeat, RecordField, RecordInput},
-    Backend, Cell, HostCatalog, Program, RunLimits, StreamOptions,
+    Backend, Cell, HostCatalog, Program, RunLimits, StreamEvent, StreamOptions,
 };
 
 fn integer64() -> Type {
@@ -109,4 +109,82 @@ fn jit_streaming_rejects_windows_instead_of_falling_back() {
         .err()
         .unwrap();
     assert!(error.detail().contains("backend_unavailable"));
+}
+
+#[cfg(feature = "jit")]
+#[test]
+fn eof_publishes_one_window_then_end_and_pushes_publish_nothing() {
+    let program = Program::load(&global_plan().encode_to_vec()).unwrap();
+    let catalog = HostCatalog::new().with_input([]);
+    let bound = program.bind(&catalog).unwrap();
+    let mut stream = bound
+        .stream(Backend::Jit, &RunLimits::default(), options())
+        .unwrap();
+    let input = [4_i32, 5, 6].map(i32::to_le_bytes).concat();
+    let mut pushed = 0;
+    for byte in input {
+        stream
+            .push_events(&[byte], |_| {
+                pushed += 1;
+                Ok(())
+            })
+            .unwrap();
+    }
+    assert_eq!(pushed, 0);
+    let mut events = vec![];
+    stream
+        .finish_events(|event| {
+            events.push(event);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(events.len(), 2);
+    match &events[0] {
+        StreamEvent::Window(window) => {
+            assert_eq!((window.window_id, window.first, window.last), (0, 0, 3));
+            assert_eq!(window.execution.rows, [[Cell::Int(3)]]);
+        }
+        StreamEvent::End(_) => panic!("EOF preceded the result window"),
+    }
+    match &events[1] {
+        StreamEvent::End(end) => {
+            assert_eq!((end.window_count, end.source_rows), (1, 3));
+        }
+        StreamEvent::Window(_) => panic!("missing EOF event"),
+    }
+}
+
+#[cfg(feature = "jit")]
+#[test]
+fn truncated_eof_fails_and_exceeded_input_poisons_the_session() {
+    let program = Program::load(&global_plan().encode_to_vec()).unwrap();
+    let catalog = HostCatalog::new().with_input([]);
+    let bound = program.bind(&catalog).unwrap();
+    let stream = bound
+        .stream(Backend::Jit, &RunLimits::default(), options())
+        .unwrap();
+    assert!(stream.finish_events(|_| Ok(())).is_err());
+
+    let mut stream = bound
+        .stream(Backend::Jit, &RunLimits::default(), options())
+        .unwrap();
+    stream.push_events(&[0, 0], |_| Ok(())).unwrap();
+    let error = stream.finish_events(|_| Ok(())).err().unwrap();
+    assert!(error.detail().contains("truncated record"));
+
+    let mut stream = bound
+        .stream(
+            Backend::Jit,
+            &RunLimits::default(),
+            StreamOptions {
+                max_input_bytes: 1,
+                ..options()
+            },
+        )
+        .unwrap();
+    assert!(stream
+        .push_events(&1_i32.to_le_bytes(), |_| Ok(()))
+        .is_err());
+    let error = stream.push_events(&[], |_| Ok(())).err().unwrap();
+    assert!(error.detail().contains("stream is poisoned"));
 }

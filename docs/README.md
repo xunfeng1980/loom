@@ -10,14 +10,13 @@ or [build the DuckDB extension](duckdb.md) to query files with SQL.
 | Read a model checkpoint directly | [MiniLM embeddings in SafeTensors](duckdb-safetensors.md) |
 | Check Parquet and Lance file versions | [Version fixtures](duckdb-file-versions.md) |
 | Query a dataset at a specific version | [Lance snapshots, embeddings and FSST](duckdb-ai.md) |
-| Validate an MCAP container and uncompressed chunks | [MCAP ingress and real rosbag2 checks](mcap.md) |
 | Change a decoder in a running DuckDB process | [FooZip with LLVM](duckdb-foozip.md) |
 
 ## Run computations
 
 - [Compile a Kaitai Struct layout with SQL](kaitai.md) and [inspect its requirements](program-distribution.md#check-host-permissions-and-data-errors).
-- [Check a portable executor against the conformance suite](../conformance/README.md).
-- [Distribute a program to ARM64 Linux](program-distribution.md) and run it on two sensor files.
+- [Check the L2S1 runtime against the conformance suite](../conformance/README.md).
+- [Compile SQL/Kaitai into `substrait-l2core/1`](program-distribution.md) and execute supported plans with Loom JIT.
 - [Run SQL without a database](../contrib/sql-ext/README.md) covers grouped reports, hash joins, bounded recursion and a verified FooZip decoder with optional LLVM execution.
 - [Audit ordinary DuckDB queries](../contrib/duckdb-ext/README.md) shows session grants, whole-query checks and measured TPC-H coverage.
 - [Enforce revocable table grants](../contrib/duckdb-ext/host/README.md) accepts binary plans on a private DuckDB connection.
@@ -33,4 +32,3 @@ or [build the DuckDB extension](duckdb.md) to query files with SQL.
 - [Produce Substrait plans and typed physical reads](substrait.md)
 - [Understand the runtime, C API and trust boundaries](runtime.md)
 - [Run the runtime validation gate](../scripts/runtime-validation-test.sh)
-- [Run decoder benchmarks](../benchmarks/decoder/README.md)

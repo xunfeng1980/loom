@@ -701,6 +701,7 @@ mod tests {
         Ok(Query {
             checked: checked.into(),
             decoder: None,
+            indexed: None,
             kernel: None,
             #[cfg(feature = "duckdb-native")]
             native: None,

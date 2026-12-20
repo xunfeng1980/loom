@@ -9,11 +9,10 @@ name = "loom"
 path = "src/main.rs"
 
 [features]
-duckdb-native = ["loom-sql/duckdb-native"]
-jit = ["loom-sql/jit"]
+jit = ["substrait-l2core/jit"]
 
 [dependencies]
-loom-sql = { path = "../../contrib/sql-ext", features = ["frontend", "duckdb"] }
+loom-sql = { path = "../../contrib/sql-ext", features = ["frontend"] }
 substrait-l2core = { path = "../substrait-l2core" }
 loom-sensor = { path = "../loom-sensor" }
 loom-ffi = { path = "../loom-ffi", default-features = false }

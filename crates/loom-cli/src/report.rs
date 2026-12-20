@@ -1,6 +1,5 @@
 //! A narrow, host-checked file -> L2Core -> loopback report experiment.
 mod plan;
-mod sandbox;
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom};
@@ -11,8 +10,7 @@ use loom_sensor::{Status, SIZE};
 use reqwest::{blocking::Client, redirect, retry};
 use serde::Serialize;
 
-pub const USAGE: &str =
-    "loom <verify|execute> --plan TASK.json --policy POLICY.json [--sandbox (execute only)]";
+pub const USAGE: &str = "loom <verify|execute> --plan TASK.json --policy POLICY.json";
 type Check<T> = Result<T, &'static str>;
 
 #[derive(Serialize)]
@@ -22,8 +20,6 @@ struct Report {
 
 #[derive(Default, Serialize)]
 struct Audit {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    sandbox_ms: Option<u128>,
     verified: bool,
     executed: bool,
     file_bytes_read: usize,
@@ -35,11 +31,9 @@ struct Audit {
 }
 
 pub fn run(command: &str, mut args: impl Iterator<Item = String>) -> Result<(), String> {
-    let mut isolated = false;
     let (mut plan, mut policy) = (None, None);
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--sandbox" if command == "execute" && !isolated => isolated = true,
             "--plan" if plan.is_none() => plan = Some(args.next().ok_or(USAGE)?),
             "--policy" if policy.is_none() => policy = Some(args.next().ok_or(USAGE)?),
             "--help" | "-h" => {
@@ -56,7 +50,7 @@ pub fn run(command: &str, mut args: impl Iterator<Item = String>) -> Result<(), 
         audit.verified = true;
         audit.ir_hash = Some(verified.program.content_hash());
         if command == "execute" {
-            execute(verified, &mut audit, isolated)?;
+            execute(verified, &mut audit)?;
             audit.executed = true;
         }
         Ok(())
@@ -90,7 +84,7 @@ fn regular_file(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-fn execute(plan: plan::Verified, audit: &mut Audit, isolated: bool) -> Check<()> {
+fn execute(plan: plan::Verified, audit: &mut Audit) -> Check<()> {
     let mut source = regular_file(&plan.path).map_err(|_| "sensor_open")?;
     source
         .seek(SeekFrom::Start(plan.offset))
@@ -105,14 +99,7 @@ fn execute(plan: plan::Verified, audit: &mut Audit, isolated: bool) -> Check<()>
         }
     }
 
-    let candidate = if isolated {
-        let start = std::time::Instant::now();
-        let result = sandbox::evaluate(&plan.program, &data);
-        audit.sandbox_ms = Some(start.elapsed().as_millis());
-        result?
-    } else {
-        loom_sensor::evaluate(&plan.program, &data)?
-    };
+    let candidate = loom_sensor::evaluate(&plan.program, &data)?;
 
     // Evaluate the application rule independently over the very same snapshot.
     // Neither the IR's strings nor the plan's JSON become the network payload.

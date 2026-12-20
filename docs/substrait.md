@@ -199,11 +199,14 @@ profile excludes window invocations and user-defined literals.
 
 `substrait-l2core` consumes the standard Substrait relation and expression tree
 directly. Set the producer to `substrait-l2core/1`, use Substrait 0.110.0 and
-serialize one canonical `PlanRel.root`. The initial profile accepts explicit
-`Project`/`emit` and boolean `Filter` relations with the registered literal,
-field, conditional, function and controlled-cast expressions. Unsupported
-relations, dynamic addresses, loops, appends, custom logical extensions and
-unknown URNs fail closed.
+serialize one canonical `PlanRel.root`. The current profile accepts `Read`,
+`Filter`, `Project`, `Aggregate`, `Sort` and `Fetch` with registered literal,
+field, conditional, function and controlled-cast expressions. Validation and
+execution consume this original Plan directly; there is no `loom-program/1`
+rewrite or second reader AST. Unsupported relations, dynamic addresses, loops,
+appends, custom logical extensions and unknown URNs fail closed. JIT Reader is
+only the lowering of a typed `ReadRel`; a whole unsupported plan is delegated
+to the host during planning or rejected when JIT is explicit.
 
 L2S1 supports three read forms without rewriting them into a private AST:
 
@@ -211,7 +214,7 @@ L2S1 supports three read forms without rewriting them into a private AST:
 | --- | --- |
 | `NamedTable` | Logical names resolved and authorized by the host catalog on every call. This permits direct plans from SQL producers without a plan-to-plan compatibility conversion. |
 | `VirtualTable` | Constant or expression rows embedded in the Plan, useful for no-input programs and deterministic fixtures. |
-| `ExtensionTable` | A registered anonymous `RecordInput` or `DecodeInput`. Unknown Any URLs receive no pass-through semantics. FixedWidthScan and IndexedScan retain their separate typed host/FFI read profiles. |
+| `ExtensionTable` | A registered anonymous `IndexedScan`, `RecordInput` or `DecodeInput`. Unknown Any URLs receive no pass-through semantics. Physical payloads and all relational operations live in the same L2S1 Plan and share one preflight, limits and publication contract. |
 
 The host supplies physical inputs, catalog bindings, function grants and
 cumulative `RunLimits`; producer-declared scratch, builder-event or constraint

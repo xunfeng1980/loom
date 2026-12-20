@@ -4,20 +4,21 @@
 
 **Loom — policy-governed, bounded execution for Substrait queries, expressions and decoders**
 
-Loom is an experimental, distribution-oriented execution system. A producer can
-ship a small Substrait plan beside its data; the consumer validates the plan,
-checks host-owned grants and limits, and only then opens the input. Supported
-programs can run on optional LLVM JIT or DuckDB adapters, depending on the plan
-and build features. Other plans fail with `backend_unavailable`.
+Loom is an experimental JIT execution engine for exactly one program
+representation: `substrait-l2core/1`. A producer normalizes SQL, Kaitai, scalar
+expressions and physical layouts into that profile. The consumer validates the
+complete plan, checks host-owned grants and limits, and only then opens input.
+Fully supported plans execute through the common LLVM JIT runtime. Other plans
+may be delegated to the host during planning; explicit JIT and execution errors
+never fall back.
 
-Current public wire format: **Substrait 0.110.0 Protobuf**. The main paths are
-the `substrait-l2core/1` L2S1 profile, read-only relational `Plan`, portable
-`loom-program/1`, typed physical read extensions, scalar `ExtendedExpression`,
-and resumable record decoding. L2S1 accepts host-bound `NamedTable`, embedded
-`VirtualTable`, and registered `ExtensionTable` reads. The standalone ARM64
-Linux runtime validates and inspects plans without a SQL parser, YAML parser,
-DuckDB, LLVM, Python, shared libraries, or compiler; relation execution requires
-a native JIT or host adapter.
+The public wire format is **Substrait 0.110.0 Protobuf** with producer
+`substrait-l2core/1`. L2S1 accepts host-bound `NamedTable`, embedded
+`VirtualTable`, and registered `ExtensionTable` reads. Indexed, Record and
+Decode payloads exist only within those typed reads. JIT Reader and Compute are
+lowerings of the same plan, not separate backends. There is no portable
+`loom-program/1` executor, NativeIndexed backend, independent scalar executor,
+physical MLIR pipeline, or inspect-only device runtime.
 
 **Core value:** Ship the decoder with the data without giving the producer
 control of host paths, capabilities, executor selection, or resource limits.
@@ -44,16 +45,17 @@ fall back to another backend.
 - **Interop:** Apache Arrow C Data Interface at the Rust↔C++ FFI boundary.
 - **Host boundary:** The host owns file paths, input buffers, capabilities,
   function grants, backend selection, and limits. Recheck them on every run.
-- **Dependency boundary:** Vortex belongs only in `loom-vortex-ingress`; the
-  Lance SDK stays in its adapter and must not leak into layout readers or the CLI.
-- **Frontend boundary:** SQL/YAML parsers are optional development features and
-  must not enter the portable device runtime.
+- **Dependency boundary:** the Lance SDK stays in its adapter and must not leak
+  into layout readers or the CLI. Vortex and MCAP components are retired.
+- **Frontend boundary:** SQL/YAML parsers are optional producer features and
+  must emit `substrait-l2core/1`, never a second program representation.
 - **Native boundary:** Keep `unsafe` confined to FFI/JIT adapters, document every
   pointer and buffer invariant, and differential-test buffered and streaming JIT
   or host-native execution. Treat generated native code as runtime-tested execution.
-- **Single production path:** `substrait-l2core` owns L2S1 execution.
-  Production source and normal/build dependencies must not contain alternate
-  decoders, interpreters or full verifiers.
+- **Single production path:** `substrait-l2core` owns L2S1 validation and JIT
+  execution. Production source must not contain alternate plan representations
+  or hidden Loom-native executors. Explicit host delegation is outside this
+  runtime and must remain labeled and plan-time only.
 - **Scope discipline:** Prefer narrow, verified vertical slices over broad format
   coverage or unverified execution paths.
 
@@ -66,18 +68,17 @@ fall back to another backend.
 | Technology | Version / profile | Purpose |
 | --- | --- | --- |
 | Rust | pinned by `rust-toolchain.toml` | Verified plans, readers, JIT and host adapters |
-| Substrait Protobuf | `substrait-prost = 0.110.0`, `prost = 0.14` | Public query, expression, physical-read and portable-program wire format |
+| Substrait Protobuf | `substrait-prost = 0.110.0`, `prost = 0.14` | The sole L2S1 query, expression and typed physical-read wire format |
 | Arrow family | `58.3.0`, one version across the workspace | Typed arrays and C Data Interface interop |
 | DuckDB | `1.5.3` | C++ extension, host adapter, native result oracle |
 | SQL frontend | `sqlparser = 0.61.0`, optional `frontend` feature | Bounded standalone SQL-to-Substrait compiler |
 | Kaitai frontend | `yaml-rust2 = 0.13.0`, optional `frontend` feature | Checked Kaitai Struct subset compiler |
-| LLVM / MLIR | optional JIT features; LLVM/MLIR 22 in full native checks | Native scalar, record and decoder execution |
+| LLVM | optional JIT feature; LLVM 22 in full native checks | Native scalar, indexed, record and decoder execution |
 | Lance | `7.0.0`, isolated SDK adapter | Versioned Lance comparison and ingress |
-| Vortex | `0.74.0`, isolated ingress crate | Metadata and native comparison only; no DuckDB Vortex producer |
 | Node.js | 22+ for Kaitai conformance | Official Kaitai compiler/runtime oracle |
 
 Do not mix Arrow implementations across the FFI boundary. Do not move file,
-network, parser, or SDK dependencies into the portable runtime merely to widen
+network, parser, or SDK dependencies into the L2S1 runtime merely to widen
 coverage. Preserve `panic = "unwind"` and panic containment at extern C entry
 points; see the rationale in `Cargo.toml` and `crates/loom-ffi`.
 
@@ -112,18 +113,18 @@ points; see the rationale in `Cargo.toml` and `crates/loom-ffi`.
 | `crates/substrait-l2core` | Production `substrait-l2core/1` L2S1 profile, canonical Substrait validation, NamedTable/VirtualTable/ExtensionTable requirements and JIT execution |
 | `crates/loom-ir-core` | Shared Substrait relational validation, Indexed types and checks, execution control types and host-neutral runtime ABI; no alternate physical execution |
 | `crates/loom-substrait-scan` | Typed physical scan extensions, checked Record layouts, buffered and resumable decoding |
-| `crates/loom-mcap-ingress` | Host-owned, bounded MCAP container and uncompressed-chunk validation; compressed payloads remain outside M1 |
 | `crates/loom-ffi` | Supported Indexed/Arrow readers, scalar lowering and C ABI without alternate physical fallback |
 | `crates/loom-cli` | Plan generation, validation, inspection and DuckDB-facing CLI |
-| `contrib/sql-ext` | Optional SQL/Kaitai compilers, portable `Program`, policy, JIT, streaming events and DuckDB adapters |
+| `contrib/sql-ext` | SQL/Kaitai L2S1 producers, common JIT lowering, execution and streaming |
 | `contrib/duckdb-ext` | C++ DuckDB extension and its thin Rust boundary |
-| `conformance` | Versioned portable fixtures, backend parity, and real-producer Kaitai and MCAP samples |
+| `conformance` | Versioned L2S1 fixtures, JIT differential checks and real-producer Kaitai samples |
 | `fuzz` | Independent cargo-fuzz workspace for buffered/streaming JIT differential checks; never a production dependency |
 | `assets` | Runnable plans, example inputs and shared version fixtures |
 | `scripts` | Build, integration, distribution and large-stream checks |
 
-See `docs/runtime.md` for verification boundaries, `docs/substrait.md` for wire
-profiles, and `docs/program-distribution.md` for portable execution and streaming.
+See `docs/runtime.md` for verification boundaries, `docs/substrait.md` for the
+single wire profile, and `docs/program-distribution.md` for L2S1 production,
+execution and streaming.
 
 ### Spark JNI
 
@@ -167,13 +168,11 @@ The Ubuntu gate is `.github/workflows/spark-jni.yml`.
 ```sh
 cargo test --release --locked -p substrait-l2core --no-default-features
 cargo test --release --locked -p loom-substrait-scan
-cargo test --release --locked -p loom-sql --no-default-features --features portable
+cargo test --release --locked -p loom-sql --no-default-features
 cargo test --release --locked -p loom-sql --features jit
-cargo test --release --locked -p loom-mcap-ingress
 cargo test --manifest-path fuzz/Cargo.toml --locked
 node conformance/kaitai/check.cjs --offline --jit
 node conformance/kaitai/real-check.cjs --offline --suite core
-python3 conformance/mcap/check.py
 python3 scripts/stream-input.py
 ```
 

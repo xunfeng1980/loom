@@ -3,7 +3,7 @@ name = "loom-sql"
 version = "0.1.0"
 edition = "2021"
 default-run = "loom-sql"
-description = "Standalone SQL frontend and bounded Substrait executor for Loom"
+description = "L2S1 SQL/Kaitai producers and the shared LLVM JIT lowering runtime"
 
 [dependencies]
 libloading = { version = "0.8", optional = true }
@@ -23,21 +23,15 @@ name = "loom-sql"
 path = "src/main.rs"
 required-features = ["frontend"]
 
-[[bin]]
-name = "loom-runtime"
-path = "src/device.rs"
-
 [features]
 duckdb-native = ["dep:libloading"]
 default = ["frontend"]
 frontend = ["dep:sqlparser", "dep:yaml-rust2"]
 duckdb = ["serde_json/float_roundtrip"]
-portable = ["blake3/pure"]
-jit = ["dep:cc"]
+jit = ["dep:cc", "substrait-l2core/jit"]
+
+[dev-dependencies]
+substrait-l2core = { path = "../../crates/substrait-l2core" }
 
 [build-dependencies]
 cc = { version = "1", optional = true }
-
-[[example]]
-name = "fixed_records"
-required-features = ["frontend", "duckdb-native"]

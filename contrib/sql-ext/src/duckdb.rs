@@ -1,12 +1,9 @@
-//! Opt-in host adapter for portable plans. Send only a generated read-only
+//! Opt-in host adapter for checked L2S1 plans. Send only a generated read-only
 //! query with bounded integer values to the host's DuckDB CLI. No file names,
 //! source SQL, extension loading, or catalog grants cross this boundary.
-use crate::{
-    distribution::Decoder, runtime::decode, value::argument, Backend, Cell, Execution, Limits,
-    Query,
-};
+use crate::{runtime::decode, value::argument, Backend, Cell, Execution, Limits, Query};
 use anyhow::{bail, ensure, Context, Result};
-use loom_substrait_scan::duckdb;
+use loom_substrait_scan::{duckdb, PortableInput as Decoder};
 use std::{
     io::Write,
     process::{Command, Stdio},

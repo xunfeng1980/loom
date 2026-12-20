@@ -1,30 +1,33 @@
 # loom-sql
 
-Write one read-only SQL statement, turn it into a Substrait 0.110.0 plan,
-then validate and authorize it locally. The default Rust binary can compile,
-inspect and export plans without a database or LLVM. Executing a supported plan
-requires the optional LLVM ORC backend or an explicit host adapter.
+`loom-sql` provides the optional SQL and Kaitai Struct producers for Loom. They
+emit canonical Substrait 0.110.0 plans with producer `substrait-l2core/1`.
+Compilation does not execute SQL, open input files, select a backend or grant
+host capabilities. `substrait-l2core` loads the resulting plan, binds fresh
+host-owned input and limits, and executes supported plans through its JIT.
 
-Use [`loom compile` and `loom run`](../../docs/program-distribution.md) to ship a reusable query to an ARM64 Linux device without a SQL parser.
+The `loom-sql` standalone execution binary is retired. Use `loom compile` and
+`loom run`; invoking the old binary prints the equivalent migration commands.
 
-## Run from the repository root
+## Compile and run SQL
+
+From the repository root:
 
 ```sh
-cargo build --release --locked -p loom-sql
-target/release/loom-sql contrib/sql-ext/examples/report.sql --verify-only --explain
+cargo build --release --locked -p loom-cli --features jit
+work=$(mktemp -d)
+target/release/loom compile contrib/sql-ext/examples/foozip.sql \
+    -o "$work/total.substrait"
+target/release/loom inspect "$work/total.substrait"
+target/release/loom run "$work/total.substrait" \
+    --input assets/foozip/sample.bin
 ```
 
-[report.sql](examples/report.sql) joins customers to orders, groups by region,
-sorts by revenue and applies a limit. The validated plan shape is:
-
-```text
-HashJoin[Left](Values, Values) -> Filter -> GroupBy -> Sort -> Limit
-```
-
-This shape currently returns `backend_unavailable` because JIT does not support
-its grouped join/sort pipeline. JIT-supported examples emit one JSON object
-with `columns` and `rows`. Explanations and timings go to stderr. Pass `-` for
-SQL or `--input -` for binary stdin.
+The result is `{"columns":["total"],"rows":[[214]]}`. The plan contains a
+`DecodeInput` program, not a path, input digest, backend choice or resource-limit
+override. Reuse it with another `--input`; each run binds and checks the new
+buffer. Output paths must be new because `loom compile` refuses to overwrite an
+existing file.
 
 | Example | Computation | Result |
 | --- | --- | --- |
@@ -32,136 +35,91 @@ SQL or `--input -` for binary stdin.
 | [orders](examples/orders.sql) | Multiply, filter and sum line totals | 56 |
 | [sequence](examples/sequence.sql) | Bounded sequence and SUM | 10 |
 | [accumulator](examples/accumulator.sql) | Descending cursor with running total | 0, 15 |
-| [foozip](examples/foozip.sql) | DecodeScan, filter and SUM | 214 |
-| [fused](examples/fused.sql) | DecodeScan, filter, project and SUM | 656 |
+| [foozip](examples/foozip.sql) | DecodeInput, filter and SUM | 214 |
+| [fused](examples/fused.sql) | DecodeInput, filter, project and SUM | 656 |
 
-To query binary records, use [`loom compile QUERY.sql --schema FORMAT.ksy`](../../docs/kaitai.md). The schema defines the input table and columns. The runtime takes the verified plan and either a buffer or a [stream](../../docs/program-distribution.md#stream-files-and-pipes).
+Execution support is deliberately narrower than SQL syntax accepted by the
+producer. `Program::load` rejects relations outside L2S1, and JIT preflight
+returns `backend_unavailable` for a valid plan it cannot execute. There is no
+interpreter or automatic database fallback. See
+[program distribution](../../docs/program-distribution.md) for inspection,
+streaming and host limits.
 
-## Decode bytes and export a plan
+## SQL with a Kaitai Struct schema
 
-```sh
-work=$(mktemp -d)
-target/release/loom-sql contrib/sql-ext/examples/fused.sql \
-    --input assets/foozip/sample.bin --explain --emit "$work/total.substrait"
-cargo build --release --locked -p loom-cli
-target/release/loom verify-plan "$work/total.substrait" \
-    --stage authorize --input assets/foozip/sample.bin
-```
-
-The host grants one row `source_bytes(content VARBINARY)`. The decoder
-reads a four-byte little-endian INTEGER, then one signed delta per row.
-The sample yields 100, 103, 105 and 109. The final CTE keeps 105 and 109,
-computes `val * 3 + 7` for each, and sums the two scores. The plan carries
-the input length and BLAKE3 digest. The file path stays with the host.
-`--emit` refuses to overwrite files. `--verify-only` skips execution and
-still requires the granted bytes for a decoder.
-
-## Optional LLVM execution
-
-Use a C++17 compiler and a shared LLVM installation. Set `LLVM_CONFIG`
-to the path of `llvm-config` when needed. Local builds were tested with
-LLVM 20 and 22 on macOS arm64.
+The schema supplies an anonymous input table named by `meta.id`. Compile SQL and
+the schema together, then provide bytes only when running:
 
 ```sh
-cargo build --release --locked -p loom-sql --features jit
-target/release/loom-sql contrib/sql-ext/examples/fused.sql \
-    --input assets/foozip/sample.bin --backend jit --repeat 12 --explain
+examples=assets/program-distribution
+target/release/loom compile "$examples/kaitai/analyze.sql" \
+    --schema "$examples/sensor.ksy" -o "$work/combined.substrait"
+target/release/loom run "$work/combined.substrait" \
+    --input "$examples/sensor.bin"
+target/release/loom run "$work/combined.substrait" \
+    --input "$examples/sensor2.bin"
 ```
 
-- `--backend jit` (or `--jit`) requires native execution. The [emitter](src/jit)
-  fuses an INTEGER/BOOLEAN VALUES scan, a fixed-width integer decoder,
-  a supported [record layout](../../docs/kaitai.md#runtime-and-limits)
-  or a signed delta decoder with filters, projections, CASE and optional
-  global SUM, COUNT, MIN, MAX and AVG. AVG accepts i32 converted to DOUBLE.
-  A fused aggregate keeps state in the loop and writes only the final
-  measures. An unsupported plan fails in this mode.
-- `--backend auto` is the CLI default. It uses JIT when built and supported;
-  otherwise it returns `backend_unavailable`. Joins, grouping, sorting, LIMIT,
-  wider arithmetic, text and other unsupported shapes have no execution
-  fallback. A failed check, compilation error, overflow or exhausted budget
-  terminates execution.
-- The thread-local LRU holds up to 16 compiled modules keyed by exact
-  generated LLVM IR. Different inputs can share code. Each run verifies
-  the decoder and its byte binding, including on a cache hit. The cache
-  ends with the thread. Running the CLI again starts a fresh process.
+The results are `[[3,25.0,31]]` and `[[4,33.0,50]]`. A schema can also be
+compiled on its own with `loom compile FORMAT.ksy -o PROGRAM.substrait`. See
+[Kaitai Struct support](../../docs/kaitai.md) for layouts, field mapping and
+runtime boundaries.
 
-The Rust API exposes `compile(sql, input)?.run(backend, &limits)` for typed
-rows, actual backend and cache status. `execute_with(&limits)` uses automatic
-JIT selection. `execute()` retains the original integer-only interface.
+## Rust producer and execution APIs
 
-For a distributed program, [loom run](../../docs/program-distribution.md#choose-an-executor-on-the-development-machine)
-defaults to automatic JIT selection and reports `backend_unavailable` for other
-plans. The developer CLI also supports an explicit bounded DuckDB CLI adapter and an optional
-[in-process DuckDB vector path](../../docs/program-distribution.md#run-fixed-records-on-native-backends)
-for fixed integer records and global aggregates. Each invocation checks the
-input grant and limits again, including when the plan is reused.
+Use `loom_sql::distribution` only to produce bytes, then hand those bytes to
+`substrait-l2core`:
 
-## SQL profile and bounds
+```rust
+use substrait_l2core::{HostCatalog, Program, RunLimits};
 
-- The [frontend](src/frontend.rs) accepts one SELECT, unquoted names,
-  literal VALUES and up to 12 named CTEs. Each CTE has one consumer.
-  Sources may have aliases. Qualify ambiguous inputs and give output
-  columns unique names. A projection may contain up to 16 columns.
-- [Expressions](src/expr.rs) include INTEGER, BIGINT, finite DOUBLE,
-  BOOLEAN, strings and NULL, widening numeric casts, checked `+`, `-` and
-  `*`, comparisons, AND/OR/NOT, IS [NOT] NULL, searched CASE, least and
-  greatest. Fractional literals use DOUBLE. Predicates use SQL three-valued
-  logic. WHERE keeps only TRUE.
-- INNER and LEFT hash joins accept equality of same-type columns on
-  opposite sides, including multiple keys combined with AND. The right
-  side builds the hash table. NULL keys never match. Duplicates retain
-  their full multiplicity.
-- GROUP BY accepts scalar keys. Select a key or a top-level measure
-  (`count(*)`, `count(expr)`, numeric `sum`, `min`, `max`, `avg`).
-  Integer SUM widens to BIGINT. AVG converts its input to DOUBLE.
-  ORDER BY accepts output columns or positions, ASC/DESC, NULLS FIRST/LAST
-  with NULLS LAST by default. A literal LIMIT following ORDER BY bounds
-  the retained rows using a heap. LIMIT alone caps output and still
-  checks the upstream stream.
-- A [recursive sequence](https://trino.io/docs/current/sql/select.html#with-recursive-clause)
-  has one INTEGER seed row. Its first column advances by a constant
-  nonzero stride toward a literal bound (`<`, `<=`, `>`, `>=`). Other
-  INTEGER columns update simultaneously from the previous row. The
-  compiler expands up to 1,024 rows into a Substrait VirtualTable.
-- The [byte matcher](src/decode.rs) recognizes the [Trino binary](https://trino.io/docs/current/functions/binary.html)
-  and [arithmetic shift](https://trino.io/docs/current/functions/bitwise.html)
-  expressions in the examples. A private cursor starts at 5, advances by
-  one and stops at the input length. Each step may add or subtract.
-  Select the decoded value explicitly. The decoder accepts up to 4,194,304 rows.
-- SQL is capped at 16 KiB and 1,024 tokens. Unsupported clauses, arbitrary
-  recursion, external tables and writes are rejected. The runtime accepts
-  only plans built through this frontend. The shared validator's internal
-  SQL rendering is never executed.
+let bytes = loom_sql::distribution::compile(
+    "SELECT sum(value) AS total FROM input_i32le WHERE value >= 20",
+)?;
+let program = Program::load(&bytes)?;
+let rows = program.run(
+    &HostCatalog::new().with_input(input_bytes),
+    &RunLimits::default(),
+)?;
+```
 
-Host budgets apply per execution across all branches. Failures return no
-partial rows. A step counts one source row or one emitted join row. The byte
-budget accounts for materialized rows, strings, operator state and native
-scratch buffers. It estimates storage and does not cap total process memory,
-LLVM compilation or elapsed time.
+`compile_with_schema(sql, ksy)` adds a Kaitai-defined table, and
+`distribution::kaitai::compile(ksy)` compiles a schema directly. The old
+`loom_sql::compile` checked-plan constructor is internal compatibility support
+for host-adapter tests, not a second distribution profile or public execution
+API.
 
-| CLI flag | Default | Resource |
-| --- | ---: | --- |
-| `--max-steps` | 8,388,608 | Source rows and join output, including unmatched LEFT rows |
-| `--max-groups` | 65,536 | Distinct groups across grouped aggregates |
-| `--max-build-rows` | 65,536 | Rows read to build join tables |
-| `--max-sort-rows` | 262,144 | Retained sorting rows |
-| `--max-cells` | 1,048,576 | Final result cells |
-| `--max-bytes` | 134,217,728 | Estimated materialization bytes |
+## SQL producer profile
 
-## Reproduce checks and timings
+- One read-only SELECT, unquoted identifiers, literal VALUES and up to 12 named
+  CTEs. Each CTE has one consumer. Sources may have aliases; output names must
+  be unique. A projection may contain up to 16 columns.
+- INTEGER, BIGINT, finite DOUBLE, BOOLEAN, strings and NULL; widening numeric
+  casts; checked `+`, `-` and `*`; comparisons; AND/OR/NOT; IS [NOT] NULL;
+  searched CASE; `least` and `greatest`. Fractional literals use DOUBLE.
+- Global and grouped `count(*)`, `count(expr)`, numeric `sum`, `min`, `max` and
+  `avg`. Integer SUM widens to BIGINT, and AVG converts its input to DOUBLE.
+- ORDER BY output columns or positions, ASC/DESC and NULLS FIRST/LAST, plus a
+  literal LIMIT. L2S1 support and JIT support are checked again by
+  `Program::load` and execution preflight.
+- A recursive sequence has one INTEGER seed row and a constant nonzero stride
+  toward a literal bound. Other INTEGER columns update simultaneously. The
+  producer expands at most 1,024 rows into a VirtualTable.
+- The [byte matcher](src/decode.rs) recognizes the Trino binary and arithmetic
+  shift expressions used by the examples. It proves a forward-only cursor and
+  emits `DecodeInput`; arbitrary recursion and external tables are rejected.
+- SQL and KSY sources are capped at 16 KiB. SQL is limited to 1,024 tokens and
+  decoder plans to 4,194,304 rows before tighter host limits.
+
+## Checks
 
 ```sh
 cargo test --release --locked -p loom-sql
 cargo test --release --locked -p loom-sql --features jit
-cargo build --release --locked -p loom-sql --features jit
-python3 contrib/sql-ext/bench.py target/release/loom-sql
+cargo build --release --locked -p loom-cli --features jit
 ```
 
-The optional [benchmark](bench.py) generates one million rows and checks
-both queries against independent Python sums. The process median covers
-seven fresh CLI launches after one warmup, including startup, file reads,
-planning, verification, execution and output. `--repeat 12` separately
-reports planning, first execution (including native compilation) and the
-median of 11 subsequent executions within the same process. Timings vary
-by machine. The seven examples also passed a separate syntax check using
-the Trino 484 parser.
+The standalone tests inspect the producer and load plans through
+`substrait_l2core::Program`. With JIT enabled, they also execute SQL/Kaitai
+queries through that API, reuse one decoder program with different inputs, and
+verify core rejection, overflow and input-limit behavior.

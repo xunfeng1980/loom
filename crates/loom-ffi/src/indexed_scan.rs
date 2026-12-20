@@ -1,6 +1,6 @@
-//! Projection and window execution for verified indexed-copy plans. The
-//! reader knows typed ranges and FSST symbols. Layout discovery is offline.
-//! Every input is pinned and checked before any rows are visible.
+//! Typed Indexed HOST_NATIVE reads and the canonical L2S1 JIT boundary.
+//! Layout discovery is offline. Every input is pinned and checked before rows
+//! are visible; JIT never substitutes a second physical plan or native reader.
 use crate::ffi::LoomSidecarError::{self as Error, *};
 use crate::l2s1::{
     l2s1_carray::export_batch, record_batch, result_schema, write_publication,
@@ -13,7 +13,6 @@ use arrow_data::ArrayData;
 use arrow_schema::{DataType, Field, Schema};
 use loom_ir_core::indexed::{Extra, Kind, Plan, Span, FSST_TABLE_SIZE, MAX_VECTOR_BYTES};
 use loom_ir_core::sidecar::SidecarOverlay;
-use loom_substrait_scan::record::{record_field, record_input, RecordField, RecordInput};
 use prost::Message;
 use std::{
     collections::HashMap,
@@ -21,18 +20,16 @@ use std::{
     fs::{self, File, Metadata},
     panic::{catch_unwind, AssertUnwindSafe},
     path::Path,
+    ptr::NonNull,
     sync::{Arc, Mutex},
 };
 use substrait_l2core::{
     builder,
     proto::{
-        expression::{field_reference, reference_segment, FieldReference, RexType},
-        function_argument, plan_rel,
-        rel::RelType,
-        rel_common::EmitKind,
-        ExecutionBehavior, Expression, Plan as SubstraitPlan, ReadRel, Rel, RelCommon, Version,
+        plan_rel, rel::RelType, ExecutionBehavior, Plan as SubstraitPlan, ReadRel, Rel, Version,
     },
-    Backend, HostCatalog, Program, PublicationProgress, RunLimits,
+    Backend, BoundProgram, HostCatalog, IndexedSource, IndexedWindowSession, Program,
+    PublicationProgress, RunLimits,
 };
 
 type Result<T> = std::result::Result<T, Error>;
@@ -103,22 +100,6 @@ struct Column {
     width: Option<u64>,
 }
 
-struct IndexedJit {
-    program: Program,
-    columns: Vec<usize>,
-    row_width: usize,
-    publication: Mutex<PublicationProgress>,
-}
-
-impl IndexedJit {
-    fn publication(&self) -> PublicationProgress {
-        *self
-            .publication
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-}
-
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct LoomIndexJitUsage {
@@ -129,9 +110,58 @@ pub struct LoomIndexJitUsage {
     pub scratch_bytes: u64,
 }
 
-struct RemappedRelation {
-    fields: Vec<Option<i32>>,
-    width: usize,
+fn indexed_error(error: substrait_l2core::Error) -> Error {
+    match error.code() {
+        "invalid_indexed_input" => VerificationFailed,
+        "backend_unavailable" => BackendUnavailable,
+        _ => ExecutionFailed,
+    }
+}
+
+struct IndexedJit {
+    session: Mutex<Option<IndexedWindowSession<'static>>>,
+    // `bound` references the two heap-owned values below. Their addresses stay
+    // stable until Drop releases the session, bound and then those values.
+    bound: NonNull<BoundProgram<'static>>,
+    _catalog: Box<HostCatalog>,
+    program: Box<Program>,
+}
+
+impl IndexedJit {
+    fn new(program: Program, sources: Vec<IndexedSource>) -> Result<Self> {
+        let input = program.indexed_input(sources).map_err(indexed_error)?;
+        let program = Box::new(program);
+        let catalog = Box::new(HostCatalog::new().with_indexed(input));
+        let bound = unsafe {
+            let program = &*program as *const Program;
+            let catalog = &*catalog as *const HostCatalog;
+            (*program).bind(&*catalog).map_err(indexed_error)?
+        };
+        if bound.preflight(Backend::Jit).map_err(indexed_error)? != Backend::Jit {
+            return Err(BackendUnavailable);
+        }
+        let bound = NonNull::from(Box::leak(Box::new(bound)));
+        Ok(Self {
+            session: Mutex::new(None),
+            bound,
+            _catalog: catalog,
+            program,
+        })
+    }
+
+    fn bound(&self) -> &'static BoundProgram<'static> {
+        unsafe { self.bound.as_ref() }
+    }
+}
+
+impl Drop for IndexedJit {
+    fn drop(&mut self) {
+        self.session
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        unsafe { drop(Box::from_raw(self.bound.as_ptr())) };
+    }
 }
 
 pub struct LoomIndex {
@@ -141,359 +171,37 @@ pub struct LoomIndex {
     jit: Option<IndexedJit>,
 }
 
-fn indexed_read_mut(rel: &mut Rel) -> Result<&mut ReadRel> {
-    match rel.rel_type.as_mut() {
-        Some(RelType::Read(read)) => Ok(read),
-        Some(RelType::Filter(filter)) => {
-            indexed_read_mut(filter.input.as_deref_mut().ok_or(BackendUnavailable)?)
-        }
-        Some(RelType::Project(project)) => {
-            indexed_read_mut(project.input.as_deref_mut().ok_or(BackendUnavailable)?)
-        }
-        _ => Err(BackendUnavailable),
-    }
-}
-
-fn require_direct(common: Option<&RelCommon>) -> Result<()> {
-    match common.and_then(|common| common.emit_kind.as_ref()) {
-        None | Some(EmitKind::Direct(_)) => Ok(()),
-        Some(EmitKind::Emit(_)) => Err(BackendUnavailable),
-    }
-}
-
-fn require_project_mapping(
-    common: Option<&RelCommon>,
-    input_width: usize,
-    expression_count: usize,
-) -> Result<()> {
-    let Some(EmitKind::Emit(emit)) = common.and_then(|common| common.emit_kind.as_ref()) else {
-        return Err(BackendUnavailable);
-    };
-    let input_width = i32::try_from(input_width).map_err(|_| BackendUnavailable)?;
-    let expression_count = i32::try_from(expression_count).map_err(|_| BackendUnavailable)?;
-    let end = input_width
-        .checked_add(expression_count)
-        .ok_or(BackendUnavailable)?;
-    if emit.output_mapping.iter().copied().eq(input_width..end) {
-        Ok(())
-    } else {
-        Err(BackendUnavailable)
-    }
-}
-
-fn root_field(reference: &FieldReference, input_width: usize) -> Result<usize> {
-    if !matches!(
-        reference.root_type,
-        Some(field_reference::RootType::RootReference(_))
-    ) {
-        return Err(BackendUnavailable);
-    }
-    let Some(field_reference::ReferenceType::DirectReference(segment)) = &reference.reference_type
-    else {
-        return Err(BackendUnavailable);
-    };
-    let Some(reference_segment::ReferenceType::StructField(field)) = &segment.reference_type else {
-        return Err(BackendUnavailable);
-    };
-    if field.child.is_some() {
-        return Err(BackendUnavailable);
-    }
-    usize::try_from(field.field)
-        .ok()
-        .filter(|&field| field < input_width)
-        .ok_or(BackendUnavailable)
-}
-
-fn require_expression(
-    expression: &Expression,
-    input: &[Option<usize>],
-    required: &mut [bool],
-) -> Result<()> {
-    match expression.rex_type.as_ref().ok_or(BackendUnavailable)? {
-        RexType::Literal(_) => Ok(()),
-        RexType::Selection(reference) => {
-            let field = root_field(reference, input.len())?;
-            if let Some(source) = input[field] {
-                *required.get_mut(source).ok_or(BackendUnavailable)? = true;
-            }
-            Ok(())
-        }
-        RexType::Cast(cast) => require_expression(
-            cast.input.as_deref().ok_or(BackendUnavailable)?,
-            input,
-            required,
-        ),
-        RexType::IfThen(if_then) => {
-            require_expression(
-                if_then.r#else.as_deref().ok_or(BackendUnavailable)?,
-                input,
-                required,
-            )?;
-            for branch in &if_then.ifs {
-                require_expression(
-                    branch.r#if.as_ref().ok_or(BackendUnavailable)?,
-                    input,
-                    required,
-                )?;
-                require_expression(
-                    branch.then.as_ref().ok_or(BackendUnavailable)?,
-                    input,
-                    required,
-                )?;
-            }
-            Ok(())
-        }
-        RexType::ScalarFunction(function) => {
-            for argument in &function.arguments {
-                let Some(function_argument::ArgType::Value(expression)) = &argument.arg_type else {
-                    return Err(BackendUnavailable);
-                };
-                require_expression(expression, input, required)?;
-            }
-            Ok(())
-        }
-        _ => Err(BackendUnavailable),
-    }
-}
-
-fn required_fields(
-    rel: &Rel,
-    input_width: usize,
-    required: &mut [bool],
-) -> Result<Vec<Option<usize>>> {
+fn indexed_read(rel: &Rel) -> Result<&ReadRel> {
     match rel.rel_type.as_ref().ok_or(BackendUnavailable)? {
-        RelType::Read(read) => {
-            require_direct(read.common.as_ref())?;
-            Ok((0..input_width).map(Some).collect())
-        }
-        RelType::Filter(filter) => {
-            require_direct(filter.common.as_ref())?;
-            let input = required_fields(
-                filter.input.as_deref().ok_or(BackendUnavailable)?,
-                input_width,
-                required,
-            )?;
-            require_expression(
-                filter.condition.as_deref().ok_or(BackendUnavailable)?,
-                &input,
-                required,
-            )?;
-            Ok(input)
-        }
+        RelType::Read(read) => Ok(read),
+        RelType::Filter(filter) => indexed_read(filter.input.as_deref().ok_or(BackendUnavailable)?),
         RelType::Project(project) => {
-            let input = required_fields(
-                project.input.as_deref().ok_or(BackendUnavailable)?,
-                input_width,
-                required,
-            )?;
-            require_project_mapping(
-                project.common.as_ref(),
-                input.len(),
-                project.expressions.len(),
-            )?;
-            for expression in &project.expressions {
-                require_expression(expression, &input, required)?;
-            }
-            Ok(vec![None; project.expressions.len()])
+            indexed_read(project.input.as_deref().ok_or(BackendUnavailable)?)
         }
+        RelType::Aggregate(aggregate) => {
+            indexed_read(aggregate.input.as_deref().ok_or(BackendUnavailable)?)
+        }
+        RelType::Sort(sort) => indexed_read(sort.input.as_deref().ok_or(BackendUnavailable)?),
+        RelType::Fetch(fetch) => indexed_read(fetch.input.as_deref().ok_or(BackendUnavailable)?),
         _ => Err(BackendUnavailable),
     }
 }
 
-fn remap_expression(expression: &mut Expression, input: &[Option<i32>]) -> Result<()> {
-    match expression.rex_type.as_mut().ok_or(BackendUnavailable)? {
-        RexType::Literal(_) => Ok(()),
-        RexType::Selection(reference) => {
-            let field = root_field(reference, input.len())?;
-            let mapped = input[field].ok_or(BackendUnavailable)?;
-            let Some(field_reference::ReferenceType::DirectReference(segment)) =
-                &mut reference.reference_type
-            else {
-                return Err(BackendUnavailable);
-            };
-            let Some(reference_segment::ReferenceType::StructField(field)) =
-                &mut segment.reference_type
-            else {
-                return Err(BackendUnavailable);
-            };
-            field.field = mapped;
-            Ok(())
-        }
-        RexType::Cast(cast) => {
-            remap_expression(cast.input.as_deref_mut().ok_or(BackendUnavailable)?, input)
-        }
-        RexType::IfThen(if_then) => {
-            remap_expression(
-                if_then.r#else.as_deref_mut().ok_or(BackendUnavailable)?,
-                input,
-            )?;
-            for branch in &mut if_then.ifs {
-                remap_expression(branch.r#if.as_mut().ok_or(BackendUnavailable)?, input)?;
-                remap_expression(branch.then.as_mut().ok_or(BackendUnavailable)?, input)?;
-            }
-            Ok(())
-        }
-        RexType::ScalarFunction(function) => {
-            for argument in &mut function.arguments {
-                let Some(function_argument::ArgType::Value(expression)) = &mut argument.arg_type
-                else {
-                    return Err(BackendUnavailable);
-                };
-                remap_expression(expression, input)?;
-            }
-            Ok(())
-        }
-        _ => Err(BackendUnavailable),
-    }
-}
-
-fn remap_relation(
-    rel: &mut Rel,
-    read_fields: &[Option<i32>],
-    physical: &ReadRel,
-) -> Result<RemappedRelation> {
-    match rel.rel_type.as_mut().ok_or(BackendUnavailable)? {
-        RelType::Read(read) => {
-            require_direct(read.common.as_ref())?;
-            **read = physical.clone();
-            Ok(RemappedRelation {
-                fields: read_fields.to_vec(),
-                width: read_fields.iter().flatten().count(),
-            })
-        }
-        RelType::Filter(filter) => {
-            require_direct(filter.common.as_ref())?;
-            let input = remap_relation(
-                filter.input.as_deref_mut().ok_or(BackendUnavailable)?,
-                read_fields,
-                physical,
-            )?;
-            remap_expression(
-                filter.condition.as_deref_mut().ok_or(BackendUnavailable)?,
-                &input.fields,
-            )?;
-            Ok(input)
-        }
-        RelType::Project(project) => {
-            let input = remap_relation(
-                project.input.as_deref_mut().ok_or(BackendUnavailable)?,
-                read_fields,
-                physical,
-            )?;
-            require_project_mapping(
-                project.common.as_ref(),
-                input.fields.len(),
-                project.expressions.len(),
-            )?;
-            for expression in &mut project.expressions {
-                remap_expression(expression, &input.fields)?;
-            }
-            let input_width = i32::try_from(input.width).map_err(|_| BackendUnavailable)?;
-            let expression_count =
-                i32::try_from(project.expressions.len()).map_err(|_| BackendUnavailable)?;
-            let end = input_width
-                .checked_add(expression_count)
-                .ok_or(BackendUnavailable)?;
-            let Some(EmitKind::Emit(emit)) = project
-                .common
-                .as_mut()
-                .and_then(|common| common.emit_kind.as_mut())
-            else {
-                return Err(BackendUnavailable);
-            };
-            emit.output_mapping = (input_width..end).collect();
-            Ok(RemappedRelation {
-                fields: (0..expression_count).map(Some).collect(),
-                width: project.expressions.len(),
-            })
-        }
-        _ => Err(BackendUnavailable),
-    }
-}
-
-fn fixed_record_layout(
-    index: &LoomIndex,
-    schema: &Schema,
-    columns: &[usize],
-) -> Result<(RecordInput, usize)> {
-    let mut row = Vec::with_capacity(columns.len());
-    let mut row_width = 0usize;
-    for &id in columns {
-        let field = schema.fields().get(id).ok_or(VerificationFailed)?;
-        let column = index.columns.get(id).ok_or(VerificationFailed)?;
-        let kind = match (field.data_type(), field.is_nullable(), column.width) {
-            (DataType::Int32, false, Some(4)) => record_field::Kind::S4le,
-            (DataType::Int64, false, Some(8)) => record_field::Kind::S8le,
-            _ => return Err(BackendUnavailable),
-        };
-        let width = column.width.ok_or(BackendUnavailable)?;
-        if column.runs.iter().any(|run| {
-            run.offset.is_none() || run.width != width || !run.tail.is_empty() || run.fsst.is_some()
-        }) {
-            return Err(BackendUnavailable);
-        }
-        row_width = row_width
-            .checked_add(width as usize)
-            .ok_or(BackendUnavailable)?;
-        row.push(RecordField {
-            name: field.name().clone(),
-            kind: kind as i32,
-            ..Default::default()
-        });
-    }
-    Ok((
-        RecordInput {
-            row,
-            repeat: record_input::Repeat::Eos as i32,
-            ..Default::default()
-        },
-        row_width,
-    ))
-}
-
-fn prepare_jit(
-    index: &LoomIndex,
-    schema: &Schema,
-    indexed_plan: &SubstraitPlan,
-    execution_bytes: &[u8],
-) -> Result<IndexedJit> {
+fn canonical_execution(indexed_plan: &SubstraitPlan, execution_bytes: &[u8]) -> Result<Vec<u8>> {
     let mut execution = SubstraitPlan::decode(execution_bytes).map_err(|_| DecodeFailed)?;
     if execution.encode_to_vec() != execution_bytes {
         return Err(DecodeFailed);
     }
     let expected = loom_ir_core::substrait::read_table(indexed_plan).ok_or(VerificationFailed)?;
-    let [relation] = execution.relations.as_mut_slice() else {
+    let [relation] = execution.relations.as_slice() else {
         return Err(BackendUnavailable);
     };
-    let Some(plan_rel::RelType::Root(root)) = relation.rel_type.as_mut() else {
+    let Some(plan_rel::RelType::Root(root)) = &relation.rel_type else {
         return Err(BackendUnavailable);
     };
-    let input = root.input.as_mut().ok_or(BackendUnavailable)?;
-    if indexed_read_mut(input)? != expected {
+    let input = root.input.as_ref().ok_or(BackendUnavailable)?;
+    if indexed_read(input)? != expected {
         return Err(VerificationFailed);
-    }
-    let mut required = vec![false; schema.fields().len()];
-    let output = required_fields(input, schema.fields().len(), &mut required)?;
-    for source in output.into_iter().flatten() {
-        *required.get_mut(source).ok_or(BackendUnavailable)? = true;
-    }
-    let columns = required
-        .iter()
-        .enumerate()
-        .filter_map(|(field, &required)| required.then_some(field))
-        .collect::<Vec<_>>();
-    let (layout, row_width) = fixed_record_layout(index, schema, &columns)?;
-    let physical = builder::record(&layout).map_err(|_| BackendUnavailable)?;
-    let Some(RelType::Read(physical)) = physical.rel_type else {
-        return Err(BackendUnavailable);
-    };
-    let mut read_fields = vec![None; schema.fields().len()];
-    for (packed, &source) in columns.iter().enumerate() {
-        read_fields[source] = Some(i32::try_from(packed).map_err(|_| BackendUnavailable)?);
-    }
-    let output = remap_relation(input, &read_fields, &physical)?;
-    if output.fields.iter().any(Option::is_none) {
-        return Err(BackendUnavailable);
     }
     execution.version = Some(Version {
         minor_number: 110,
@@ -504,20 +212,15 @@ fn prepare_jit(
         variable_eval_mode:
             substrait_l2core::proto::execution_behavior::VariableEvaluationMode::PerPlan as i32,
     });
-    execution.expected_type_urls = vec![loom_substrait_scan::record::URL.into()];
-    let program = Program::load(&execution.encode_to_vec()).map_err(|_| BackendUnavailable)?;
-    let selected = program
-        .preflight(&HostCatalog::new().with_input(Vec::new()), Backend::Jit)
-        .map_err(|_| BackendUnavailable)?;
-    if selected != Backend::Jit {
-        return Err(BackendUnavailable);
-    }
-    Ok(IndexedJit {
-        program,
-        columns,
-        row_width,
-        publication: Mutex::new(PublicationProgress::default()),
-    })
+    execution
+        .expected_type_urls
+        .clone_from(&indexed_plan.expected_type_urls);
+    Ok(execution.encode_to_vec())
+}
+
+fn prepare_jit(indexed_plan: &SubstraitPlan, execution_bytes: &[u8]) -> Result<Program> {
+    let canonical = canonical_execution(indexed_plan, execution_bytes)?;
+    Program::load(&canonical).map_err(|_| BackendUnavailable)
 }
 
 fn latest(root: &Path) -> Result<u64> {
@@ -666,6 +369,20 @@ impl LoomIndex {
         ))
     }
 
+    fn indexed_sources(&self) -> Result<Vec<IndexedSource>> {
+        self.files
+            .iter()
+            .map(|(file, stamp)| {
+                check_snapshot(file, stamp)?;
+                let len = usize::try_from(stamp.len()).map_err(|_| VerificationFailed)?;
+                let mut bytes = vec![0; len];
+                read_at(file, &mut bytes, 0)?;
+                check_snapshot(file, stamp)?;
+                Ok(IndexedSource::from_bytes(bytes))
+            })
+            .collect()
+    }
+
     fn open_jit(
         path: &Path,
         version: u64,
@@ -674,80 +391,12 @@ impl LoomIndex {
     ) -> Result<(Self, Schema)> {
         let indexed_plan =
             SubstraitPlan::decode(overlay.ir_bytes.as_slice()).map_err(|_| DecodeFailed)?;
-        let (mut index, base_schema) = Self::open(path, version, overlay)?;
-        let jit = prepare_jit(&index, &base_schema, &indexed_plan, execution_bytes)?;
+        let (mut index, _) = Self::open(path, version, overlay)?;
+        let program = prepare_jit(&indexed_plan, execution_bytes)?;
+        let jit = IndexedJit::new(program, index.indexed_sources()?)?;
         let output_schema = result_schema(&jit.program).map_err(|_| BackendUnavailable)?;
         index.jit = Some(jit);
         Ok((index, output_schema))
-    }
-
-    fn pack_fixed(&self, row: u64, n: u64, columns: &[usize], row_width: usize) -> Result<Vec<u8>> {
-        let end = row
-            .checked_add(n)
-            .filter(|&end| end <= self.rows && n <= 65536)
-            .ok_or(VerificationFailed)?;
-        let count = n as usize;
-        let input_bytes = row_width
-            .checked_mul(count)
-            .filter(|&bytes| bytes <= MAX_VECTOR_BYTES as usize)
-            .ok_or(VerificationFailed)?;
-        let mut packed = vec![0; input_bytes];
-        let mut column_offset = 0usize;
-        for &id in columns {
-            let column = self.columns.get(id).ok_or(VerificationFailed)?;
-            let width = column.width.ok_or(BackendUnavailable)? as usize;
-            let mut values = vec![0; width.checked_mul(count).ok_or(VerificationFailed)?];
-            let mut row = row;
-            let first = column.runs.partition_point(|run| run.end <= row);
-            let mut written = 0usize;
-            let mut last_file = None;
-            for run in &column.runs[first..] {
-                if row == end {
-                    break;
-                }
-                if run.offset.is_none()
-                    || run.width != width as u64
-                    || !run.tail.is_empty()
-                    || run.fsst.is_some()
-                {
-                    return Err(BackendUnavailable);
-                }
-                if last_file != Some(run.file) {
-                    if let Some(file) = last_file {
-                        self.check(file)?;
-                    }
-                    last_file = Some(run.file);
-                }
-                let take = end.min(run.end) - row;
-                let len = width.checked_mul(take as usize).ok_or(VerificationFailed)?;
-                let offset = (row - run.start)
-                    .checked_mul(width as u64)
-                    .and_then(|offset| run.offset.and_then(|base| base.checked_add(offset)))
-                    .ok_or(VerificationFailed)?;
-                read_at(
-                    &self.files[run.file].0,
-                    &mut values[written..written + len],
-                    offset,
-                )?;
-                written += len;
-                row += take;
-            }
-            if let Some(file) = last_file {
-                self.check(file)?;
-            }
-            if row != end || written != values.len() {
-                return Err(VerificationFailed);
-            }
-            for (index, value) in values.chunks_exact(width).enumerate() {
-                let start = index * row_width + column_offset;
-                packed[start..start + width].copy_from_slice(value);
-            }
-            column_offset = column_offset.checked_add(width).ok_or(VerificationFailed)?;
-        }
-        if column_offset != row_width {
-            return Err(VerificationFailed);
-        }
-        Ok(packed)
     }
 
     fn read_jit(
@@ -755,40 +404,41 @@ impl LoomIndex {
         row: u64,
         count: u64,
         limits: RunLimits,
+        progress: &mut PublicationProgress,
     ) -> Result<(FFI_ArrowArray, FFI_ArrowSchema, LoomIndexJitUsage)> {
         let jit = self.jit.as_ref().ok_or(BackendUnavailable)?;
-        let mut publication = jit
-            .publication
+        let mut session = jit
+            .session
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        publication.clear_current_window();
-        let input = self.pack_fixed(row, count, &jit.columns, jit.row_width)?;
-        publication.set_current_window(Some(count), None);
-        let input_bytes = u64::try_from(input.len()).map_err(|_| ExecutionFailed)?;
-        let catalog = HostCatalog::new().with_input(input);
-        let bound = jit.program.bind(&catalog).map_err(|_| ExecutionFailed)?;
-        let execution = bound
-            .run_with_backend(Backend::Jit, &limits)
-            .map_err(|_| ExecutionFailed)?;
-        if execution.backend != Backend::Jit {
+        if session.is_none() {
+            *session = Some(jit.bound().indexed_windows(limits).map_err(indexed_error)?);
+        }
+        let session = session.as_mut().ok_or(BackendUnavailable)?;
+        let result = session.run(row, count);
+        *progress = *session.progress();
+        let window = result.map_err(|error| indexed_error(error.into_parts().0))?;
+        if window.execution.backend != Backend::Jit {
             return Err(ExecutionFailed);
         }
-        let output_rows = execution.rows.len() as u64;
-        publication.current_window_output_rows = Some(output_rows);
-        let usage = bound
-            .execution_usage(&execution)
-            .map_err(|_| ExecutionFailed)?;
-        let batch = record_batch(&jit.program, &execution.rows).map_err(|_| ExecutionFailed)?;
+        let batch =
+            record_batch(&jit.program, &window.execution.rows).map_err(|_| ExecutionFailed)?;
         let (array, schema) = export_batch(batch).map_err(|_| ExecutionFailed)?;
-        let usage = LoomIndexJitUsage {
-            steps: u64::try_from(usage.steps).map_err(|_| ExecutionFailed)?,
-            input_bytes,
-            output_cells: u64::try_from(usage.output_cells).map_err(|_| ExecutionFailed)?,
-            output_bytes: u64::try_from(usage.output_bytes).map_err(|_| ExecutionFailed)?,
-            scratch_bytes: 0,
-        };
-        publication.publish(count, output_rows);
-        Ok((array, schema, usage))
+        Ok((
+            array,
+            schema,
+            LoomIndexJitUsage {
+                steps: u64::try_from(window.usage.steps).map_err(|_| ExecutionFailed)?,
+                input_bytes: u64::try_from(window.usage.input_bytes)
+                    .map_err(|_| ExecutionFailed)?,
+                output_cells: u64::try_from(window.usage.output_cells)
+                    .map_err(|_| ExecutionFailed)?,
+                output_bytes: u64::try_from(window.usage.output_bytes)
+                    .map_err(|_| ExecutionFailed)?,
+                scratch_bytes: u64::try_from(window.usage.scratch_bytes)
+                    .map_err(|_| ExecutionFailed)?,
+            },
+        ))
     }
 
     fn read(&self, id: usize, mut row: u64, n: u64) -> Result<ArrayData> {
@@ -959,8 +609,8 @@ pub unsafe extern "C" fn loom_substrait_is_bound(bytes: *const u8, len: usize) -
         .unwrap_or(false)
 }
 
-/// Open an indexed plan for a local host. Version zero selects the head.
-/// Every non-Indexed or invalid plan is rejected; no fallback handle is returned.
+/// Open an explicit HOST_NATIVE Indexed adapter for a local host. Version zero
+/// selects the head. Every non-Indexed or invalid plan is rejected.
 /// # Safety
 /// Provide a valid C string, readable bytes and disjoint writable outputs.
 /// Release a returned Arrow schema and index independently.
@@ -995,11 +645,10 @@ pub unsafe extern "C" fn loom_index_open(
     })
 }
 
-/// Open an explicit L2S1 JIT adapter for required scalar I32/I64 Indexed spans.
-/// `execution_bytes` is a canonical Substrait plan containing only Project/Filter
-/// above the exact Indexed read in the bound sidecar. Only referenced columns are
-/// packed; unselected fields retain full sidecar, span and source-file validation.
-/// Unsupported referenced layouts and JIT capabilities are rejected before a
+/// Open an explicit L2S1 JIT adapter for a canonical Plan containing the exact
+/// Indexed ExtensionTable ReadRel from the bound sidecar. Only the L2S1 envelope
+/// is normalized; the relation tree and typed physical payload are preserved.
+/// The common Program loader and preflight reject unsupported reads before a
 /// handle is returned.
 /// # Safety
 /// Provide valid C strings, readable plan bytes and disjoint writable outputs.
@@ -1067,14 +716,13 @@ unsafe fn read_jit_status(
         if index.is_null() || limits.is_null() || out_array.is_null() || out_schema.is_null() {
             return Err(NullPointer);
         }
+        let mut progress = PublicationProgress::default();
         let result = limits
             .read()
             .into_core()
             .map_err(|_| VerificationFailed)
-            .and_then(|limits| (*index).read_jit(row, count, limits));
-        if let Some(jit) = (*index).jit.as_ref() {
-            write_publication(out_progress, jit.publication());
-        }
+            .and_then(|limits| (*index).read_jit(row, count, limits, &mut progress));
+        write_publication(out_progress, progress);
         let (array, schema, usage) = result?;
         out_array.write(array);
         out_schema.write(schema);
@@ -1085,9 +733,10 @@ unsafe fn read_jit_status(
     })
 }
 
-/// Execute one independent row window through the explicit L2S1 JIT adapter.
-/// Errors do not invoke the native Indexed reader or publish the current
-/// window; earlier successful windows remain published and cannot be retracted.
+/// Execute one independent row window through the common L2S1 runtime.
+/// The first call's limits initialize one cumulative Indexed window session;
+/// later calls retain that session's remaining limits. Errors never invoke the
+/// HOST_NATIVE reader and poison the common session.
 /// # Safety
 /// The index must be a live handle from `loom_index_open_jit`; limits and
 /// disjoint Arrow outputs must be valid. Release both roots with
@@ -1113,11 +762,9 @@ pub unsafe extern "C" fn loom_index_read_jit(
     )
 }
 
-/// Execute one row window and return its exact L2S1 budget charges. Scratch is
-/// zero for the supported fixed Record Filter/Project pipeline. The host can
-/// subtract all five charges from a scan-owned remaining budget before the next
-/// window, including when the returned Arrow array contains no rows. Windows
-/// are independent; a later failure does not retract earlier output.
+/// Execute one row window and return its exact per-window L2S1 usage. The
+/// common session owns cumulative charges across all five budget dimensions.
+/// Errors return zero usage while retaining the session's publication counts.
 /// # Safety
 /// The index must be a live handle from `loom_index_open_jit`; limits, usage and
 /// disjoint Arrow outputs must be valid. Release both Arrow roots with
@@ -1147,11 +794,8 @@ pub unsafe extern "C" fn loom_index_read_jit_usage(
     )
 }
 
-/// Execute one row window and additionally retain publication counts on error.
-/// Earlier successful windows remain valid after any later failure. On failure,
-/// current-window input is known after packing succeeds and output is known
-/// after execution succeeds; neither flag implies that the current window was
-/// published.
+/// Execute one row window and return the common session's publication counts,
+/// including current-window knowledge and counts retained after an error.
 /// # Safety
 /// The same requirements as `loom_index_read_jit_usage` apply. `out_progress`
 /// must be writable and disjoint from every other argument.
@@ -1181,7 +825,8 @@ pub unsafe extern "C" fn loom_index_read_jit_usage_progress(
     )
 }
 
-/// Read one projected range as a caller-owned Arrow C Data Interface array.
+/// Read one projected range through the explicit HOST_NATIVE adapter as a
+/// caller-owned Arrow C Data Interface array. JIT handles are rejected.
 /// # Safety
 /// The index must stay live and the caller must release the returned array.
 #[no_mangle]
@@ -1195,6 +840,9 @@ pub unsafe extern "C" fn loom_index_read(
     status(|| {
         if index.is_null() || out.is_null() {
             return Err(NullPointer);
+        }
+        if (*index).jit.is_some() {
+            return Err(BackendUnavailable);
         }
         let array = (*index).read(column, row, count)?;
         out.cast::<FFI_ArrowArray>()
@@ -1215,6 +863,70 @@ pub unsafe extern "C" fn loom_index_close(index: *mut LoomIndex) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn canonical_plan_preserves_typed_indexed_read_and_field_indices() {
+        use loom_ir_core::indexed::{Field as IndexedField, Group};
+        use loom_ir_core::sidecar::compute_chunk_hash;
+        use substrait_l2core::builder::{field, PlanBuilder};
+
+        let host = [0u8; 24];
+        let ranges = Plan {
+            version: None,
+            sources: vec![String::new()],
+            fields: vec![
+                IndexedField {
+                    name: "id".into(),
+                    kind: Kind::I32,
+                    nullable: false,
+                    dimension: 0,
+                },
+                IndexedField {
+                    name: "score".into(),
+                    kind: Kind::I64,
+                    nullable: false,
+                    dimension: 0,
+                },
+            ],
+            groups: vec![Group {
+                file: 0,
+                rows: 2,
+                columns: vec![
+                    vec![Span(Some(0), 4, 2, None)],
+                    vec![Span(Some(8), 8, 2, None)],
+                ],
+            }],
+        };
+        let overlay = ranges
+            .overlay(vec![(host.len() as u64, compute_chunk_hash(&host))])
+            .unwrap();
+        let indexed = SubstraitPlan::decode(overlay.ir_bytes.as_slice()).unwrap();
+        let expected = loom_ir_core::substrait::read_table(&indexed).unwrap();
+        let input = Rel {
+            rel_type: Some(RelType::Read(Box::new(expected.clone()))),
+        };
+        let projected = builder::project(input, vec![field(1)]).unwrap();
+        let execution = PlanBuilder::new();
+        let execution = execution
+            .root(projected, vec!["score".into()])
+            .encode_to_vec();
+        let canonical = canonical_execution(&indexed, &execution).unwrap();
+        let original = SubstraitPlan::decode(execution.as_slice()).unwrap();
+        let checked = SubstraitPlan::decode(canonical.as_slice()).unwrap();
+        assert_eq!(checked.encode_to_vec(), canonical);
+        assert_eq!(checked.relations, original.relations);
+        assert_eq!(checked.expected_type_urls, indexed.expected_type_urls);
+        let [relation] = checked.relations.as_slice() else {
+            panic!("one root")
+        };
+        let Some(plan_rel::RelType::Root(root)) = &relation.rel_type else {
+            panic!("root relation")
+        };
+        assert_eq!(
+            indexed_read(root.input.as_ref().unwrap()).unwrap(),
+            expected
+        );
+    }
 
     fn table() -> Box<[u8; FSST_TABLE_SIZE as usize]> {
         let mut bytes = Box::new([0; FSST_TABLE_SIZE as usize]);

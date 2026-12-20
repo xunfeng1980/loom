@@ -2,7 +2,7 @@
 # The extension links one static library containing the adapter and the shared ABI.
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
-export CARGO_TARGET_DIR="$PWD/target"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
 work=$(mktemp -d "${TMPDIR:-/tmp}/loom-duckdb-abi.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 
@@ -18,7 +18,7 @@ cmp -s "$work/loom_duckdb.h.before" "$header" || {
     echo "cbindgen changed $header during the build" >&2
     exit 1
 }
-nm -g target/release/libloom_duckdb.a > "$work/symbols" 2>"$work/nm.log" || { cat "$work/nm.log" >&2; exit 1; }
+nm -g "$CARGO_TARGET_DIR/release/libloom_duckdb.a" > "$work/symbols" 2>"$work/nm.log" || { cat "$work/nm.log" >&2; exit 1; }
 if grep -Eq '[[:space:]][TDB][[:space:]]_?((je_|mi_|tc_)?(malloc|free|calloc|realloc)|jemalloc)$' "$work/symbols"; then
     echo "Unexpected allocator exported by loom-duckdb" >&2
     exit 1
@@ -26,15 +26,15 @@ fi
 for name in loom_duckdb_audit loom_duckdb_decode_plan; do
     grep -Eq "^int32_t ${name}[(]" "$header"
 done
-for name in loom_duckdb_audit loom_duckdb_decode_plan loom_plan_compile loom_substrait_open loom_udf_compile \
+for name in loom_duckdb_audit loom_duckdb_decode_plan loom_plan_compile loom_substrait_open \
             loom_http_start loom_decode_verify loom_index_open loom_index_read loom_index_close \
             loom_free_cstr loom_free_bytes; do
     grep -Eq "[[:space:]]T[[:space:]]_?$name$" "$work/symbols"
 done
 for name in loom_verify loom_verify_json loom_route loom_decode loom_decode_carray \
-            loom_scan_open loom_scan_read loom_scan_close; do
+            loom_scan_open loom_scan_read loom_scan_close loom_udf_compile; do
     if grep -Eq "[[:space:]]T[[:space:]]_?$name$" "$work/symbols"; then
-        echo "Retired physical ABI is still exported: $name" >&2
+        echo "Retired ABI is still exported: $name" >&2
         exit 1
     fi
 done

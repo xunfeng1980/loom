@@ -1,8 +1,9 @@
 {
   "version": 1,
+  "profile": "substrait-l2core/1",
   "invalid_plans": [
-    { "plan": "truncated", "error": "malformed_protobuf" },
-    { "plan": "unknown-field", "error": "unknown_field" }
+    { "plan": "truncated", "error": "invalid_protobuf" },
+    { "plan": "unknown-field", "error": "noncanonical_plan" }
   ],
   "programs": [
     {
@@ -11,28 +12,20 @@
       "cases": [
         {
           "id": "variable-length-boundaries",
-          "grants": ["decode", "compare", "boolean", "aggregate"],
           "input": [156, 255, 2, 255, 0, 0, 0, 19, 0, 4, 115, 107, 105, 112, 0, 12, 20, 0, 0, 0, 50, 31, 0, 1, 128, 0, 60, 150, 0, 3, 97, 98, 99, 0, 100],
-          "limits": { "max_steps": 113 },
-          "backend_limits": { "jit": { "max_steps": 80 } },
-          "expect": { "rows": [[3, 67.0, 150]] },
-          "unsupported": ["duckdb", "duckdb-native"]
+          "limits": { "max_steps": 80 },
+          "expect": { "rows": [[3, 67.0, 150]] }
         },
         {
           "id": "variable-one-step-short",
-          "grants": ["decode", "compare", "boolean", "aggregate"],
           "input": [156, 255, 2, 255, 0, 0, 0, 19, 0, 4, 115, 107, 105, 112, 0, 12, 20, 0, 0, 0, 50, 31, 0, 1, 128, 0, 60, 150, 0, 3, 97, 98, 99, 0, 100],
-          "limits": { "max_steps": 112 },
-          "backend_limits": { "jit": { "max_steps": 79 } },
-          "expect": { "error": "step_limit" },
-          "unsupported": ["duckdb", "duckdb-native"]
+          "limits": { "max_steps": 79 },
+          "expect": { "error": "step_limit" }
         },
         {
           "id": "variable-validate-before-filter",
-          "grants": ["decode", "compare", "boolean", "aggregate"],
           "input": [155, 255, 0, 0, 1],
-          "expect": { "error": "record_validation" },
-          "unsupported": ["duckdb", "duckdb-native"]
+          "expect": { "error": "record_validation" }
         }
       ]
     },
@@ -42,7 +35,6 @@
       "cases": [
         {
           "id": "fixed-mixed-endian",
-          "grants": ["decode", "compare", "boolean", "aggregate"],
           "input": [
             0, 241, 83, 101, 0, 0, 0, 0, 240, 0, 0, 0, 251, 255, 97, 168,
             1, 241, 83, 101, 0, 0, 0, 0, 240, 0, 0, 1, 18, 0, 97, 169,
@@ -50,24 +42,16 @@
             3, 241, 83, 101, 0, 0, 0, 0, 240, 0, 0, 3, 24, 0, 97, 171,
             4, 241, 83, 101, 0, 0, 0, 0, 240, 0, 0, 4, 31, 0, 97, 172
           ],
-          "limits": { "max_steps": 93 },
-          "backend_limits": {
-            "jit": { "max_steps": 60 },
-            "duckdb-native": { "max_steps": 60 }
-          },
-          "expect": { "rows": [[3, 25.0, 31]] },
-          "unsupported": ["duckdb"]
+          "limits": { "max_steps": 60 },
+          "expect": { "rows": [[3, 25.0, 31]] }
         },
         {
           "id": "fixed-validate-before-filter",
-          "grants": ["decode", "compare", "boolean", "aggregate"],
           "input": [4, 241, 83, 101, 0, 0, 0, 0, 240, 0, 0, 4, 155, 255, 97, 172],
-          "expect": { "error": "record_validation" },
-          "unsupported": ["duckdb"]
+          "expect": { "error": "record_validation" }
         },
         {
           "id": "fixed-one-step-short",
-          "grants": ["decode", "compare", "boolean", "aggregate"],
           "input": [
             0, 241, 83, 101, 0, 0, 0, 0, 240, 0, 0, 0, 251, 255, 97, 168,
             1, 241, 83, 101, 0, 0, 0, 0, 240, 0, 0, 1, 18, 0, 97, 169,
@@ -75,13 +59,8 @@
             3, 241, 83, 101, 0, 0, 0, 0, 240, 0, 0, 3, 24, 0, 97, 171,
             4, 241, 83, 101, 0, 0, 0, 0, 240, 0, 0, 4, 31, 0, 97, 172
           ],
-          "limits": { "max_steps": 92 },
-          "backend_limits": {
-            "jit": { "max_steps": 59 },
-            "duckdb-native": { "max_steps": 59 }
-          },
-          "expect": { "error": "step_limit" },
-          "unsupported": ["duckdb"]
+          "limits": { "max_steps": 59 },
+          "expect": { "error": "step_limit" }
         }
       ]
     },
@@ -90,16 +69,9 @@
       "columns": ["column_1", "column_2", "column_3"],
       "cases": [
         {
-          "id": "nested-kaitai-packets",
-          "grants": ["decode", "arithmetic", "compare", "boolean", "aggregate"],
+          "id": "nested-kaitai-packets-load-without-execution",
           "input": [76, 77, 0, 5, 1, 251, 255, 3, 229, 140, 151, 130, 18, 0, 91, 3, 108, 97, 98, 129, 20, 0, 99, 3, 229, 140, 151, 2, 24, 0, 3, 108, 97, 98, 131, 31, 0, 93, 7, 111, 117, 116, 100, 111, 111, 114],
-          "expect": { "rows": [[3, 25.0, 31]] },
-          "unsupported": ["jit", "duckdb", "duckdb-native"]
-        },
-        {
-          "id": "reject-omitted-computed-field-grant",
-          "grants": ["decode", "compare", "boolean", "aggregate"],
-          "expect": { "capability_denied": ["arithmetic"] }
+          "expect": { "error": "backend_unavailable" }
         }
       ]
     },
@@ -109,113 +81,48 @@
       "cases": [
         {
           "id": "threshold-inclusive",
-          "grants": ["decode", "compare", "aggregate"],
           "input": [251,255,255,255, 18,0,0,0, 20,0,0,0, 24,0,0,0, 31,0,0,0],
           "expect": { "rows": [[3, 20, 31, 75, 25.0]] }
         },
-        {
-          "id": "deny-all-before-binding",
-          "grants": [],
-          "input": [1],
-          "expect": { "capability_denied": ["decode", "compare", "aggregate"] }
-        },
-        {
-          "id": "no-decode",
-          "grants": ["compare", "aggregate"],
-          "input": [20,0,0,0],
-          "expect": { "capability_denied": ["decode"] }
-        },
-        {
-          "id": "no-compare",
-          "grants": ["decode", "aggregate"],
-          "input": [20,0,0,0],
-          "expect": { "capability_denied": ["compare"] }
-        },
-        {
-          "id": "no-aggregate",
-          "grants": ["decode", "compare"],
-          "input": [20,0,0,0],
-          "expect": { "capability_denied": ["aggregate"] }
-        },
-        {
-          "id": "no-average",
-          "grants": ["decode", "compare", "aggregate"],
-          "functions": ["gte:any_any", "count:", "min:i32", "max:i32", "sum:i32"],
-          "input": [20,0,0,0],
-          "expect": { "function_denied": "avg:fp64" }
-        },
-        {
-          "id": "reject-potentially-null-min-before-input",
-          "grants": ["decode", "compare", "aggregate"],
-          "reject_nullable": true,
-          "expect": { "nullable_output": "low" }
-        },
-        {
-          "id": "missing-input",
-          "grants": ["decode", "compare", "aggregate"],
-          "expect": { "error": "missing_input" }
-        },
-        {
-          "id": "empty-input",
-          "grants": ["decode", "compare", "aggregate"],
-          "input": [],
-          "expect": { "error": "incomplete_row" }
-        },
+        { "id": "missing-input", "expect": { "error": "missing_input" } },
+        { "id": "empty-input", "input": [], "expect": { "error": "incomplete_row" } },
         {
           "id": "partial-final-word",
-          "grants": ["decode", "compare", "aggregate"],
           "input": [20,0,0,0, 1,2,3],
           "expect": { "error": "incomplete_row" }
         },
         {
           "id": "filtered-rows-still-cost-steps",
-          "grants": ["decode", "compare", "aggregate"],
           "input": [0,0,0,0, 0,0,0,0],
           "limits": { "max_steps": 1 },
           "expect": { "error": "step_limit" }
         },
         {
           "id": "one-cell-short",
-          "grants": ["decode", "compare", "aggregate"],
           "input": [20,0,0,0],
           "limits": { "max_cells": 4 },
           "expect": { "error": "cell_limit" }
         },
         {
           "id": "too-small-to-materialize",
-          "grants": ["decode", "compare", "aggregate"],
           "input": [20,0,0,0],
           "limits": { "max_bytes": 20 },
           "expect": { "error": "byte_limit" }
         },
         {
           "id": "empty-aggregate-at-exact-limits",
-          "grants": ["decode", "compare", "aggregate"],
           "input": [19,0,0,0],
-          "limits": { "max_steps": 6, "max_cells": 5 },
-          "backend_limits": {
-            "jit": { "max_steps": 1 },
-            "duckdb": { "max_steps": 1 },
-            "duckdb-native": { "max_steps": 1 }
-          },
+          "limits": { "max_steps": 1, "max_cells": 5 },
           "expect": { "rows": [[0, null, null, null, null]] }
         },
         {
           "id": "empty-aggregate-one-step-short",
-          "grants": ["decode", "compare", "aggregate"],
           "input": [19,0,0,0],
-          "limits": { "max_steps": 5, "max_cells": 5 },
-          "backend_limits": {
-            "jit": { "max_steps": 0 },
-            "duckdb": { "max_steps": 0 },
-            "duckdb-native": { "max_steps": 0 }
-          },
+          "limits": { "max_steps": 0, "max_cells": 5 },
           "expect": { "error": "step_limit" }
         },
         {
           "id": "widen-sum-on-rebind",
-          "grants": ["decode", "compare", "aggregate"],
-          "functions": ["gte:any_any", "count:", "min:i32", "max:i32", "sum:i32", "avg:fp64"],
           "input": [255,255,255,127, 255,255,255,127],
           "expect": { "rows": [[2, 2147483647, 2147483647, 4294967294, 2147483647.0]] }
         }
@@ -227,50 +134,19 @@
       "cases": [
         {
           "id": "preserve-signed-order-and-duplicates",
-          "grants": ["decode"],
-          "functions": [],
           "input": [31,0,0,0, 251,255,255,255, 31,0,0,0, 20,0,0,0],
-          "expect": { "rows": [[31], [-5], [31], [20]] },
-          "unsupported": ["duckdb-native"]
+          "expect": { "rows": [[31], [-5], [31], [20]] }
         },
-        {
-          "id": "data-risk-before-binding",
-          "grants": ["decode"],
-          "reject_fallible": true,
-          "expect": { "fallible_program": ["invalid_input"] }
-        },
-        {
-          "id": "decode-can-fail-but-result-is-required",
-          "grants": ["decode"],
-          "reject_nullable": true,
-          "input": [42,0,0,0],
-          "expect": { "rows": [[42]] },
-          "unsupported": ["duckdb-native"]
-        },
-        {
-          "id": "deny-scan",
-          "grants": [],
-          "input": [31,0,0,0],
-          "expect": { "capability_denied": ["decode"] }
-        },
-        {
-          "id": "no-implicit-scan-input",
-          "grants": ["decode"],
-          "expect": { "error": "missing_input" }
-        },
+        { "id": "no-implicit-scan-input", "expect": { "error": "missing_input" } },
         {
           "id": "reject-trailing-byte",
-          "grants": ["decode"],
           "input": [31,0,0,0, 0],
-          "expect": { "error": "incomplete_row" },
-          "unsupported": ["duckdb-native"]
+          "expect": { "error": "incomplete_row" }
         },
         {
           "id": "scan-int32-extremes",
-          "grants": ["decode"],
           "input": [0,0,0,128, 255,255,255,127],
-          "expect": { "rows": [[-2147483648], [2147483647]] },
-          "unsupported": ["duckdb-native"]
+          "expect": { "rows": [[-2147483648], [2147483647]] }
         }
       ]
     },
@@ -280,30 +156,18 @@
       "cases": [
         {
           "id": "signed-deltas",
-          "grants": ["decode", "compare", "arithmetic", "aggregate"],
           "input": [104,0,0,0, 254, 3],
-          "expect": { "rows": [[209]] },
-          "unsupported": ["duckdb-native"]
+          "expect": { "rows": [[209]] }
         },
         {
           "id": "decoder-overflow",
-          "grants": ["decode", "compare", "arithmetic", "aggregate"],
           "input": [255,255,255,127, 1],
-          "expect": { "error": "decoder_overflow" },
-          "unsupported": ["duckdb-native"]
+          "expect": { "error": "decoder_overflow" }
         },
         {
           "id": "decoder-underflow-before-filter",
-          "grants": ["decode", "compare", "arithmetic", "aggregate"],
           "input": [0,0,0,128, 255],
-          "expect": { "error": "decoder_overflow" },
-          "unsupported": ["duckdb-native"]
-        },
-        {
-          "id": "deny-delta-add",
-          "grants": ["decode", "compare", "aggregate"],
-          "input": [104,0,0,0, 1],
-          "expect": { "capability_denied": ["arithmetic"] }
+          "expect": { "error": "decoder_overflow" }
         }
       ]
     },
@@ -311,18 +175,8 @@
       "plan": "nullable",
       "columns": ["rows_seen", "present", "total", "mean"],
       "cases": [
-        {
-          "id": "count-star-versus-present",
-          "grants": ["aggregate"],
-          "expect": { "rows": [[3, 2, 5, 2.5]] },
-          "unsupported": ["duckdb-native"]
-        },
-        {
-          "id": "no-unrequested-buffer",
-          "grants": ["aggregate"],
-          "input": [],
-          "expect": { "error": "unused_input" }
-        }
+        { "id": "count-star-versus-present", "expect": { "rows": [[3, 2, 5, 2.5]] } },
+        { "id": "no-unrequested-buffer", "input": [], "expect": { "error": "unused_input" } }
       ]
     },
     {
@@ -331,17 +185,13 @@
       "cases": [
         {
           "id": "abort-after-first-row",
-          "grants": ["decode", "arithmetic"],
           "input": [5,0,0,0, 255,255,255,127],
-          "expect": { "error": "integer_overflow" },
-          "unsupported": ["duckdb", "duckdb-native"]
+          "expect": { "error": "integer_overflow" }
         },
         {
           "id": "recover-at-i32-boundary",
-          "grants": ["decode", "arithmetic"],
           "input": [254,255,255,127, 0,0,0,128],
-          "expect": { "rows": [[2147483647], [-2147483647]] },
-          "unsupported": ["duckdb", "duckdb-native"]
+          "expect": { "rows": [[2147483647], [-2147483647]] }
         }
       ]
     },
@@ -351,46 +201,7 @@
       "cases": [
         {
           "id": "short-circuit-overflow-and-propagate-null",
-          "grants": ["compare", "arithmetic", "boolean"],
-          "expect": { "rows": [[true, false, 1], [false, true, 2147483647], [null, null, null]] },
-          "unsupported": ["duckdb", "duckdb-native"]
-        },
-        {
-          "id": "reject-possible-overflow-even-when-guarded",
-          "grants": ["compare", "arithmetic", "boolean"],
-          "reject_fallible": true,
-          "expect": { "fallible_program": ["integer_overflow"] }
-        },
-        {
-          "id": "no-boolean-before-backend-selection",
-          "grants": ["compare", "arithmetic"],
-          "expect": { "capability_denied": ["boolean"] }
-        }
-      ]
-    },
-    {
-      "plan": "report",
-      "columns": ["region", "lines", "priced", "revenue", "low", "high", "mean_price"],
-      "cases": [
-        {
-          "id": "ordered-left-join",
-          "grants": ["join", "sort", "compare", "boolean", "arithmetic", "aggregate"],
-          "expect": { "rows": [
-            ["east", 3, 2, 56, 5, 12, 8.5],
-            ["west", 1, 1, 15, 15, 15, 15.0],
-            ["north", 1, 0, null, null, null, null]
-          ] },
-          "unsupported": ["jit", "duckdb", "duckdb-native"]
-        },
-        {
-          "id": "deny-join-before-backend-selection",
-          "grants": ["sort", "compare", "boolean", "arithmetic", "aggregate"],
-          "expect": { "capability_denied": ["join"] }
-        },
-        {
-          "id": "deny-sort-before-backend-selection",
-          "grants": ["join", "compare", "boolean", "arithmetic", "aggregate"],
-          "expect": { "capability_denied": ["sort"] }
+          "expect": { "rows": [[true, false, 1], [false, true, 2147483647], [null, null, null]] }
         }
       ]
     }

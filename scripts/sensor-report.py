@@ -30,7 +30,7 @@ class Monitor(BaseHTTPRequestHandler):
         pass
 
 
-def cases(work, server, sandbox=False):
+def cases(work, server):
     agent, host = work / "agent", work / "host"
     agent.mkdir()
     host.mkdir()
@@ -81,8 +81,6 @@ def cases(work, server, sandbox=False):
 
         def invoke(action, reason):
             command = [CLI, action, "--plan", task, "--policy", policy]
-            if sandbox and action == "execute":
-                command.append("--sandbox")
             proc = subprocess.run(
                 command,
                 capture_output=True,
@@ -112,7 +110,6 @@ def cases(work, server, sandbox=False):
             and audit["ir_hash"] == preview["ir_hash"]
         )
         assert audit["executed"] == (error is None)
-        assert ("sandbox_ms" in audit) == (sandbox and read == 8)
         assert audit["file_bytes_read"] == read and sensor.read_bytes() == data
         assert audit["http_status"] == (reply if sent else None)
         assert audit["result"] == ({"status": sent} if not error else None)
@@ -223,7 +220,6 @@ def cases(work, server, sandbox=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--json", type=Path, help="save the audit and received bodies")
-    parser.add_argument("--sandbox", action="store_true", help="execute in loom-sensor:local")
     args = parser.parse_args()
     if not __debug__:
         raise RuntimeError("run with Python assertions enabled")
@@ -249,7 +245,7 @@ def main():
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            results = cases(Path(tmp), server, sandbox=args.sandbox)
+            results = cases(Path(tmp), server)
         finally:
             server.shutdown()
             thread.join()

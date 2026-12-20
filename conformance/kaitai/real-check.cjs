@@ -105,7 +105,7 @@ async function check(work) {
         fs.writeFileSync(shortPath, short)
         if (truncation.category.startsWith('valid-empty')) {
           assert.equal(parse(short).records.length, 0)
-          const empty = shared.invoke(['run', plan, '--backend', 'auto', '--input', shortPath])
+          const empty = shared.invoke(['run', plan, '--input', shortPath])
           if (result.native) {
             assert.equal(empty.status, truncation.loomStatus, empty.stderr)
             if (empty.status === 0) assert.deepEqual(JSON.parse(empty.stdout).rows, [])
@@ -120,7 +120,7 @@ async function check(work) {
           }
         } else {
           assert.throws(() => parse(short), KaitaiStream.EOFError, truncation.label)
-          const failure = shared.invoke(['run', plan, '--backend', 'auto', '--input', shortPath])
+          const failure = shared.invoke(['run', plan, '--input', shortPath])
           assert.equal(failure.status, result.native ? truncation.loomStatus : 1, failure.stderr)
           assert.equal(failure.stdout, '', truncation.label + ' emitted rows')
           assert.match(failure.stderr, result.native ? /truncated|incomplete/ : /backend_unavailable/, truncation.label)

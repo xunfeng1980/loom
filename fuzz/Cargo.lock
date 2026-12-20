@@ -332,6 +332,7 @@ dependencies = [
  "loom-sql",
  "serde",
  "serde_json",
+ "substrait-l2core",
 ]
 
 [[package]]
@@ -652,6 +653,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dbf5ea8d4d7c808e1af1cbabebca9a2abe603bcefc22294c5b95018d53200cb7"
 dependencies = [
  "log",
+]
+
+[[package]]
+name = "substrait-l2core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "loom-ir-core",
+ "loom-sql",
+ "loom-substrait-scan",
+ "prost",
+ "prost-types",
+ "serde",
+ "substrait-prost",
 ]
 
 [[package]]

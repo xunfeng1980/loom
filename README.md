@@ -38,8 +38,8 @@ The result is **30,522 tokens × 384 dimensions**. You can now use SQL to
 ## Explore Loom
 
 - [Query binary records with SQL and a Kaitai schema](docs/kaitai.md).
-- [Compile SQL once and inspect it on ARM64 Linux](docs/program-distribution.md) with a standalone runtime; execute supported plans with LLVM JIT on a native host.
-- Run one [checked program](docs/runtime.md#what-runs) on [LLVM JIT or DuckDB](docs/program-distribution.md#choose-an-executor-on-the-development-machine), with explicit `backend_unavailable` errors for unsupported plans.
+- [Compile SQL once into `substrait-l2core/1`](docs/program-distribution.md) and execute supported plans with the same LLVM JIT runtime on a native host.
+- Run one [checked L2S1 plan](docs/runtime.md#what-runs) on Loom JIT, or delegate unsupported plans to the host during planning with explicit backend reporting.
 - [Read Parquet and Lance](docs/duckdb.md) with the same DuckDB extension.
 - [Run a scalar expression](docs/duckdb-udf.md) on a column, optionally with LLVM JIT.
 - [Run a Substrait query plan](docs/substrait.md#run-a-complete-query-plan) and see [what Loom verifies](docs/runtime.md#what-runs).

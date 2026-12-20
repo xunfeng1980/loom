@@ -104,7 +104,9 @@ fn parts(s: &Select) -> Result<(&Expr, &Expr, &TableWithJoins)> {
 
 #[derive(Clone, Copy)]
 pub(crate) enum Input<'a> {
+    // Internal checked-plan adapters retain pinned DecodeScan inputs.
     Bound(Option<&'a [u8]>),
+    // Distributed L2S1 programs bind fresh bytes through HostCatalog.
     Deferred,
 }
 

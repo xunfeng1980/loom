@@ -26,5 +26,4 @@ The stream check feeds one byte at a time to the matching layout (original or pr
 | [serialization/msgpack](https://github.com/kaitai-io/kaitai_struct_formats/blob/dec30633bf27276ce2135e1bf294a1eeb9c716a7/serialization/msgpack.ksy) | 5933 | 4 | `invalid Kaitai expression "is_float_32": unknown or unsupported Kaitai reference is_float_32` | — | — |
 | [ml/gguf](https://github.com/kaitai-io/kaitai_struct_formats/blob/dec30633bf27276ce2135e1bf294a1eeb9c716a7/ml/gguf.ksy) | 22502 | 96 | `file exceeds byte budget` | [No JIT (1 × 3)](projections/gguf.ksy) on 24 B | — |
 | [geospatial/shapefile_index](https://github.com/kaitai-io/kaitai_struct_formats/blob/dec30633bf27276ce2135e1bf294a1eeb9c716a7/geospatial/shapefile_index.ksy) | 1804 | 116 | No JIT (2 × 19) | — | — |
-| [log/mcap](https://github.com/kaitai-io/kaitai_struct_formats/blob/dec30633bf27276ce2135e1bf294a1eeb9c716a7/log/mcap.ksy) | 10212 | 151 | `unsupported Kaitai key pos` | [No JIT (5 × 3)](projections/mcap.ksy) on 135 B | — |
 | [log/glibc_utmp](https://github.com/kaitai-io/kaitai_struct_formats/blob/dec30633bf27276ce2135e1bf294a1eeb9c716a7/log/glibc_utmp.ksy) | 1527 | 384 | No JIT (1 × 12) | — | — |

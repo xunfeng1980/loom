@@ -1,26 +1,27 @@
 #![forbid(unsafe_code)]
 
+mod analysis;
 pub mod builder;
 mod error;
+pub mod indexed;
 #[path = "program.rs"]
 mod runtime;
 #[cfg(feature = "jit")]
 mod scalar;
 pub mod support;
 
-pub use error::{Error, Result, Stage};
-pub use loom_ir_core::execution::StaticBounds;
-pub use loom_sql::{
-    distribution::{
-        fallibility::{ErrorPolicy, Fallibility, Output, Risk},
-        Capability, HostPolicy, Requirements,
-    },
-    Cell,
+pub use analysis::{
+    Capability, ErrorPolicy, Fallibility, HostPolicy, Output, PolicyDenial, Requirements, Risk,
 };
+pub use error::{Error, Result, Stage};
+pub use indexed::{IndexedInput, IndexedSource};
+pub use loom_ir_core::execution::StaticBounds;
+pub use loom_sql::Cell;
 pub use loom_substrait_scan::{program, record};
 pub use runtime::{
-    Backend, BoundProgram, Execution, HostCatalog, InputStream, LocalFile, PhysicalInput, Program,
-    RunLimits, Schema, StreamEnd, StreamEvent, StreamOptions, Window, MAX_PLAN_BYTES,
+    Backend, BoundProgram, Execution, ExecutionUsage, HostCatalog, IndexedWindow,
+    IndexedWindowSession, InputStream, LocalFile, PhysicalInput, Program, RunLimits, Schema,
+    StreamEnd, StreamEvent, StreamOptions, Window, MAX_PLAN_BYTES,
 };
 #[cfg(feature = "jit")]
 pub use scalar::ScalarProgram;

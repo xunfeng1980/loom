@@ -3,7 +3,7 @@
 use std::{fs, process::Command};
 
 #[test]
-fn compile_without_input_then_execute_without_sql() {
+fn compile_l2s1_then_execute_without_sql_or_kaitai_sources() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path();
     let run = |args: &[&str]| {
@@ -44,23 +44,20 @@ fn compile_without_input_then_execute_without_sql() {
         assert_eq!(json["rows"].to_string(), expected);
         assert_eq!(fs::read(path.join("analyze.substrait")).unwrap(), program);
     }
-    for backend in ["jit", "duckdb"] {
-        let base = ["run", "analyze.substrait", "--backend", backend];
-        let denied = run(&base);
-        assert!(!denied.status.success() && denied.stdout.is_empty());
-        for (flags, reason) in [
-            (["--max-steps", "4"], "step budget exceeded"),
-            (["--backend", "jit"], "duplicate option"),
-        ] {
-            let args = [&base[..], &["--input", "sensor.bin"], &flags].concat();
-            let out = run(&args);
-            assert!(!out.status.success() && out.stdout.is_empty());
-            assert!(
-                String::from_utf8_lossy(&out.stderr).contains(reason),
-                "{out:?}"
-            );
-        }
-    }
+
+    fs::write(
+        path.join("sensor.ksy"),
+        include_str!("../../../assets/program-distribution/sensor.ksy"),
+    )
+    .unwrap();
+    let out = run(&["compile", "sensor.ksy", "-o", "temperature.substrait"]);
+    assert!(out.status.success(), "{out:?}");
+    fs::remove_file(path.join("sensor.ksy")).unwrap();
+    let out = run(&["run", "temperature.substrait", "--input", "sensor.bin"]);
+    assert!(out.status.success(), "{out:?}");
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["rows"].to_string(), "[[-5],[18],[20],[24],[31]]");
+
     fs::write(path.join("bad.substrait"), "SELECT 42").unwrap();
     let rejected = run(&["run", "bad.substrait", "--input", "missing.bin"]);
     assert!(!rejected.status.success() && rejected.stdout.is_empty());

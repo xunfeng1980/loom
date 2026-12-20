@@ -74,20 +74,3 @@ An unsuccessful request can still have reached the receiver.
 Keep the staged directories stable and isolated from other data. Only the
 trusted host may choose the policy or launch the CLI. A process with its
 own shell, network or filesystem access can bypass this experiment.
-
-## Run the interpreter in Docker
-
-For a single plan, [build the optional worker](../../sandbox/README.md) and
-use `loom execute --sandbox`. The host keeps the file and HTTP grants.
-It sends only the eight authorized bytes and a verified canonical Substrait
-L2S1 plan to a fresh worker and checks its single-byte reply before releasing
-any status. The worker uses `substrait-l2core` with the portable `loom-sql`
-feature set, without its default SQL/YAML frontend. After building that image,
-the same release CLI and all 25 cases can be exercised through Docker:
-
-```sh
-python3 scripts/sensor-report.py --sandbox
-```
-
-In this mode the runner also checks that `sandbox_ms` appears exactly when an
-execution reaches the worker; static denials and short inputs must skip it.

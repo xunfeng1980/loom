@@ -46,7 +46,7 @@ fn indexed_fixture() -> (tempfile::NamedTempFile, Vec<i32>, Vec<u8>) {
 }
 
 #[test]
-fn indexed_sidecar_extracts_and_reads_arrow_windows() {
+fn indexed_sidecar_extracts_and_reads_host_native_oracle_windows() {
     let (file, values, encoded) = indexed_fixture();
     let path = CString::new(file.path().to_str().unwrap()).unwrap();
     let mut extracted = std::ptr::null_mut();

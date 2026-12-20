@@ -12,7 +12,8 @@ use substrait_l2core::{
         Expression, Plan, ReadRel, Rel, Type,
     },
     record::{record_field::Kind, record_input::Repeat, RecordField, RecordInput},
-    Backend, Capability, Cell, Error, HostCatalog, PhysicalInput, Program, Risk, RunLimits, Stage,
+    Backend, Capability, Cell, Error, HostCatalog, HostPolicy, PhysicalInput, Program, Risk,
+    RunLimits, Stage,
 };
 
 fn integer32(nullable: bool) -> Type {
@@ -254,7 +255,7 @@ fn project_emit_filter_functions_case_cast_and_reordering_validate() {
 }
 
 #[test]
-fn record_input_executes_through_portable_reader() {
+fn record_input_executes_through_direct_jit() {
     let plan = PlanBuilder::new().root(builder::record(&record_layout()).unwrap(), names(&["n"]));
     let program = Program::load(&encoded(&plan)).unwrap();
     assert!(program
@@ -262,6 +263,8 @@ fn record_input_executes_through_portable_reader() {
         .capabilities
         .contains(&Capability::Decode));
     assert!(program.fallibility().risks.contains(&Risk::InvalidInput));
+    assert!(HostPolicy::default().authorize(&program).is_err());
+    HostPolicy::portable().authorize(&program).unwrap();
     assert_eq!(program.static_bounds().max_input_bytes, Some(64 << 20));
     let data = [1_i32, 2].map(|n| n.to_le_bytes()).concat();
     let catalog = HostCatalog::new().with_input(data);
@@ -436,6 +439,10 @@ fn named_table_binding_replaces_only_physical_read_type() {
     let mut catalog = HostCatalog::new();
     catalog.insert_named(names(&["db", "sensor"]), physical);
     let bound = program.bind(&catalog).unwrap();
+    assert_eq!(
+        bound.plan().version.as_ref().unwrap().producer,
+        builder::PRODUCER
+    );
     assert!(bound
         .requirements()
         .capabilities

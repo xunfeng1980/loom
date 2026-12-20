@@ -27,7 +27,6 @@ use substrait_prost::{
 };
 
 pub const PRODUCER: &str = "substrait-l2core/1";
-pub(crate) const PORTABLE_PRODUCER: &str = "loom-program/1";
 
 pub fn schema(names: Vec<String>, types: Vec<Type>) -> NamedStruct {
     NamedStruct {

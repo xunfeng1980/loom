@@ -1,14 +1,14 @@
-# Compatibility with 20 upstream Kaitai schemas
+# Compatibility with 19 upstream Kaitai schemas
 
 **Four unmodified schemas matched the official parser on their samples.**
 They cover UDP datagrams, binary STL triangles, Shapefile index records
-and Linux glibc utmp records. The other 16 failed during compilation.
+and Linux glibc utmp records. The other 15 failed during compilation.
 [Per-format results](results.md) include the first diagnostic, input sizes,
 row counts and column counts.
 
 A **match** requires the original KSY, the entire binary input, and
 agreement on every output column and row. A **projection** is a separate,
-smaller KSY for selected fields. The 14 passing projections contribute
+smaller KSY for selected fields. The 13 passing projections contribute
 zero additional original matches. Even a projection that consumes all
 input bytes can leave embedded structures opaque.
 
@@ -28,7 +28,6 @@ The [projections](projections/) illustrate narrower uses. Each link in the
 | --- | --- | --- |
 | Entire TCP segment and PCAP capture | TCP flags and header fields, timestamped packet rows with raw bodies | The TCP sample is a SYN with no options or payload. The capture uses little-endian PCAP 2.4, microseconds and raw IP. |
 | Entire PNG and WAV files | PNG dimensions, chunk lengths and bytes, PCM parameters and data | No PNG decompression or CRC verification. WAV has a 16-byte PCM format chunk immediately followed by unpadded audio. |
-| MCAP without the two 8-byte magic sequences | Five records with opcode, length and raw body | The caller supplies the record region. No message interpretation, index lookup or footer validation. |
 | DNS, gzip, ZIP, SQLite, ELF, BMP, GIF, AU and GGUF prefixes | Counts, metadata or a single ZIP local file | See the byte lengths in the report. ZIP uses zero flags and an ASCII name. ELF is 64-bit little-endian. GGUF is little-endian. |
 | BSON and MessagePack | Official parsers verify a one-entry map | Loom refused both original schemas. No projections were tested. |
 
@@ -63,9 +62,9 @@ node conformance/kaitai/check.cjs --offline
 [The harness](check.cjs) generates the [samples](samples.py), compiles
 the unmodified upstream schemas and their imports with the official
 JavaScript compiler, and parses each complete sample. It then invokes
-`loom compile` on the original file. JIT-supported plans run with
-`loom run --backend jit`; unsupported plans must return `backend_unavailable`.
-For native-supported plans the harness compares ordered names and values after
+`loom compile` on the original file. Supported plans run directly through
+`substrait-l2core` with `loom run`; unsupported plans must return
+`backend_unavailable`. For supported plans the harness compares ordered names and values after
 [flattening](cases.cjs) nested fields, repeating parent fields for each row and
 converting byte arrays to hexadecimal. It also removes the last byte of each
 directly matched sample and requires both parsers to fail, with no rows emitted
@@ -96,8 +95,9 @@ never regenerate them.
 node conformance/kaitai/real-check.cjs --offline --suite core
 ```
 
-Each case compares the original KSY through the official parser, an independent
-native byte reader and Loom, in buffered and one-byte streaming modes. Nineteen
+Each case compares the original KSY through the official parser and an
+independent native byte reader, then requests Loom buffered and one-byte
+streaming execution. Unsupported L2S1 shapes must fail closed. Nineteen
 structural truncations must fail without Loom rows. The zero-length utmp case is
 recorded separately: the official parser accepts zero records while Loom rejects
 it. The SHX case also exposes the upstream schema's big-endian bounding-box
@@ -107,14 +107,13 @@ See [real-results.md](real-results.md) for the separate four-case results.
 
 ## Incremental and LLVM checks
 
-The same suite runs the four original matches and 14 projections one
-byte at a time. Seventeen layouts agree with the reference. The TCP
-projection requires the total input length and must reject streaming.
-
-With LLVM available, also test the MCAP record region. The harness
-compares the count, minimum and maximum opcode with the official parser
-for a complete buffer and a stream of three-byte chunks. It excludes
-the leading and trailing magic bytes from both Loom inputs.
+The same suite requests the four original matches and 13 projections one
+byte at a time. Current upstream layouts do not execute through the L2S1 JIT
+stream runner, so the expected result is `backend_unavailable` with no rows,
+not 16 successful Loom stream matches. The TCP projection additionally
+requires the total input length and must reject streaming. Successful variable
+record incremental execution is covered separately by fuzz and
+`scripts/stream-input.py`.
 
 ```sh
 cargo build --locked --release -p loom-cli --features jit
@@ -132,8 +131,8 @@ production files before relying on a particular variant.
   The codeload tarball SHA-256 is
   `d905b6c0b4f54e65fbb754872cd599d0565663d2fb9a528544039642c678f5c4`.
   Upstream licenses each schema separately. The 20 entry schemas
-  declare CC0-1.0 except MCAP (Apache-2.0) and WAV
-  (BSD-3-Clause-Attribution). Consult each imported file's own
+  declare CC0-1.0 except WAV (BSD-3-Clause-Attribution). Consult each
+  imported file's own
   `meta.license` and notices. Upstream sources and generated parsers
   remain in the build directory during testing.
 - [package-lock.json](package-lock.json) pins the official

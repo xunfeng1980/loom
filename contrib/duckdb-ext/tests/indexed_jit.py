@@ -7,7 +7,7 @@
 #   "grpcio-tools>=1.60",
 # ]
 # ///
-"""Exercise explicit Indexed/Lance L2S1 JIT scans against native loom_scan."""
+"""Exercise explicit Indexed/Lance L2S1 JIT scans against HOST_NATIVE loom_scan."""
 
 import argparse
 import importlib
@@ -234,6 +234,10 @@ def run(connection, work, extension, physical):
     jit = jit_sql(LANE, projected_execution, ORIGINAL_SIDECAR)
     native_rows = connection.execute(f"SELECT id, score FROM {native} ORDER BY id").fetchall()
     assert native_rows == [(1, 10), (2, 20), (3, 30)], native_rows
+    native_explain = "\n".join(
+        str(row) for row in connection.execute("EXPLAIN " + f"SELECT * FROM {native}").fetchall()
+    )
+    assert "HOST_NATIVE" in native_explain and "L2S1_JIT" not in native_explain
     expected = connection.execute(
         f"SELECT score, id FROM {native} WHERE id > 1 ORDER BY id"
     ).fetchall()

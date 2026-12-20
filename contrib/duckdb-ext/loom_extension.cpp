@@ -1,7 +1,8 @@
 // loom_extension.cpp — Loom DuckDB extension
 //
 // Exports: loom_duckdb_cpp_init (via DUCKDB_CPP_EXTENSION_ENTRY macro)
-// Registers loom_plan, loom_compile, loom_query, loom_scan, loom_apply, the SQL service controls and optionally loom_apply_jit/loom_scan_jit.
+// Registers loom_plan, loom_compile, loom_query, loom_scan, the loom_apply/loom_apply_jit
+// L2S1 JIT aliases, JIT-only HTTP service controls and optionally loom_scan_jit.
 //
 // Verified Indexed plans stream projected windows into DuckDB vectors.
 // Bounded DecodeScan programs use the typed decoder path.
@@ -199,8 +200,7 @@ struct SidecarScanState : GlobalTableFunctionState {
     vector<column_t> columns;
     idx_t partitions;
     std::atomic<bool> jit_poisoned {false};
-    std::mutex jit_budget_mutex;
-    LoomRunLimits jit_remaining = ScanJitLimits();
+    std::mutex jit_call_mutex;
 
     idx_t MaxThreads() const override {
         return partitions;
@@ -567,7 +567,6 @@ static unique_ptr<GlobalTableFunctionState> SidecarInit(
     auto &bind = input.bind_data->Cast<SidecarBindData>();
     state->columns = input.column_ids;
     if (bind.jit) {
-        state->jit_remaining = bind.jit_limits;
         for (auto id : state->columns) {
             if (id == COLUMN_IDENTIFIER_ROW_ID) {
                 throw BinderException("loom_scan_jit does not support WITH ORDINALITY on filtered windows");
@@ -701,22 +700,6 @@ static string ScanJitProgressDetail(const LoomPublicationProgress &progress) {
            current(progress.current_window_output_known, progress.current_window_output_rows);
 }
 
-static void ChargeScanJitUsage(LoomRunLimits &remaining, const LoomIndexJitUsage &usage,
-                               const LoomPublicationProgress &progress) {
-    auto charge = [&](uint64_t &available, uint64_t used, const char *name) {
-        if (used > available) {
-            throw IOException("loom_scan_jit[limits/usage]: %s exceeds the remaining scan budget; %s",
-                              name, ScanJitProgressDetail(progress));
-        }
-        available -= used;
-    };
-    charge(remaining.max_steps, usage.steps, "steps");
-    charge(remaining.max_input_bytes, usage.input_bytes, "input bytes");
-    charge(remaining.max_output_cells, usage.output_cells, "output cells");
-    charge(remaining.max_output_bytes, usage.output_bytes, "output bytes");
-    charge(remaining.max_scratch_bytes, usage.scratch_bytes, "scratch bytes");
-}
-
 static void SidecarJitScan(ClientContext &, TableFunctionInput &data, DataChunk &output) {
     auto &state = data.global_state->Cast<SidecarScanState>();
     auto &local = data.local_state->Cast<SidecarLocalState>();
@@ -739,14 +722,14 @@ static void SidecarJitScan(ClientContext &, TableFunctionInput &data, DataChunk 
             OwnedScanJitResult result;
             LoomPublicationProgress progress {};
             {
-                std::lock_guard<std::mutex> guard(state.jit_budget_mutex);
+                std::lock_guard<std::mutex> guard(state.jit_call_mutex);
                 try {
                     if (state.jit_poisoned.load()) {
                         throw IOException("loom_scan_jit[execution/failed]: scan is poisoned");
                     }
                     LoomIndexJitUsage usage {};
                     auto rc = loom_index_read_jit_usage_progress(
-                        bind.decoded->index, local.pos, n, &state.jit_remaining, &result.array,
+                        bind.decoded->index, local.pos, n, &bind.jit_limits, &result.array,
                         &result.schema, &usage, &progress);
                     if (rc != 0) {
                         if (rc == 2) {
@@ -760,7 +743,6 @@ static void SidecarJitScan(ClientContext &, TableFunctionInput &data, DataChunk 
                         throw IOException("loom_scan_jit[execution/failed]: '%s' (code %d); %s",
                                           bind.file_path, rc, ScanJitProgressDetail(progress));
                     }
-                    ChargeScanJitUsage(state.jit_remaining, usage, progress);
                 } catch (...) {
                     state.jit_poisoned = true;
                     throw;
@@ -835,6 +817,8 @@ static void LoadInternal(ExtensionLoader &loader) {
         result["Function"] = "LOOM_SCAN";
         if (input.bind_data && input.bind_data->Cast<SidecarBindData>().decoded->decode) {
             result["Decoder"] = "LLVM JIT";
+        } else {
+            result["Backend"] = "HOST_NATIVE";
         }
         return result;
     };

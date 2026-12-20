@@ -2,8 +2,8 @@
 
 Write the layout in [sensor.ksy](../assets/program-distribution/kaitai/sensor.ksy)
 and the calculation in [analyze.sql](../assets/program-distribution/kaitai/analyze.sql).
-The developer CLI compiles both into a single Substrait plan. A device needs
-the plan, the runtime and the input bytes.
+The developer CLI compiles both into one canonical `substrait-l2core/1` plan.
+Execution needs only that plan, a JIT-enabled runtime and host-supplied bytes.
 
 ```sql
 SELECT count(*), avg(temperature), max(temperature)
@@ -14,7 +14,7 @@ WHERE temperature >= 20;
 Run these commands from the repository root. Use a fresh output path each time.
 
 ```sh
-cargo build --release --locked -p loom-cli
+cargo build --release --locked -p loom-cli --features jit
 export PATH="$PWD/target/release:$PATH"
 cd assets/program-distribution/kaitai
 loom compile analyze.sql --schema sensor.ksy -o analyze.substrait
@@ -26,7 +26,8 @@ The 46-byte [input](../assets/program-distribution/kaitai/packets.bin) starts
 with the bytes `LM` and a big-endian count of five. Each sample begins with
 a flag and a seven-bit station ID. A little-endian signed temperature follows,
 then an optional quality byte and a length-prefixed UTF-8 name. Three samples
-pass the filter. The result is `[[3,25.0,31]]` in SQL projection order.
+pass the filter. The result is `[[3,25.0,31]]` in SQL projection order when JIT
+supports the concrete layout; otherwise execution returns `backend_unavailable`.
 
 To see all fields, compile the schema on its own. To run the same SQL over
 a headerless sequence of signed 32-bit temperatures, change only the schema.
@@ -41,8 +42,9 @@ loom run simple.substrait --input ../sensor2.bin
 
 The second plan returns `[[3,25.0,31]]` and `[[4,33.0,50]]`.
 Rust applications can call
-`loom_sql::distribution::compile_with_schema(sql, ksy)` with two source
-strings. Load the bytes with `Program::load` and reuse the checked program.
+`loom_sql::distribution::compile_with_schema(sql, ksy)` with two source strings.
+Load the resulting bytes with `substrait_l2core::Program::load`; the producer
+itself does not execute or authorize the plan.
 
 ## How fields become columns
 
@@ -68,7 +70,7 @@ strings. Load the bytes with `Program::load` and reuse the checked program.
 Loom follows the [Kaitai Struct guide](https://doc.kaitai.io/user_guide.html)
 for the following bounded subset. The example is also checked against the
 output of the Kaitai Struct 0.11 JavaScript compiler and runtime in
-[the SQL integration tests](../contrib/sql-ext/tests/schema_sql.rs).
+[the conformance corpus](../conformance/kaitai/README.md).
 
 | Area | Supported subset |
 | --- | --- |
@@ -86,32 +88,26 @@ Every emitted record must advance the cursor. A partial record, an invalid
 field or an evaluation error aborts the whole run, even after valid rows.
 For `repeat: eos`, both `DecodeInput` and `RecordInput` require at least
 one complete element. An empty stream or a header with no following row
-fails, including for previously compiled record plans. A `repeat: expr`
-count of zero still yields no rows if the input is fully consumed.
+fails. A `repeat: expr` count of zero yields no rows if input is fully consumed.
 
 This profile excludes imports, recursive or parameterized types, computed
 endianness, arbitrary seeks and positioned instances, custom processing,
 dynamic nested arrays, and string or floating-point arithmetic in KSY.
-Use SQL for calculations on decoded floating-point columns. The
-[fixed and variable JIT tests](../contrib/sql-ext/tests/record_jit.rs) show
-native-supported forms; frontend and loader tests cover rejected combinations.
+Use SQL for calculations on decoded floating-point columns.
 
 ## Runtime and limits
 
 Single-column `repeat: eos` reads of `s1`, `u1`, `s2le` and `s4le` use
 `DecodeInput` when no data-dependent checks are needed. Adding a literal
 `if: true` or `valid: {expr: true}` to a plain read produces identical plan
-bytes. Compound expressions and range checks retain their grants and step
-costs. Loading an existing record plan preserves its encoding.
-The example aggregate on the simple layout runs on LLVM JIT and the host
-DuckDB adapter. Other layouts use the
-[`RecordInput` extension](../crates/loom-substrait-scan/scan.proto). Loading
-and structural validation accept the full documented layout profile; execution
-requires a backend that supports the concrete layout and query. Generic
-Substrait consumers need the same extension to decode the data.
+bytes. Compound expressions and range checks retain their verified operations
+and step costs. Other layouts use the
+[`RecordInput` extension](../crates/loom-substrait-scan/scan.proto). Both are
+`ReadRel::ExtensionTable` payloads inside the same L2S1 plan.
 
 The [fixed sensor example](../assets/program-distribution/kaitai/fixed.ksy)
-also runs on LLVM and the native DuckDB adapter. The
+packs a signed timestamp, unsigned device ID, signed temperature and unsigned
+humidity into 16 bytes. The
 [layout checker](../crates/loom-substrait-scan/src/record/fixed.rs)
 recognizes prefix-free EOF streams of signed and unsigned integers
 (1, 2, 4 or 8 bytes, either byte order). Unsized groups can nest.
@@ -121,36 +117,26 @@ upper bounds on the current value against integer constants.
 
 LLVM also handles [variable records](../assets/program-distribution/kaitai/variable.ksy)
 with raw byte fields sized by a literal or an earlier integer field. It
-checks the length, remaining bytes and text budget even if the SQL skips
-the payload. The SQL can use the integer fields. Queries reading the
-payload, more complex sizes, conditional fields and computed fields currently
-return `backend_unavailable`. See [streaming examples](program-distribution.md#stream-files-and-pipes)
-and the [20-format compatibility report](../conformance/kaitai/results.md)
-for the layouts tested.
+checks the length, remaining bytes and text budget even if SQL skips the
+payload. Queries reading the payload, more complex sizes, conditional fields
+and computed fields can return `backend_unavailable`. See the
+[20-format compatibility report](../conformance/kaitai/results.md) for tested
+layouts.
 
-The buffered fixed path checks the entire byte count and step budget before a
-native loop. Even hidden fields and records dropped by a SQL filter must
-pass validation. The [host commands](program-distribution.md#run-fixed-records-on-native-backends)
-show how to inspect support and compare the same plan on JIT and DuckDB native.
-
-The [runtime](../crates/loom-substrait-scan/src/record.rs) rechecks field
+Even hidden fields and records dropped by a SQL filter must pass validation.
+The [record reader](../crates/loom-substrait-scan/src/record.rs) rechecks field
 types, child spans, dependencies, nullability, expressions and the declared
-schema on load. It prepares typed field and expression nodes once. Each
-run starts with a fresh cursor and checks the supplied data. Only the
-host supplies the input. A record plan cannot
-request a path. `loom inspect` reports the header and row step costs.
-Every field and expression term counts, including skipped branches.
-Grants cover decoder expressions as well as SQL. For this example, even
-the unselected `tenths` instance requires `arithmetic`.
+schema on load. Each run starts with a fresh cursor and checks host-supplied
+data. A record plan cannot request a path. `loom inspect` reports static bounds;
+`loom run` applies fresh step, input, result-cell and materialization limits.
 
 | Resource | Limit |
 | --- | --- |
 | SQL and KSY source | 16 KiB each, one YAML document, no aliases, tags or duplicate keys |
-| Plan and buffered input | 64 KiB plan, 64 MiB input ceiling, 4,194,304 rows before tighter host limits |
-| Streamed input | Host byte and step limits across reads, 1 MiB per record by default, 64 MiB maximum per record |
+| Plan and buffered input | 64 KiB plan, 64 MiB physical input ceiling, 4,194,304 rows before tighter host limits |
 | Layout | 128 fields including hidden markers, 32 visible columns, 16 levels of group nesting on the wire |
 | Expressions | 128 terms each, stack depth 32, 1,024 terms across the layout |
 | Execution | Host step, result cell and materialization limits, plus a cumulative decoded text limit of at most 64 MiB |
 
-See [program distribution](program-distribution.md) for the ARM64 package,
-host policy and build commands.
+See [program distribution](program-distribution.md) for L2S1 packaging,
+inspection and Rust host examples.

@@ -11,10 +11,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 # `jit` enables L2S1 LLVM execution. The DuckDB sidecar extension builds with
 # `--no-default-features` so its staticlib carries no LLVM symbols.
 default = ["jit"]
-jit = ["dep:melior", "substrait-l2core/jit"]
-# Experimental physical MLIR is isolated from production JIT. The LLVM/MLIR 22
-# ExecutionEngine route is explicitly unsupported; see jit::physical::UNSUPPORTED.
-physical = ["jit"]
+jit = ["substrait-l2core/jit"]
 
 [dependencies]
 constant_time_eq = "=0.4.2"
@@ -42,7 +39,6 @@ ron           = { workspace = true }
 serde         = { workspace = true }
 serde_json    = { workspace = true }
 fnv           = { workspace = true }
-melior        = { version = "=0.27.0", optional = true }
 
 [build-dependencies]
 cbindgen = { workspace = true }

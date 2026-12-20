@@ -1,4 +1,4 @@
-//! A read-only SELECT pipeline. No SQL is handed to a database.
+//! Produce a read-only SELECT pipeline in the canonical L2S1 representation.
 use crate::{decode, expr::*};
 use anyhow::{bail, ensure, Context, Result};
 use sqlparser::{ast::*, dialect::AnsiDialect, parser::Parser, tokenizer::Tokenizer};
@@ -769,7 +769,7 @@ fn build_inner(
     let mut plan = Plan {
         version: Some(pb::Version {
             minor_number: 110,
-            producer: "loom-sql".into(),
+            producer: "substrait-l2core/1".into(),
             ..Default::default()
         }),
         execution_behavior: Some(pb::ExecutionBehavior {

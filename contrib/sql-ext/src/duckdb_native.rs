@@ -4,13 +4,12 @@
 mod bridge;
 
 use crate::{
-    distribution::Decoder,
     value::{argument, index},
     Backend, Execution, Limits, Query,
 };
 use anyhow::{bail, ensure, Context, Result};
 pub(crate) use bridge::Vector;
-use loom_substrait_scan::{program::Op, record::FixedLayout};
+use loom_substrait_scan::{program::Op, record::FixedLayout, PortableInput as Decoder};
 use substrait_prost::{
     expression::{literal::LiteralType as L, RexType as X},
     r#type::Kind,

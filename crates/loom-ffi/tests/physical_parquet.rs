@@ -1,4 +1,4 @@
-//! Raw Parquet bytes are read through the typed Indexed C ABI.
+//! Raw Parquet bytes are read through the HOST_NATIVE Indexed oracle C ABI.
 use std::ffi::{c_void, CString};
 use std::io::Write;
 use std::sync::Arc;

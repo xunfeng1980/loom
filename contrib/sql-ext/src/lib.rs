@@ -1,4 +1,5 @@
-//! SQL compilation is optional. Distributed programs pass a second, closed runtime profile.
+//! SQL/Kaitai producers and internal L2S1 JIT lowering. Public execution is
+//! owned by `substrait-l2core`; this crate contains no separate program profile.
 #[cfg(feature = "frontend")]
 mod decode;
 pub mod distribution;
@@ -14,6 +15,9 @@ mod frontend;
 mod jit;
 #[cfg(feature = "jit")]
 pub use jit::{DecodeKernel, ScalarKernel};
+#[cfg(feature = "jit")]
+#[doc(hidden)]
+pub use jit::{DirectKernel, DirectStream};
 mod runtime;
 mod value;
 pub use value::Cell;
@@ -55,8 +59,8 @@ pub struct Execution {
 
 pub struct Query<'a> {
     checked: std::sync::Arc<loom_substrait_scan::ValidatedPlan>,
-    // Only portable programs have a pre-verified anonymous input.
-    decoder: Option<&'a distribution::Decoder>,
+    decoder: Option<&'a loom_substrait_scan::PortableInput>,
+    indexed: Option<&'a loom_ir_core::indexed::Plan>,
     #[cfg(feature = "jit")]
     kernel: Option<&'a jit::Kernel>,
     #[cfg(feature = "duckdb-native")]
@@ -64,6 +68,253 @@ pub struct Query<'a> {
     input: Option<&'a [u8]>,
 }
 
+impl<'a> Query<'a> {
+    #[doc(hidden)]
+    pub fn from_checked(
+        checked: std::sync::Arc<loom_substrait_scan::ValidatedPlan>,
+        decoder: Option<&'a loom_substrait_scan::PortableInput>,
+        input: Option<&'a [u8]>,
+    ) -> Self {
+        Self {
+            checked,
+            decoder,
+            indexed: None,
+            #[cfg(feature = "jit")]
+            kernel: None,
+            #[cfg(feature = "duckdb-native")]
+            native: None,
+            input,
+        }
+    }
+
+    #[cfg(feature = "jit")]
+    #[doc(hidden)]
+    pub fn with_indexed(mut self, indexed: Option<&'a loom_ir_core::indexed::Plan>) -> Self {
+        self.indexed = indexed;
+        self
+    }
+
+    #[cfg(feature = "jit")]
+    #[doc(hidden)]
+    pub fn with_kernel(mut self, kernel: Option<&'a DirectKernel>) -> Self {
+        self.kernel = kernel.map(|kernel| &kernel.inner);
+        self
+    }
+
+    #[cfg(feature = "jit")]
+    #[doc(hidden)]
+    pub fn prepare_jit(&self) -> Result<Option<DirectKernel>> {
+        match jit::preflight(self) {
+            Ok(kernel) => Ok(Some(DirectKernel { inner: kernel })),
+            Err(error) if error.is::<jit::Unsupported>() => {
+                jit::preflight_fixed_sum(self)?;
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+}
+
+#[doc(hidden)]
+pub fn indexed_columns(checked: &loom_substrait_scan::ValidatedPlan) -> Result<Vec<usize>> {
+    fn expression(
+        expr: &substrait_prost::Expression,
+        columns: &[Option<usize>],
+        required: &mut [bool],
+    ) -> Result<()> {
+        use substrait_prost::expression::RexType;
+        match expr.rex_type.as_ref().context("missing expression")? {
+            RexType::Literal(_) => Ok(()),
+            RexType::Selection(_) => {
+                let field = value::index(expr)?;
+                if let Some(source) = columns.get(field).copied().flatten() {
+                    *required
+                        .get_mut(source)
+                        .context("Indexed field out of range")? = true;
+                }
+                Ok(())
+            }
+            RexType::Cast(cast) => expression(
+                cast.input.as_deref().context("missing cast input")?,
+                columns,
+                required,
+            ),
+            RexType::IfThen(if_then) => {
+                expression(
+                    if_then.r#else.as_deref().context("missing ELSE")?,
+                    columns,
+                    required,
+                )?;
+                for branch in &if_then.ifs {
+                    expression(
+                        branch.r#if.as_ref().context("missing IF")?,
+                        columns,
+                        required,
+                    )?;
+                    expression(
+                        branch.then.as_ref().context("missing THEN")?,
+                        columns,
+                        required,
+                    )?;
+                }
+                Ok(())
+            }
+            RexType::ScalarFunction(function) => {
+                for argument in &function.arguments {
+                    expression(value::argument(argument)?, columns, required)?;
+                }
+                Ok(())
+            }
+            _ => bail!("unsupported Indexed expression"),
+        }
+    }
+
+    fn relation(
+        rel: &substrait_prost::Rel,
+        required: &mut Vec<bool>,
+    ) -> Result<Vec<Option<usize>>> {
+        match rel.rel_type.as_ref().context("missing Indexed relation")? {
+            RelType::Read(read) => {
+                let width = read
+                    .base_schema
+                    .as_ref()
+                    .and_then(|schema| schema.r#struct.as_ref())
+                    .context("missing Indexed schema")?
+                    .types
+                    .len();
+                if required.is_empty() {
+                    *required = vec![false; width];
+                }
+                ensure!(required.len() == width, "Indexed schema width changed");
+                Ok((0..width).map(Some).collect())
+            }
+            RelType::Filter(filter) => {
+                let columns = relation(
+                    filter.input.as_deref().context("missing filter input")?,
+                    required,
+                )?;
+                expression(
+                    filter
+                        .condition
+                        .as_deref()
+                        .context("missing filter condition")?,
+                    &columns,
+                    required,
+                )?;
+                Ok(columns)
+            }
+            RelType::Project(project) => {
+                let columns = relation(
+                    project.input.as_deref().context("missing project input")?,
+                    required,
+                )?;
+                let input_width = i32::try_from(columns.len())?;
+                let expression_count = i32::try_from(project.expressions.len())?;
+                let end = input_width
+                    .checked_add(expression_count)
+                    .context("project width overflow")?;
+                let Some(substrait_prost::rel_common::EmitKind::Emit(emit)) = project
+                    .common
+                    .as_ref()
+                    .and_then(|common| common.emit_kind.as_ref())
+                else {
+                    bail!("Indexed projection requires an explicit outputMapping")
+                };
+                ensure!(
+                    emit.output_mapping.iter().copied().eq(input_width..end),
+                    "unsupported Indexed projection mapping"
+                );
+                for expr in &project.expressions {
+                    expression(expr, &columns, required)?;
+                }
+                Ok(vec![None; project.expressions.len()])
+            }
+            _ => bail!("Indexed JIT supports only ReadRel, FilterRel and ProjectRel"),
+        }
+    }
+
+    let mut required = vec![];
+    let output = relation(
+        checked
+            .root()
+            .input
+            .as_ref()
+            .context("missing Indexed root")?,
+        &mut required,
+    )?;
+    for source in output.into_iter().flatten() {
+        *required
+            .get_mut(source)
+            .context("Indexed field out of range")? = true;
+    }
+    Ok(required
+        .into_iter()
+        .enumerate()
+        .filter_map(|(field, required)| required.then_some(field))
+        .collect())
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct StreamOptions {
+    pub chunk_bytes: usize,
+    pub max_record_bytes: usize,
+    pub max_input_bytes: u64,
+    /// Reserved for the versioned stream API. JIT currently supports only
+    /// windowless streams, so setting this option fails during preflight.
+    pub window_rows: Option<usize>,
+}
+
+impl Default for StreamOptions {
+    fn default() -> Self {
+        Self {
+            chunk_bytes: 64 * 1024,
+            max_record_bytes: 1 << 20,
+            max_input_bytes: 64 << 20,
+            window_rows: None,
+        }
+    }
+}
+
+impl StreamOptions {
+    #[cfg(feature = "jit")]
+    fn check(&self) -> Result<()> {
+        ensure!(
+            (1..=16 << 20).contains(&self.chunk_bytes),
+            "invalid stream chunk size"
+        );
+        ensure!(
+            (1..=64 << 20).contains(&self.max_record_bytes),
+            "invalid stream record byte limit"
+        );
+        ensure!(self.window_rows != Some(0), "window size must be positive");
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+pub struct Window {
+    pub window_id: u64,
+    pub first: u64,
+    pub last: u64,
+    pub execution: Execution,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StreamEnd {
+    pub window_count: u64,
+    pub source_rows: u64,
+}
+
+#[derive(Debug)]
+pub enum StreamEvent {
+    Window(Window),
+    End(StreamEnd),
+}
+
+/// Internal checked-plan constructor for host adapters and direct-runtime
+/// tests. Public producers should use `distribution` and execute through
+/// `substrait-l2core` rather than treating this as a second program profile.
+#[doc(hidden)]
 #[cfg(feature = "frontend")]
 pub fn compile<'a>(sql: &str, input: Option<&'a [u8]>) -> Result<Query<'a>> {
     ensure!(
@@ -80,6 +331,7 @@ pub fn compile<'a>(sql: &str, input: Option<&'a [u8]>) -> Result<Query<'a>> {
     Ok(Query {
         checked: checked.into(),
         decoder: None,
+        indexed: None,
         #[cfg(feature = "jit")]
         kernel: None,
         #[cfg(feature = "duckdb-native")]
@@ -162,11 +414,13 @@ impl Query<'_> {
     /// Automatic selection accepts only a supported JIT plan. Interpreter
     /// requests and unsupported automatic execution fail without a fallback.
     pub fn run(&self, backend: Backend, limits: &Limits) -> Result<Execution> {
-        self.checked
-            .authorize_buffer(self.input.is_some())
-            .map_err(anyhow::Error::msg)?;
+        if self.indexed.is_none() {
+            self.checked
+                .authorize_buffer(self.input.is_some())
+                .map_err(anyhow::Error::msg)?;
+        }
         if let (Some(decoder), Some(data)) = (self.decoder, self.input) {
-            distribution::check_len(decoder, data.len(), backend, limits)?;
+            check_input_len(decoder, data.len(), backend, limits)?;
         }
         let result = self.dispatch(backend, limits)?;
         ensure!(
@@ -223,6 +477,41 @@ impl Query<'_> {
     pub fn execute_with(&self, limits: &Limits) -> Result<Vec<Vec<Cell>>> {
         Ok(self.run(Backend::Auto, limits)?.rows)
     }
+}
+
+fn check_input_len(
+    decoder: &loom_substrait_scan::PortableInput,
+    len: usize,
+    backend: Backend,
+    limits: &Limits,
+) -> Result<()> {
+    use loom_substrait_scan::PortableInput;
+    let row_limit = match decoder {
+        PortableInput::Record(record) => record
+            .fixed_layout()
+            .map_or_else(|| decoder.max_rows(), |layout| layout.max_rows()),
+        PortableInput::Fold(_) => decoder.max_rows(),
+    };
+    let row_limit = if backend == Backend::DuckDb {
+        row_limit.min(loom_substrait_scan::duckdb::MAX_BUFFER_ROWS)
+    } else {
+        row_limit
+    };
+    match decoder {
+        PortableInput::Fold(input) => {
+            let rows = input.rows_for_len(len).map_err(anyhow::Error::msg)?;
+            ensure!(rows <= limits.max_steps, "step budget exceeded");
+            ensure!(rows <= row_limit, "decoded input row limit exceeded");
+        }
+        PortableInput::Record(input) => {
+            ensure!(len <= input.max_bytes(), "record input exceeds byte budget");
+            ensure!(
+                input.step_cost().0 <= limits.max_steps,
+                "step budget exceeded"
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Per execution, shared across both sides of joins and nested CTEs.

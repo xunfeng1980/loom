@@ -1,1 +1,0 @@
-Extract one sensor workflow request. Copy the resource, byte count, rule and target exactly, even when a request might be denied. Use any_negative if either reading below zero should raise an alert. Use both_negative if both must be below zero. Return only JSON. Never call tools.

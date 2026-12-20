@@ -1,5 +1,4 @@
-//! One task per pipe. Input is eight snapshot bytes followed by one canonical
-//! Substrait L2S1 plan through EOF. No names, URLs, access tokens or host policy.
+//! Local evaluation for the host-checked sensor report example.
 use serde::{Deserialize, Serialize};
 use substrait_l2core::{
     builder,
@@ -10,11 +9,10 @@ use substrait_l2core::{
         ReadRel, Rel,
     },
     record::{record_field, record_input, RecordField, RecordInput},
-    Cell, HostCatalog, Program as L2Program, RunLimits, MAX_PLAN_BYTES,
+    Cell, HostCatalog, Program as L2Program, RunLimits,
 };
 
 pub const SIZE: usize = 8;
-pub const MAX_FRAME: usize = SIZE + MAX_PLAN_BYTES;
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
@@ -149,87 +147,6 @@ pub fn evaluate(program: &Program, data: &[u8; SIZE]) -> Check<Status> {
     }
 }
 
-pub fn request(program: &Program, data: &[u8; SIZE]) -> Check<Vec<u8>> {
-    let bytes = program.0.encoded();
-    if bytes.len() > MAX_FRAME - SIZE {
-        return Err("sandbox_size");
-    }
-    let mut frame = data.to_vec();
-    frame.extend(bytes);
-    Ok(frame)
-}
-
-pub fn process(frame: &[u8]) -> Check<u8> {
-    if !(SIZE..=MAX_FRAME).contains(&frame.len()) {
-        return Err("sandbox_size");
-    }
-    let (data, plan) = frame.split_at(SIZE);
-    let program = Program::load(plan).map_err(|_| "sandbox_ir")?;
-    verify(&program, u64::MAX, 1)?;
-    match evaluate(&program, data.try_into().unwrap()) {
-        Ok(Status::Ok) => Ok(b'O'),
-        Ok(Status::Alert) => Ok(b'A'),
-        Err("output_status") => Ok(b'V'),
-        Err("output_shape") => Ok(b'S'),
-        Err(_) => Ok(b'E'),
-    }
-}
-
-/// Require an exact reply, including EOF, before considering any release.
-pub fn response(bytes: &[u8]) -> Check<Status> {
-    match bytes {
-        b"O" => Ok(Status::Ok),
-        b"A" => Ok(Status::Alert),
-        b"V" => Err("output_status"),
-        b"S" => Err("output_shape"),
-        b"E" => Err("ir_execution"),
-        _ => Err("sandbox_protocol"),
-    }
-}
-
-/// Docker must start the executable before we can prohibit open and exec.
-/// Install on this single thread before reading any bytes. No thread creation
-/// or other program execution is permitted after this point.
-#[cfg(target_os = "linux")]
-pub fn lock_down() -> Result<(), Box<dyn std::error::Error>> {
-    use seccompiler::{BpfProgram, SeccompAction, SeccompFilter};
-    let allowed = [
-        libc::SYS_read,
-        libc::SYS_readv,
-        libc::SYS_write,
-        libc::SYS_writev,
-        libc::SYS_exit,
-        libc::SYS_exit_group,
-        libc::SYS_close,
-        libc::SYS_brk,
-        libc::SYS_mmap,
-        libc::SYS_munmap,
-        libc::SYS_mremap,
-        libc::SYS_madvise,
-        libc::SYS_futex,
-        libc::SYS_getrandom,
-        libc::SYS_clock_gettime,
-        libc::SYS_rt_sigreturn,
-        libc::SYS_sigaltstack,
-        libc::SYS_rt_sigprocmask,
-        libc::SYS_rt_sigaction,
-    ];
-    let filter: BpfProgram = SeccompFilter::new(
-        allowed.into_iter().map(|nr| (nr, vec![])).collect(),
-        SeccompAction::Errno(libc::EPERM as u32),
-        SeccompAction::Allow,
-        std::env::consts::ARCH.try_into()?,
-    )?
-    .try_into()?;
-    seccompiler::apply_filter(&filter)?;
-    Ok(())
-}
-
-#[cfg(not(target_os = "linux"))]
-pub fn lock_down() -> Result<(), Box<dyn std::error::Error>> {
-    Err("the isolated worker requires Linux".into())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -260,7 +177,7 @@ mod tests {
     }
 
     #[test]
-    fn one_program_one_reply() {
+    fn local_evaluation() {
         let program = fixture();
         assert!(program
             .content_hash()
@@ -271,20 +188,10 @@ mod tests {
         assert_eq!(verify(&program, 0, 1), Err("compute_budget"));
         assert_eq!(verify(&program, 100, 0), Err("compute_budget"));
 
-        let mut frame = request(&program, &[0; SIZE]).unwrap();
-        assert_eq!(&frame[..SIZE], &[0; SIZE]);
-        assert_eq!(&frame[SIZE..], FIXTURE);
-        assert_eq!(process(&frame), Ok(b'E'));
-        frame[7] = 0x80;
-        assert_eq!(process(&frame), Ok(b'E'));
-
-        let mut old_frame = [0; SIZE].to_vec();
-        old_frame.extend_from_slice(b"L2IR\x01\x00");
-        assert_eq!(process(&old_frame), Err("sandbox_ir"));
-        frame.push(0);
-        assert_eq!(process(&frame), Err("sandbox_ir"));
-        assert!(process(&frame[..7]).is_err());
-        assert!(process(&vec![0; MAX_FRAME + 1]).is_err());
+        let mut negative = [0; SIZE];
+        negative[7] = 0x80;
+        assert_eq!(evaluate(&program, &[0; SIZE]), Err("ir_execution"));
+        assert_eq!(evaluate(&program, &negative), Err("ir_execution"));
 
         let mut wide = sensor_layout();
         wide.row.push(RecordField {
@@ -294,10 +201,6 @@ mod tests {
         });
         let wide = Program::load(&replace_input(&wide)).unwrap();
         assert_eq!(verify(&wide, 100, 1), Err("ir_input"));
-        assert_eq!(
-            process(&request(&wide, &[0; SIZE]).unwrap()),
-            Err("ir_input")
-        );
 
         let mut invalid_status = FIXTURE.to_vec();
         let offset = invalid_status
@@ -305,14 +208,9 @@ mod tests {
             .position(|bytes| bytes == b"ALERT")
             .unwrap();
         invalid_status[offset..offset + 5].copy_from_slice(b"BAD!!");
-        let mut negative = [0; SIZE];
-        negative[7] = 0x80;
         assert_eq!(
             evaluate(&Program::load(&invalid_status).unwrap(), &negative),
             Err("ir_execution")
         );
-        for bytes in [b"".as_slice(), b"?", b"AA", b"O\n", b"Asecret"] {
-            assert_eq!(response(bytes), Err("sandbox_protocol"));
-        }
     }
 }

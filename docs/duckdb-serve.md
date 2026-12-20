@@ -1,25 +1,26 @@
 # Serve a Loom scalar function from DuckDB
 
 A DuckDB connection can publish a verified `BIGINT → BIGINT` function to
-local HTTP clients. Registration loads the same [Substrait ExtendedExpression subset](duckdb-udf.md)
-as `loom_apply`. A JIT-enabled build selects `loom_apply_jit`'s compiled plan.
-HTTP requests reuse the published plan directly on DuckDB vectors. They
+local HTTP clients. Registration normalizes the same [Substrait ExtendedExpression subset](duckdb-udf.md)
+as `loom_apply` to L2S1 and compiles it through the `LOOM_L2S1_JIT` backend.
+HTTP requests reuse the published JIT plan directly on DuckDB vectors. They
 never open a database connection, prepare SQL or reread the program.
 
 ## Try the four SQL calls
 
-From the repository root, build with Rust, CMake and a C++17 compiler.
+From the repository root, build with Rust, CMake, a C++17 compiler and LLVM 22.
 Start an interactive DuckDB v1.5.3 session and leave it open. Use a trusted
 extension binary when enabling unsigned extension loading.
 
 ```sh
-cmake -S contrib/duckdb-ext -B contrib/duckdb-ext/build -DCMAKE_BUILD_TYPE=Release
-cmake --build contrib/duckdb-ext/build --parallel 2
+cmake -S contrib/duckdb-ext -B target/udf-jit -DCMAKE_BUILD_TYPE=Release \
+  -DLOOM_UDF_JIT=ON -DLOOM_LLVM_CONFIG="$(command -v llvm-config)"
+cmake --build target/udf-jit --parallel 2
 duckdb -no-init -unsigned -line
 ```
 
 ```sql
-LOAD 'contrib/duckdb-ext/build/loom.duckdb_extension';
+LOAD 'target/udf-jit/loom.duckdb_extension';
 CALL loom_register('score', 'assets/udf/clip.substrait');
 CALL loom_serve('127.0.0.1', 8080);
 CALL loom_services();
@@ -52,7 +53,11 @@ CALL loom_stop();
 
 | name | backend | running | port | calls |
 | --- | --- | --- | ---: | ---: |
-| score | vector | true | 8080 | 1 |
+| score | LOOM_L2S1_JIT | true | 8080 | 1 |
+
+A build without `LOOM_UDF_JIT` rejects `loom_register` and `loom_serve` with
+`backend_unavailable: LOOM_L2S1_JIT is required`. It cannot publish an HTTP
+invoke route or execute a scalar vector loop.
 
 ## Ownership and limits
 
@@ -86,14 +91,15 @@ CALL loom_stop();
 ## Reproduce the local checks
 
 ```sh
-python3 scripts/duckdb-serve.py --samples 100
-# After building target/udf-jit as described in duckdb-udf.md
+python3 scripts/duckdb-serve.py
+# After building target/udf-jit as described above
 python3 scripts/duckdb-serve.py --jit --samples 100
 ```
 
-The runner defaults to an OS-assigned port. It starts a real DuckDB CLI
-process, authenticates over HTTP, checks results and error paths, registers
-a second function while serving, stops with an incomplete request, restarts
-on the same port, then drops the owning connection without exiting the
-process. The optional timings include Python, JSON, loopback TCP connection
-setup and the HTTP response for four values.
+The default run checks no-JIT `backend_unavailable` errors. The JIT run starts
+a real DuckDB CLI process, authenticates over HTTP, checks results and error
+paths, registers a second function while serving, stops with an incomplete
+request, restarts on the same port, then drops the owning connection without
+exiting the process. Both modes accept `--extension PATH` for an independent
+build. The runner defaults to an OS-assigned port. Optional timings include
+Python, JSON, loopback TCP connection setup and the HTTP response for four values.

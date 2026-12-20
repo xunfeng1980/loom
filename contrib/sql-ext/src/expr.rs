@@ -1,4 +1,4 @@
-//! Bind expressions by column ordinal. Never pass SQL names to an executor.
+//! Bind producer expressions by column ordinal, never by SQL name.
 use anyhow::{bail, ensure, Context, Result};
 use sqlparser::ast::{
     BinaryOperator as Op, CastKind, DataType, ExactNumberInfo, Expr, Function, FunctionArg,

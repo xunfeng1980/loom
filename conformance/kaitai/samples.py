@@ -77,29 +77,6 @@ def gguf():
     return (header + tensor).ljust(64, b"\0") + pack("<ff", 1.5, -2.0) + bytes(24)
 
 
-def mcap():
-    magic = b"\x89MCAP0\r\n"
-
-    def record(op, data):
-        return pack("<BQ", op, len(data)) + data
-
-    def text(value):
-        return pack("<I", len(value)) + value
-
-    header = record(1, text(b"") + text(b"loom"))
-    channel = record(4, pack("<HH", 1, 0) + text(b"test") + text(b"json") + bytes(4))
-    message = record(5, pack("<HIQQ", 1, 1, 100, 99) + b'{"x":42}')
-    return (
-        magic
-        + header
-        + channel
-        + message
-        + record(15, bytes(4))
-        + record(2, bytes(20))
-        + magic
-    )
-
-
 def samples():
     # ELF64 x86-64 relocatable object with the reserved null section only.
     elf = pack(
@@ -155,7 +132,6 @@ def samples():
         "msgpack": b"\x81\xa1x\x2a",
         "gguf": gguf(),
         "shapefile_index": shx,
-        "mcap": mcap(),
         "glibc_utmp": utmp,
     }
 

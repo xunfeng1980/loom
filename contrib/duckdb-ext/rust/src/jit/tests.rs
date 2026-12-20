@@ -1,7 +1,7 @@
 use super::*;
 use crate::audit::loom_duckdb_audit;
 use loom_ffi::ffi::{loom_free_bytes, loom_free_cstr};
-use loom_substrait_scan::validate_portable_plan;
+use loom_substrait_scan::validate_plan;
 use serde_json::{json, Value};
 use std::{ffi::CStr, ptr};
 
@@ -86,7 +86,7 @@ fn normalized_wire(plan: &[u8]) -> Plan {
 
 fn normalized(plan: &[u8]) -> Plan {
     let decoded = normalized_wire(plan);
-    validate_portable_plan(plan).unwrap();
+    validate_plan(plan, 0).unwrap();
     decoded
 }
 

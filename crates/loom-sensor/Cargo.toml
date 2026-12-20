@@ -2,7 +2,7 @@
 name = "loom-sensor"
 version = "0.1.0"
 edition = "2021"
-description = "Single-use Substrait L2S1 sensor worker for the Loom isolation experiment"
+description = "Local Substrait L2S1 sensor report evaluation"
 
 [dependencies]
 serde = { workspace = true }
@@ -10,7 +10,3 @@ substrait-l2core = { path = "../substrait-l2core", default-features = false }
 
 [dev-dependencies]
 prost = "0.14"
-
-[target.'cfg(target_os = "linux")'.dependencies]
-libc = "0.2"
-seccompiler = "=0.5.0"

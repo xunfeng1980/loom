@@ -163,7 +163,7 @@ fn auto_rejects_other_verified_plans_without_fallback() {
         let q = compile(sql, None).unwrap();
         assert!(q.run(Backend::Jit, &Limits::default()).is_err());
         let error = q.run(Backend::Auto, &Limits::default()).unwrap_err();
-        assert!(error.to_string().contains("backend_unavailable"));
+        assert!(error.to_string().contains("backend_unavailable"), "{error}");
         let error = q.run(Backend::Interpreter, &Limits::default()).unwrap_err();
         assert!(error.to_string().contains("backend_unavailable"));
     }

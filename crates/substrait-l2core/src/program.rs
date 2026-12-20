@@ -1,21 +1,21 @@
-#[cfg(feature = "jit")]
-use crate::scalar;
-use crate::{builder::PORTABLE_PRODUCER, Error, Result, Stage};
-use loom_ir_core::execution::StaticBounds;
-pub use loom_sql::distribution::{StreamEnd, StreamOptions};
-use loom_sql::{
-    distribution::{
-        fallibility::Fallibility, HostPolicy, InputStream as PortableInputStream,
-        Program as PortableProgram, Requirements, StreamEvent as PortableStreamEvent,
-    },
-    Backend as PortableBackend, Cell, Limits,
+use crate::{
+    analysis::{Analysis, Fallibility, HostPolicy, Requirements},
+    Error, Result, Stage,
 };
+use loom_ir_core::execution::StaticBounds;
+#[cfg(feature = "jit")]
+use loom_sql::{Backend as SqlBackend, DirectKernel, DirectStream, Query};
+use loom_sql::{Cell, Limits};
+pub use loom_sql::{StreamEnd, StreamOptions};
 use loom_substrait_scan::{
     program::{self, Op},
     record::{self, RecordInput},
-    PortableInput,
+    PortableInput as PhysicalDecoder,
 };
 use prost::Message;
+use std::sync::Arc;
+#[cfg(feature = "jit")]
+use std::sync::OnceLock;
 use std::{collections::BTreeMap, fs::File, io::Read, path::PathBuf};
 use substrait_prost::{
     plan_rel,
@@ -39,19 +39,21 @@ pub enum Backend {
 }
 
 impl Backend {
-    fn portable(self) -> PortableBackend {
+    #[cfg(feature = "jit")]
+    fn sql(self) -> SqlBackend {
         match self {
-            Self::Interpreter => PortableBackend::Interpreter,
-            Self::Jit => PortableBackend::Jit,
-            Self::Auto => PortableBackend::Auto,
+            Self::Interpreter => SqlBackend::Interpreter,
+            Self::Jit => SqlBackend::Jit,
+            Self::Auto => SqlBackend::Auto,
         }
     }
 
-    fn from_portable(backend: PortableBackend) -> Self {
+    #[cfg(feature = "jit")]
+    fn from_sql(backend: SqlBackend) -> Self {
         match backend {
-            PortableBackend::Interpreter => Self::Interpreter,
-            PortableBackend::Jit => Self::Jit,
-            PortableBackend::Auto => Self::Auto,
+            SqlBackend::Interpreter => Self::Interpreter,
+            SqlBackend::Jit => Self::Jit,
+            SqlBackend::Auto => Self::Auto,
             _ => unreachable!("L2S1 does not select external database backends"),
         }
     }
@@ -67,8 +69,46 @@ pub struct Execution {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ExecutionUsage {
     pub steps: usize,
+    pub input_bytes: usize,
     pub output_cells: usize,
     pub output_bytes: usize,
+    pub scratch_bytes: usize,
+}
+
+impl ExecutionUsage {
+    fn accumulate(&mut self, other: Self) -> Result<()> {
+        fn add(left: &mut usize, value: usize) -> Result<()> {
+            *left = left.checked_add(value).ok_or_else(|| {
+                Error::new(
+                    Stage::ResourceLimit,
+                    "usage_overflow",
+                    "cumulative usage overflow",
+                )
+            })?;
+            Ok(())
+        }
+        add(&mut self.steps, other.steps)?;
+        add(&mut self.input_bytes, other.input_bytes)?;
+        add(&mut self.output_cells, other.output_cells)?;
+        add(&mut self.output_bytes, other.output_bytes)?;
+        add(&mut self.scratch_bytes, other.scratch_bytes)
+    }
+}
+
+#[derive(Debug)]
+pub struct IndexedWindow {
+    pub offset: u64,
+    pub count: u64,
+    pub execution: Execution,
+    pub usage: ExecutionUsage,
+}
+
+pub struct IndexedWindowSession<'a> {
+    bound: &'a BoundProgram<'a>,
+    remaining: RunLimits,
+    usage: ExecutionUsage,
+    progress: crate::PublicationProgress,
+    failed: bool,
 }
 
 #[derive(Debug)]
@@ -86,7 +126,10 @@ pub enum StreamEvent {
 }
 
 pub struct InputStream<'a> {
-    inner: PortableInputStream<'a>,
+    #[cfg(feature = "jit")]
+    inner: DirectStream<'a>,
+    #[cfg(not(feature = "jit"))]
+    _unavailable: std::marker::PhantomData<&'a ()>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -118,7 +161,39 @@ impl Default for RunLimits {
 }
 
 impl RunLimits {
-    fn portable(self) -> Limits {
+    fn charge(&mut self, usage: ExecutionUsage) -> Result<()> {
+        fn take(left: &mut usize, used: usize, code: &'static str) -> Result<()> {
+            *left = left.checked_sub(used).ok_or_else(|| {
+                Error::new(
+                    Stage::ResourceLimit,
+                    code,
+                    "cumulative window budget exceeded",
+                )
+            })?;
+            Ok(())
+        }
+        take(&mut self.max_steps, usage.steps, "step_budget")?;
+        take(&mut self.max_input_bytes, usage.input_bytes, "input_budget")?;
+        take(
+            &mut self.max_output_cells,
+            usage.output_cells,
+            "output_cell_budget",
+        )?;
+        take(
+            &mut self.max_output_bytes,
+            usage.output_bytes,
+            "output_byte_budget",
+        )?;
+        take(
+            &mut self.max_scratch_bytes,
+            usage.scratch_bytes,
+            "scratch_budget",
+        )?;
+        Ok(())
+    }
+
+    #[cfg(feature = "jit")]
+    fn sql(self) -> Limits {
         Limits {
             max_steps: self.max_steps,
             max_groups: self.max_output_cells,
@@ -140,15 +215,15 @@ struct InputStats {
 }
 
 impl InputStats {
-    fn portable(input: &PortableInput) -> Self {
+    fn input(input: &PhysicalDecoder) -> Self {
         match input {
-            PortableInput::Fold(input) => Self {
+            PhysicalDecoder::Fold(input) => Self {
                 max_bytes: input.max_bytes(),
                 max_rows: input.max_rows(),
                 header_steps: 0,
                 row_steps: 1,
             },
-            PortableInput::Record(input) => {
+            PhysicalDecoder::Record(input) => {
                 let (header_steps, row_steps) = input.step_cost();
                 Self {
                     max_bytes: input.max_bytes(),
@@ -326,6 +401,7 @@ fn input_budget(detail: &'static str) -> Error {
 #[derive(Clone, Debug, Default)]
 pub struct HostCatalog {
     anonymous: Option<Vec<u8>>,
+    indexed: Option<crate::IndexedInput>,
     tables: BTreeMap<Vec<String>, PhysicalInput>,
     local_files: BTreeMap<String, LocalFile>,
 }
@@ -346,6 +422,19 @@ impl HostCatalog {
 
     pub fn clear_input(&mut self) {
         self.anonymous = None;
+    }
+
+    pub fn with_indexed(mut self, input: crate::IndexedInput) -> Self {
+        self.indexed = Some(input);
+        self
+    }
+
+    pub fn set_indexed(&mut self, input: crate::IndexedInput) {
+        self.indexed = Some(input);
+    }
+
+    pub fn clear_indexed(&mut self) {
+        self.indexed = None;
     }
 
     pub fn insert(
@@ -387,6 +476,7 @@ impl HostCatalog {
 enum Source {
     Values(InputStats),
     Anonymous,
+    Indexed,
     Named(Vec<String>),
     LocalFile(String),
 }
@@ -397,7 +487,10 @@ pub struct Program {
     hash: blake3::Hash,
     schema: Schema,
     source: Source,
-    analysis: PortableProgram,
+    decoder: Option<PhysicalDecoder>,
+    indexed: Option<Arc<loom_ir_core::indexed::Plan>>,
+    indexed_columns: Option<Vec<usize>>,
+    analysis: Analysis,
 }
 
 impl Program {
@@ -419,22 +512,71 @@ impl Program {
         check_envelope(&plan)?;
         let root = root(&plan)?;
         let source = inspect_relation(root.input.as_ref())?;
-        let analysis_plan = portable_plan(&plan, None)?;
-        let analysis_bytes = analysis_plan.encode_to_vec();
-        let analysis =
-            PortableProgram::load(&analysis_bytes).map_err(|e| profile_error(&format!("{e:#}")))?;
-        let checked = loom_substrait_scan::validate_plan(bytes, 0)
-            .map_err(|e| Error::validate("invalid_plan", e))?;
+        let indexed = crate::indexed::metadata(&plan)?.map(Arc::new);
+        let validation;
+        let validation_bytes = if let Some(indexed) = indexed.as_ref() {
+            validation = crate::indexed::checking_bytes(&plan, indexed)?;
+            validation.as_slice()
+        } else {
+            bytes
+        };
+        let checked = loom_substrait_scan::validate_plan(validation_bytes, 0).map_err(|error| {
+            if error.contains("expected boolean expression") {
+                Error::validate("invalid_filter", error)
+            } else {
+                Error::validate("invalid_plan", error)
+            }
+        })?;
+        if !matches!(source, Source::LocalFile(_)) {
+            ensure_no_opaque_extensions(&checked)?;
+        }
+        let indexed_columns = indexed
+            .as_ref()
+            .and_then(|_| loom_sql::indexed_columns(&checked).ok());
         let schema = Schema {
             names: checked.root().names.clone(),
             types: checked.output_types().to_vec(),
         };
+        let decoder = physical_input(&plan)?;
+        match &source {
+            Source::Anonymous => {
+                let expected = match decoder.as_ref() {
+                    Some(PhysicalDecoder::Fold(_)) => program::INPUT_URL,
+                    Some(PhysicalDecoder::Record(_)) => record::URL,
+                    None => unreachable!("anonymous input has a typed decoder"),
+                };
+                if plan.expected_type_urls != [expected] {
+                    return Err(Error::validate(
+                        "unexpected_input_declaration",
+                        "ExtensionTable must declare its anonymous physical type",
+                    ));
+                }
+            }
+            Source::Indexed if plan.expected_type_urls != [crate::indexed::URL] => {
+                return Err(Error::validate(
+                    "unexpected_input_declaration",
+                    "IndexedScan must declare its physical type",
+                ));
+            }
+            Source::Named(_) | Source::LocalFile(_) if !plan.expected_type_urls.is_empty() => {
+                return Err(Error::validate(
+                    "unexpected_input_declaration",
+                    "NamedTable and LocalFiles cannot declare an anonymous physical type",
+                ));
+            }
+            _ => {}
+        }
+        let analysis =
+            crate::analysis::analyze(&checked, decoder.as_ref(), indexed.as_deref(), &schema)?;
         Ok(Self {
             plan,
             encoded: bytes.to_vec(),
             hash: blake3::hash(bytes),
             schema,
             source,
+            decoder,
+            indexed,
+            indexed_columns,
             analysis,
         })
     }
@@ -455,12 +597,26 @@ impl Program {
         &self.schema
     }
 
+    pub fn indexed_plan(&self) -> Option<&loom_ir_core::indexed::Plan> {
+        self.indexed.as_deref()
+    }
+
+    pub fn indexed_input(&self, sources: Vec<crate::IndexedSource>) -> Result<crate::IndexedInput> {
+        let plan = self.indexed.clone().ok_or_else(|| {
+            Error::bind(
+                "invalid_indexed_input",
+                "this program does not contain an IndexedScan read",
+            )
+        })?;
+        crate::IndexedInput::from_shared(plan, sources)
+    }
+
     pub fn requirements(&self) -> &Requirements {
-        self.analysis.requirements()
+        &self.analysis.requirements
     }
 
     pub fn fallibility(&self) -> Fallibility {
-        self.analysis.fallibility()
+        self.analysis.fallibility.clone()
     }
 
     pub fn static_bounds(&self) -> StaticBounds {
@@ -477,16 +633,46 @@ impl Program {
                 .then_some(0),
             },
             Source::Values(stats) => static_bounds(&self.plan, &self.schema, *stats),
-            Source::Anonymous | Source::LocalFile(_) => portable_plan(&self.plan, None)
-                .ok()
-                .and_then(|plan| portable_stats(&plan))
+            Source::Indexed => self
+                .indexed
+                .as_ref()
+                .and_then(|indexed| {
+                    let rows =
+                        usize::try_from(indexed.groups.iter().map(|group| group.rows).sum::<u64>())
+                            .ok()?;
+                    let columns = self.indexed_columns.as_deref()?;
+                    let max_bytes = crate::indexed::row_width_for(indexed, columns)
+                        .ok()?
+                        .checked_mul(rows)?;
+                    Some(static_bounds(
+                        &self.plan,
+                        &self.schema,
+                        InputStats {
+                            max_bytes,
+                            max_rows: rows,
+                            header_steps: 0,
+                            row_steps: 1,
+                        },
+                    ))
+                })
+                .unwrap_or_default(),
+            Source::Anonymous | Source::LocalFile(_) => self
+                .decoder
+                .as_ref()
+                .map(InputStats::input)
                 .map(|stats| static_bounds(&self.plan, &self.schema, stats))
                 .unwrap_or_default(),
         }
     }
 
     pub fn bind<'a>(&'a self, catalog: &'a HostCatalog) -> Result<BoundProgram<'a>> {
-        let (plan, input, local_file) = match &self.source {
+        if !matches!(self.source, Source::Indexed) && catalog.indexed.is_some() {
+            return Err(Error::bind(
+                "unexpected_input",
+                "this plan does not consume an Indexed input",
+            ));
+        }
+        let (plan, input, local_file, indexed_input) = match &self.source {
             Source::Values(_) => {
                 if catalog.anonymous.is_some() {
                     return Err(Error::bind(
@@ -494,7 +680,7 @@ impl Program {
                         "VirtualTable does not consume an anonymous input",
                     ));
                 }
-                (portable_plan(&self.plan, None)?, None, None)
+                (self.plan.clone(), None, None, None)
             }
             Source::Anonymous => {
                 let input = catalog.anonymous.as_deref().ok_or_else(|| {
@@ -503,7 +689,27 @@ impl Program {
                         "ExtensionTable requires an anonymous input",
                     )
                 })?;
-                (portable_plan(&self.plan, None)?, Some(input), None)
+                (self.plan.clone(), Some(input), None, None)
+            }
+            Source::Indexed => {
+                if catalog.anonymous.is_some() {
+                    return Err(Error::bind(
+                        "unexpected_input",
+                        "IndexedScan uses its typed binding, not an anonymous input",
+                    ));
+                }
+                let input = catalog.indexed.as_ref().ok_or_else(|| {
+                    Error::bind(
+                        "missing_indexed_input",
+                        "IndexedScan requires an IndexedInput",
+                    )
+                })?;
+                input.validate_for(
+                    self.indexed
+                        .as_ref()
+                        .expect("Indexed source has physical metadata"),
+                )?;
+                (self.plan.clone(), None, None, Some(input))
             }
             Source::Named(names) => {
                 if catalog.anonymous.is_some() {
@@ -518,8 +724,8 @@ impl Program {
                         format!("catalog table {:?} is not bound", names),
                     )
                 })?;
-                let plan = portable_plan(&self.plan, Some(physical))?;
-                (plan, Some(physical.bytes.as_slice()), None)
+                let plan = bound_plan(&self.plan, Some(physical))?;
+                (plan, Some(physical.bytes.as_slice()), None, None)
             }
             Source::LocalFile(uri) => {
                 if catalog.anonymous.is_some() {
@@ -534,30 +740,73 @@ impl Program {
                         format!("local file {uri:?} is not bound"),
                     )
                 })?;
-                let plan = portable_plan(&self.plan, Some(&file.input))?;
-                (plan, None, Some(file))
+                let plan = bound_plan(&self.plan, Some(&file.input))?;
+                (plan, None, Some(file), None)
             }
         };
+        let encoded = plan.encode_to_vec();
+        let indexed = crate::indexed::metadata(&plan)?.map(Arc::new);
+        let validation;
+        let validation_bytes = if let Some(indexed) = indexed.as_ref() {
+            validation = crate::indexed::checking_bytes(&plan, indexed)?;
+            validation.as_slice()
+        } else {
+            encoded.as_slice()
+        };
+        let checked = loom_substrait_scan::validate_plan(validation_bytes, 0)
+            .map_err(|error| Error::bind("invalid_bound_plan", error))?;
+        ensure_no_opaque_extensions(&checked)?;
+        let indexed_columns = if indexed.is_some() {
+            loom_sql::indexed_columns(&checked)
+                .map_err(|error| backend_unavailable(format!("{error:#}")))?
+        } else {
+            vec![]
+        };
+        let decoder = physical_input(&plan)?;
+        let analysis =
+            crate::analysis::analyze(&checked, decoder.as_ref(), indexed.as_deref(), &self.schema)?;
         let stats = match self.source {
             Source::Values(stats) => stats,
-            Source::Anonymous | Source::Named(_) | Source::LocalFile(_) => portable_stats(&plan)
-                .ok_or_else(|| {
+            Source::Indexed => {
+                let input = indexed_input.expect("Indexed source has a binding");
+                let rows = usize::try_from(input.rows())
+                    .map_err(|_| Error::bind("invalid_indexed_input", "row count overflow"))?;
+                InputStats {
+                    max_bytes: input
+                        .row_width(&indexed_columns)?
+                        .checked_mul(rows)
+                        .ok_or_else(|| {
+                            Error::bind("invalid_indexed_input", "input byte bound overflow")
+                        })?,
+                    max_rows: rows,
+                    header_steps: 0,
+                    row_steps: 1,
+                }
+            }
+            Source::Anonymous | Source::Named(_) | Source::LocalFile(_) => {
+                decoder.as_ref().map(InputStats::input).ok_or_else(|| {
                     Error::bind("invalid_physical_input", "unable to inspect physical input")
-                })?,
+                })?
+            }
         };
         if input.is_some_and(|bytes| bytes.len() > stats.max_bytes) {
             return Err(input_budget(
                 "input exceeds the physical reader's byte bound",
             ));
         }
-        let bytes = plan.encode_to_vec();
-        let runtime = PortableProgram::load(&bytes)
-            .map_err(|e| Error::bind("invalid_bound_plan", e.to_string()))?;
         let bounds = static_bounds(&plan, &self.schema, stats);
         Ok(BoundProgram {
             plan,
-            encoded: bytes,
-            runtime,
+            encoded,
+            #[cfg(feature = "jit")]
+            checked: Arc::new(checked),
+            decoder,
+            indexed,
+            indexed_columns,
+            indexed_input,
+            analysis,
+            #[cfg(feature = "jit")]
+            kernel: OnceLock::new(),
             input,
             local_file,
             schema: &self.schema,
@@ -598,7 +847,15 @@ impl Program {
 pub struct BoundProgram<'a> {
     plan: Plan,
     encoded: Vec<u8>,
-    runtime: PortableProgram,
+    #[cfg(feature = "jit")]
+    checked: Arc<loom_substrait_scan::ValidatedPlan>,
+    decoder: Option<PhysicalDecoder>,
+    indexed: Option<Arc<loom_ir_core::indexed::Plan>>,
+    indexed_columns: Vec<usize>,
+    indexed_input: Option<&'a crate::IndexedInput>,
+    analysis: Analysis,
+    #[cfg(feature = "jit")]
+    kernel: OnceLock<Option<DirectKernel>>,
     input: Option<&'a [u8]>,
     local_file: Option<&'a LocalFile>,
     schema: &'a Schema,
@@ -628,11 +885,11 @@ impl BoundProgram<'_> {
     }
 
     pub fn requirements(&self) -> &Requirements {
-        self.runtime.requirements()
+        &self.analysis.requirements
     }
 
     pub fn fallibility(&self) -> Fallibility {
-        self.runtime.fallibility()
+        self.analysis.fallibility.clone()
     }
 
     pub const fn static_bounds(&self) -> &StaticBounds {
@@ -655,9 +912,7 @@ impl BoundProgram<'_> {
                 "execution usage requires a fixed RecordInput Filter/Project",
             ));
         }
-        let (_, physical) = loom_substrait_scan::validate_portable_plan(&self.encoded)
-            .map_err(|error| Error::new(Stage::Execute, "usage_unavailable", error))?;
-        let Some(PortableInput::Record(record)) = physical else {
+        let Some(PhysicalDecoder::Record(record)) = self.decoder.as_ref() else {
             return Err(Error::new(
                 Stage::Execute,
                 "usage_unavailable",
@@ -728,8 +983,10 @@ impl BoundProgram<'_> {
             })?;
         Ok(ExecutionUsage {
             steps,
+            input_bytes: input.len(),
             output_cells,
             output_bytes,
+            scratch_bytes: 0,
         })
     }
 
@@ -746,24 +1003,128 @@ impl BoundProgram<'_> {
         self.budget_usage(Some(execution.rows.len()), execution.backend)
     }
 
+    pub fn indexed_window(
+        &self,
+        offset: u64,
+        count: u64,
+        limits: RunLimits,
+    ) -> Result<IndexedWindow> {
+        let mut session = self.indexed_windows(limits)?;
+        session
+            .run(offset, count)
+            .map_err(|error| error.into_parts().0)
+    }
+
+    pub fn indexed_windows(&self, limits: RunLimits) -> Result<IndexedWindowSession<'_>> {
+        let Some(input) = self.indexed_input else {
+            return Err(Error::new(
+                Stage::Execute,
+                "indexed_window_unavailable",
+                "row windows require an IndexedScan binding",
+            ));
+        };
+        input.validate_for(
+            self.indexed
+                .as_ref()
+                .expect("Indexed binding has physical metadata"),
+        )?;
+        self.preflight(Backend::Jit)?;
+        HostPolicy::portable()
+            .authorize_requirements(&self.analysis.requirements, &self.analysis.fallibility)
+            .map_err(|error| Error::new(Stage::BindInput, "policy_denied", format!("{error:#}")))?;
+        Ok(IndexedWindowSession {
+            bound: self,
+            remaining: limits,
+            usage: ExecutionUsage::default(),
+            progress: crate::PublicationProgress::default(),
+            failed: false,
+        })
+    }
+
+    #[cfg(feature = "jit")]
+    fn indexed_usage(
+        &self,
+        count: u64,
+        input_bytes: usize,
+        output_rows: usize,
+    ) -> Result<ExecutionUsage> {
+        let rows = usize::try_from(count)
+            .map_err(|_| Error::new(Stage::Execute, "usage_overflow", "row count overflow"))?;
+        let width = self.schema.types.len();
+        let output_cells = output_rows.checked_mul(width).ok_or_else(|| {
+            Error::new(
+                Stage::Execute,
+                "usage_overflow",
+                "output cell usage overflow",
+            )
+        })?;
+        let intermediate = rows
+            .checked_mul(width + 1)
+            .and_then(|size| size.max(1).checked_mul(8))
+            .ok_or_else(|| {
+                Error::new(
+                    Stage::Execute,
+                    "usage_overflow",
+                    "output byte usage overflow",
+                )
+            })?;
+        let row_bytes = 64 + width * std::mem::size_of::<Cell>();
+        let output_bytes = output_rows
+            .checked_mul(row_bytes)
+            .and_then(|bytes| bytes.checked_add(intermediate))
+            .ok_or_else(|| {
+                Error::new(
+                    Stage::Execute,
+                    "usage_overflow",
+                    "output byte usage overflow",
+                )
+            })?;
+        Ok(ExecutionUsage {
+            steps: rows,
+            input_bytes,
+            output_cells,
+            output_bytes,
+            scratch_bytes: 0,
+        })
+    }
+
+    #[cfg(feature = "jit")]
+    fn query<'a>(&'a self, input: Option<&'a [u8]>) -> Query<'a> {
+        Query::from_checked(self.checked.clone(), self.decoder.as_ref(), input)
+            .with_indexed(self.indexed.as_deref())
+    }
+
+    #[cfg(feature = "jit")]
+    fn prepare(&self, backend: Backend) -> Result<&Option<DirectKernel>> {
+        if backend == Backend::Interpreter {
+            return Err(Error::new(
+                Stage::Execute,
+                "backend_unavailable",
+                "backend_unavailable: Rust Interpreter was removed",
+            ));
+        }
+        if self.kernel.get().is_none() {
+            let kernel = self
+                .query(None)
+                .prepare_jit()
+                .map_err(|error| backend_unavailable(&format!("{error:#}")))?;
+            let _ = self.kernel.set(kernel);
+        }
+        Ok(self.kernel.get().expect("initialized JIT preflight"))
+    }
+
     /// Resolve backend support without executing input or reading local files.
     /// Auto returns the concrete backend that execution would select.
     pub fn preflight(&self, backend: Backend) -> Result<Backend> {
-        match self.runtime.prepare(backend.portable()) {
-            Ok(prepared) => Ok(Backend::from_portable(prepared.backend())),
-            Err(error) => {
-                #[cfg(feature = "jit")]
-                if backend != Backend::Interpreter
-                    && scalar::preflight_fixed_sum(&self.encoded).is_ok()
-                {
-                    return Ok(Backend::Jit);
-                }
-                Err(Error::new(
-                    Stage::Execute,
-                    "backend_unavailable",
-                    format!("{error:#}"),
-                ))
-            }
+        #[cfg(feature = "jit")]
+        {
+            self.prepare(backend)?;
+            Ok(Backend::Jit)
+        }
+        #[cfg(not(feature = "jit"))]
+        {
+            let _ = backend;
+            Err(backend_unavailable("LLVM JIT not enabled"))
         }
     }
 
@@ -781,32 +1142,17 @@ impl BoundProgram<'_> {
         limits: &RunLimits,
         policy: &HostPolicy,
     ) -> Result<Execution> {
-        let prepared = match self.runtime.prepare(backend.portable()) {
-            Ok(prepared) => Some(prepared),
-            Err(error) => {
-                #[cfg(feature = "jit")]
-                if backend != Backend::Interpreter
-                    && scalar::preflight_fixed_sum(&self.encoded).is_ok()
-                {
-                    None
-                } else {
-                    return Err(Error::new(
-                        Stage::Execute,
-                        "backend_unavailable",
-                        format!("{error:#}"),
-                    ));
-                }
-                #[cfg(not(feature = "jit"))]
-                return Err(Error::new(
-                    Stage::Execute,
-                    "backend_unavailable",
-                    format!("{error:#}"),
-                ));
-            }
-        };
+        self.preflight(backend)?;
         policy
-            .authorize(&self.runtime)
+            .authorize_requirements(&self.analysis.requirements, &self.analysis.fallibility)
             .map_err(|error| Error::new(Stage::BindInput, "policy_denied", format!("{error:#}")))?;
+        if self.indexed.is_some() {
+            return Err(Error::new(
+                Stage::Execute,
+                "indexed_window_required",
+                "IndexedScan execution requires an explicit row window",
+            ));
+        }
         let max_input_bytes = self
             .bounds
             .max_input_bytes
@@ -820,37 +1166,25 @@ impl BoundProgram<'_> {
         if input.is_some_and(|bytes| bytes.len() > max_input_bytes) {
             return Err(input_budget("input exceeds RunLimits.max_input_bytes"));
         }
-        let execution = if let Some(prepared) = prepared {
-            let execution = prepared
-                .run_authorized(input, &limits.portable(), policy)
+        #[cfg(feature = "jit")]
+        {
+            let query = self
+                .query(input)
+                .with_kernel(self.kernel.get().expect("preflighted kernel").as_ref());
+            let execution = query
+                .run(backend.sql(), &limits.sql())
                 .map_err(|error| execution_error(&format!("{error:#}")))?;
-            Execution {
+            Ok(Execution {
                 rows: execution.rows,
-                backend: Backend::from_portable(execution.backend),
+                backend: Backend::from_sql(execution.backend),
                 cache_hit: execution.cache_hit,
-            }
-        } else {
-            #[cfg(feature = "jit")]
-            {
-                let input = input.ok_or_else(|| {
-                    Error::new(
-                        Stage::BindInput,
-                        "missing_input",
-                        "missing RecordInput bytes",
-                    )
-                })?;
-                let execution = scalar::run_fixed_sum(&self.encoded, input, &limits.portable())
-                    .map_err(|error| execution_error(&error))?;
-                Execution {
-                    rows: execution.rows,
-                    backend: Backend::Jit,
-                    cache_hit: execution.cache_hit,
-                }
-            }
-            #[cfg(not(feature = "jit"))]
-            unreachable!("fixed SUM requires the JIT feature")
-        };
-        Ok(execution)
+            })
+        }
+        #[cfg(not(feature = "jit"))]
+        {
+            let _ = (input, limits);
+            Err(backend_unavailable("LLVM JIT not enabled"))
+        }
     }
 
     pub fn stream(
@@ -866,54 +1200,184 @@ impl BoundProgram<'_> {
                 "LocalFiles requires buffered execution",
             ));
         }
-        let to_u64 = |value| u64::try_from(value).unwrap_or(u64::MAX);
-        options.max_input_bytes = options
-            .max_input_bytes
-            .min(to_u64(limits.max_input_bytes))
-            .min(self.bounds.max_input_bytes.map(to_u64).unwrap_or(u64::MAX));
-        let mut inner = self
-            .runtime
-            .stream(
-                backend.portable(),
-                &limits.portable(),
-                &HostPolicy::portable(),
-                options,
-            )
-            .map_err(|error| {
-                Error::new(Stage::Execute, "backend_unavailable", format!("{error:#}"))
+        #[cfg(feature = "jit")]
+        {
+            let kernel = self.prepare(backend)?.as_ref().ok_or_else(|| {
+                backend_unavailable("JIT streaming requires a regular record aggregate kernel")
             })?;
-        if let Some(input) = self.input {
-            inner
-                .push(input, |_| Ok(()))
-                .map_err(|error| execution_error(&format!("{error:#}")))?;
+            HostPolicy::portable()
+                .authorize_requirements(&self.analysis.requirements, &self.analysis.fallibility)
+                .map_err(|error| {
+                    Error::new(Stage::BindInput, "policy_denied", format!("{error:#}"))
+                })?;
+            let to_u64 = |value| u64::try_from(value).unwrap_or(u64::MAX);
+            options.max_input_bytes = options
+                .max_input_bytes
+                .min(to_u64(limits.max_input_bytes))
+                .min(self.bounds.max_input_bytes.map(to_u64).unwrap_or(u64::MAX));
+            let mut inner = DirectStream::new(self.query(None), kernel, &limits.sql(), options)
+                .map_err(|error| backend_unavailable(&format!("{error:#}")))?;
+            if let Some(input) = self.input {
+                inner
+                    .push_events(input, |_| Ok(()))
+                    .map_err(|error| execution_error(&format!("{error:#}")))?;
+            }
+            Ok(InputStream { inner })
         }
-        Ok(InputStream { inner })
+        #[cfg(not(feature = "jit"))]
+        {
+            let _ = (backend, limits, options);
+            Err(backend_unavailable("LLVM JIT not enabled"))
+        }
     }
 
     pub fn supports_streaming(&self, backend: Backend) -> bool {
-        self.local_file.is_none() && self.runtime.supports_streaming(backend.portable())
+        if self.local_file.is_some() || backend == Backend::Interpreter {
+            return false;
+        }
+        #[cfg(feature = "jit")]
+        {
+            self.prepare(Backend::Jit)
+                .ok()
+                .and_then(Option::as_ref)
+                .is_some_and(DirectKernel::supports_streaming)
+        }
+        #[cfg(not(feature = "jit"))]
+        {
+            false
+        }
     }
 }
 
-fn stream_event(event: PortableStreamEvent) -> StreamEvent {
+impl IndexedWindowSession<'_> {
+    pub const fn progress(&self) -> &crate::PublicationProgress {
+        &self.progress
+    }
+
+    pub const fn usage(&self) -> &ExecutionUsage {
+        &self.usage
+    }
+
+    pub const fn remaining_limits(&self) -> &RunLimits {
+        &self.remaining
+    }
+
+    pub const fn is_poisoned(&self) -> bool {
+        self.failed
+    }
+
+    pub fn run(
+        &mut self,
+        offset: u64,
+        count: u64,
+    ) -> std::result::Result<IndexedWindow, crate::PublicationError<Error>> {
+        if self.failed {
+            return Err(crate::PublicationError::new(
+                Error::new(
+                    Stage::Execute,
+                    "window_poisoned",
+                    "Indexed window session is poisoned",
+                ),
+                self.progress,
+            ));
+        }
+        self.progress.clear_current_window();
+        #[cfg(feature = "jit")]
+        let result: Result<IndexedWindow> = self.run_jit(offset, count);
+        #[cfg(not(feature = "jit"))]
+        let result: Result<IndexedWindow> = {
+            let _ = (offset, count);
+            Err(backend_unavailable("LLVM JIT not enabled"))
+        };
+        match result {
+            Ok(window) => {
+                self.progress
+                    .publish(count, window.execution.rows.len() as u64);
+                Ok(window)
+            }
+            Err(error) => {
+                self.failed = true;
+                Err(crate::PublicationError::new(error, self.progress))
+            }
+        }
+    }
+
+    #[cfg(feature = "jit")]
+    fn run_jit(&mut self, offset: u64, count: u64) -> Result<IndexedWindow> {
+        let input = self
+            .bound
+            .indexed_input
+            .expect("Indexed window session has a binding");
+        let indexed = self
+            .bound
+            .indexed
+            .as_ref()
+            .expect("Indexed window session has physical metadata");
+        let packed = input.pack(indexed, &self.bound.indexed_columns, offset, count)?;
+        self.progress.set_current_window(Some(count), None);
+        if packed.len() > self.remaining.max_input_bytes {
+            return Err(input_budget(
+                "Indexed window exceeds the remaining input byte budget",
+            ));
+        }
+        let execution = self
+            .bound
+            .query(Some(&packed))
+            .with_kernel(
+                self.bound
+                    .kernel
+                    .get()
+                    .expect("preflighted Indexed kernel")
+                    .as_ref(),
+            )
+            .run(SqlBackend::Jit, &self.remaining.sql())
+            .map_err(|error| execution_error(&format!("{error:#}")))?;
+        let execution = Execution {
+            rows: execution.rows,
+            backend: Backend::from_sql(execution.backend),
+            cache_hit: execution.cache_hit,
+        };
+        let usage = self
+            .bound
+            .indexed_usage(count, packed.len(), execution.rows.len())?;
+        self.progress
+            .set_current_window(Some(count), Some(execution.rows.len() as u64));
+        self.remaining.charge(usage)?;
+        self.usage.accumulate(usage)?;
+        Ok(IndexedWindow {
+            offset,
+            count,
+            execution,
+            usage,
+        })
+    }
+}
+
+#[cfg(feature = "jit")]
+fn stream_event(event: loom_sql::StreamEvent) -> StreamEvent {
     match event {
-        PortableStreamEvent::Window(window) => StreamEvent::Window(Window {
+        loom_sql::StreamEvent::Window(window) => StreamEvent::Window(Window {
             window_id: window.window_id,
             first: window.first,
             last: window.last,
             execution: Execution {
                 rows: window.execution.rows,
-                backend: Backend::from_portable(window.execution.backend),
+                backend: Backend::from_sql(window.execution.backend),
                 cache_hit: window.execution.cache_hit,
             },
         }),
-        PortableStreamEvent::End(end) => StreamEvent::End(end),
+        loom_sql::StreamEvent::End(end) => StreamEvent::End(end),
     }
 }
 
 impl InputStream<'_> {
     pub fn backend(&self) -> Backend {
-        Backend::from_portable(self.inner.backend())
+        #[cfg(feature = "jit")]
+        {
+            Backend::Jit
+        }
+        #[cfg(not(feature = "jit"))]
+        unreachable!("a stream cannot be constructed without JIT")
     }
 
     pub fn push(
@@ -932,9 +1396,17 @@ impl InputStream<'_> {
         bytes: &[u8],
         mut emit: impl FnMut(StreamEvent) -> std::io::Result<()>,
     ) -> Result<()> {
-        self.inner
-            .push_events(bytes, |event| emit(stream_event(event)).map_err(Into::into))
-            .map_err(|error| execution_error(&format!("{error:#}")))
+        #[cfg(feature = "jit")]
+        {
+            self.inner
+                .push_events(bytes, |event| emit(stream_event(event)).map_err(Into::into))
+                .map_err(|error| execution_error(&format!("{error:#}")))
+        }
+        #[cfg(not(feature = "jit"))]
+        {
+            let _ = (bytes, emit);
+            unreachable!("a stream cannot be constructed without JIT")
+        }
     }
 
     pub fn finish(self, mut emit: impl FnMut(Execution) -> std::io::Result<()>) -> Result<()> {
@@ -948,9 +1420,17 @@ impl InputStream<'_> {
         self,
         mut emit: impl FnMut(StreamEvent) -> std::io::Result<()>,
     ) -> Result<()> {
-        self.inner
-            .finish_events(|event| emit(stream_event(event)).map_err(Into::into))
-            .map_err(|error| execution_error(&format!("{error:#}")))
+        #[cfg(feature = "jit")]
+        {
+            self.inner
+                .finish_events(|event| emit(stream_event(event)).map_err(Into::into))
+                .map_err(|error| execution_error(&format!("{error:#}")))
+        }
+        #[cfg(not(feature = "jit"))]
+        {
+            let _ = emit;
+            unreachable!("a stream cannot be constructed without JIT")
+        }
     }
 
     pub fn read_from(
@@ -969,12 +1449,117 @@ impl InputStream<'_> {
         reader: impl Read,
         mut emit: impl FnMut(StreamEvent) -> std::io::Result<()>,
     ) -> Result<()> {
-        self.inner
-            .read_from_events(reader, |event| {
-                emit(stream_event(event)).map_err(Into::into)
-            })
-            .map_err(|error| execution_error(&format!("{error:#}")))
+        #[cfg(feature = "jit")]
+        {
+            self.inner
+                .read_from_events(reader, |event| {
+                    emit(stream_event(event)).map_err(Into::into)
+                })
+                .map_err(|error| execution_error(&format!("{error:#}")))
+        }
+        #[cfg(not(feature = "jit"))]
+        {
+            let _ = (reader, emit);
+            unreachable!("a stream cannot be constructed without JIT")
+        }
     }
+}
+
+fn ensure_no_opaque_extensions(checked: &loom_substrait_scan::ValidatedPlan) -> Result<()> {
+    if checked.has_opaque_extensions() {
+        Err(Error::validate(
+            "unverified_extension",
+            "unverified extension",
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+fn physical_input(plan: &Plan) -> Result<Option<PhysicalDecoder>> {
+    let mut current = root(plan)?.input.as_ref();
+    let read = loop {
+        let relation =
+            current.ok_or_else(|| Error::validate("invalid_root", "missing root input"))?;
+        match relation.rel_type.as_ref() {
+            Some(RelType::Read(read)) => break read,
+            Some(RelType::Filter(filter)) => current = filter.input.as_deref(),
+            Some(RelType::Project(project)) => current = project.input.as_deref(),
+            Some(RelType::Aggregate(aggregate)) => current = aggregate.input.as_deref(),
+            Some(RelType::Sort(sort)) => current = sort.input.as_deref(),
+            Some(RelType::Fetch(fetch)) => current = fetch.input.as_deref(),
+            _ => {
+                return Err(Error::validate(
+                    "unsupported_relation",
+                    "unable to locate physical read",
+                ))
+            }
+        }
+    };
+    let (detail, url) = match read.read_type.as_ref() {
+        Some(ReadType::ExtensionTable(table))
+            if table
+                .detail
+                .as_ref()
+                .is_some_and(|detail| detail.type_url == crate::indexed::URL) =>
+        {
+            return Ok(None);
+        }
+        Some(ReadType::ExtensionTable(ExtensionTable {
+            detail: Some(detail),
+        })) => (detail, detail.type_url.clone()),
+        Some(ReadType::LocalFiles(files)) => {
+            let Some(FileFormat::Extension(detail)) = files.items[0].file_format.as_ref() else {
+                return Err(Error::validate(
+                    "unsupported_read",
+                    "LocalFiles requires a typed extension format",
+                ));
+            };
+            (detail, detail.type_url.clone())
+        }
+        _ => return Ok(None),
+    };
+    let leaf = Plan {
+        version: plan.version.clone(),
+        expected_type_urls: vec![url.clone()],
+        relations: vec![substrait_prost::PlanRel {
+            rel_type: Some(plan_rel::RelType::Root(RelRoot {
+                input: Some(Rel {
+                    rel_type: Some(RelType::Read(Box::new(substrait_prost::ReadRel {
+                        base_schema: read.base_schema.clone(),
+                        read_type: Some(ReadType::ExtensionTable(ExtensionTable {
+                            detail: Some(detail.clone()),
+                        })),
+                        ..Default::default()
+                    }))),
+                }),
+                names: read
+                    .base_schema
+                    .as_ref()
+                    .map(|schema| schema.names.clone())
+                    .unwrap_or_default(),
+            })),
+            ..Default::default()
+        }],
+        ..Default::default()
+    }
+    .encode_to_vec();
+    let decoder = match url.as_str() {
+        program::INPUT_URL => program::verify_input(&leaf).map(PhysicalDecoder::Fold),
+        record::URL => record::verify_input(&leaf).map(PhysicalDecoder::Record),
+        _ => {
+            return Err(Error::validate(
+                "unsupported_read",
+                "unsupported physical input type",
+            ))
+        }
+    }
+    .map_err(|error| Error::validate("invalid_physical_input", error))?;
+    Ok(Some(decoder))
+}
+
+fn backend_unavailable(detail: impl Into<String>) -> Error {
+    Error::new(Stage::Execute, "backend_unavailable", detail)
 }
 
 fn check_envelope(plan: &Plan) -> Result<()> {
@@ -1050,6 +1635,7 @@ fn inspect_relation(rel: Option<&Rel>) -> Result<Source> {
                         let url = table.detail.as_ref().map(|d| d.type_url.as_str());
                         match url {
                             Some(program::INPUT_URL | record::URL) => Ok(Source::Anonymous),
+                            Some(crate::indexed::URL) => Ok(Source::Indexed),
                             _ => Err(Error::validate(
                                 "unsupported_read",
                                 "ExtensionTable must be RecordInput or DecodeInput",
@@ -1185,52 +1771,8 @@ fn inspect_relation(rel: Option<&Rel>) -> Result<Source> {
     }
 }
 
-fn portable_plan(plan: &Plan, physical: Option<&PhysicalInput>) -> Result<Plan> {
+fn bound_plan(plan: &Plan, physical: Option<&PhysicalInput>) -> Result<Plan> {
     let mut bound = plan.clone();
-    bound.version.as_mut().expect("checked version").producer = PORTABLE_PRODUCER.into();
-    if physical.is_none() {
-        match inspect_relation(root(&bound)?.input.as_ref())? {
-            Source::Named(_) => {
-                if !bound.expected_type_urls.is_empty() {
-                    return Err(Error::validate(
-                        "unexpected_input_declaration",
-                        "NamedTable cannot declare an anonymous physical type",
-                    ));
-                }
-                replace_read(root_mut(&mut bound)?.input.as_mut(), |read| {
-                    read.read_type = Some(ReadType::VirtualTable(Default::default()));
-                    Ok(())
-                })?;
-                return Ok(bound);
-            }
-            Source::LocalFile(_) => {
-                if !bound.expected_type_urls.is_empty() {
-                    return Err(Error::validate(
-                        "unexpected_input_declaration",
-                        "LocalFiles cannot declare an anonymous physical type",
-                    ));
-                }
-                let mut url = None;
-                replace_read(root_mut(&mut bound)?.input.as_mut(), |read| {
-                    let Some(ReadType::LocalFiles(files)) = &read.read_type else {
-                        unreachable!("checked LocalFiles read")
-                    };
-                    let Some(FileFormat::Extension(detail)) = files.items[0].file_format.as_ref()
-                    else {
-                        unreachable!("checked local extension format")
-                    };
-                    url = Some(detail.type_url.clone());
-                    read.read_type = Some(ReadType::ExtensionTable(ExtensionTable {
-                        detail: Some(detail.clone()),
-                    }));
-                    Ok(())
-                })?;
-                bound.expected_type_urls = vec![url.expect("checked local extension URL")];
-                return Ok(bound);
-            }
-            _ => {}
-        }
-    }
     if let Some(physical) = physical {
         replace_read(root_mut(&mut bound)?.input.as_mut(), |read| {
             if read.base_schema.as_ref() != Some(&physical.schema) {
@@ -1298,14 +1840,6 @@ fn replace_read(
             }
         }
     }
-}
-
-fn portable_stats(plan: &Plan) -> Option<InputStats> {
-    let mut portable = plan.clone();
-    portable.version.as_mut().expect("checked version").producer = PORTABLE_PRODUCER.into();
-    let bytes = portable.encode_to_vec();
-    let (_, input) = loom_substrait_scan::validate_portable_plan(&bytes).ok()?;
-    input.as_ref().map(InputStats::portable)
 }
 
 fn expression_steps(expression: &substrait_prost::Expression) -> Option<usize> {
@@ -1460,27 +1994,7 @@ fn static_bounds(plan: &Plan, schema: &Schema, stats: InputStats) -> StaticBound
     }
 }
 
-fn profile_error(detail: &str) -> Error {
-    let code = if detail.contains("unsupported program relation") {
-        "unsupported_relation"
-    } else if detail.contains("unsupported program source") {
-        "unsupported_read"
-    } else if detail.contains("unsupported program type") {
-        "unsupported_type"
-    } else if detail.contains("invalid filter") || detail.contains("expected boolean expression") {
-        "invalid_filter"
-    } else if detail.contains("mapping") || detail.contains("output layout") {
-        "invalid_emit"
-    } else if detail.contains("schema") || detail.contains("result width") {
-        "invalid_schema"
-    } else if detail.contains("function") || detail.contains("library") {
-        "unsupported_function"
-    } else {
-        "profile_rejected"
-    };
-    Error::validate(code, detail.to_owned())
-}
-
+#[cfg(feature = "jit")]
 fn execution_error(detail: &str) -> Error {
     let limited = detail.contains("budget") || detail.contains("limit exceeded");
     let code = if detail.contains("step budget") {

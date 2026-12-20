@@ -45,37 +45,6 @@ jobs:
       - name: Clippy
         run: cargo clippy --release --locked --workspace --no-default-features --features loom-mcp/duckdb -- -D warnings
 
-      - name: Inspect portable plans with the packaged ARM64 Linux runtime
-        run: |
-          rustup target add aarch64-unknown-linux-musl
-          sudo apt-get install -y qemu-user
-          cargo test --release --locked -p loom-sql --no-default-features --features portable
-          bash scripts/program-distribution.sh
-          sh conformance/rebuild.sh "$RUNNER_TEMP/loom-plans"
-          for plan in conformance/v1/plans/*.substrait; do cmp "$plan" "$RUNNER_TEMP/loom-plans/${plan##*/}"; done
-          mkdir -p "$RUNNER_TEMP/loom-device"
-          tar -xzf target/program-demo/loom-aarch64-linux.tar.gz -C "$RUNNER_TEMP/loom-device"
-          cd "$RUNNER_TEMP/loom-device"
-          sha256sum --check SHA256SUMS
-          qemu-aarch64 ./loom inspect analyze.substrait > inspect.json
-          qemu-aarch64 ./loom inspect packets.substrait > capabilities.json
-          python3 - <<'PY'
-          import json
-          with open("capabilities.json") as report:
-              backends = json.load(report)["backends"]
-          assert "interp" not in backends
-          assert backends["jit"]["status"] == backends["duckdb"]["status"] == "disabled"
-          assert backends["duckdb-native"]["status"] == "disabled"
-          PY
-          for plan in analyze temperature combined packets fixed variable; do
-            if qemu-aarch64 ./loom run "$plan.substrait" --input sensor.bin > rows 2> errors; then exit 1; fi
-            test ! -s rows
-            grep -F 'backend_unavailable' errors
-          done
-          if qemu-aarch64 ./loom run temperature.substrait --input missing.bin --allow none > rows 2> errors; then exit 1; fi
-          test ! -s rows
-          grep -F 'capability denied: decode' errors
-
       - name: Check decoder dependencies and FFI invariants
         run: |
           bash scripts/check-core-invariants.sh
@@ -144,7 +113,6 @@ jobs:
           unzip "$RUNNER_TEMP/libduckdb.zip" libduckdb.so -d "$RUNNER_TEMP"
           export DUCKDB_LIBRARY="$RUNNER_TEMP/libduckdb.so"
           cargo test --release --locked -p loom-sql --features jit,duckdb,duckdb-native
-          cargo test --release --locked -p loom-sql --features duckdb-native --test duckdb_native
 
       - name: Run deterministic and coverage-guided JIT differential fuzz
         run: |
@@ -175,14 +143,12 @@ jobs:
         with:
           node-version: '22'
 
-      - name: Compare 20 upstream Kaitai schemas and exercise large streams
+      - name: Compare 19 upstream Kaitai schemas and exercise large streams
         run: |
           cargo build --release --locked -p loom-cli --features jit
           npm ci --ignore-scripts --prefix conformance/kaitai
           node conformance/kaitai/check.cjs --jit
           node conformance/kaitai/real-check.cjs --offline --suite core
-          cargo test --release --locked -p loom-mcap-ingress
-          python3 conformance/mcap/check.py
           python3 scripts/stream-input.py
 
       - name: Compare LLVM scalar UDFs with C++ and SQL
@@ -199,6 +165,8 @@ jobs:
           python scripts/duckdb-plan.py --extension target/udf-jit/loom.duckdb_extension
           python contrib/duckdb-ext/tests/sql.py --tpch --extension target/udf-jit/loom.duckdb_extension
           python contrib/duckdb-ext/tests/decode_sql.py --jit --extension target/udf-jit/loom.duckdb_extension
+          python contrib/duckdb-ext/tests/execution_provider.py --extension target/udf-jit/loom.duckdb_extension
+          python contrib/duckdb-ext/tests/execution_provider.py --tpch-only --require-jit --extension target/udf-jit/loom.duckdb_extension
           python contrib/duckdb-ext/tests/audit.py --tpch --extension target/udf-jit/loom.duckdb_extension
 
       - name: Load the JIT extension before generating Substrait decode programs
@@ -210,6 +178,8 @@ jobs:
           python -m venv "$RUNNER_TEMP/legacy"
           "$RUNNER_TEMP/legacy/bin/python" -m pip install numpy==1.26.4 pyarrow==15.0.2 pylance==0.22.0
           LOOM_LEGACY_PYTHON="$RUNNER_TEMP/legacy/bin/python" python scripts/duckdb-versions.py
+          python -m pip install blake3 grpcio-tools substrait-protobuf==0.110.0
+          python contrib/duckdb-ext/tests/indexed_jit.py --extension target/udf-jit/loom.duckdb_extension
 
       - name: Check the standalone Loom MCP server on Parquet and Lance
         run: |

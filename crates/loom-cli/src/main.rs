@@ -1,3 +1,4 @@
+mod compile;
 mod execute;
 mod report;
 
@@ -22,16 +23,8 @@ fn run() -> Result<(), String> {
     match command.as_str() {
         "verify" | "execute" => report::run(&command, args),
         "inspect" => execute::inspect(args.collect()),
-        "compile" => loom_sql::distribution::compile_cli(args).map_err(|e| format!("{e:#}")),
-        "run" => {
-            let args: Vec<_> = args.collect();
-            if matches!(args.first().map(String::as_str), Some("-h" | "--help")) {
-                println!("{}\n{}", loom_sql::distribution::USAGE, execute::USAGE);
-                Ok(())
-            } else {
-                execute::run(args)
-            }
-        }
+        "compile" => compile::run(args),
+        "run" => execute::run(args.collect()),
         "sidecar" => {
             let mode = args.next().ok_or_else(sidecar_usage)?;
             sidecar(&mode, args.collect())
@@ -50,11 +43,9 @@ fn usage() -> String {
     s.push_str("loom — verify and execute Substrait plans\n\n");
     s.push_str("USAGE:\n");
     s.push_str("  ");
-    s.push_str(loom_sql::distribution::COMPILE_USAGE);
+    s.push_str(compile::USAGE);
     s.push_str("\n  ");
-    s.push_str(loom_sql::distribution::INSPECT_USAGE);
-    s.push_str("\n  ");
-    s.push_str(loom_sql::distribution::USAGE);
+    s.push_str(execute::INSPECT_USAGE);
     s.push_str("\n  ");
     s.push_str(execute::USAGE);
     s.push('\n');

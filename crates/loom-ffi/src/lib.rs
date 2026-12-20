@@ -8,8 +8,6 @@ static GLOBAL: System = System;
 
 // --- Internal modules ---
 pub mod interp;
-#[cfg(feature = "jit")]
-pub mod jit;
 
 // --- Re-export interp modules at crate root ---
 pub use interp::alp_params;

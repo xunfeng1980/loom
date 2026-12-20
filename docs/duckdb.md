@@ -60,32 +60,34 @@ explicitly, use `loom_scan('values.parquet', substrait := 'plans/values.substrai
   The [version matrix](duckdb-file-versions.md) compares nine files with
   their reference readers.
 
-The explicit `loom_scan_jit` Indexed/Lance path packs only the required scalar,
-non-nullable I32/I64 fixed-width columns into its L2S1 RecordInput and remaps
-Project/Filter field references to that packed layout. Other fields may remain
-in the original sidecar: their schemas, spans and every bound source file are
-still verified. A referenced unsupported field or layout is rejected during
-preflight, and explicit JIT execution never retries through `loom_scan`. The
-optional `jit_max_steps`, `jit_max_input_bytes`, `jit_max_output_cells`,
-`jit_max_output_bytes` and `jit_max_scratch_bytes` parameters set one fixed
-budget per scan. Every window consumes the remaining budget using its actual
-L2S1 charges, including windows whose filter returns no rows; exceeding any
-remaining limit fails and poisons the scan. Each successfully returned window
-is independent: a later execution, I/O, verification, budget or output failure
-cannot retract earlier chunks. The scan calls
-`loom_index_read_jit_usage_progress`; its C++ execution, host-I/O, verification,
-usage and result-validation exceptions include `published_input_rows`,
-`published_output_rows`, `current_window_input_rows` and
-`current_window_output_rows`, using `unknown` when an exact current count is
-unavailable. Fixed Record Filter/Project scans have zero retained scratch. The
-[Indexed JIT regression test](../contrib/duckdb-ext/tests/indexed_jit.py)
-exercises this pruning and cumulative budgeting with the original four-field
-Lance 2.1 sidecar and multi-window integer inputs.
+The explicit `loom_scan_jit` boundary accepts one canonical L2S1 Plan whose
+ReadRel retains the exact `IndexedScan` ExtensionTable payload from the bound
+sidecar. The FFI normalizes only the L2S1 envelope, then calls the common
+`Program` loader and preflight. It does not substitute RecordInput, remap field
+references or maintain a second Reader AST. All hidden fields, spans and bound
+source files retain their identity checks.
 
-Backend reporting must keep these paths distinct: ordinary `loom_scan` uses the
-native Indexed reader and ordinary `loom_apply` uses the verified C++ vector
-loop. Only `loom_scan_jit`, `loom_apply_jit` and L2S1 execution that actually
-selected JIT are reported as JIT.
+The verified host sources are bound as `IndexedInput` and executed by the common
+Runtime's `IndexedWindowSession`. Explicit JIT failures never retry through
+HOST_NATIVE. The JIT support boundary is required, non-nullable scalar I32/I64
+plain fixed-width spans, with pruning and Filter/Project handled by the same
+Plan and Runtime. Referenced wide, nullable, FSST or split-value layouts must
+use an explicit host adapter or fail; hidden unsupported fields do not weaken
+whole-file validation.
+
+The optional `jit_max_steps`, `jit_max_input_bytes`, `jit_max_output_cells`,
+`jit_max_output_bytes` and `jit_max_scratch_bytes` parameters initialize one
+host-owned Runtime session. The C++ adapter does not keep a separate remaining
+budget or publication ledger. The common session owns cumulative window limits,
+empty-window charges, exact per-window usage, publication counts and poison
+semantics. Earlier successful windows remain published when a later execution,
+verification, budget or output step fails. The
+[Indexed JIT regression test](../contrib/duckdb-ext/tests/indexed_jit.py)
+exercises these semantics with real Lance and multi-window integer inputs.
+
+Backend reporting keeps ordinary `loom_scan` on its explicit `HOST_NATIVE`
+Indexed adapter. Only `loom_scan_jit`, `loom_apply_jit` and L2S1 execution that
+actually selected JIT are reported as JIT.
 
 ## Try a generated plan
 

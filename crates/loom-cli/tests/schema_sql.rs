@@ -64,27 +64,18 @@ fn compile_sql_with_schema_and_inspect_without_either_source() {
     let report = loom(&["inspect", "analyze.substrait"]);
     assert!(report.status.success(), "{report:?}");
     let meta: Value = serde_json::from_slice(&report.stdout).unwrap();
-    assert_eq!(meta["input"]["kind"], "record");
-    assert_eq!(meta["input"]["repeat"], "COUNT");
-    assert!(meta["input"]["row_steps"].as_u64().unwrap() > 1);
-    let args = ["run", "analyze.substrait", "--input", "packets.bin"];
-    let denied = loom(&[&args[..], &["--allow", "decode,compare,aggregate"]].concat());
-    assert!(!denied.status.success() && denied.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&denied.stderr).contains("capability denied: arithmetic"));
-    let data = include_bytes!("../../../assets/program-distribution/kaitai/packets.bin");
-    fs::write(path.join("packets.bin"), data).unwrap();
-    let unavailable = loom(&args);
-    assert!(!unavailable.status.success() && unavailable.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&unavailable.stderr).contains("backend_unavailable"));
-    for flags in [
-        ["--max-steps", "5"],
-        ["--max-bytes", "1"],
-        ["--on-error", "reject"],
-    ] {
-        let failed = loom(&[&args[..], &flags].concat());
-        assert!(!failed.status.success() && failed.stdout.is_empty());
+    assert_eq!(meta["profile"], "substrait-l2core/1");
+    assert_eq!(
+        meta["columns"],
+        serde_json::json!(["column_1", "column_2", "column_3"])
+    );
+
+    #[cfg(feature = "jit")]
+    {
+        let data = include_bytes!("../../../assets/program-distribution/kaitai/packets.bin");
+        fs::write(path.join("packets.bin"), data).unwrap();
+        let unsupported = loom(&["run", "analyze.substrait", "--input", "packets.bin"]);
+        assert!(!unsupported.status.success() && unsupported.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&unsupported.stderr).contains("backend_unavailable"));
     }
-    fs::write(path.join("packets.bin"), &data[..data.len() - 1]).unwrap();
-    let failed = loom(&args);
-    assert!(!failed.status.success() && failed.stdout.is_empty());
 }

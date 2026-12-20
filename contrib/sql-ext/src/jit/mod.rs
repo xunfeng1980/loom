@@ -4,21 +4,24 @@ mod decode;
 mod emit;
 mod engine;
 mod group;
+mod indexed;
 mod record;
 mod sort;
 mod stream;
 mod variable;
 pub use decode::DecodeKernel;
-pub(crate) use stream::Stream;
+pub(crate) use engine::preflight_fixed_sum;
+#[doc(hidden)]
+pub use stream::DirectStream;
 #[cfg(feature = "duckdb-native")]
 mod vectors;
 use crate::{
-    distribution::Decoder,
     value::{argument, index},
     Backend, Cell, Execution, Limits, Query,
 };
 use anyhow::{bail, ensure, Context, Result};
 use emit::{Emitter, Slot, SlotType};
+use loom_substrait_scan::PortableInput as Decoder;
 use loom_substrait_scan::{
     program::{self, Op},
     record::FixedLayout,
@@ -55,6 +58,7 @@ enum Source<'a> {
 // carries its pinned size and digest, checked anew on every invocation.
 enum Layout {
     Values(usize),
+    Indexed(usize),
     Records(FixedLayout),
     Variable(variable::Cursor),
     Decode(decode::Layout, Option<program::Program>),
@@ -87,6 +91,11 @@ fn scan(q: &Query, rel: &Rel, e: &mut Emitter) -> Result<(Layout, Vec<Slot>)> {
             Ok((Layout::Values(n), fields))
         }
         Some(ReadType::ExtensionTable(_)) => {
+            if let Some(indexed) = q.indexed {
+                let columns = crate::indexed_columns(&q.checked)?;
+                let (stride, fields) = indexed::scan(indexed, &columns, r, e)?;
+                return Ok((Layout::Indexed(stride), fields));
+            }
             if let Some(Decoder::Record(input)) = q.decoder {
                 let Some(layout) = input.fixed_layout() else {
                     return variable::scan(input, e);
@@ -169,6 +178,14 @@ fn bind<'a>(
             }
             Ok((Source::Values(data), rows))
         }
+        Layout::Indexed(stride) => {
+            let data = q.input.context("missing Indexed input")?;
+            ensure!(
+                *stride != 0 && data.len() % stride == 0,
+                "invalid Indexed input size"
+            );
+            Ok((Source::Bytes(data), data.len() / stride))
+        }
         Layout::Records(layout) => {
             let data = q.input.context("missing record input")?;
             let rows = if data.is_empty() && allow_empty {
@@ -213,6 +230,17 @@ fn cell(v: i64, ty: SlotType) -> Cell {
     }
 }
 
+pub struct DirectKernel {
+    pub(crate) inner: Kernel,
+}
+
+impl DirectKernel {
+    #[doc(hidden)]
+    pub fn supports_streaming(&self) -> bool {
+        self.inner.supports_streaming()
+    }
+}
+
 pub(crate) struct Kernel {
     layout: Layout,
     ir: String,
@@ -240,6 +268,7 @@ impl ScalarKernel {
         let query = Query {
             checked: std::sync::Arc::new(checked),
             decoder: None,
+            indexed: None,
             kernel: None,
             #[cfg(feature = "duckdb-native")]
             native: None,
@@ -438,12 +467,17 @@ fn post_mapping(
 
 /// Run the emitter once, without binding a buffer or entering LLVM.
 pub(crate) fn preflight(q: &Query) -> Result<Kernel> {
-    preflight_with(q, false)
+    preflight_with(q, q.indexed.is_some())
 }
 
 fn preflight_with(q: &Query, allow_bigint: bool) -> Result<Kernel> {
     let mut stages = vec![];
     let (post_project, aggregate, sort, fetch, rel) = pipeline(q, |stage| stages.push(stage))?;
+    if q.indexed.is_some()
+        && (post_project.is_some() || aggregate.is_some() || sort.is_some() || fetch.is_some())
+    {
+        return Err(Unsupported.into());
+    }
     let sort_keys = sort_keys(sort)?;
     let fetch = fetch_window(fetch)?;
     let post = sort.is_some() || fetch.is_some();
@@ -674,7 +708,7 @@ fn preflight_with(q: &Query, allow_bigint: bool) -> Result<Kernel> {
         ));
     }
     let body = e.body;
-    let intrinsics = if matches!(layout, Layout::Records(_)) {
+    let intrinsics = if matches!(layout, Layout::Records(_) | Layout::Indexed(_)) {
         record::INTRINSICS
     } else {
         ""
@@ -751,17 +785,36 @@ pub(super) fn run(q: &Query, limits: &Limits) -> Result<Execution> {
     let local;
     let kernel = match q.kernel {
         Some(kernel) => kernel,
-        None => {
-            local = preflight(q)?;
-            &local
-        }
+        None => match preflight(q) {
+            Ok(kernel) => {
+                local = kernel;
+                &local
+            }
+            Err(error) if error.is::<Unsupported>() => {
+                let Some(input) = q.input else {
+                    return Err(error);
+                };
+                if let Err(fixed_error) = engine::preflight_fixed_sum(q) {
+                    return Err(if fixed_error.is::<Unsupported>() {
+                        error
+                    } else {
+                        fixed_error
+                    });
+                }
+                return engine::run_fixed_sum(q, input, limits);
+            }
+            Err(error) => return Err(error),
+        },
     };
     let (source, rows) = bind(q, &kernel.layout, limits, true)?;
     if !matches!(kernel.layout, Layout::Variable(_)) {
         ensure!(
             (rows > 0
                 || kernel.aggregate
-                || matches!(kernel.layout, Layout::Records(_) | Layout::Values(_)))
+                || matches!(
+                    kernel.layout,
+                    Layout::Records(_) | Layout::Values(_) | Layout::Indexed(_)
+                ))
                 && rows <= limits.max_steps,
             "step budget exceeded"
         );
@@ -897,7 +950,12 @@ pub(super) fn run(q: &Query, limits: &Limits) -> Result<Execution> {
             out.truncate(progress.rows * (width + 1));
         }
         progress.hit
-    } else if rows == 0 && matches!(kernel.layout, Layout::Records(_) | Layout::Values(_)) {
+    } else if rows == 0
+        && matches!(
+            kernel.layout,
+            Layout::Records(_) | Layout::Values(_) | Layout::Indexed(_)
+        )
+    {
         false
     } else {
         engine::invoke(kernel, &source, rows, &mut out, 0)?
@@ -1040,26 +1098,22 @@ fn fetched_rows(rows: usize, fetch: Option<sort::Fetch>) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::distribution::Program;
-    use prost::Message;
-    use substrait_prost::Plan;
 
     #[test]
     fn verified_fold_steps_are_supported_even_for_seed_only_input() -> Result<()> {
         use Op::*;
-        let template = Plan::decode(&include_bytes!("../../tests/fixtures/analyze.substrait")[..])?;
         for next in [
             [ReadI8, ReadI8, Add],
             [Previous, ReadI8, Xor],
             [Previous, ReadI16Le, Add],
         ] {
             let bytes = program::encode_input(&[ReadI32Le], &next).map_err(anyhow::Error::msg)?;
-            let mut plan = Plan::decode(&*bytes)?;
-            plan.version = template.version.clone();
-            plan.execution_behavior = template.execution_behavior;
-            let program = Program::load(&plan.encode_to_vec())?;
-            program.prepare(Backend::Jit)?;
-            program.prepare(Backend::Auto)?;
+            let checked =
+                loom_substrait_scan::validate_plan(&bytes, 0).map_err(anyhow::Error::msg)?;
+            let decoder = Decoder::Fold(program::verify_input(&bytes).map_err(anyhow::Error::msg)?);
+            let query = Query::from_checked(checked.into(), Some(&decoder), None);
+            query.prepare_jit()?;
+            query.prepare_jit()?;
             let stride: usize = next
                 .iter()
                 .map(|op| match op {
@@ -1069,7 +1123,8 @@ mod tests {
                 })
                 .sum();
             let data = [7i32.to_le_bytes().as_slice(), &vec![1; stride * 2]].concat();
-            assert_eq!(program.run(Some(&data), &Limits::default())?.len(), 3);
+            let query = Query::from_checked(query.checked.clone(), Some(&decoder), Some(&data));
+            assert_eq!(query.run(Backend::Jit, &Limits::default())?.rows.len(), 3);
         }
         Ok(())
     }

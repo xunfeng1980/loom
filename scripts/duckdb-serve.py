@@ -126,8 +126,7 @@ def check(load, backend, port, samples):
         reject(load, f"CALL loom_serve('127.0.0.1',{port});", "Cannot start")
         # Replacing the file cannot change an already published plan.
         artifact.write_bytes((ROOT / "assets/udf/double.substrait").read_bytes())
-        apply = "loom_apply_jit" if backend == "jit" else "loom_apply"
-        assert sql(f"SELECT {apply}({quote(artifact)},3)::INT AS fresh;") == {
+        assert sql(f"SELECT loom_apply({quote(artifact)},3)::INT AS fresh;") == {
             "fresh": 6
         }
         batch = {"values": [-5, 3, 100, None]}
@@ -201,6 +200,12 @@ def check(load, backend, port, samples):
     )
 
 
+def check_backend_unavailable(load):
+    for command in (REGISTER, START):
+        reject(load, command, "backend_unavailable: LOOM_L2S1_JIT")
+    print("PASS no-JIT registration and listener startup return backend_unavailable")
+
+
 if __name__ == "__main__":
     if not __debug__:
         raise SystemExit("Run without -O to enable assertions")
@@ -208,13 +213,16 @@ if __name__ == "__main__":
     parser.add_argument("--jit", action="store_true")
     parser.add_argument("--port", type=int, default=0)
     parser.add_argument("--samples", type=int, default=0)
+    parser.add_argument("--extension", type=Path, help="override the DuckDB extension path")
     args = parser.parse_args()
     if not 0 <= args.port <= 65535 or args.samples < 0:
         parser.error("invalid port or sample count")
+    if args.samples and not args.jit:
+        parser.error("--samples requires --jit")
     build = "target/udf-jit" if args.jit else "contrib/duckdb-ext/build"
-    check(
-        f"LOAD {quote(ROOT / build / 'loom.duckdb_extension')};",
-        "jit" if args.jit else "vector",
-        args.port,
-        args.samples,
-    )
+    extension = args.extension or ROOT / build / "loom.duckdb_extension"
+    load = f"LOAD {quote(extension)};"
+    if args.jit:
+        check(load, "LOOM_L2S1_JIT", args.port, args.samples)
+    else:
+        check_backend_unavailable(load)

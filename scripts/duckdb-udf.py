@@ -1,4 +1,4 @@
-"""Check loom_apply on DuckDB v1.5.3 and optionally time prepared vector queries."""
+"""Differential-test the unified L2S1 JIT UDF and its no-JIT error on DuckDB v1.5.3."""
 
 import argparse
 from collections import defaultdict
@@ -159,18 +159,45 @@ def check(bench, function, fixtures):
         print("PASS checked add and subtract, skipped overflow on unselected rows")
 
 
-def check_jit_cache(fixtures):
+def check_backend_unavailable():
+    for function in ("loom_apply", "loom_apply_jit"):
+        query(
+            f"SELECT {function}('assets/udf/double.substrait',1);",
+            "backend_unavailable: LOOM_L2S1_JIT",
+        )
+    query(
+        "CALL loom_register('unavailable', 'assets/udf/double.substrait');",
+        "backend_unavailable: LOOM_L2S1_JIT",
+    )
+    print("PASS no-JIT build reports backend_unavailable for UDF aliases and registration")
+
+
+def check_alias_differential():
+    rows, _ = query("""
+        CREATE TEMP TABLE vals AS
+        SELECT i, CASE WHEN i%11<>0 THEN i%201-100 END AS x FROM range(500003) t(i);
+        SELECT count(*) FROM vals WHERE i%5<>0 AND (
+            loom_apply('assets/udf/double.substrait',x) IS DISTINCT FROM
+                loom_apply_jit('assets/udf/double.substrait',x) OR
+            loom_apply('assets/udf/clip.substrait',x) IS DISTINCT FROM
+                loom_apply_jit('assets/udf/clip.substrait',x));
+    """)
+    assert rows == ["0"], rows
+    print("PASS loom_apply and loom_apply_jit execute identically through LOOM_L2S1_JIT")
+
+
+def check_jit_cache(fixtures, function):
     commands = [
-        "PREPARE pinned AS SELECT sum(loom_apply_jit('assets/udf/double.substrait',i)) FROM range(10) t(i);",
+        f"PREPARE pinned AS SELECT sum({function}('assets/udf/double.substrait',i)) FROM range(10) t(i);",
         "EXECUTE pinned;",
     ]
     for k in range(32):
         path = quote(fixtures / f"add{k}.substrait")
-        commands.append(f"SELECT sum(loom_apply_jit({path},i)) FROM range(10) t(i);")
+        commands.append(f"SELECT sum({function}({path},i)) FROM range(10) t(i);")
     commands.append("EXECUTE pinned;")
     rows, _ = query("\n".join(commands))
     assert rows == ["90"] + [str(45 + k * 10) for k in range(32)] + ["90"], rows
-    print("PASS bound JIT code survives eviction after 33 distinct programs")
+    print(f"PASS {function} bound JIT code survives eviction after 33 distinct programs")
 
 
 def profiles(raw):
@@ -200,7 +227,6 @@ def benchmark_cases(args):
             )
         cases[f"{name}_cpp"] = f"loom_native_{name}(x)"
         cases[f"{name}_sql"] = expr
-        cases[f"{name}_substrait_vec"] = f"loom_apply('assets/udf/{name}.substrait',x)"
     return cases
 
 
@@ -297,10 +323,13 @@ if __name__ == "__main__":
         raise SystemExit("Run without -O to enable assertions")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--bench", action="store_true", help="use the separate LOOM_UDF_BENCHMARK build"
+        "--bench", action="store_true", help="include the separate LOOM_UDF_BENCHMARK controls"
     )
     parser.add_argument(
         "--jit", action="store_true", help="exercise the LLVM build in target/udf-jit"
+    )
+    parser.add_argument(
+        "--extension", type=Path, help="override the DuckDB extension path"
     )
     parser.add_argument(
         "--case", choices=SQL, help="time a single UDF in a fresh DuckDB session"
@@ -320,20 +349,26 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.case and not args.bench:
         parser.error("--case requires --bench")
+    if args.bench and not args.jit:
+        parser.error("--bench requires --jit")
     if min(args.rows, args.threads, args.rounds) < 1:
         parser.error("rows, threads and rounds must be positive")
     if args.jit:
         EXT = ROOT / "target/udf-jit/loom.duckdb_extension"
-    elif args.bench:
-        EXT = ROOT / "target/udf-bench/loom.duckdb_extension"
+    if args.extension:
+        EXT = args.extension
     version = subprocess.check_output([DUCK, "--version"], text=True).strip()
     print(version)
     with tempfile.TemporaryDirectory() as directory:
         fixtures = Path(directory)
         generate_cases(fixtures)
-        check(args.bench, "loom_apply", fixtures)
         if args.jit:
+            check(args.bench, "loom_apply", fixtures)
             check(args.bench, "loom_apply_jit", fixtures)
-            check_jit_cache(fixtures)
+            check_alias_differential()
+            check_jit_cache(fixtures, "loom_apply")
+            check_jit_cache(fixtures, "loom_apply_jit")
+        else:
+            check_backend_unavailable()
     if args.bench:
         benchmark(args, version)

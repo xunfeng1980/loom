@@ -5,6 +5,7 @@ use std::io::{self, Read, Write};
 use substrait_l2core::{HostCatalog, Program, RunLimits, MAX_PLAN_BYTES};
 
 pub const USAGE: &str = "loom run PROGRAM.substrait [--input FILE|-] [--max-input-bytes N] [--max-steps N] [--max-cells N] [--max-bytes N]";
+pub const INSPECT_USAGE: &str = "loom inspect PROGRAM.substrait";
 
 pub fn run(args: Vec<String>) -> Result<(), String> {
     let Some(path) = args.first() else {
@@ -15,36 +16,23 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
         return Ok(());
     }
     let bytes = read_plan(path)?;
-    let program = match Program::load(&bytes) {
-        Ok(program) => program,
-        Err(error) if error.code() == "unsupported_version" => {
-            return loom_sql::distribution::run_cli(args.into_iter()).map_err(|e| format!("{e:#}"));
-        }
-        Err(error) => return Err(error.to_string()),
-    };
+    let program = Program::load(&bytes).map_err(|e| e.to_string())?;
     run_l2core(program, &args[1..])
 }
 
 pub fn inspect(args: Vec<String>) -> Result<(), String> {
     let Some(path) = args.first() else {
-        return Err(loom_sql::distribution::INSPECT_USAGE.into());
+        return Err(INSPECT_USAGE.into());
     };
     if matches!(path.as_str(), "-h" | "--help") {
-        println!("{}", loom_sql::distribution::INSPECT_USAGE);
+        println!("{INSPECT_USAGE}");
         return Ok(());
     }
     if args.len() != 1 {
-        return Err(loom_sql::distribution::INSPECT_USAGE.into());
+        return Err(INSPECT_USAGE.into());
     }
     let bytes = read_plan(path)?;
-    let program = match Program::load(&bytes) {
-        Ok(program) => program,
-        Err(error) if error.code() == "unsupported_version" => {
-            return loom_sql::distribution::inspect_cli(args.into_iter())
-                .map_err(|e| format!("{e:#}"));
-        }
-        Err(error) => return Err(error.to_string()),
-    };
+    let program = Program::load(&bytes).map_err(|e| e.to_string())?;
     let bounds = program.static_bounds();
     println!(
         "{}",

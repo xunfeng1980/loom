@@ -3,49 +3,46 @@
 Loom takes inspiration from [AnyBlox](https://gienieczko.com/anyblox-paper).
 A producer can ship a decoder alongside a data file. The consumer must
 implement the [Substrait extensions](substrait.md) used by that decoder.
-Loom supports a subset of Substrait and is still experimental.
+Loom supports the `substrait-l2core/1` subset and is still experimental. It is
+the only program representation executed by Loom. SQL, Kaitai,
+`ExtendedExpression` and physical layouts are producer inputs that must be
+normalized into L2S1. Fully supported plans use the same LLVM JIT runtime;
+other plans can be delegated to the host during planning.
 
 ## What runs
 
 | Input | Validation and execution |
 | --- | --- |
-| [Relational `Plan`](substrait.md#run-a-complete-query-plan) | Loom checks supported operators, expressions, sources and physical leaves. DuckDB binds and executes the selected root. |
-| [Portable `loom-program/1` Plan](program-distribution.md#choose-an-executor-on-the-development-machine) | Loom checks the input grant and budgets on every run. LLVM JIT and host DuckDB adapters execute different subsets. Auto accepts only JIT; unsupported automatic execution returns `backend_unavailable`. An explicit backend must run the requested plan or return an error. |
-| [L2S1 `Plan`](substrait.md#l2s1-production-profile) | `substrait-l2core` validates standard relations, expressions, schemas and host requirements. `NamedTable` uses host catalog grants, `VirtualTable` carries rows, and registered `ExtensionTable` messages describe typed physical inputs. |
-| `IndexedScan` | The native reader checks the schema, file bindings and byte spans before projecting Arrow columns. The explicit JIT adapter validates the same complete input, packs only referenced supported columns and executes Project/Filter through L2S1. |
+| [Relational `Plan`](substrait.md#run-a-complete-query-plan) | A host-boundary input. DuckDB may validate and execute it natively; Loom JIT accepts it only after normalization to L2S1. |
+| [L2S1 `Plan`](substrait.md#l2s1-production-profile) | `substrait-l2core` validates and directly executes the original Plan without a portable rewrite. `NamedTable` uses host catalog grants, `VirtualTable` carries rows, and registered `ExtensionTable` messages describe typed physical inputs. |
+| `IndexedScan` | A typed L2S1 `ReadRel`. The complete input and relational plan share validation, preflight, limits and publication. JIT Reader is only the ReadRel lowering; the ordinary host-native reader is labeled `HOST_NATIVE` and is not an L2S1 backend. |
 | `FixedWidthScan` | The reader checks the input digest, dimensions and contiguous ranges, then uses the indexed reader. |
 | `DecodeScan` | The LLVM build checks the integer instructions and lowers the first-value and subsequent-value programs through the common L2S1 decode kernel. |
-| `ExtendedExpression` | The scalar validator checks function references, types and limits before emitting vector instructions for a DuckDB loop or LLVM JIT. |
+| `ExtendedExpression` | The scalar boundary checks function references, types and limits, normalizes the producer expression to an L2S1 `Plan`, and executes it through the shared LLVM scalar JIT. |
 
-The default DuckDB build runs without LLVM. Enable `LOOM_UDF_JIT` for
-[`loom_apply_jit`](duckdb-udf.md), [compiled HTTP functions](duckdb-serve.md)
-and [`DecodeScan`](duckdb-foozip.md). The separate `physical` feature isolates
-experimental MLIR/LLVM templates from the default `jit` build. Their
-ExecutionEngine route is currently disabled and returns `UNSUPPORTED`: on the
-tested arm64 LLVM/MLIR 22 toolchain, engine creation crashed before symbol
-lookup or C ABI invocation. Physical MLIR is not an available production
-backend; input validation and checked non-LLVM reference tests remain enabled.
+The default DuckDB build runs without LLVM. Enable `LOOM_UDF_JIT` for both
+[`loom_apply` names](duckdb-udf.md), [compiled HTTP functions](duckdb-serve.md)
+and [`DecodeScan`](duckdb-foozip.md). Without it, scalar UDF binding, HTTP
+registration and listener startup return `backend_unavailable`. The experimental
+Physical MLIR pipeline, reference executor and dedicated benchmark have been
+removed; they are not alternative Loom backends.
 
 ## Control-plane stages
 
-The five execution paths share stage vocabulary, while their validators,
-capabilities, evaluators and output representations remain path-specific.
-Authorization uses the current call's grants; preflight checks plan support
-without opening input; binding and execution apply fresh input and limits.
+The adapters share stage vocabulary. Authorization uses the current call's
+grants; preflight checks the complete L2S1 plan without opening input; binding
+and execution apply fresh input and limits.
 
 | Path | Validate / derive | Authorize / preflight | Bind / execute / release |
 | --- | --- | --- | --- |
 | L2S1 Substrait execution | Validate the canonical Plan, relation and expression profile, typed reads and static bounds. | Check host catalog/input grants and selected-backend support separately. | Bind fresh host inputs and `RunLimits`, execute the selected L2S1 path, publish buffered output only on success, then release state. |
 | Substrait relational `Plan` | Validate the relation tree and derive function and source requirements. | Check host grants and selected-backend support separately. | Bind authorized sources, execute in the selected host adapter, then release host batches and connections. |
-| Portable `loom-program/1` | Revalidate the canonical program and derive its closed requirements. | Recheck `HostPolicy` on every run; `prepare` performs pure-plan backend preflight. | Bind a fresh optional buffer and `Limits`, execute the pinned backend, then release owned cells and backend state. |
-| Scalar `ExtendedExpression` UDF | Validate functions, types, steps and the expression-specific limits. | Apply the host UDF policy and compile only a supported expression. | Bind host vectors, execute the checked vector loop or shared L2S1 JIT, then release compiled code and output buffers. |
+| Scalar `ExtendedExpression` UDF | Validate functions, types and expression-specific limits, then normalize to L2S1. | Check host file authorization on every bind and compile only a supported Plan through L2S1 JIT. | Bind constant, dictionary and valid NULL runs to the shared JIT, then release compiled code and output buffers. |
 | MCP operation | Validate the closed operation and registration revision. | Authenticate and authorize the application operation, then preflight its application budgets. | Bind authorized application resources, execute, apply publication rules, then release operation state. |
 
 `loom_ir_core::execution` defines the host-neutral `BackendSupport` and
-`StageError` types plus minimal `StaticBounds` and `RunLimits`. Portable uses
-these shared types through its existing `distribution::BackendCapability`
-export. Its JSON wire representation and displayed preflight errors remain
-unchanged.
+`StageError` types plus minimal `StaticBounds` and `RunLimits`. L2S1 uses these
+shared types directly; there is no portable backend-capability export.
 
 ### Publication and structured support
 
@@ -78,9 +75,9 @@ merge limitations without discarding their original layer. The C equivalent is
 that execution within runtime limits will succeed.
 
 A JIT label applies only to a path that actually selected and executed Loom
-JIT. Ordinary `loom_apply` uses the verified C++ vector loop, and the ordinary
-`loom_index_read` Indexed reader is native column projection; neither becomes
-JIT merely because it shares validation or physical metadata with a JIT path.
+JIT. Both `loom_apply` names and compiled HTTP services use `LOOM_L2S1_JIT`.
+The ordinary `loom_index_read` compatibility reader is explicitly `HOST_NATIVE`;
+sharing validation or physical metadata does not make it an L2S1 backend.
 
 A host-native sidecar routing result is a recommendation to the host,
 not authorization to open or read the input. The host policy decides whether
@@ -120,7 +117,7 @@ the [DuckDB extension](../contrib/duckdb-ext).
 | Execute an Indexed Project/Filter through L2S1 JIT | `loom_index_open_jit`, `loom_index_read_jit`, `loom_index_read_jit_usage`, `loom_index_read_jit_usage_progress` |
 | Inspect structured L2S1 support | `Program::support`, `BoundProgram::support`, `loom_l2s1_support` |
 | Run bounded record streams and retain publication counts | `loom_l2s1_stream_open`, `loom_l2s1_stream_push_progress`, `loom_l2s1_stream_finish_progress` |
-| Validate and lower a scalar expression | `loom_udf_compile`, `loom_udf_jit_load`, `loom_udf_jit_run` |
+| Normalize and execute a scalar expression through L2S1 JIT | `loom_udf_jit_load`, `loom_udf_jit_run`, `loom_udf_jit_close` |
 | Release returned strings or buffers | `loom_free_cstr`, `loom_free_bytes` |
 
 Only typed physical readers are exposed. Unregistered physical plans fail
@@ -131,20 +128,14 @@ closed; there is no alternate extraction, verification, routing or decode ABI.
 | Directory | Responsibility |
 | --- | --- |
 | [crates](../crates) | Rust workspace. `substrait-l2core` owns the production L2S1 profile and evaluator. [IR core](../crates/loom-ir-core) and [scan extensions](../crates/loom-substrait-scan) define shared typed reads. [loom-ffi](../crates/loom-ffi) implements vector readers, scalar lowering and the supported C ABI. |
-| [contrib](../contrib) | [DuckDB extension](../contrib/duckdb-ext) and [portable relational runtime](../contrib/sql-ext). |
+| [contrib](../contrib) | [DuckDB extension](../contrib/duckdb-ext) and the common [L2S1 JIT runtime](../contrib/sql-ext). |
 | [assets](../assets) | Runnable plans, example inputs and [shared version fixtures](../assets/versions/README.md). |
 | [scripts](../scripts) | Build and integration checks. Crate-specific tests live with each crate. |
-| [benchmarks](../benchmarks/decoder) and [sandbox](../sandbox) | Standalone benchmark and isolation experiments. |
 
 The [CLI](../crates/loom-cli) uses the [Lance layout reader](../crates/loom-lance-layout)
 and [SafeTensors layout reader](../crates/loom-safetensors-layout) to generate
 plans. The [Lance SDK adapter](../crates/loom-lance-ingress) stays separate
 so that building the CLI does not pull in the Rust Lance SDK.
-
-The [Vortex adapter](../crates/loom-vortex-ingress) exposes file metadata and
-native value scans for comparison tests. Inspecting a valid file returns
-its metadata with `Unsupported` for payload emission. Malformed input is
-rejected. DuckDB's `loom_scan` has no Vortex producer.
 
 For file bindings, use the [producer guide](substrait.md#bind-an-indexedscan-to-files).
 
@@ -154,11 +145,10 @@ Run from the repository root. Choose the checks for the components you changed.
 
 | Command | Coverage |
 | --- | --- |
-| `cargo test --release --locked --workspace --no-default-features` | Default production workspace, including `substrait-l2core` and the Lance and Vortex SDK adapters. Requires `protoc` and `rg`. |
+| `cargo test --release --locked --workspace --no-default-features` | Default production workspace, including `substrait-l2core` and the Lance SDK adapter. Requires `protoc` and `rg`. |
 | `cargo test --release --locked -p substrait-l2core --no-default-features` | L2S1 profile, NamedTable/VirtualTable/ExtensionTable behavior, evaluator and limits. |
 | `cargo test --manifest-path fuzz/Cargo.toml --locked` | Deterministic buffered-JIT cold/warm and buffered/streaming JIT differential seeds and oracle checks. Coverage-guided runs additionally need nightly and cargo-fuzz; see [fuzz README](../fuzz/README.md). |
-| `cargo test --release --locked -p loom-mcap-ingress && python3 conformance/mcap/check.py` | Bounded MCAP M1 container checks and the real rosbag2 sample. |
 | `node conformance/kaitai/real-check.cjs --offline --suite core` | Four original Kaitai layouts against independently sourced real-producer samples. |
-| `bash scripts/e2e-full.sh` | C ABI, workspace tests and Rust JIT with LLVM/MLIR 22. |
+| `bash scripts/e2e-full.sh` | C ABI, workspace tests and Rust JIT with LLVM 22. |
 | `bash scripts/duckdb-smoke-test.sh` | [DuckDB build](duckdb.md#build-and-test), SQL, UDF, HTTP and native runtime checks. Requires Python with Substrait bindings or `uv`. |
 | `bash scripts/runtime-validation-test.sh` | Production L2S1, IR, Record, CLI and sensor runtime checks. |

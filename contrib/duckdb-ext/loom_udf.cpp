@@ -1,24 +1,21 @@
-// loom_apply uses the verified vector program; loom_apply_jit uses the shared L2S1 scalar kernel.
-// File I/O and IR decoding stay in binding, outside vector execution.
+// loom_apply and loom_apply_jit are aliases for the LOOM_L2S1_JIT scalar backend.
+// File I/O and ExtendedExpression normalization stay outside vector execution.
 #include "duckdb.hpp"
 #include "loom_service.hpp"
 #include <algorithm>
-#include <type_traits>
 extern "C" {
 #include "loom.h"
 }
 using namespace duckdb;
 
 namespace {
-using Plan = vector<LoomUdfStep>;
-
 #ifdef LOOM_UDF_JIT
 class LoomUdfJit {
 public:
     explicit LoomUdfJit(const string &bytes)
         : handle(loom_udf_jit_load(reinterpret_cast<const uint8_t *>(bytes.data()), bytes.size())) {
         if (!handle) {
-            throw BinderException("loom_apply rejected IR: expected a Substrait 0.110.0 BIGINT ExtendedExpression");
+            throw BinderException("loom_apply[LOOM_L2S1_JIT] rejected IR: expected a Substrait 0.110.0 BIGINT ExtendedExpression");
         }
     }
     ~LoomUdfJit() {
@@ -32,16 +29,13 @@ public:
 private:
     LoomUdfJitHandle *handle;
 };
-#endif
 
-template <class T>
 struct PlanCache : ClientContextState {
     mutex lock;
-    unordered_map<string, shared_ptr<const T>> entries;
+    unordered_map<string, shared_ptr<const LoomUdfJit>> entries;
 };
 
-template <class T>
-shared_ptr<const T> LoadPlan(ClientContext &context, const string &path) {
+shared_ptr<const LoomUdfJit> LoadPlan(ClientContext &context, const string &path) {
     if (path.empty() || path.find('\0') != string::npos || FileSystem::IsRemoteFile(path)) {
         throw BinderException("loom_apply requires a local IR file");
     }
@@ -57,27 +51,14 @@ shared_ptr<const T> LoadPlan(ClientContext &context, const string &path) {
     string bytes(size, '\0');
     file->Read(bytes.data(), size, 0);
 
-    const char *key = std::is_same_v<T, Plan> ? "loom.substrait.vector" : "loom.substrait.jit";
-    auto cache = context.registered_state->GetOrCreate<PlanCache<T>>(key);
+    auto cache = context.registered_state->GetOrCreate<PlanCache>("loom.substrait.l2s1-jit");
     lock_guard<mutex> guard(cache->lock);
     // Exact protobuf bytes distinguish edits at the same path and share copies.
     auto hit = cache->entries.find(bytes);
     if (hit != cache->entries.end()) {
         return hit->second;
     }
-    shared_ptr<const T> plan;
-    if constexpr (std::is_same_v<T, Plan>) {
-        LoomUdfStep steps[LOOM_UDF_MAX_OPS];
-        int32_t n = loom_udf_compile(reinterpret_cast<const uint8_t *>(bytes.data()), size, steps);
-        if (n < 0 || n > LOOM_UDF_MAX_OPS) {
-            throw BinderException("loom_apply rejected IR: expected a Substrait 0.110.0 BIGINT ExtendedExpression");
-        }
-        plan = make_shared_ptr<T>(steps, steps + n);
-    } else {
-#ifdef LOOM_UDF_JIT
-        plan = make_shared_ptr<T>(bytes);
-#endif
-    }
+    auto plan = make_shared_ptr<const LoomUdfJit>(bytes);
     if (cache->entries.size() >= 32) {
         cache->entries.clear();
     }
@@ -85,70 +66,14 @@ shared_ptr<const T> LoadPlan(ClientContext &context, const string &path) {
     return plan;
 }
 
-template <LoomUdfOp OP>
-inline int64_t Calculate(int64_t x, int64_t y) {
-    int64_t result;
-    if constexpr (OP == LoomUdfMin) {
-        return std::min(x, y);
-    } else if constexpr (OP == LoomUdfMax) {
-        return std::max(x, y);
-    } else if constexpr (OP == LoomUdfMul) {
-        if (!__builtin_mul_overflow(x, y, &result)) return result;
-    } else if constexpr (OP == LoomUdfAdd) {
-        if (!__builtin_add_overflow(x, y, &result)) return result;
-    } else {
-        if (!__builtin_sub_overflow(x, y, &result)) return result;
-    }
-    throw OutOfRangeException("loom_apply BIGINT overflow");
-}
-
-template <LoomUdfOp OP>
-void ExecuteStep(const LoomUdfStep &step, Vector &input, vector<Vector> &tmp, Vector &out, idx_t count) {
-    auto slot = [&](int32_t index) -> Vector & { return index == 0 ? input : tmp[index - 1]; };
-    const auto k = step.immediate;
-    if (step.right == -1) {
-        UnaryExecutor::Execute<int64_t, int64_t>(slot(step.left), out, count,
-            [k](int64_t x) { return Calculate<OP>(x, k); });
-    } else if (step.left == -1) {
-        UnaryExecutor::Execute<int64_t, int64_t>(slot(step.right), out, count,
-            [k](int64_t x) { return Calculate<OP>(k, x); });
-    } else {
-        BinaryExecutor::Execute<int64_t, int64_t, int64_t>(slot(step.left), slot(step.right), out, count,
-            [](int64_t x, int64_t y) { return Calculate<OP>(x, y); });
-    }
-}
-
-void Apply(const Plan &plan, Vector &input, Vector &result, idx_t count) {
-    if (plan.empty()) {
-        result.Reference(input);
-        return;
-    }
-    vector<Vector> tmp;
-    tmp.reserve(plan.size() - 1);
-    for (idx_t i = 0; i < plan.size(); i++) {
-        const auto &step = plan[i];
-        const bool last = i + 1 == plan.size();
-        if (!last) tmp.emplace_back(LogicalTypeId::BIGINT);
-        auto &out = last ? result : tmp.back();
-        switch (step.op) {
-        case LoomUdfAdd: ExecuteStep<LoomUdfAdd>(step, input, tmp, out, count); break;
-        case LoomUdfSub: ExecuteStep<LoomUdfSub>(step, input, tmp, out, count); break;
-        case LoomUdfMul: ExecuteStep<LoomUdfMul>(step, input, tmp, out, count); break;
-        case LoomUdfMin: ExecuteStep<LoomUdfMin>(step, input, tmp, out, count); break;
-        case LoomUdfMax: ExecuteStep<LoomUdfMax>(step, input, tmp, out, count); break;
-        }
-    }
-}
-
-#ifdef LOOM_UDF_JIT
 void Apply(const LoomUdfJit &plan, Vector &input, Vector &result, idx_t count) {
     auto run = [&](const int64_t *src, int64_t *dst, idx_t n) {
         auto status = plan.run(src, dst, n);
         if (status == 1) {
-            throw OutOfRangeException("loom_apply_jit BIGINT overflow");
+            throw OutOfRangeException("loom_apply[LOOM_L2S1_JIT] BIGINT overflow");
         }
         if (status != 0) {
-            throw IOException("loom_apply_jit L2S1 execution failed");
+            throw IOException("loom_apply[LOOM_L2S1_JIT] L2S1 execution failed");
         }
     };
     if (input.GetVectorType() == VectorType::CONSTANT_VECTOR) {
@@ -184,9 +109,7 @@ void Apply(const LoomUdfJit &plan, Vector &input, Vector &result, idx_t count) {
         if (i != start) run(src + start, dst + start, i - start);
     }
 }
-#endif
 
-template <class T>
 unique_ptr<FunctionData> BindApply(ClientContext &context, ScalarFunction &fn,
                                    vector<unique_ptr<Expression>> &args) {
     if (!args[0]->IsFoldable()) {
@@ -196,27 +119,40 @@ unique_ptr<FunctionData> BindApply(ClientContext &context, ScalarFunction &fn,
     if (path.IsNull()) {
         throw BinderException("loom_apply requires a non-null IR path");
     }
-    auto plan = LoadPlan<T>(context, path.GetValue<string>());
+    auto plan = LoadPlan(context, path.GetValue<string>());
     fn.SetFunctionCallback([plan](DataChunk &args, ExpressionState &, Vector &out) {
         Apply(*plan, args.data[1], out, args.size());
     });
     return nullptr;
 }
+#else
+unique_ptr<FunctionData> BindApplyUnavailable(ClientContext &, ScalarFunction &,
+                                              vector<unique_ptr<Expression>> &) {
+    throw BinderException("backend_unavailable: LOOM_L2S1_JIT is required; rebuild with LOOM_UDF_JIT=ON");
+}
+#endif
 } // namespace
 
 LoomBatch BindLoomBatch(ClientContext &context, const string &path) {
 #ifdef LOOM_UDF_JIT
-    auto plan = LoadPlan<LoomUdfJit>(context, path);
-#else
-    auto plan = LoadPlan<Plan>(context, path);
-#endif
+    auto plan = LoadPlan(context, path);
     return [plan](Vector &input, Vector &output, idx_t count) {
         Apply(*plan, input, output, count);
     };
+#else
+    (void)context;
+    (void)path;
+    throw BinderException("backend_unavailable: LOOM_L2S1_JIT is required; rebuild with LOOM_UDF_JIT=ON");
+#endif
 }
 
 void RegisterLoomUdf(ExtensionLoader &loader) {
-    auto register_apply = [&](const char *name, bind_scalar_function_t bind) {
+#ifdef LOOM_UDF_JIT
+    const bind_scalar_function_t bind = BindApply;
+#else
+    const bind_scalar_function_t bind = BindApplyUnavailable;
+#endif
+    auto register_apply = [&](const char *name) {
         ScalarFunction apply(name, {LogicalType::VARCHAR, LogicalTypeId::BIGINT}, LogicalTypeId::BIGINT,
                              [](DataChunk &, ExpressionState &, Vector &) {
                                  throw InternalException("unbound loom_apply");
@@ -224,26 +160,39 @@ void RegisterLoomUdf(ExtensionLoader &loader) {
         apply.SetFallible();
         loader.RegisterFunction(apply);
     };
-    register_apply("loom_apply", BindApply<Plan>);
-#ifdef LOOM_UDF_JIT
-    register_apply("loom_apply_jit", BindApply<LoomUdfJit>);
-#endif
+    register_apply("loom_apply");
+    register_apply("loom_apply_jit");
 
 #ifdef LOOM_UDF_BENCHMARK
-    // Handwritten, fused C++ UDFs. Same DuckDB executor and overflow semantics.
+    auto checked_multiply = [](int64_t x, int64_t y) {
+        int64_t result;
+        if (__builtin_mul_overflow(x, y, &result)) {
+            throw OutOfRangeException("loom_native BIGINT overflow");
+        }
+        return result;
+    };
+    auto checked_add = [](int64_t x, int64_t y) {
+        int64_t result;
+        if (__builtin_add_overflow(x, y, &result)) {
+            throw OutOfRangeException("loom_native BIGINT overflow");
+        }
+        return result;
+    };
+    // Host-native controls exist only in explicit benchmark builds.
     ScalarFunction twice("loom_native_double", {LogicalTypeId::BIGINT}, LogicalTypeId::BIGINT,
-                         [](DataChunk &args, ExpressionState &, Vector &out) {
+                         [checked_multiply](DataChunk &args, ExpressionState &, Vector &out) {
         UnaryExecutor::Execute<int64_t, int64_t>(args.data[0], out, args.size(),
-            [](int64_t x) { return Calculate<LoomUdfMul>(x, 2); });
+            [checked_multiply](int64_t x) { return checked_multiply(x, 2); });
     });
     twice.SetFallible();
     loader.RegisterFunction(twice);
     ScalarFunction clip("loom_native_clip", {LogicalTypeId::BIGINT}, LogicalTypeId::BIGINT,
-                        [](DataChunk &args, ExpressionState &, Vector &out) {
-        UnaryExecutor::Execute<int64_t, int64_t>(args.data[0], out, args.size(), [](int64_t x) {
-            auto y = Calculate<LoomUdfAdd>(Calculate<LoomUdfMul>(x, 3), 7);
-            return std::clamp<int64_t>(y, 0, 100);
-        });
+                        [checked_multiply, checked_add](DataChunk &args, ExpressionState &, Vector &out) {
+        UnaryExecutor::Execute<int64_t, int64_t>(args.data[0], out, args.size(),
+            [checked_multiply, checked_add](int64_t x) {
+                auto y = checked_add(checked_multiply(x, 3), 7);
+                return std::clamp<int64_t>(y, 0, 100);
+            });
     });
     clip.SetFallible();
     loader.RegisterFunction(clip);

@@ -125,27 +125,12 @@ struct FixedSum {
 }
 
 impl FixedSum {
-    fn lower(plan: &[u8]) -> Result<Self> {
-        use prost::Message;
-        let (checked, decoder) =
-            loom_substrait_scan::validate_portable_plan(plan).map_err(anyhow::Error::msg)?;
-        ensure!(
-            checked.plan().encode_to_vec() == plan,
-            "noncanonical fixed SUM program"
-        );
-        let decoder = decoder.ok_or(Unsupported)?;
-        let Decoder::Record(input) = &decoder else {
+    fn lower(query: &Query) -> Result<Self> {
+        let decoder = query.decoder.ok_or(Unsupported)?;
+        let Decoder::Record(input) = decoder else {
             return Err(Unsupported.into());
         };
         let layout = input.fixed_layout().ok_or(Unsupported)?;
-        let query = Query {
-            checked: checked.into(),
-            decoder: Some(&decoder),
-            kernel: None,
-            #[cfg(feature = "duckdb-native")]
-            native: None,
-            input: None,
-        };
         let types = query.checked.output_types().to_vec();
         let mut root = query.checked.root().input.as_ref().ok_or(Unsupported)?;
         let post = if let Some(R::Project(project)) = &root.rel_type {
@@ -398,12 +383,10 @@ overflow:
     }
 }
 
-impl ScalarKernel {
-    pub fn preflight_fixed_sum(plan: &[u8]) -> Result<()> {
-        FixedSum::lower(plan).map(|_| ())
-    }
+pub(crate) fn preflight_fixed_sum(query: &Query) -> Result<()> {
+    FixedSum::lower(query).map(|_| ())
+}
 
-    pub fn run_fixed_sum(plan: &[u8], data: &[u8], limits: &Limits) -> Result<Execution> {
-        FixedSum::lower(plan)?.run(data, limits)
-    }
+pub(super) fn run_fixed_sum(query: &Query, data: &[u8], limits: &Limits) -> Result<Execution> {
+    FixedSum::lower(query)?.run(data, limits)
 }

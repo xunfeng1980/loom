@@ -14,7 +14,6 @@ mkdir "$out"
 "$loom" compile assets/program-distribution/kaitai/analyze.sql \
     --schema assets/program-distribution/kaitai/variable.ksy -o "$out/variable.substrait"
 "$loom" compile contrib/sql-ext/examples/foozip.sql -o "$out/delta.substrait"
-"$loom" compile contrib/sql-ext/examples/report.sql -o "$out/report.substrait"
 
 cat > "$out/nullable.sql" <<'SQL'
 SELECT count(*) AS rows_seen, count(x) AS present, sum(x) AS total, avg(x) AS mean

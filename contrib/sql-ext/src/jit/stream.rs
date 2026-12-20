@@ -160,3 +160,99 @@ impl<'a> Stream<'a> {
         )
     }
 }
+
+#[doc(hidden)]
+pub struct DirectStream<'a> {
+    engine: Box<Stream<'a>>,
+    query: Query<'a>,
+    limits: Limits,
+    options: crate::StreamOptions,
+    left: u64,
+    failed: bool,
+}
+
+impl<'a> DirectStream<'a> {
+    pub fn new(
+        query: Query<'a>,
+        kernel: &'a DirectKernel,
+        limits: &Limits,
+        options: crate::StreamOptions,
+    ) -> Result<Self> {
+        options.check()?;
+        ensure!(
+            options.window_rows.is_none() && kernel.inner.supports_streaming(),
+            "backend_unavailable: JIT streaming requires a supported record aggregate without windows"
+        );
+        Ok(Self {
+            engine: Box::new(Stream::new(
+                &kernel.inner,
+                limits,
+                options.max_record_bytes,
+            )?),
+            query,
+            limits: *limits,
+            left: options.max_input_bytes,
+            options,
+            failed: false,
+        })
+    }
+
+    pub fn push_events(
+        &mut self,
+        bytes: &[u8],
+        mut emit: impl FnMut(crate::StreamEvent) -> Result<()>,
+    ) -> Result<()> {
+        ensure!(!self.failed, "stream is poisoned");
+        self.failed = true;
+        let allowed = self.left.min(bytes.len() as u64) as usize;
+        self.left -= allowed as u64;
+        let _ = &mut emit;
+        for chunk in bytes[..allowed].chunks(self.options.chunk_bytes) {
+            self.engine.push(chunk)?;
+        }
+        ensure!(allowed == bytes.len(), "stream input byte limit exceeded");
+        self.failed = false;
+        Ok(())
+    }
+
+    pub fn finish_events(
+        self,
+        mut emit: impl FnMut(crate::StreamEvent) -> Result<()>,
+    ) -> Result<()> {
+        ensure!(!self.failed, "stream is poisoned");
+        let source_rows = self.engine.source_rows();
+        let result = self.engine.finish()?;
+        self.query.check_rows(&result.rows, &self.limits)?;
+        emit(crate::StreamEvent::Window(crate::Window {
+            window_id: 0,
+            first: 0,
+            last: source_rows,
+            execution: result,
+        }))?;
+        emit(crate::StreamEvent::End(crate::StreamEnd {
+            window_count: 1,
+            source_rows,
+        }))
+    }
+
+    pub fn read_from_events(
+        self,
+        mut reader: impl std::io::Read,
+        mut emit: impl FnMut(crate::StreamEvent) -> Result<()>,
+    ) -> Result<()> {
+        let mut stream = self;
+        let mut buffer = vec![0; stream.options.chunk_bytes];
+        loop {
+            let cap = stream.left.max(1).min(buffer.len() as u64) as usize;
+            let count = match reader.read(&mut buffer[..cap]) {
+                Ok(0) => break,
+                Ok(count) => count,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error.into()),
+            };
+            ensure!(count <= cap, "reader exceeded requested length");
+            stream.push_events(&buffer[..count], &mut emit)?;
+        }
+        stream.finish_events(emit)
+    }
+}

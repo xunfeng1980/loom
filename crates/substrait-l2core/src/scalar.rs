@@ -1,17 +1,5 @@
 use crate::{Error, Program, Result, Stage};
-use loom_sql::{Execution, Limits, ScalarKernel};
-
-pub(crate) fn preflight_fixed_sum(plan: &[u8]) -> std::result::Result<(), String> {
-    ScalarKernel::preflight_fixed_sum(plan).map_err(|error| format!("{error:#}"))
-}
-
-pub(crate) fn run_fixed_sum(
-    plan: &[u8],
-    input: &[u8],
-    limits: &Limits,
-) -> std::result::Result<Execution, String> {
-    ScalarKernel::run_fixed_sum(plan, input, limits).map_err(|error| format!("{error:#}"))
-}
+use loom_sql::ScalarKernel;
 
 pub struct ScalarProgram {
     _program: Program,

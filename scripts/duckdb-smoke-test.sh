@@ -6,4 +6,4 @@ bash scripts/duckdb-physical.sh
 python3 scripts/duckdb-udf.py
 python3 scripts/duckdb-serve.py
 cargo test --release --locked --workspace --no-default-features \
-    --exclude loom-vortex-ingress --exclude loom-lance-ingress
+    --exclude loom-lance-ingress

@@ -1,25 +1,22 @@
 //! Shared checked-plan lowering and decoder evaluation for native backends.
 
 #[cfg(feature = "duckdb")]
-use crate::distribution::Decoder;
-#[cfg(feature = "duckdb")]
 use crate::Cell;
-use crate::{
-    value::{argument, index},
-    Query,
-};
+use crate::Query;
 #[cfg(any(feature = "jit", feature = "duckdb"))]
 use anyhow::Context;
+#[cfg(any(feature = "jit", feature = "duckdb"))]
 use anyhow::{bail, ensure, Result};
 #[cfg(any(feature = "jit", feature = "duckdb"))]
 use loom_substrait_scan::program;
 #[cfg(feature = "duckdb")]
 use loom_substrait_scan::program::Op;
+#[cfg(feature = "duckdb")]
+use loom_substrait_scan::PortableInput as Decoder;
 #[cfg(any(feature = "jit", feature = "duckdb"))]
 use prost::Message;
 #[cfg(feature = "jit")]
 use substrait_prost::{self as pb, rel_common::EmitKind};
-use substrait_prost::{expression::RexType, Expression};
 #[cfg(any(feature = "jit", feature = "duckdb"))]
 use substrait_prost::{plan_rel, rel::RelType as R, Plan, PlanRel, Rel, RelRoot};
 
@@ -78,35 +75,6 @@ impl Query<'_> {
             input.len() as u64 == p.size && blake3::hash(input) == p.hash,
             "DecodeScan input digest mismatch"
         );
-        Ok(())
-    }
-
-    pub(crate) fn join_keys(
-        &self,
-        x: &Expression,
-        split: usize,
-        pairs: &mut Vec<(usize, usize)>,
-    ) -> Result<()> {
-        let Some(RexType::ScalarFunction(f)) = &x.rex_type else {
-            bail!("missing key comparison")
-        };
-        let [a, b] = f.arguments.as_slice() else {
-            bail!("expected binary join condition")
-        };
-        let (a, b) = (argument(a)?, argument(b)?);
-        match self.op(f.function_reference)? {
-            "and" => {
-                self.join_keys(a, split, pairs)?;
-                self.join_keys(b, split, pairs)?
-            }
-            "equal" => {
-                let (i, j) = (index(a)?, index(b)?);
-                let (l, r) = (i.min(j), i.max(j));
-                ensure!(l < split && r >= split, "invalid join key");
-                pairs.push((l, r - split))
-            }
-            _ => bail!("unsupported join condition"),
-        }
         Ok(())
     }
 }

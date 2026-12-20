@@ -3,9 +3,8 @@ use loom_ir_core::{
     sidecar::{compute_chunk_hash, SidecarOverlay},
     substrait::{is_indexed, read_table},
 };
-use loom_substrait_scan::{
-    record::{self, record_field, record_input, RecordField, RecordInput, Value},
-    validate_portable_plan, PortableInput,
+use loom_substrait_scan::record::{
+    self, record_field, record_input, RecordField, RecordInput, Value,
 };
 use prost::Message;
 use substrait_prost::{r#type as ty, Plan};
@@ -79,7 +78,4 @@ fn record_public_api_verifies_schema_and_decodes_input() {
         })
         .unwrap();
     assert_eq!(rows, [vec![Value::Int(7)]]);
-
-    let (_, portable) = validate_portable_plan(&bytes).unwrap();
-    assert!(matches!(portable, Some(PortableInput::Record(_))));
 }
