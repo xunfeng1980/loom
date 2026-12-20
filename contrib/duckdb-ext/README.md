@@ -9,6 +9,32 @@ To enforce current table grants for untrusted plans, use the
 [plan-only host](host/README.md). To compile a SELECT or run a verified
 Plan inside a trusted SQL session, see [the SQL interfaces](../../docs/duckdb-sql.md).
 
+## Run a precompiled L2S1 file
+
+With the LLVM build (`-DLOOM_UDF_JIT=ON`), use the same canonical plan
+and anonymous input as the standalone runtime. From the repository root,
+after loading the extension, this returns `(3, 25.0, 31)`.
+
+```sql
+SELECT * FROM loom_run('conformance/v1/plans/packets.substrait',
+                       'assets/program-distribution/kaitai/packets.bin',
+                       max_input_bytes := 1024);
+```
+
+The host checks both local paths through DuckDB's filesystem. Plan
+validation and JIT preflight precede input I/O. Each execution reads fresh
+bytes and applies `max_steps`, `max_input_bytes`, `max_output_cells`,
+`max_output_bytes` and `max_scratch_bytes`. Defaults match Loom's runtime.
+The input is buffered and subject to the plan ceiling and 64 MiB maximum.
+The JIT returns one Arrow C Data batch, copied into DuckDB vectors only
+after successful execution. There is no SQL retry. For a plan with embedded
+virtual rows, omit the second path, e.g. `loom_run('conformance/v1/plans/nullable.substrait')`.
+Named tables and LocalFiles grants are outside this interface.
+
+Run `python3 contrib/duckdb-ext/tests/run.py` with DuckDB 1.5.3. Set
+`LOOM_JIT_EXTENSION` and `LOOM_CLI` to override the default binaries
+`target/udf-jit/loom.duckdb_extension` and `target/release/loom`.
+
 ## Try an order query
 
 [Build the extension](../../docs/duckdb.md#build-and-test) and run this
