@@ -96,6 +96,34 @@ function truncationRow(base, complete, plan, shortPath, truncation) {
   return row
 }
 
+// A full projection cannot be published incrementally. Exercise a second
+// plan, a global aggregate over the exact same original KSY, separately.
+function aggregate(work, entry, raw, input, matrix) {
+  const [table, field, op] = {
+    'original:network/udp_datagram': ['udp_datagram', 'length', 'sum'],
+    'original:media/stl': ['stl', 'abr', 'max'],
+    'original:geospatial/shapefile_index': ['shapefile_index', 'content_length', 'sum'],
+    'original:log/glibc_utmp': ['glibc_utmp', 'pid', 'max'],
+  }[entry.layout]
+  const column = matrix.columns.indexOf(field)
+  assert(column >= 0)
+  const values = matrix.rows.map(row => row[column])
+  const total = op === 'sum' ? values.reduce((a, b) => a + b, 0) : Math.max(...values)
+  const query = path.join(work, entry.id.replaceAll('/', '-') + '.sql')
+  const plan = query + '.substrait'
+  fs.writeFileSync(query, 'SELECT count(*), ' + op + '(' + field + ') FROM ' + table)
+  const compiled = shared.invoke(['compile', query, '--schema', raw, '-o', plan])
+  assert.equal(compiled.status, 0, compiled.stderr)
+  for (const chunk of [0, 1, 3, 65533, 1048576]) {
+    const args = ['run', plan, '--input', input]
+    if (chunk) args.push('--stream', '--chunk-bytes', String(chunk))
+    const result = shared.invoke(args)
+    assert.equal(result.status, 0, entry.id + ': ' + result.stderr)
+    assert.deepEqual(JSON.parse(result.stdout).rows, [[values.length, total]])
+  }
+  return plan
+}
+
 async function check(work) {
   const upstream = shared.sources(work, flags.has('--offline'))
   fs.symlinkSync(path.join(__dirname, 'node_modules'), path.join(work, 'node_modules'), 'dir')
@@ -145,6 +173,7 @@ async function check(work) {
       }
       const attempts = shared.completeAttempts(base, plan, inputPath, actual)
       rows.push(attempts.buffered, attempts.stream)
+      const aggregatePlan = flags.has('--jit') ? aggregate(work, entry, raw, inputPath, actual) : null
       let rejected = 0
       let truncationNotRun = 0
       let validEmpty = false
@@ -166,6 +195,13 @@ async function check(work) {
         }
         truncationBase.key += '@' + truncation.bytes
         const row = truncationRow(truncationBase, attempts.buffered, plan, shortPath, truncation)
+        if (aggregatePlan && inputKind === 'truncated') {
+          const streamed = shared.invoke(['run', aggregatePlan, '--input', shortPath,
+            '--stream', '--chunk-bytes', '1'])
+          assert.equal(streamed.status, 1, truncation.label)
+          assert.equal(streamed.stdout, '', 'truncated aggregate published output')
+          assert.match(streamed.stderr, /truncated|incomplete|validation/i)
+        }
         rows.push(row)
         if (inputKind === 'valid-empty') {
           validEmpty = true
@@ -217,6 +253,7 @@ async function check(work) {
     report.summary.legacy.real_original_matches,
     rows.filter(row => row.input === 'truncated' && row.classification === 'invalid_input').length,
     rows.filter(row => row.input === 'truncated' && row.classification === 'not_run').length)
+  if (flags.has('--jit')) console.log('%d streaming aggregates matched in four chunk sizes', manifest.cases.length)
   console.log('coverage JSON: ' + paths.jsonPath)
 }
 
