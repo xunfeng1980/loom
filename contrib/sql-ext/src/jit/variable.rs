@@ -27,7 +27,9 @@ pub(super) struct Cursor {
     pub max_bytes: usize,
     pub header_steps: usize,
     pub decode_row_steps: usize,
+    pub streamable: bool,
     pub prefix: bool,
+    retain_header: bool,
     names: Vec<String>,
 }
 
@@ -143,9 +145,14 @@ impl<'a> Compiler<'a> {
         let mut slot = match value.scalar {
             Scalar::Text | Scalar::Bytes => {
                 let offset = self.e.temp(format!("lshr i64 {}, 32", value.value));
+                let base = if index < self.prefix_len {
+                    "%header_data"
+                } else {
+                    "%data"
+                };
                 let address = self
                     .e
-                    .temp(format!("getelementptr i8, ptr %data, i64 {offset}"));
+                    .temp(format!("getelementptr i8, ptr {base}, i64 {offset}"));
                 let len = self.e.temp(format!("and i64 {}, 4294967295", value.value));
                 let encoding = if value.scalar == Scalar::Bytes {
                     TextEncoding::Bytes
@@ -239,7 +246,7 @@ impl<'a> Compiler<'a> {
                     match op {
                         Current => current.clone().ok_or(Unsupported)?,
                         Index => NativeValue {
-                            value: "%i".into(),
+                            value: "%index".into(),
                             valid: "true".into(),
                             scalar: Scalar::I64,
                         },
@@ -535,10 +542,14 @@ impl<'a> Compiler<'a> {
             S8be => (8, true, true, Scalar::I64),
             _ => return Err(Unsupported.into()),
         };
-        let safe = self.e.choose(active, pos, "0");
+        // A skipped wide field can exceed the entire input chunk. Use
+        // initialized frame storage instead of speculatively reading data.
+        let ptr = self
+            .e
+            .temp(format!("getelementptr i8, ptr %data, i64 {pos}"));
         let addr = self
             .e
-            .temp(format!("getelementptr i8, ptr %data, i64 {safe}"));
+            .temp(format!("select i1 {active}, ptr {ptr}, ptr %p_cap"));
         let ty = format!("i{}", width * 8);
         let mut value = self.e.temp(format!("load {ty}, ptr {addr}, align 1"));
         if width > 1 && big_endian != cfg!(target_endian = "big") {
@@ -577,10 +588,14 @@ impl<'a> Compiler<'a> {
             Kind::F8be => (8, true, Scalar::F64),
             _ => return Err(Unsupported.into()),
         };
-        let safe = self.e.choose(active, pos, "0");
+        // A skipped wide field can exceed the entire input chunk. Use
+        // initialized frame storage instead of speculatively reading data.
+        let ptr = self
+            .e
+            .temp(format!("getelementptr i8, ptr %data, i64 {pos}"));
         let addr = self
             .e
-            .temp(format!("getelementptr i8, ptr %data, i64 {safe}"));
+            .temp(format!("select i1 {active}, ptr {ptr}, ptr %p_cap"));
         let ty = format!("i{}", width * 8);
         let mut value = self.e.temp(format!("load {ty}, ptr {addr}, align 1"));
         if big_endian != cfg!(target_endian = "big") {
@@ -642,6 +657,64 @@ impl<'a> Compiler<'a> {
             }),
             len,
         ))
+    }
+
+    fn validate_field(
+        &mut self,
+        f: &RecordField,
+        current: Option<NativeValue>,
+        context: &RecordContext,
+        active: &str,
+        code: i32,
+    ) -> Result<()> {
+        if let Some(valid) = &f.valid {
+            let check = self.expression(valid, current, context, active)?;
+            self.active_guard(active, &check.valid, EXPR_LIMIT + code);
+            let failed = self.e.test("eq", &check.value, "0");
+            let bad = self.e.both(active, &failed);
+            self.guard(&bad, code + 2);
+        }
+        Ok(())
+    }
+
+    // Size-delimited strings consume the whole span, but stop validating
+    // and exposing text at the first terminator. Unsized strings must find
+    // their delimiter within the containing input (or bounded substream).
+    fn byte_span(
+        &mut self,
+        f: &RecordField,
+        active: &str,
+        index: usize,
+        context: &RecordContext,
+    ) -> Result<String> {
+        if f.pad_right.is_some() {
+            return Err(Unsupported.into());
+        }
+        let start = self.pos.clone();
+        let delimited = f.terminator.is_some() && f.size.is_none() && !f.size_eos;
+        let len = if delimited {
+            let left = self.e.temp(format!("sub i64 {}, {start}", context.limit));
+            self.e.choose(active, &left, "0")
+        } else {
+            let size = self.size(f, active, index, context)?;
+            self.pos = self.advance(&size, active, index, context)?;
+            size
+        };
+        let Some(term) = f.terminator else {
+            return Ok(len);
+        };
+        let end = self.e.temp(format!(
+            "call i64 @loom_record_find(ptr %data, i64 {start}, i64 {len}, i8 {term})"
+        ));
+        if delimited {
+            let missing = self.e.test("eq", &end, &len);
+            let bad = self.e.both(active, &missing);
+            self.guard(&bad, BAD_SIZE + index as i32);
+            let span = self.e.temp(format!("add i64 {end}, 1"));
+            let consumed = self.e.choose(active, &span, "0");
+            self.pos = self.advance(&consumed, active, index, context)?;
+        }
+        Ok(end)
     }
 
     fn block(
@@ -722,6 +795,7 @@ impl<'a> Compiler<'a> {
                     let mut value = self.expression(value, None, &context, &field_active)?;
                     self.active_guard(&field_active, &value.valid, EXPR_LIMIT + code);
                     value.valid = field_active.clone();
+                    self.validate_field(f, Some(value.clone()), &context, &field_active, code)?;
                     self.set_slot(i, Some(value.clone()))?;
                     if !f.hidden {
                         self.output(i, optional);
@@ -759,14 +833,7 @@ impl<'a> Compiler<'a> {
                         self.guard(&bad, -(code + 2));
                     }
                     value.valid = field_active.clone();
-                    if let Some(valid) = &f.valid {
-                        let check =
-                            self.expression(valid, Some(value.clone()), &context, &field_active)?;
-                        self.active_guard(&field_active, &check.valid, EXPR_LIMIT + code);
-                        let failed = self.e.test("eq", &check.value, "0");
-                        let bad = self.e.both(&field_active, &failed);
-                        self.guard(&bad, code + 2);
-                    }
+                    self.validate_field(f, Some(value.clone()), &context, &field_active, code)?;
                     self.set_slot(i, Some(value.clone()))?;
                     if !f.hidden {
                         self.output(i, optional);
@@ -776,15 +843,8 @@ impl<'a> Compiler<'a> {
                     }
                 }
                 Kind::Bytes | Kind::Utf8 | Kind::Ascii => {
-                    if f.terminator.is_some() || f.pad_right.is_some() {
-                        return Err(Unsupported.into());
-                    }
-                    if f.size_eos && !context.bounded {
-                        return Err(Unsupported.into());
-                    }
                     let start = self.pos.clone();
-                    let len = self.size(f, &field_active, i, &context)?;
-                    self.pos = self.advance(&len, &field_active, i, &context)?;
+                    let len = self.byte_span(f, &field_active, i, &context)?;
                     if !f.contents.is_empty() {
                         let mut mismatch = "false".to_owned();
                         for (j, expected) in f.contents.iter().enumerate() {
@@ -815,6 +875,7 @@ impl<'a> Compiler<'a> {
                         let bad = self.e.both(&field_active, &invalid);
                         self.guard(&bad, code + 2);
                     }
+                    self.validate_field(f, None, &context, &field_active, code)?;
                     if !f.hidden && !prefix {
                         self.charge(&len, &field_active, i, f.kind() == Kind::Bytes)?;
                     }
@@ -849,13 +910,7 @@ impl<'a> Compiler<'a> {
                     let len = self.e.choose(&field_active, width, "0");
                     self.pos = self.advance(&len, &field_active, i, &context)?;
                     let mut value = self.load_float(f, &start, &field_active, i)?;
-                    if let Some(valid) = &f.valid {
-                        let check = self.expression(valid, None, &context, &field_active)?;
-                        self.active_guard(&field_active, &check.valid, EXPR_LIMIT + code);
-                        let failed = self.e.test("eq", &check.value, "0");
-                        let bad = self.e.both(&field_active, &failed);
-                        self.guard(&bad, code + 2);
-                    }
+                    self.validate_field(f, None, &context, &field_active, code)?;
                     value.valid = field_active.clone();
                     self.bits_left = self.e.choose(&field_active, "0", &self.bits_left);
                     self.set_slot(i, Some(value.clone()))?;
@@ -878,14 +933,7 @@ impl<'a> Compiler<'a> {
                     let len = self.e.choose(&field_active, &width.to_string(), "0");
                     self.pos = self.advance(&len, &field_active, i, &context)?;
                     let mut value = self.load_integer(f, &start, &field_active, i)?;
-                    if let Some(valid) = &f.valid {
-                        let check =
-                            self.expression(valid, Some(value.clone()), &context, &field_active)?;
-                        self.active_guard(&field_active, &check.valid, EXPR_LIMIT + code);
-                        let failed = self.e.test("eq", &check.value, "0");
-                        let bad = self.e.both(&field_active, &failed);
-                        self.guard(&bad, code + 2);
-                    }
+                    self.validate_field(f, Some(value.clone()), &context, &field_active, code)?;
                     value.valid = field_active.clone();
                     self.bits_left = self.e.choose(&field_active, "0", &self.bits_left);
                     self.set_slot(i, Some(value.clone()))?;
@@ -1072,7 +1120,8 @@ pub(super) fn scan(input: &Input, e: &mut Emitter) -> Result<(Layout, Vec<Slot>)
     }
     let (header_steps, row_steps) = input.step_cost();
     let mut c = Compiler::new(input, e);
-    let first = c.e.test("eq", "%i", "0");
+    let first = c.e.test("eq", "%index", "0");
+    let first = c.e.both(&first, "%uninitialized");
     c.e.body.push_str(&format!(
         "  br i1 {first}, label %record_header, label %record_resume\nrecord_header:\n"
     ));
@@ -1150,11 +1199,17 @@ pub(super) fn scan(input: &Input, e: &mut Emitter) -> Result<(Layout, Vec<Slot>)
         c.e.body.push_str(&format!("  store i64 {}, ptr %p_used, align 8\n  store i64 {}, ptr %p_final_text, align 8\n  br label %stop\n{has_rows}:\n", c.pos, c.text));
         c.text = row_text;
     }
-    c.e.body.push_str("  br label %record_header_finish\nrecord_header_finish:\n  br label %record_merge\nrecord_resume:\n  br label %record_merge\nrecord_merge:\n");
-    let header_pos = c.pos.clone();
+    // A streaming prefix has its own byte cap. Commit it before reading
+    // row zero, even if that row has not yet arrived.
     let header_left = c.bits_left.clone();
     let header_byte = c.bit_byte.clone();
     let header_little = c.bit_little.clone();
+    c.e.body.push_str(&format!(
+        "  br i1 %header_only, label %save_header, label %record_header_finish\nsave_header:\n  store i64 {}, ptr %p_used, align 8\n  store i64 {header_left}, ptr %p_left, align 8\n  store i64 {header_byte}, ptr %p_byte, align 8\n  %header_order = zext i1 {header_little} to i64\n  store i64 %header_order, ptr %p_order, align 8\n  br label %stop\n",
+        c.pos
+    ));
+    c.e.body.push_str("record_header_finish:\n  br label %record_merge\nrecord_resume:\n  br label %record_merge\nrecord_merge:\n");
+    let header_pos = c.pos.clone();
     c.pos = c.e.temp(format!(
         "phi i64 [ {header_pos}, %record_header_finish ], [ %cursor, %record_resume ]"
     ));
@@ -1218,15 +1273,15 @@ pub(super) fn scan(input: &Input, e: &mut Emitter) -> Result<(Layout, Vec<Slot>)
             "  br i1 {too_many}, label %{truncated}, label %{bounded}\n{truncated}:\n  store i64 1, ptr %p_need, align 8\n  store i64 {field}, ptr %p_field, align 8\n  br label %stop\n{bounded}:\n"
         ));
     }
-    let row_over = c.e.test("uge", "%i", "%rowlimit");
+    let row_over = c.e.test("uge", "%index", "%rowlimit");
     c.guard(&row_over, ROW_LIMIT);
-    let next_index = c.e.temp("add i64 %i, 1".into());
+    let next_index = c.e.temp("add i64 %index, 1".into());
     let row_cost = c.e.temp(format!("mul i64 {next_index}, {row_steps}"));
     let total_cost = c.e.temp(format!("add i64 {row_cost}, {header_steps}"));
     let step_over = c.e.test("ugt", &total_cost, "%steplimit");
     c.guard(&step_over, ROW_LIMIT);
     let row_context = RecordContext {
-        origin: "0".into(),
+        origin: "%origin".into(),
         length: "%n".into(),
         limit: "%n".into(),
         row_start: c.pos.clone(),
@@ -1273,11 +1328,59 @@ pub(super) fn scan(input: &Input, e: &mut Emitter) -> Result<(Layout, Vec<Slot>)
             max_bytes: input.max_bytes(),
             header_steps,
             decode_row_steps: row_steps,
+            // An unsized delimiter search needs its entire containing
+            // span. Keep such layouts buffered to avoid quadratic rescans.
+            streamable: input.supports_streaming()
+                && !layout
+                    .prefix
+                    .iter()
+                    .chain(&layout.row)
+                    .any(|f| f.terminator.is_some() && f.size.is_none() && !f.size_eos),
             prefix: !layout.prefix.is_empty(),
+            retain_header: layout
+                .prefix
+                .iter()
+                .any(|f| !f.hidden && matches!(f.kind(), Kind::Bytes | Kind::Utf8 | Kind::Ascii)),
             names,
         }),
         c.fields,
     ))
+}
+
+// -1 denotes EOS. A short header must leave the session uninitialized.
+const UNINITIALIZED: i64 = -2;
+
+pub(super) struct Resume {
+    prefix: [i64; MAX_SLOTS * 2],
+    pub header: Vec<u8>,
+    repeat: i64,
+    position: u64,
+    left: u64,
+    byte: u64,
+    order: u64,
+}
+
+impl Default for Resume {
+    fn default() -> Self {
+        Self {
+            prefix: [0; MAX_SLOTS * 2],
+            header: Vec::new(),
+            repeat: UNINITIALIZED,
+            position: 0,
+            left: 0,
+            byte: 0,
+            order: 0,
+        }
+    }
+}
+
+impl Resume {
+    pub fn initialized(&self) -> bool {
+        self.repeat != UNINITIALIZED
+    }
+    pub fn repeat(&self) -> Option<usize> {
+        usize::try_from(self.repeat).ok()
+    }
 }
 
 #[repr(C, align(8))]
@@ -1295,7 +1398,14 @@ struct Frame {
     repeat: i64,
     arena: u64,
     arena_used: u64,
-    prefix: [i64; MAX_SLOTS * 2],
+    prefix: *mut i64,
+    header: *const u8,
+    header_only: u64,
+    offset: u64,
+    position: u64,
+    left: u64,
+    byte: u64,
+    order: u64,
 }
 
 pub(super) fn loop_ir(start: &str, phis: &str, body: &str, end: &str) -> String {
@@ -1315,7 +1425,27 @@ entry:
   %p_repeat = getelementptr i8, ptr %frame, i64 {repeat}
   %p_arena = getelementptr i8, ptr %frame, i64 {arena}
   %p_arena_used = getelementptr i8, ptr %frame, i64 {arena_used}
-  %p_prefix = getelementptr i8, ptr %frame, i64 {prefix}
+  %prefix_ptr = getelementptr i8, ptr %frame, i64 {prefix}
+  %p_prefix = load ptr, ptr %prefix_ptr, align 1
+  %p_header = getelementptr i8, ptr %frame, i64 {header}
+  %header_data = load ptr, ptr %p_header, align 1
+  %p_header_only = getelementptr i8, ptr %frame, i64 {header_only}
+  %header_flag = load i64, ptr %p_header_only, align 8
+  %header_only = icmp ne i64 %header_flag, 0
+  %repeat_start = load i64, ptr %p_repeat, align 8
+  %uninitialized = icmp eq i64 %repeat_start, {uninitialized}
+  %p_offset = getelementptr i8, ptr %frame, i64 {offset}
+  %offset = load i64, ptr %p_offset, align 8
+  %p_position = getelementptr i8, ptr %frame, i64 {position}
+  %position = load i64, ptr %p_position, align 8
+  %origin = sub i64 0, %position
+  %p_left = getelementptr i8, ptr %frame, i64 {left}
+  %left_start = load i64, ptr %p_left, align 8
+  %p_byte = getelementptr i8, ptr %frame, i64 {byte}
+  %byte_start = load i64, ptr %p_byte, align 8
+  %p_order = getelementptr i8, ptr %frame, i64 {order}
+  %order_start = load i64, ptr %p_order, align 8
+  %little_start = icmp ne i64 %order_start, 0
   %rowlimit = load i64, ptr %p_limit, align 8
   %steplimit = load i64, ptr %p_steps, align 8
   %cap = load i64, ptr %p_cap, align 8
@@ -1328,10 +1458,11 @@ loop:
   %cursor = phi i64 [ 0, %entry ], [ %cursor_next, %latch ]
   %text = phi i64 [ %text_start, %entry ], [ %text_next, %latch ]
   %arena_used = phi i64 [ %arena_used_start, %entry ], [ %arena_used_next, %latch ]
-  %bits_left = phi i64 [ 0, %entry ], [ %bits_left_next, %latch ]
-  %bit_byte = phi i64 [ 0, %entry ], [ %bit_byte_next, %latch ]
-  %bit_little = phi i1 [ false, %entry ], [ %bit_little_next, %latch ]
-{phis}  %done = icmp eq i64 %cursor, %n
+  %bits_left = phi i64 [ %left_start, %entry ], [ %bits_left_next, %latch ]
+  %bit_byte = phi i64 [ %byte_start, %entry ], [ %bit_byte_next, %latch ]
+  %bit_little = phi i1 [ %little_start, %entry ], [ %bit_little_next, %latch ]
+{phis}  %index = add i64 %i, %offset
+  %done = icmp eq i64 %cursor, %n
   br i1 %done, label %stop, label %decode
 decode:
 {body}  br label %latch
@@ -1341,17 +1472,24 @@ latch:
 stop:
   %repeat_stop = load i64, ptr %p_repeat, align 8
   %count_stop = icmp sge i64 %repeat_stop, 0
-  %count_short = icmp ult i64 %i, %repeat_stop
+  %count_short = icmp ult i64 %index, %repeat_stop
   %count_incomplete = and i1 %count_stop, %count_short
   br i1 %count_incomplete, label %stop_count_incomplete, label %stop_finish
 stop_count_incomplete:
   %existing_need = load i64, ptr %p_need, align 8
   %has_need = icmp ne i64 %existing_need, 0
-  %count_need = add i64 %cursor, 1
-  %resume_need = select i1 %has_need, i64 %existing_need, i64 %count_need
+  %resume_need = select i1 %has_need, i64 %existing_need, i64 1
   store i64 %resume_need, ptr %p_need, align 8
   br label %stop_finish
 stop_finish:
+  br i1 %header_only, label %stop_commit, label %save_bits
+save_bits:
+  store i64 %bits_left, ptr %p_left, align 8
+  store i64 %bit_byte, ptr %p_byte, align 8
+  %order_end = zext i1 %bit_little to i64
+  store i64 %order_end, ptr %p_order, align 8
+  br label %stop_commit
+stop_commit:
   %old_used = load i64, ptr %p_used, align 8
   %has_used = icmp ne i64 %old_used, -1
   %final_used = select i1 %has_used, i64 %old_used, i64 %cursor
@@ -1383,6 +1521,14 @@ overflow:
         arena = offset_of!(Frame, arena),
         arena_used = offset_of!(Frame, arena_used),
         prefix = offset_of!(Frame, prefix),
+        header = offset_of!(Frame, header),
+        header_only = offset_of!(Frame, header_only),
+        uninitialized = UNINITIALIZED,
+        offset = offset_of!(Frame, offset),
+        position = offset_of!(Frame, position),
+        left = offset_of!(Frame, left),
+        byte = offset_of!(Frame, byte),
+        order = offset_of!(Frame, order),
     )
 }
 
@@ -1442,6 +1588,24 @@ finish:
   %byte_state = insertvalue { i64, i64, i64 } %empty_state, i64 %byte, 1
   %left_state = insertvalue { i64, i64, i64 } %byte_state, i64 %left, 2
   ret { i64, i64, i64 } %left_state
+}
+
+define internal i64 @loom_record_find(ptr %data, i64 %pos, i64 %len, i8 %term) {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %next, %read ]
+  %done = icmp uge i64 %i, %len
+  br i1 %done, label %finish, label %read
+read:
+  %at = add i64 %pos, %i
+  %address = getelementptr i8, ptr %data, i64 %at
+  %byte = load i8, ptr %address, align 1
+  %found = icmp eq i8 %byte, %term
+  %next = add i64 %i, 1
+  br i1 %found, label %finish, label %loop
+finish:
+  ret i64 %i
 }
 
 define internal i1 @loom_record_ascii(ptr %data, i64 %pos, i64 %len) {
@@ -1639,8 +1803,9 @@ impl Kernel {
         out: &mut [i64],
         offset: usize,
         budget: &mut Budget,
+        resume: &mut Resume,
     ) -> Result<Progress> {
-        self.consume_with(data, out, offset, budget, None, 0)
+        self.consume_with(data, out, offset, budget, None, resume)
     }
 
     pub(super) fn consume_buffered(
@@ -1651,7 +1816,14 @@ impl Kernel {
         output_rows: usize,
         arena: usize,
     ) -> Result<Progress> {
-        self.consume_with(data, out, 0, budget, Some(output_rows), arena)
+        self.consume_with(
+            data,
+            out,
+            0,
+            budget,
+            Some((output_rows, arena)),
+            &mut Resume::default(),
+        )
     }
 
     fn consume_with(
@@ -1660,8 +1832,8 @@ impl Kernel {
         out: &mut [i64],
         offset: usize,
         budget: &mut Budget,
-        output_rows: Option<usize>,
-        arena: usize,
+        buffered: Option<(usize, usize)>,
+        resume: &mut Resume,
     ) -> Result<Progress> {
         let Layout::Variable(layout) = &self.layout else {
             bail!("expected a cursor kernel")
@@ -1673,15 +1845,12 @@ impl Kernel {
                 .is_some_and(|steps| steps > 0),
             "invalid record step cost"
         );
-        ensure!(
-            !layout.prefix || offset == 0,
-            "record headers require buffered JIT input"
-        );
-        let data_rows = data.len() / layout.min_stride;
+        let header_only = buffered.is_none() && layout.prefix && !resume.initialized();
+        let arena = buffered.map_or(0, |(_, arena)| arena);
         let rows = if self.aggregate {
-            (u32::MAX as usize).saturating_sub(offset)
+            u32::MAX as usize
         } else {
-            output_rows.unwrap_or_else(|| data_rows.min(out.len() / self.row_stride))
+            buffered.context("streaming requires a global aggregate")?.0
         };
         let words = if self.aggregate {
             self.initial.len()
@@ -1710,13 +1879,27 @@ impl Kernel {
             rows: 0,
             need: 0,
             field: 0,
-            repeat: 0,
+            repeat: resume.repeat,
             arena: arena as u64,
             arena_used: 0,
-            prefix: [0; MAX_SLOTS * 2],
+            prefix: resume.prefix.as_mut_ptr(),
+            header: if buffered.is_some() {
+                data.as_ptr()
+            } else {
+                resume.header.as_ptr()
+            },
+            header_only: u64::from(header_only),
+            offset: offset as u64,
+            position: resume.position,
+            left: resume.left,
+            byte: resume.byte,
+            order: resume.order,
         };
         // SAFETY: each load is dominated by a generated extent check. Output
-        // rows fit the bound above and the call-local frame outlives the call.
+        // rows fit the bound above. Prefix slots have two words per checked
+        // field. Their text offsets address the original buffered input or a
+        // copy of the complete validated prefix, never another chunk. All
+        // frame pointers stay live and unchanged for the duration of the call.
         let (code, hit) = unsafe {
             engine::call(
                 &self.ir,
@@ -1753,6 +1936,22 @@ impl Kernel {
             let name = layout.names.get(index).context("invalid JIT status")?;
             bail!("record {row} field {name}: {reason}");
         }
+        ensure!(frame.used <= data.len() as u64, "invalid record boundary");
+        if header_only && frame.repeat != UNINITIALIZED && frame.repeat != 0 && layout.retain_header
+        {
+            resume.header.try_reserve_exact(frame.used as usize)?;
+            resume
+                .header
+                .extend_from_slice(&data[..frame.used as usize]);
+        }
+        resume.position = resume
+            .position
+            .checked_add(frame.used)
+            .context("stream position overflow")?;
+        resume.repeat = frame.repeat;
+        resume.left = frame.left;
+        resume.byte = frame.byte;
+        resume.order = frame.order;
         budget.text = frame.final_text as usize;
         if frame.final_text == u64::MAX {
             budget.text = frame.text as usize;
