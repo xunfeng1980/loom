@@ -3280,6 +3280,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "loom-compute-node",
  "reqwest",
  "rmcp",
  "serde",

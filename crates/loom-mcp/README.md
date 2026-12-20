@@ -6,6 +6,49 @@ execution and audit. The host selects a read-only backend at startup.
 All backends expose `loom.capabilities`, `loom.verify` and `loom.execute`.
 No Docker or model is required.
 
+## Pinned L2S1 plans
+
+On Unix the host can serve reviewed Substrait plans using the same policy
+and worker as the [compute node](../../docs/compute-node.md). Build the
+standalone JIT runtime separately. The MCP build needs neither LLVM nor
+DuckDB. For a local test with the Python client installed as below, run
+
+```sh
+cargo build --release --locked -p loom-runtime --features jit
+cargo build --release --locked -p loom-mcp -p loom-compute-node --no-default-features
+.tools/loom-mcp/bin/python scripts/mcp-l2s1.py
+```
+
+The compute node example creates a compatible policy and an aggregate plan.
+Launch the MCP server with the same policy file and a host-selected scope.
+
+```sh
+target/release/loom-mcp l2s1 --config "$tmp/node.json" --principal-env LOOM_NODE_TOKEN
+```
+
+Here `--principal-env` names an entry in `principals`. The trusted launcher
+assigns that scope to the entire stdio session. It need not pass bearer
+secrets to MCP. Protect the configuration and launch arguments. A client
+with independent shell access can bypass this boundary.
+
+* Each plan in scope needs an absolute `path` and the approved `hash` from
+  `loom-runtime inspect`. Startup checks the exact bytes, runtime profile,
+  capability and function grants, anonymous input binding and execution mode
+  before publishing any tools. It keeps the inspected bytes until restart.
+* `loom.capabilities` lists only the granted dataset IDs and plan hashes.
+  Pass one returned `{"ir":{"dataset":"sensor","hash":"…"}}` object unchanged
+  to `loom.verify` or `loom.execute`. Other IDs, client paths, policy overrides,
+  inline plans and unrelated operations are denied.
+* Verification checks the session's static grants. Execution rechecks the
+  bytes and runs a fresh bounded worker against the current dataset. The
+  result contains `data.columns` and `data.rows`. Failure releases no rows
+  or worker diagnostics. The serialized response budget covers runtime JSON
+  before MCP encapsulation.
+* Only grant plans whose entire output can be released. An L2S1 grant does
+  not apply the separate DuckDB orders backend's minimum-customer rule.
+  Keep private orders out of this scope unless the host explicitly approves
+  the release.
+
 ## One order status without DuckDB
 
 Run from the repository root. The feature flag below excludes the DuckDB
