@@ -332,8 +332,8 @@ impl<'a> Compiler<'a> {
                             let force = if op == And { "0" } else { "1" };
                             let short = self.e.test("eq", &a.value, force);
                             let value = self.e.choose(&short, force, &b.value);
-                            let needs_b = self.e.temp(format!("xor i1 {short}, true"));
-                            let b_ok = self.e.temp(format!("or i1 {needs_b}, {}", b.valid));
+                            // The right operand must be valid only when evaluated.
+                            let b_ok = self.e.temp(format!("or i1 {short}, {}", b.valid));
                             let valid = self.e.both(&a.valid, &b_ok);
                             NativeValue {
                                 value,
