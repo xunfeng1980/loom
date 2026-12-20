@@ -150,12 +150,6 @@ fn source<'a>(q: &'a Query<'_>) -> Result<Source<'a>> {
     }
 }
 
-/// Check only the verified plan. Binding, row budgets and the host CLI
-/// remain per-execution decisions.
-pub(crate) fn preflight(q: &Query) -> Result<()> {
-    source(q).map(drop)
-}
-
 fn lower(q: &Query, limits: &Limits) -> Result<(String, usize)> {
     let source = source(q)?;
     let width = q.columns()?.len();
@@ -267,19 +261,5 @@ mod tests {
         assert_eq!(values(&table).unwrap(), duckdb::MAX_BUFFER_ROWS);
         table.expressions.push(Default::default());
         assert!(values(&table).unwrap_err().is::<Unsupported>());
-    }
-
-    #[cfg(feature = "frontend")]
-    #[test]
-    fn aggregate_shape_alone_does_not_prove_leaf_support() -> Result<()> {
-        for literal in ["2147483648", "1.5", "TRUE", "'x'"] {
-            let sql = format!("SELECT count(*) FROM (VALUES ({literal})) AS t(x)");
-            let q = crate::compile(&sql, None)?;
-            assert!(preflight(&q).unwrap_err().is::<Unsupported>());
-            assert!(lower(&q, &Limits::default())
-                .unwrap_err()
-                .is::<Unsupported>());
-        }
-        Ok(())
     }
 }

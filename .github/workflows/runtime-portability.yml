@@ -35,8 +35,8 @@ jobs:
           rustup show active-toolchain
       - name: Build runtime independently
         run: |
-          cargo tree --locked -p loom-runtime --features jit -e normal > dependencies.txt
-          if grep -E 'sqlparser|yaml-rust|duckdb|pyo3|loom-cli' dependencies.txt; then exit 1; fi
+          cargo tree --locked -p loom-runtime --features jit -e normal,build > dependencies.txt
+          if grep -E 'loom-sql|sqlparser|yaml-rust|duckdb|pyo3|loom-cli' dependencies.txt; then exit 1; fi
           cargo build --locked --release -p loom-runtime --features jit
           cargo test --locked --release -p loom-runtime --features jit
       - name: Run the exact committed plans

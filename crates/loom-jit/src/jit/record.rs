@@ -15,7 +15,7 @@ declare i32 @llvm.bswap.i32(i32)
 declare i64 @llvm.bswap.i64(i64)
 
 ; Return zero for valid text and one for invalid ASCII/UTF-8 or a negative size.
-define internal i32 @loom_sql_text_validate(ptr %text, i64 %n, i64 %encoding) {
+define internal i32 @loom_jit_text_validate(ptr %text, i64 %n, i64 %encoding) {
 entry:
   %negative = icmp slt i64 %n, 0
   br i1 %negative, label %invalid, label %raw_check
@@ -120,9 +120,9 @@ valid:
 
 ; Copy validated text, or lower-case hexadecimal for raw bytes. Negative returns
 ; distinguish invalid input (-1) from an insufficient destination budget (-2).
-define internal i64 @loom_sql_text_copy(ptr %dst, i64 %cap, ptr %src, i64 %n, i64 %encoding) {
+define internal i64 @loom_jit_text_copy(ptr %dst, i64 %cap, ptr %src, i64 %n, i64 %encoding) {
 entry:
-  %valid = call i32 @loom_sql_text_validate(ptr %src, i64 %n, i64 %encoding)
+  %valid = call i32 @loom_jit_text_validate(ptr %src, i64 %n, i64 %encoding)
   %invalid = icmp ne i32 %valid, 0
   br i1 %invalid, label %bad_text, label %size
 size:
@@ -179,10 +179,10 @@ bad_budget:
 
 ; Compare the SQL text representation, including hexadecimal expansion of raw
 ; bytes. Invalid text compares unequal; record scans reject it before this call.
-define internal i1 @loom_sql_text_equal(ptr %a, i64 %an, i64 %ae, ptr %b, i64 %bn, i64 %be) {
+define internal i1 @loom_jit_text_equal(ptr %a, i64 %an, i64 %ae, ptr %b, i64 %bn, i64 %be) {
 entry:
-  %a_status = call i32 @loom_sql_text_validate(ptr %a, i64 %an, i64 %ae)
-  %b_status = call i32 @loom_sql_text_validate(ptr %b, i64 %bn, i64 %be)
+  %a_status = call i32 @loom_jit_text_validate(ptr %a, i64 %an, i64 %ae)
+  %b_status = call i32 @loom_jit_text_validate(ptr %b, i64 %bn, i64 %be)
   %a_invalid = icmp ne i32 %a_status, 0
   %b_invalid = icmp ne i32 %b_status, 0
   %invalid = or i1 %a_invalid, %b_invalid
@@ -593,7 +593,7 @@ pub(super) fn scan_typed(layout: &TypedLayout, e: &mut Emitter) -> Result<Vec<Sl
                 );
                 let address = e.temp(format!("getelementptr i8, ptr %data, i64 {offset}"));
                 let status = e.temp(format!(
-                    "call i32 @loom_sql_text_validate(ptr {address}, i64 {len}, i64 {})",
+                    "call i32 @loom_jit_text_validate(ptr {address}, i64 {len}, i64 {})",
                     encoding.code()
                 ));
                 let invalid = e.temp(format!("icmp ne i32 {status}, 0"));

@@ -124,7 +124,7 @@ jobs:
           echo "0a926eba5bce0abc0010f4b9109133e4440cb74e97bd10fd2d0fc2a721621b05  $RUNNER_TEMP/libduckdb.zip" | sha256sum --check
           unzip "$RUNNER_TEMP/libduckdb.zip" libduckdb.so -d "$RUNNER_TEMP"
           export DUCKDB_LIBRARY="$RUNNER_TEMP/libduckdb.so"
-          cargo test --release --locked -p loom-sql --features jit,duckdb,duckdb-native
+          cargo test --release --locked -p loom-jit -p loom-sql --features jit,duckdb,duckdb-native
 
       - name: Run deterministic and coverage-guided JIT differential fuzz
         run: |

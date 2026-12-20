@@ -39,7 +39,7 @@ A 先冻结报告字段和错误分类。B、C 负责布局及取值，D 负责�
 
 ## B　补齐四种格式实际需要的类型
 
-入口为 [emit.rs](../contrib/sql-ext/src/jit/emit.rs)、[value.rs](../contrib/sql-ext/src/value.rs)、[JIT 主循环](../contrib/sql-ext/src/jit/mod.rs) 和 [L2S1 校验](../crates/substrait-l2core/src/analysis.rs)。
+入口为 [emit.rs](../crates/loom-jit/src/jit/emit.rs)、[value.rs](../crates/loom-jit/src/value.rs)、[JIT 主循环](../crates/loom-jit/src/jit/mod.rs) 和 [L2S1 校验](../crates/substrait-l2core/src/analysis.rs)。
 
 | 类型 | P0 语义 | 核心负例 |
 |---|---|---|
@@ -55,7 +55,7 @@ LLVM 负责循环、分支、边界检查和表达式。复杂 UTF-8 校验及�
 
 ## C　用格式样本驱动 RecordInput 编译
 
-入口为 [RecordInput](../crates/loom-substrait-scan/src/record.rs)、[定长读取](../contrib/sql-ext/src/jit/record.rs)、[变长读取](../contrib/sql-ext/src/jit/variable.rs) 和[独立参考读取器](../conformance/kaitai/real-cases.cjs)。从已验证的字段信息直接生成 LLVM，复用布局检查。不得在生产代码里按文件名或格式名选择专用解析器。
+入口为 [RecordInput](../crates/loom-substrait-scan/src/record.rs)、[定长读取](../crates/loom-jit/src/jit/record.rs)、[变长读取](../crates/loom-jit/src/jit/variable.rs) 和[独立参考读取器](../conformance/kaitai/real-cases.cjs)。从已验证的字段信息直接生成 LLVM，复用布局检查。不得在生产代码里按文件名或格式名选择专用解析器。
 
 | 顺序 | 原始布局 | 通用能力 | 独立样本期望行 × 列 |
 |---|---|---|---|
@@ -73,7 +73,7 @@ LLVM 负责循环、分支、边界检查和表达式。复杂 UTF-8 校验及�
 
 ## D　拆分整块上限和流式会话预算
 
-入口为 [Program 绑定与流式预检](../crates/substrait-l2core/src/program.rs)、[JIT 流式内核](../contrib/sql-ext/src/jit/stream.rs)、[CLI](../crates/loom-runtime/src/lib.rs) 和[大文件脚本](../scripts/stream-input.py)。
+入口为 [Program 绑定与流式预检](../crates/substrait-l2core/src/program.rs)、[JIT 流式内核](../crates/loom-jit/src/jit/stream.rs)、[CLI](../crates/loom-runtime/src/lib.rs) 和[大文件脚本](../scripts/stream-input.py)。
 
 当前 `BoundProgram::stream` 将 `StreamOptions`、`RunLimits` 和 `self.bounds.max_input_bytes` 三者取最小值。最后一项继承整块读取的 64 MiB 上限。因此单独提高调用者预算仍无法恢复大文件能力。
 

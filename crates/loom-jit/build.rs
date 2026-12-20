@@ -6,7 +6,7 @@ fn main() {
     use std::{env, process::Command};
     println!("cargo:rerun-if-env-changed=LLVM_CONFIG");
     println!("cargo:rerun-if-changed=native/orc.cpp");
-    println!("cargo:rerun-if-changed=../jit/loom_orc.hpp");
+    println!("cargo:rerun-if-changed=native/loom_orc.hpp");
     let tool = env::var("LLVM_CONFIG").unwrap_or_else(|_| {
         [
             "llvm-config",
@@ -46,7 +46,7 @@ fn main() {
         .warnings(false)
         .include(config(&["--includedir"]))
         .file("native/orc.cpp")
-        .compile("loom_sql_orc");
+        .compile("loom_jit_orc");
     println!("cargo:rustc-link-search=native={lib}");
     for flag in
         config(&["--link-shared", "--libs", "orcjit", "native", "asmparser"]).split_whitespace()

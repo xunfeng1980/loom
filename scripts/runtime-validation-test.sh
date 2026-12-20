@@ -27,7 +27,7 @@ test ! -s "$work/rows"
 grep -F 'backend_unavailable' "$work/errors"
 
 cargo test --locked --release -p substrait-l2core --features jit
-cargo test --locked --release -p loom-sql --features jit
+cargo test --locked --release -p loom-jit -p loom-sql --features jit
 cargo test --locked --release -p loom-cli --features jit --test run --test distribution --test schema_sql --test conformance
 cargo build --locked --release -p loom-cli --features jit
 printf '\x01\x00\x00\x00\x02\x00\x00\x00' | "$cli" run assets/int32-pair.substrait --input - >"$work/jit-rows"

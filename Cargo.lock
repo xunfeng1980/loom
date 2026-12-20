@@ -3192,7 +3192,7 @@ version = "0.1.0"
 dependencies = [
  "cbindgen",
  "loom-ffi",
- "loom-sql",
+ "loom-jit",
  "loom-substrait-scan",
  "prost",
  "serde",
@@ -3245,6 +3245,22 @@ dependencies = [
  "prost-types",
  "protox",
  "serde",
+ "substrait-prost",
+]
+
+[[package]]
+name = "loom-jit"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "cc",
+ "libloading",
+ "loom-ir-core",
+ "loom-substrait-scan",
+ "prost",
+ "serde",
+ "serde_json",
  "substrait-prost",
 ]
 
@@ -3342,13 +3358,9 @@ name = "loom-sql"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "blake3",
- "cc",
- "libloading",
- "loom-ir-core",
+ "loom-jit",
  "loom-substrait-scan",
  "prost",
- "serde",
  "serde_json",
  "sqlparser",
  "substrait-l2core",
@@ -4843,7 +4855,7 @@ dependencies = [
  "anyhow",
  "blake3",
  "loom-ir-core",
- "loom-sql",
+ "loom-jit",
  "loom-substrait-scan",
  "prost",
  "prost-types",

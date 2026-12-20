@@ -263,7 +263,7 @@ impl Emitter {
         let a = self.text_of(a)?;
         let b = self.text_of(b)?;
         let same = self.temp(format!(
-            "call i1 @loom_sql_text_equal(ptr {}, i64 {}, i64 {}, ptr {}, i64 {}, i64 {})",
+            "call i1 @loom_jit_text_equal(ptr {}, i64 {}, i64 {}, ptr {}, i64 {}, i64 {})",
             a.address,
             a.len,
             a.encoding.code(),

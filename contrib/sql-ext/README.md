@@ -4,7 +4,8 @@
 emit canonical Substrait 0.110.0 plans with producer `substrait-l2core/1`.
 Compilation does not execute SQL, open input files, select a backend or grant
 host capabilities. `substrait-l2core` loads the resulting plan, binds fresh
-host-owned input and limits, and executes supported plans through its JIT.
+host-owned input and limits, and executes supported plans through the shared [LLVM JIT](../../crates/loom-jit).
+The runtime does not depend on this producer or its SQL and YAML parsers.
 
 The `loom-sql` standalone execution binary is retired. Use `loom compile` and
 `loom run`; invoking the old binary prints the equivalent migration commands.
@@ -115,7 +116,7 @@ API.
 
 ```sh
 cargo test --release --locked -p loom-sql
-cargo test --release --locked -p loom-sql --features jit
+cargo test --release --locked -p loom-jit -p loom-sql --features jit
 cargo build --release --locked -p loom-cli --features jit
 ```
 

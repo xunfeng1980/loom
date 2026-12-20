@@ -1,5 +1,5 @@
 //! An optional single-loop backend. Lower only the validated local profile.
-//! The SQL parser never accepts native code, LLVM text or symbol names.
+//! Only this emitter supplies LLVM text and symbol names.
 mod decode;
 mod emit;
 mod engine;
@@ -13,7 +13,7 @@ pub use decode::DecodeKernel;
 pub(crate) use engine::preflight_fixed_sum;
 #[doc(hidden)]
 pub use stream::DirectStream;
-#[cfg(feature = "duckdb-native")]
+#[cfg(all(test, feature = "duckdb-native"))]
 mod vectors;
 use crate::{
     value::{argument, index},
@@ -33,8 +33,6 @@ use substrait_prost::{
     sort_field::{SortDirection, SortKind},
     AggregateRel, Expression, FetchRel, ProjectRel, Rel, SortRel, Type,
 };
-#[cfg(feature = "duckdb-native")]
-pub(crate) use vectors::VectorKernel;
 
 const NULL: &str = "-9223372036854775808";
 #[derive(Debug)]
@@ -501,8 +499,6 @@ impl ScalarKernel {
             decoder: None,
             indexed: None,
             kernel: None,
-            #[cfg(feature = "duckdb-native")]
-            native: None,
             input: None,
         };
         ensure!(
@@ -1066,7 +1062,7 @@ fn preflight_with(q: &Query, allow_bigint: bool, word_values: bool) -> Result<Ke
                     };
                     let destination = e.temp(format!("getelementptr i8, ptr %out, i64 {offset}"));
                     let copied = e.temp(format!(
-                        "call i64 @loom_sql_text_copy(ptr {destination}, i64 {destination_capacity}, ptr {}, i64 {}, i64 {})",
+                        "call i64 @loom_jit_text_copy(ptr {destination}, i64 {destination_capacity}, ptr {}, i64 {}, i64 {})",
                         text.address, text.len, text.encoding.code()
                     ));
                     let invalid = e.temp(format!("icmp eq i64 {copied}, -1"));
@@ -1205,8 +1201,8 @@ fn accumulator(
 
 fn loop_ir(intrinsics: &str, start: &str, phis: &str, body: &str, end: &str) -> String {
     format!(
-        r#"; loom-sql-loop ABI 2: independent validity bits and owned text arena
-{intrinsics}define i32 @loom_sql_loop(ptr %data, i64 %n, ptr %out) {{
+        r#"; loom-jit-loop ABI 2: independent validity bits and owned text arena
+{intrinsics}define i32 @loom_jit_loop(ptr %data, i64 %n, ptr %out) {{
 entry:
 {start}  br label %loop
 loop:
@@ -1457,17 +1453,6 @@ pub(super) fn run(q: &Query, limits: &Limits) -> Result<Execution> {
     finish_with_rows(kernel, limits, scratch, &out, hit, native_rows)
 }
 
-#[cfg(test)]
-fn finish(
-    kernel: &Kernel,
-    limits: &Limits,
-    scratch: usize,
-    out: &[i64],
-    hit: bool,
-) -> Result<Execution> {
-    finish_with_rows(kernel, limits, scratch, out, hit, None)
-}
-
 fn finish_with_rows(
     kernel: &Kernel,
     limits: &Limits,
@@ -1667,29 +1652,6 @@ mod tests {
             let query = Query::from_checked(query.checked.clone(), Some(&decoder), Some(&data));
             assert_eq!(query.run(Backend::Jit, &Limits::default())?.rows.len(), 3);
         }
-        Ok(())
-    }
-
-    #[cfg(feature = "frontend")]
-    #[test]
-    fn preflight_neither_warms_llvm_nor_authorizes_a_pinned_input() -> Result<()> {
-        let data = 7i32.to_le_bytes();
-        let other = 8i32.to_le_bytes();
-        let mut q = crate::compile("SELECT value + 123 FROM input_i32le", Some(&data))?;
-        q.input = None;
-        let kernel = preflight(&q)?;
-        q.kernel = Some(&kernel);
-        let limits = Limits::default();
-        q.input = Some(&other);
-        assert_eq!(
-            q.run(Backend::Jit, &limits).unwrap_err().to_string(),
-            "DecodeScan input digest mismatch"
-        );
-        q.input = Some(&data);
-        let run = q.run(Backend::Jit, &limits)?;
-        assert_eq!(run.cache_hit, Some(false));
-        assert_eq!(run.rows, [[Cell::Int(130)]]);
-        assert_eq!(q.run(Backend::Jit, &limits)?.cache_hit, Some(true));
         Ok(())
     }
 }

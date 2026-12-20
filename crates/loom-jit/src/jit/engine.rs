@@ -10,13 +10,13 @@ use std::{
 
 type Entry = unsafe extern "C" fn(*const c_void, u64, *mut i64) -> i32;
 unsafe extern "C" {
-    fn loom_sql_compile(
+    fn loom_jit_compile(
         ir: *const c_char,
         entry: *mut Option<Entry>,
         err: *mut c_char,
         size: usize,
     ) -> *mut c_void;
-    fn loom_sql_dispose(engine: *mut c_void);
+    fn loom_jit_dispose(engine: *mut c_void);
 }
 struct Engine {
     handle: NonNull<c_void>,
@@ -33,7 +33,7 @@ unsafe impl Sync for Engine {}
 impl Drop for Engine {
     fn drop(&mut self) {
         // SAFETY: all calls holding a reference to this engine have finished.
-        unsafe { loom_sql_dispose(self.handle.as_ptr()) }
+        unsafe { loom_jit_dispose(self.handle.as_ptr()) }
     }
 }
 impl Engine {
@@ -44,7 +44,7 @@ impl Engine {
         // SAFETY: all buffers live until compile returns. The bridge copies
         // the module and always NUL terminates the diagnostic on failure.
         let p =
-            unsafe { loom_sql_compile(ir.as_ptr(), &mut entry, error.as_mut_ptr(), error.len()) };
+            unsafe { loom_jit_compile(ir.as_ptr(), &mut entry, error.as_mut_ptr(), error.len()) };
         let handle = NonNull::new(p).with_context(|| {
             format!(
                 "LLVM ORC: {}",
@@ -338,7 +338,7 @@ impl FixedSum {
         let ir = format!(
             r#"{}
 declare {{ i64, i1 }} @llvm.sadd.with.overflow.i64(i64, i64)
-define i32 @loom_sql_loop(ptr %data, i64 %n, ptr %out) {{
+define i32 @loom_jit_loop(ptr %data, i64 %n, ptr %out) {{
 entry:
   br label %loop
 loop:

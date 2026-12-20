@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/loom-ir-core",
+    "crates/loom-jit",
     "crates/loom-ffi",
     "crates/loom-cli",
     "crates/loom-runtime",
