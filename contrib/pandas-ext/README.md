@@ -22,7 +22,7 @@ plan = "conformance/v1/plans/packets.substrait"
 data = "assets/program-distribution/kaitai/packets.bin"
 df = loom.run(plan, data)  # Arrow-backed pandas DataFrame
 table = loom.run_arrow(plan, data, limits=loom.Limits(max_input_bytes=1024))
-assert df.iloc[0].tolist() == [3, 25.0, 31]
+assert list(df.itertuples(index=False, name=None)) == [(3, 25.0, 31)]
 ```
 
 Use paths or immutable bytes. Omit the input for virtual tables. An empty
