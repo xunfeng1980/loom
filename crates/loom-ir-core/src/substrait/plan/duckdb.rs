@@ -24,7 +24,7 @@ impl Requirement {
             Need::MultipleFiles => "multiple file inputs",
             Need::FileSlice => "file slice or partition",
             Need::FileEncoding => "LocalFiles encoding",
-            Need::RecordBuffer => "RecordInput requires the portable interpreter",
+            Need::RecordBuffer => "RecordInput requires a bound L2S1 input (use loom verify or loom_run)",
             Need::Buffer => "DecodeInput requires the standalone runtime",
         };
         Err(format!(

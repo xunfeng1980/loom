@@ -66,8 +66,18 @@ impl Capability {
 
 #[derive(Debug, Default, Serialize)]
 pub struct Requirements {
+    /// Full declared input schemas. Conservative even when projection drops fields.
+    pub reads: Vec<ReadRequirement>,
+    pub outputs: Vec<String>,
     pub capabilities: BTreeSet<Capability>,
     pub functions: BTreeMap<String, Capability>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReadRequirement {
+    pub kind: &'static str,
+    pub table: Vec<String>,
+    pub columns: Vec<String>,
 }
 
 impl Requirements {
@@ -132,6 +142,7 @@ pub enum PolicyDenial {
     Function(String),
     Fallible(BTreeSet<Risk>),
     Nullable(String),
+    Column(String),
 }
 
 impl std::fmt::Display for PolicyDenial {
@@ -140,6 +151,7 @@ impl std::fmt::Display for PolicyDenial {
             Self::Capability(capability) => write!(f, "capability denied: {}", capability.name()),
             Self::Function(signature) => write!(f, "function denied: {signature}"),
             Self::Fallible(risks) => write!(f, "fallible program: {risks:?}"),
+            Self::Column(name) => write!(f, "input column denied: {name}"),
             Self::Nullable(name) => write!(f, "nullable output denied: {name}"),
         }
     }
@@ -151,6 +163,7 @@ impl std::error::Error for PolicyDenial {}
 pub struct HostPolicy {
     grants: BTreeSet<Capability>,
     functions: Option<BTreeSet<String>>,
+    columns: Option<BTreeSet<String>>,
     reject_fallible: bool,
     reject_nullable: bool,
 }
@@ -196,6 +209,21 @@ impl HostPolicy {
         Ok(self)
     }
 
+    /// Restrict the entire declared schema of a host-bound NamedTable.
+    /// Raw bytes do not have trustworthy column names. Grant those via a
+    /// host-pinned plan instead. An empty list denies all external columns.
+    pub fn with_columns(mut self, columns: &[&str]) -> anyhow::Result<Self> {
+        let mut allowed = BTreeSet::new();
+        for name in columns {
+            ensure!(
+                !name.is_empty() && allowed.insert((*name).to_owned()),
+                "invalid or duplicate input column"
+            );
+        }
+        self.columns = Some(allowed);
+        Ok(self)
+    }
+
     pub fn reject_fallible(mut self) -> Self {
         self.reject_fallible = true;
         self
@@ -215,6 +243,20 @@ impl HostPolicy {
         requirements: &Requirements,
         fallibility: &Fallibility,
     ) -> anyhow::Result<()> {
+        if let Some(allowed) = &self.columns {
+            for read in &requirements.reads {
+                if read.kind == "virtual" {
+                    continue;
+                }
+                ensure!(
+                    read.kind == "named" && !read.columns.is_empty(),
+                    PolicyDenial::Column("untrusted physical schema".into())
+                );
+                for name in &read.columns {
+                    ensure!(allowed.contains(name), PolicyDenial::Column(name.clone()));
+                }
+            }
+        }
         for &capability in &requirements.capabilities {
             ensure!(
                 self.grants.contains(&capability),
@@ -310,7 +352,10 @@ fn analyze_inner(
             "wrong function library"
         );
     }
-    let mut requirements = Requirements::default();
+    let mut requirements = Requirements {
+        outputs: schema.names.clone(),
+        ..Default::default()
+    };
     let mut input = decoder;
     let mut indexed_input = indexed;
     let root = checked.root();
@@ -674,6 +719,22 @@ fn relation(
     let columns = match node.rel_type.as_ref().context("missing node")? {
         R::Read(read) => {
             only!(read, base_schema, read_type);
+            let (kind, table) = match read.read_type.as_ref().context("missing read")? {
+                ReadType::NamedTable(t) => ("named", t.names.clone()),
+                ReadType::VirtualTable(_) => ("virtual", vec![]),
+                ReadType::LocalFiles(_) => ("local_file", vec![]),
+                ReadType::ExtensionTable(_) if indexed.is_some() => ("indexed", vec![]),
+                _ => ("anonymous", vec![]),
+            };
+            needs.reads.push(ReadRequirement {
+                kind,
+                table,
+                columns: read
+                    .base_schema
+                    .as_ref()
+                    .map(|s| s.names.clone())
+                    .unwrap_or_default(),
+            });
             match read.read_type.as_ref().context("missing read")? {
                 ReadType::ExtensionTable(table)
                     if table

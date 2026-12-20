@@ -400,6 +400,7 @@ fn input_budget(detail: &'static str) -> Error {
 
 #[derive(Clone, Debug, Default)]
 pub struct HostCatalog {
+    policy: Option<HostPolicy>,
     anonymous: Option<Vec<u8>>,
     indexed: Option<crate::IndexedInput>,
     tables: BTreeMap<Vec<String>, PhysicalInput>,
@@ -409,6 +410,13 @@ pub struct HostCatalog {
 impl HostCatalog {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Apply a host-owned policy to every binding mode, before JIT or input I/O.
+    /// A new catalog is required when the host grant changes.
+    pub fn with_policy(mut self, policy: HostPolicy) -> Self {
+        self.policy = Some(policy);
+        self
     }
 
     pub fn with_input(mut self, bytes: impl Into<Vec<u8>>) -> Self {
@@ -666,6 +674,14 @@ impl Program {
     }
 
     pub fn bind<'a>(&'a self, catalog: &'a HostCatalog) -> Result<BoundProgram<'a>> {
+        let policy = catalog
+            .policy
+            .as_ref()
+            .cloned()
+            .unwrap_or_else(HostPolicy::portable);
+        policy
+            .authorize(self)
+            .map_err(|e| Error::bind("policy_denied", e.to_string()))?;
         if !matches!(self.source, Source::Indexed) && catalog.indexed.is_some() {
             return Err(Error::bind(
                 "unexpected_input",
@@ -763,8 +779,17 @@ impl Program {
             vec![]
         };
         let decoder = physical_input(&plan)?;
-        let analysis =
+        let mut analysis =
             crate::analysis::analyze(&checked, decoder.as_ref(), indexed.as_deref(), &self.schema)?;
+        // Physical substitution must not erase the logical source identity.
+        // Reauthorize after binding because a NamedTable can add a decoder.
+        analysis
+            .requirements
+            .reads
+            .clone_from(&self.analysis.requirements.reads);
+        policy
+            .authorize_requirements(&analysis.requirements, &analysis.fallibility)
+            .map_err(|e| Error::bind("policy_denied", e.to_string()))?;
         let stats = match self.source {
             Source::Values(stats) => stats,
             Source::Indexed => {
@@ -796,6 +821,7 @@ impl Program {
         }
         let bounds = static_bounds(&plan, &self.schema, stats);
         Ok(BoundProgram {
+            policy,
             plan,
             encoded,
             #[cfg(feature = "jit")]
@@ -845,6 +871,7 @@ impl Program {
 }
 
 pub struct BoundProgram<'a> {
+    policy: HostPolicy,
     plan: Plan,
     encoded: Vec<u8>,
     #[cfg(feature = "jit")]
@@ -1029,7 +1056,7 @@ impl BoundProgram<'_> {
                 .expect("Indexed binding has physical metadata"),
         )?;
         self.preflight(Backend::Jit)?;
-        HostPolicy::portable()
+        self.policy
             .authorize_requirements(&self.analysis.requirements, &self.analysis.fallibility)
             .map_err(|error| Error::new(Stage::BindInput, "policy_denied", format!("{error:#}")))?;
         Ok(IndexedWindowSession {
@@ -1133,7 +1160,7 @@ impl BoundProgram<'_> {
     }
 
     pub fn run_with_backend(&self, backend: Backend, limits: &RunLimits) -> Result<Execution> {
-        self.run_authorized(backend, limits, &HostPolicy::portable())
+        self.run_authorized(backend, limits, &self.policy)
     }
 
     pub fn run_authorized(
@@ -1142,10 +1169,10 @@ impl BoundProgram<'_> {
         limits: &RunLimits,
         policy: &HostPolicy,
     ) -> Result<Execution> {
-        self.preflight(backend)?;
         policy
             .authorize_requirements(&self.analysis.requirements, &self.analysis.fallibility)
             .map_err(|error| Error::new(Stage::BindInput, "policy_denied", format!("{error:#}")))?;
+        self.preflight(backend)?;
         if self.indexed.is_some() {
             return Err(Error::new(
                 Stage::Execute,
@@ -1205,7 +1232,7 @@ impl BoundProgram<'_> {
             let kernel = self.prepare(backend)?.as_ref().ok_or_else(|| {
                 backend_unavailable("JIT streaming requires a regular record aggregate kernel")
             })?;
-            HostPolicy::portable()
+            self.policy
                 .authorize_requirements(&self.analysis.requirements, &self.analysis.fallibility)
                 .map_err(|error| {
                     Error::new(Stage::BindInput, "policy_denied", format!("{error:#}"))

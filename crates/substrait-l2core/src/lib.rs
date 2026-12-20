@@ -11,7 +11,8 @@ mod scalar;
 pub mod support;
 
 pub use analysis::{
-    Capability, ErrorPolicy, Fallibility, HostPolicy, Output, PolicyDenial, Requirements, Risk,
+    Capability, ErrorPolicy, Fallibility, HostPolicy, Output, PolicyDenial, ReadRequirement,
+    Requirements, Risk,
 };
 pub use error::{Error, Result, Stage};
 pub use indexed::{IndexedInput, IndexedSource};

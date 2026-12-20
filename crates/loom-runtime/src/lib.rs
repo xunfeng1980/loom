@@ -3,13 +3,25 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 
 use substrait_l2core::{
-    Backend, HostCatalog, InputStream, Program, RunLimits, StreamOptions, MAX_PLAN_BYTES,
+    Backend, HostCatalog, HostPolicy, InputStream, Program, RunLimits, StreamOptions,
+    MAX_PLAN_BYTES,
 };
 
-pub const USAGE: &str = "loom run PROGRAM.substrait [--input FILE|-] [--stream] [--chunk-bytes N] [--max-record-bytes N] [--max-input-bytes N] [--max-steps N] [--max-cells N] [--max-bytes N]";
-pub const INSPECT_USAGE: &str = "loom inspect PROGRAM.substrait";
+pub const USAGE: &str = "loom run PROGRAM.substrait [--input FILE|-] [--stream] [--chunk-bytes N] [--max-record-bytes N] [--max-input-bytes N] [--max-steps N] [--max-cells N] [--max-bytes N] [--max-scratch-bytes N] [--allow-capabilities CSV] [--allow-functions CSV]";
+pub const INSPECT_USAGE: &str =
+    "loom inspect PROGRAM.substrait [--allow-capabilities CSV] [--allow-functions CSV]";
+pub const VERIFY_USAGE: &str = "loom verify PROGRAM.substrait [--input FILE|-] [--stream] [--allow-capabilities CSV] [--allow-functions CSV]";
 
 pub fn run(args: Vec<String>) -> Result<(), String> {
+    run_or_verify(args, false)
+}
+
+/// Verify the same L2S1 plan and binding shape without opening the input.
+pub fn verify(args: Vec<String>) -> Result<(), String> {
+    run_or_verify(args, true)
+}
+
+fn run_or_verify(args: Vec<String>, verify: bool) -> Result<(), String> {
     let Some(path) = args.first() else {
         return Err(USAGE.into());
     };
@@ -19,7 +31,25 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
     }
     let bytes = read_plan(path)?;
     let program = Program::load(&bytes).map_err(|e| e.to_string())?;
-    run_l2core(program, &args[1..])
+    run_l2core(program, &args[1..], verify)
+}
+
+fn host_policy(capabilities: Option<&str>, functions: Option<&str>) -> Result<HostPolicy, String> {
+    fn csv(value: &str) -> Vec<&str> {
+        if value.is_empty() {
+            vec![]
+        } else {
+            value.split(',').collect()
+        }
+    }
+    let mut policy = match capabilities {
+        Some(v) => HostPolicy::only(&csv(v)).map_err(|e| e.to_string())?,
+        None => HostPolicy::portable(),
+    };
+    if let Some(v) = functions {
+        policy = policy.with_functions(&csv(v)).map_err(|e| e.to_string())?;
+    }
+    Ok(policy)
 }
 
 pub fn inspect(args: Vec<String>) -> Result<(), String> {
@@ -30,15 +60,29 @@ pub fn inspect(args: Vec<String>) -> Result<(), String> {
         println!("{INSPECT_USAGE}");
         return Ok(());
     }
-    if args.len() != 1 {
-        return Err(INSPECT_USAGE.into());
+    let (mut capabilities, mut functions) = (None, None);
+    for pair in args[1..].chunks(2) {
+        let [flag, value] = pair else {
+            return Err(INSPECT_USAGE.into());
+        };
+        match flag.as_str() {
+            "--allow-capabilities" if capabilities.is_none() => capabilities = Some(value.as_str()),
+            "--allow-functions" if functions.is_none() => functions = Some(value.as_str()),
+            _ => return Err(INSPECT_USAGE.into()),
+        }
     }
+    let policy = host_policy(capabilities, functions)?;
     let bytes = read_plan(path)?;
     let program = Program::load(&bytes).map_err(|e| e.to_string())?;
+    policy
+        .authorize(&program)
+        .map_err(|e| format!("bind_input/policy_denied: {e}"))?;
     let bounds = program.static_bounds();
     // Shape-only binding for the anonymous CLI input. No file is opened
     // or access granted by inspection. The run path repeats preflight.
-    let empty = HostCatalog::new().with_input(Vec::new());
+    let empty = HostCatalog::new()
+        .with_policy(policy)
+        .with_input(Vec::new());
     let access = program.bind(&empty).ok().map(|bound| {
         if bound.preflight(Backend::Jit).is_err() {
             "unavailable"
@@ -70,10 +114,12 @@ pub fn inspect(args: Vec<String>) -> Result<(), String> {
     Ok(())
 }
 
-fn run_l2core(program: Program, args: &[String]) -> Result<(), String> {
+fn run_l2core(program: Program, args: &[String], verify: bool) -> Result<(), String> {
     let mut input = None;
     let mut limits = RunLimits::default();
     let mut options = StreamOptions::default();
+    let mut capabilities = None;
+    let mut functions = None;
     let mut streaming = false;
     let mut stream_option = false;
     let mut seen = HashSet::new();
@@ -100,10 +146,14 @@ fn run_l2core(program: Program, args: &[String]) -> Result<(), String> {
             "--max-input-bytes" => limits.max_input_bytes = value.parse().map_err(|_| USAGE)?,
             "--max-steps" => limits.max_steps = value.parse().map_err(|_| USAGE)?,
             "--max-cells" => limits.max_output_cells = value.parse().map_err(|_| USAGE)?,
+            "--allow-capabilities" => capabilities = Some(value.as_str()),
+            "--allow-functions" => functions = Some(value.as_str()),
+            "--max-scratch-bytes" => limits.max_scratch_bytes = value.parse().map_err(|_| USAGE)?,
             "--max-bytes" => limits.max_output_bytes = value.parse().map_err(|_| USAGE)?,
             _ => return Err(USAGE.into()),
         }
     }
+    let policy = host_policy(capabilities, functions)?;
     if stream_option && !streaming {
         return Err(USAGE.into());
     }
@@ -112,8 +162,25 @@ fn run_l2core(program: Program, args: &[String]) -> Result<(), String> {
         return Err("execute/unsupported_streaming: --stream requires --input FILE|-".into());
     }
 
+    if verify {
+        let mut catalog = HostCatalog::new().with_policy(policy);
+        if input.is_some() {
+            catalog.set_input(Vec::new());
+        }
+        let bound = program.bind(&catalog).map_err(|e| e.to_string())?;
+        bound.preflight(Backend::Jit).map_err(|e| e.to_string())?;
+        if streaming {
+            bound
+                .stream(Backend::Jit, &limits, options)
+                .map_err(|e| e.to_string())?;
+        }
+        println!("Verified L2S1 JIT plan {} and binding shape. Input contents and runtime budgets are checked at execution.",program.hash());
+        return Ok(());
+    }
     if let Some(path) = input {
-        let empty = HostCatalog::new().with_input(Vec::new());
+        let empty = HostCatalog::new()
+            .with_policy(policy.clone())
+            .with_input(Vec::new());
         let preflight = program.bind(&empty).map_err(|e| e.to_string())?;
         preflight
             .preflight(Backend::Jit)
@@ -141,7 +208,8 @@ fn run_l2core(program: Program, args: &[String]) -> Result<(), String> {
     let catalog = match input {
         Some(path) => HostCatalog::new().with_input(read_input(path, max)?),
         None => HostCatalog::new(),
-    };
+    }
+    .with_policy(policy);
     let rows = program.run(&catalog, &limits).map_err(|e| e.to_string())?;
     write_rows(&program, rows)
 }

@@ -358,7 +358,7 @@ impl Planner<'_> {
                     .ok_or_else(|| "missing decoded input".into());
             }
             Pass::Render(_) if url == super::super::RECORD_INPUT => {
-                return Err("record input requires the portable interpreter".into());
+                return Err("record input requires a bound L2S1 input (use loom verify or loom_run)".into());
             }
             Pass::Render(renderer) => renderer.path()?,
         };

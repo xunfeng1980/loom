@@ -186,6 +186,10 @@ fn typed_indexed_loads_directly_and_no_jit_fails_closed() {
         .capabilities
         .contains(&Capability::Decode));
     assert_eq!(program.schema().names, ["v"]);
+    let denied = catalog
+        .clone()
+        .with_policy(substrait_l2core::HostPolicy::default());
+    assert_eq!(program.bind(&denied).err().unwrap().code(), "policy_denied");
     let bound = program.bind(&catalog).unwrap();
     #[cfg(not(feature = "jit"))]
     assert_eq!(

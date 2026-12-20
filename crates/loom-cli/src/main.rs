@@ -18,10 +18,13 @@ fn main() {
 }
 
 fn run() -> Result<(), String> {
-    let mut args = env::args().skip(1);
+    let mut args = env::args().skip(1).peekable();
     let command = args.next().ok_or_else(usage)?;
 
     match command.as_str() {
+        "verify" if !matches!(args.peek().map(String::as_str), Some("--plan" | "--policy")) => {
+            execute::verify(args.collect())
+        }
         "verify" | "execute" => report::run(&command, args),
         "inspect" => execute::inspect(args.collect()),
         "compile" => compile::run(args),
@@ -54,11 +57,13 @@ fn usage() -> String {
     s.push_str(submit::USAGE);
     s.push('\n');
     s.push_str("  ");
+    s.push_str(execute::VERIFY_USAGE);
+    s.push_str("\n  ");
     s.push_str(report::USAGE);
     s.push_str("\n      Verify or execute the two-reading sensor report with a local monitor.\n");
     s.push_str("  loom sidecar generate <file.parquet|file.lance|dataset.lance> [--version N]\n");
     s.push_str("  loom sidecar generate <file.safetensors> [--tensor NAME] [--format indexed|fixed-width]\n");
-    s.push_str("  loom verify-plan <plan.substrait> [--stage validate|capabilities|authorize|all] [--table NAME]... [--input FILE] [--root N]\n");
+    s.push_str("  loom verify-plan <plan.substrait> [--stage validate|capabilities|authorize|all] [--table NAME]... [--input FILE] [--root N]\n      Check the DuckDB relational adapter. Use loom verify for the L2S1 JIT.\n");
     s.push_str("  loom help                                            Print this message\n");
     s
 }
