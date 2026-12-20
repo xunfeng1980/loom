@@ -183,3 +183,4 @@ scalar wire format. Regenerate old artifacts using the [producer guide](../docs/
 | 261217-hx3 | Prepare typed decoders, unify EOF reads and check backend support before input I/O | 2026-12-17 | 98101ea, 99b01d7 | [Summary](quick/261217-hx3-unify-portable-decoder-semantics-prepare/261217-hx3-SUMMARY.md) |
 | 261217-i8r | Execute fixed records on LLVM and native DuckDB vectors | 2026-12-17 | 7012eb0, a4d29ef, 3d700f6 | [Summary](quick/261217-i8r-implement-fixed-record-llvm-jit-and-nati/261217-i8r-SUMMARY.md) |
 | 261217-ilf | Test 20 upstream Kaitai schemas and stream variable records on LLVM and the interpreter | 2026-12-17 | 3e2fb09, e2c49cb, 78bfeed | [Summary](quick/261217-ilf-test-twenty-kaitai-formats-jit-variable-/261217-ilf-SUMMARY.md) |
+| 261220-skp | Plan L2S1 JIT P0 coverage, types, records and streaming | 2026-12-20 | 1f9aae0 | [Summary](quick/261220-skp-plan-l2s1-jit-p0-coverage-types-records-/261220-skp-SUMMARY.md) |
