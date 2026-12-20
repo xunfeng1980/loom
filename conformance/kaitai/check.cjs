@@ -23,15 +23,19 @@ let reportDir
 // row key only after its real execution and independent oracle comparison pass.
 const requiredJitMatches = [
   'network/udp_datagram|original|synthetic|complete|buffered',
+  'network/tcp_segment|original|synthetic|complete|buffered',
+  'network/tcp_segment|reduced|synthetic|complete|buffered',
   'network/dns_packet|reduced|synthetic|complete|buffered',
   'network/pcap|reduced|synthetic|complete|buffered',
   'archive/gzip|reduced|synthetic|complete|buffered',
+  'archive/gzip|original|synthetic|complete|buffered',
   'archive/zip|reduced|synthetic|complete|buffered',
   'database/sqlite3|reduced|synthetic|complete|buffered',
   'executable/elf|reduced|synthetic|complete|buffered',
   'image/png|reduced|synthetic|complete|buffered',
   'image/bmp|reduced|synthetic|complete|buffered',
   'image/gif|reduced|synthetic|complete|buffered',
+  'media/au|reduced|synthetic|complete|buffered',
   'media/stl|original|synthetic|complete|buffered',
   'media/wav|reduced|synthetic|complete|buffered',
   'ml/gguf|reduced|synthetic|complete|buffered',
@@ -208,9 +212,30 @@ function compileFailure(base, result) {
   }
 }
 
-function compilePlan(raw, plan) {
+// Only the pinned, digest-checked source archive can supply import grants.
+// Never allow a generated schema name to select an arbitrary filesystem path.
+function importGrants(root, raw) {
+  const files = new Map()
+  function visit(file, directory) {
+    const meta = yaml.parse(fs.readFileSync(file, 'utf8')).meta
+    for (const ref of meta.imports ?? []) {
+      const key = ref.startsWith('/') ? ref.slice(1) : directory + ref
+      assert(/^[a-zA-Z0-9_-]+(?:\/[a-zA-Z0-9_-]+)*$/.test(key), 'invalid import ' + key)
+      if (files.has(key)) continue
+      const source = path.resolve(ref.startsWith('/') ? root : path.dirname(file),
+        ref.replace(/^\//, '') + '.ksy')
+      assert(fs.realpathSync(source).startsWith(fs.realpathSync(root) + path.sep))
+      files.set(key, source)
+      visit(source, key.slice(0, key.lastIndexOf('/') + 1))
+    }
+  }
+  visit(raw, '')
+  return [...files].flatMap(([name, file]) => ['--ksy-import', name + '=' + file])
+}
+
+function compilePlan(raw, plan, grants = []) {
   fs.rmSync(plan, { force: true })
-  const result = invoke(['compile', raw, '-o', plan])
+  const result = invoke(['compile', raw, ...grants, '-o', plan])
   if (result.status !== 0) return { compile: 'failed', result, planHash: null }
   assert(fs.existsSync(plan), 'compiler succeeded without emitting a plan')
   const inspected = invoke(['inspect', plan])
@@ -451,6 +476,9 @@ function legacyOutcome(row, shape) {
   if (row.classification === 'jit_matched') return 'Matched ' + shape
   if (row.classification === 'host_execution') return 'Host execution ' + shape
   if (row.classification === 'result_mismatch') return 'Mismatch ' + shape
+  if (row.classification === 'expected_rejection' && row.execution === 'failed') {
+    return '`' + row.diagnostic.replace(/^loom: /, '') + '`'
+  }
   if (row.classification === 'execution_error') return 'Error ' + (row.error_code || '')
   return 'No JIT (' + shape + ')'
 }
@@ -493,7 +521,7 @@ async function measure(work, root, name, test) {
   const oracle = parse(input)
   test.oracle?.(oracle)
   const plan = base + '.substrait'
-  const compiled = compilePlan(raw, plan)
+  const compiled = compilePlan(raw, plan, importGrants(root, raw))
   const common = {
     id: name,
     layout: 'original',
@@ -520,14 +548,24 @@ async function measure(work, root, name, test) {
     const attempts = completeAttempts({ ...baseRow(common), compile: 'succeeded', plan_hash: compiled.planHash },
       plan, base + '.bin', expected)
     originalBuffered = attempts.buffered
+    if (test.unconsumed && originalBuffered.preflight !== 'disabled') {
+      assert.equal(input.length - oracle._io.pos, test.unconsumed)
+      assert.equal(originalBuffered.actual_backend, 'jit')
+      assert.equal(originalBuffered.execution, 'failed')
+      assert.equal(originalBuffered.error_stage, 'execute')
+      assert.equal(originalBuffered.error_code, 'execution')
+      assert.match(originalBuffered.diagnostic, /trailing bytes after last record$/)
+      originalBuffered.classification = 'expected_rejection'
+    }
     streamRow = attempts.stream
     rows.push(originalBuffered, streamRow)
 
-    const short = input.subarray(0, -1)
+    const short = input.subarray(0, test.truncateAt ?? -1)
     assert.throws(() => parse(short), KaitaiStream.EOFError)
     fs.writeFileSync(base + '.short', short)
     const shortBase = {
       ...baseRow({ ...common, inputKind: 'truncated' }),
+      input_bytes: short.length,
       compile: 'succeeded',
       plan_hash: compiled.planHash,
     }
@@ -683,6 +721,7 @@ module.exports = {
   evidenceTable,
   executeAttempt,
   flatten,
+  importGrants,
   invoke,
   legacyOutcome,
   legacyStream,

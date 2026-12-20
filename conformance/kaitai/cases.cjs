@@ -5,6 +5,8 @@ const assert = require('node:assert/strict')
 module.exports = {
   'network/udp_datagram': { full: f => [f] },
   'network/tcp_segment': {
+    // A missing conditional field is a nullable column, not an empty payload.
+    full: ({ options, body, ...header }) => [{ ...header, options: options ?? null, body }],
     project: f => [{
       srcPort: f.srcPort, dstPort: f.dstPort, seqNum: f.seqNum, ackNum: f.ackNum,
       dataOffset: f.dataOffset, reserved: f.reserved, ...f.flags,
@@ -23,6 +25,27 @@ module.exports = {
     project: f => f.packets.map(p => ({ ...f.hdr, ...p })),
   },
   'archive/gzip': {
+    // A byte removed from the end just shortens the raw DEFLATE span in
+    // this schema. Cut inside the fixed header to exercise a genuine EOF.
+    truncateAt: 9,
+    full: f => {
+      const entries = f.extras?.subfields.entries ?? []
+      assert(entries.length <= 4)
+      const subfields = {}
+      for (let i = 0; i < 4; i++) {
+        const entry = entries[i]
+        subfields['entries_' + i] = {
+          id: entry?.id ?? null, lenData: entry?.lenData ?? null, data: entry?.data ?? null,
+        }
+      }
+      return [{
+        magic: f.magic, compressionMethod: f.compressionMethod, flags: f.flags, modTime: f.modTime,
+        extraFlagsDeflate: { compressionStrength: f.extraFlags?.compressionStrength ?? null },
+        os: f.os, extras: { lenSubfields: f.extras?.lenSubfields ?? null, subfields },
+        name: f.name ?? null, comment: f.comment ?? null, headerCrc16: f.headerCrc16 ?? null,
+        body: f.body, bodyCrc32: f.bodyCrc32, lenUncompressed: f.lenUncompressed,
+      }]
+    },
     prefix: 10,
     project: f => [{
       compressionMethod: f.compressionMethod, modTime: f.modTime,
@@ -71,6 +94,11 @@ module.exports = {
     project: f => [{ version: f.hdr.version, ...f.logicalScreenDescriptor }],
   },
   'media/au': {
+    // The upstream sequence ends at ofs_data. Its payload is not consumed,
+    // so strict whole-input execution must reject the four trailing bytes.
+    unconsumed: 4,
+    truncateAt: 27,
+    full: f => [{ magic: f.magic, ofsData: f.ofsData, header: f.header, lenData: f.lenData }],
     prefix: 28,
     project: f => [{ ofsData: f.ofsData, ...f.header }],
   },
