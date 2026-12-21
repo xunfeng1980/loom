@@ -59,7 +59,7 @@ pub struct ExecutionUsage {
 
 #[cfg(feature = "jit")]
 impl ExecutionUsage {
-    fn accumulate(&mut self, other: Self) -> Result<()> {
+    pub(crate) fn accumulate(&mut self, other: Self) -> Result<()> {
         fn add(left: &mut usize, value: usize) -> Result<()> {
             *left = left.checked_add(value).ok_or_else(|| {
                 Error::new(
@@ -147,13 +147,13 @@ impl Default for RunLimits {
 }
 
 impl RunLimits {
-    fn charge(&mut self, usage: ExecutionUsage) -> Result<()> {
+    pub(crate) fn charge(&mut self, usage: ExecutionUsage) -> Result<()> {
         fn take(left: &mut usize, used: usize, code: &'static str) -> Result<()> {
             *left = left.checked_sub(used).ok_or_else(|| {
                 Error::new(
                     Stage::ResourceLimit,
                     code,
-                    "cumulative window budget exceeded",
+                    "cumulative execution budget exceeded",
                 )
             })?;
             Ok(())

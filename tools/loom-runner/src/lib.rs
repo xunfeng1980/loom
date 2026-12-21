@@ -7,6 +7,11 @@ use loom_runtime::{
     MAX_PLAN_BYTES,
 };
 
+#[cfg(feature = "jit")]
+mod transition;
+#[cfg(feature = "jit")]
+pub use transition::{transition, TRANSITION_USAGE};
+
 pub const USAGE: &str = "loom run PROGRAM.substrait [--input FILE|-] [--stream] [--chunk-bytes N] [--max-record-bytes N] [--max-input-bytes N] [--max-steps N] [--max-cells N] [--max-bytes N] [--max-scratch-bytes N] [--allow-capabilities CSV] [--allow-functions CSV]";
 pub const READ_USAGE: &str = "loom read FILE [run options except --input]  (loads FILE.substrait)";
 pub const INSPECT_USAGE: &str =

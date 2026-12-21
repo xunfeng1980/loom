@@ -6,18 +6,20 @@ fn main() -> ExitCode {
         Some("verify") => loom_runner::verify(args.collect()),
         Some("read") => loom_runner::read(args.collect()),
         Some("run") => loom_runner::run(args.collect()),
+        Some("transition") => loom_runner::transition(args.collect()),
         Some("inspect") => loom_runner::inspect(args.collect()),
         Some("--help" | "-h") => {
             println!(
-                "{}\n{}\n{}\n{}",
+                "{}\n{}\n{}\n{}\n{}",
                 loom_runner::USAGE,
                 loom_runner::READ_USAGE,
                 loom_runner::INSPECT_USAGE,
-                loom_runner::VERIFY_USAGE
+                loom_runner::VERIFY_USAGE,
+                loom_runner::TRANSITION_USAGE
             );
             Ok(())
         }
-        _ => Err("expected run, read, verify or inspect".into()),
+        _ => Err("expected run, read, verify, inspect or transition".into()),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

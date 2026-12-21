@@ -43,3 +43,10 @@ pub use decode::DecodeProgram;
 mod tensor;
 #[cfg(feature = "jit")]
 pub use tensor::{TensorOp, TensorProgram};
+
+#[cfg(feature = "jit")]
+mod transition;
+#[cfg(feature = "jit")]
+pub use transition::{
+    TransitionOutput, TransitionProgram, TransitionSession, MAX_TRANSITION_EVENTS,
+};
