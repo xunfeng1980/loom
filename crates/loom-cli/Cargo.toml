@@ -9,6 +9,8 @@ name = "loom"
 path = "src/main.rs"
 
 [features]
+default = ["formats"]
+formats = ["dep:loom-lance-layout", "dep:loom-parquet-ingress", "dep:loom-safetensors-layout"]
 jit = ["substrait-l2core/jit"]
 
 [dependencies]
@@ -17,13 +19,13 @@ loom-sql = { path = "../../contrib/sql-ext", features = ["frontend"] }
 substrait-l2core = { path = "../substrait-l2core" }
 loom-duckdb-plan = { path = "../../contrib/duckdb-ext/plan" }
 loom-substrait-scan = { path = "../loom-substrait-scan" }
-loom-ir-core = { path = "../loom-ir-core" }
-loom-parquet-ingress = { path = "../loom-parquet-ingress" }
-loom-lance-layout = { path = "../loom-lance-layout", features = ["generator"] }
-loom-safetensors-layout = { path = "../loom-safetensors-layout" }
-reqwest = { version = "0.12.28", default-features = false, features = ["blocking", "rustls-tls-native-roots"] }
+loom-parquet-ingress = { optional = true, path = "../loom-parquet-ingress" }
+loom-lance-layout = { optional = true, path = "../loom-lance-layout", features = ["generator"] }
+loom-safetensors-layout = { optional = true, path = "../loom-safetensors-layout" }
+reqwest = { version = "0.12.28", default-features = false, features = ["blocking"] }
 serde_json.workspace = true
 
 [dev-dependencies]
+loom-ir-core = { path = "../loom-ir-core" }
 serde.workspace = true
 tempfile.workspace = true

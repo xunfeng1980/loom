@@ -4,6 +4,7 @@ use std::fs;
 use std::io::Write;
 use std::process::{Command, Output, Stdio};
 
+#[cfg(feature = "formats")]
 use loom_ir_core::{
     indexed::{Kind, Plan},
     sidecar::{compute_chunk_hash, SidecarOverlay},
@@ -265,6 +266,7 @@ fn retired_commands_and_run_options_are_rejected() {
     }
 }
 
+#[cfg(feature = "formats")]
 #[test]
 fn generated_parquet_sidecar_matches_fixed_bytes_and_hashes() {
     let original = include_bytes!("../../../assets/data.parquet");
@@ -315,6 +317,7 @@ fn generated_parquet_sidecar_matches_fixed_bytes_and_hashes() {
     assert_eq!(overlay.bindings[0].ir_identity, overlay.plan_hash());
 }
 
+#[cfg(feature = "formats")]
 #[test]
 fn kernel_sidecar_embed_routes_are_gone() {
     let dir = tempfile::tempdir().unwrap();
