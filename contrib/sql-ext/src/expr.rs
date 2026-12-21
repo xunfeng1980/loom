@@ -344,9 +344,17 @@ pub(crate) fn resolve(cols: &[Column], x: &Expr) -> Result<usize> {
     Ok(i)
 }
 
+// Bind BIGINT formals only to checked fields or literals. Track used
+// parameters and charge each operation, including non-selected CASE arms.
+pub(crate) struct TransitionBindings<'a> {
+    pub arguments: &'a mut [(Expression, bool)],
+    pub remaining: usize,
+}
+
 pub(crate) struct Binder<'a> {
     pub plan: &'a mut Plan,
     pub columns: &'a [Column],
+    pub transition: Option<TransitionBindings<'a>>,
 }
 impl Binder<'_> {
     fn function(&mut self, library: &str, sig: &str, args: Vec<Expression>, ty: Ty) -> Bound {
@@ -373,6 +381,14 @@ impl Binder<'_> {
         let right = self.scalar(b, depth + 1)?;
         let nullable = left.1.nullable || right.1.nullable;
         let k = left.1.kind.merge(right.1.kind)?;
+        if self.transition.is_some() {
+            let expected = if matches!(op, "and" | "or") {
+                K::Bool
+            } else {
+                K::I64
+            };
+            ensure!(k == expected, "unexpected transition operand type");
+        }
         let (lib, sig, input, output) = match op {
             "and" | "or" => {
                 ensure!(
@@ -420,13 +436,42 @@ impl Binder<'_> {
     }
     pub fn scalar(&mut self, x: &Expr, depth: usize) -> Result<Bound> {
         ensure!(depth < 24, "expression too deep");
+        if let Some(scope) = &mut self.transition {
+            if matches!(
+                x,
+                Expr::BinaryOp { .. } | Expr::Function(_) | Expr::Case { .. }
+            ) {
+                ensure!(
+                    scope.remaining > 0,
+                    "transition expression exceeds 16 operations"
+                );
+                scope.remaining -= 1;
+            }
+        }
         match x {
             Expr::Nested(x) => self.scalar(x, depth + 1),
             Expr::Identifier(_) | Expr::CompoundIdentifier(_) => {
                 let i = resolve(self.columns, x)?;
+                if let Some(scope) = &mut self.transition {
+                    let (value, used) = scope.arguments.get_mut(i).context("missing argument")?;
+                    *used = true;
+                    return Ok((value.clone(), K::I64.ty(false)));
+                }
                 Ok((field(i), self.columns[i].ty))
             }
-            Expr::IsNull(a) | Expr::IsNotNull(a) => {
+            Expr::Value(_)
+            | Expr::UnaryOp {
+                op: UnaryOperator::Minus,
+                ..
+            } if self.transition.is_some() => {
+                let (value, ty) = constant(x)?;
+                if ty.kind == K::I64 {
+                    return Ok((value, ty));
+                }
+                let n = integer(x)?.context("expected non-null BIGINT")?;
+                Ok((lit(LiteralType::I64(n.into())), K::I64.ty(false)))
+            }
+            Expr::IsNull(a) | Expr::IsNotNull(a) if self.transition.is_none() => {
                 let sig = if matches!(x, Expr::IsNull(_)) {
                     "is_null:any"
                 } else {
@@ -438,7 +483,7 @@ impl Binder<'_> {
             Expr::UnaryOp {
                 op: UnaryOperator::Not,
                 expr,
-            } => {
+            } if self.transition.is_none() => {
                 let (v, t) = self.scalar(expr, depth + 1)?;
                 ensure!(
                     matches!(t.kind, K::Unknown | K::Bool),
@@ -447,14 +492,14 @@ impl Binder<'_> {
                 let ty = K::Bool.ty(t.nullable);
                 Ok(self.function("boolean", "not:bool", vec![cast((v, t), ty)], ty))
             }
-            Expr::Value(_) | Expr::UnaryOp { .. } => constant(x),
+            Expr::Value(_) | Expr::UnaryOp { .. } if self.transition.is_none() => constant(x),
             Expr::Cast {
                 kind: CastKind::Cast,
                 expr,
                 data_type,
                 array: false,
                 format: None,
-            } => {
+            } if self.transition.is_none() => {
                 let bound = self.scalar(expr, depth + 1)?;
                 widen(bound, data_type)
             }
@@ -492,6 +537,9 @@ impl Binder<'_> {
                 else_result,
                 ..
             } => {
+                if self.transition.is_some() {
+                    ensure!(else_result.is_some(), "transition CASE requires ELSE");
+                }
                 let fallback = match else_result {
                     Some(v) => self.scalar(v, depth + 1)?,
                     None => (

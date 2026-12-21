@@ -46,6 +46,35 @@ interpreter or automatic database fallback. See
 [program distribution](../../docs/program-distribution.md) for inspection,
 streaming and host limits.
 
+## Compile one transition
+
+`loom_sql::transition::compile(sql, inputs)` takes ordered input names, with
+state first and then the event. The CLI accepts reusable function declarations
+in a separate file.
+
+```sh
+target/release/loom compile scripts/tcp/transition.sql \
+    --functions scripts/tcp/rules.sql \
+    --transition phase,cn,sn,src,dst,hdr,flags,seq_no,ack_no,n \
+    -o "$work/tcp.substrait"
+```
+
+Each `SELECT ... FROM step` reads the previous projection only. The first reads
+one row of host-bound BIGINTs. Name computed columns with `AS`. The final
+projection returns next state, action ID and optional action arguments. The
+host chooses the state width, authorizes actions and bounds the session.
+
+The producer checks all `CREATE FUNCTION ... USING LOOM` bodies, including
+unused ones. Functions take 1–16 named BIGINT parameters, all referenced.
+Use calls as whole projection items with plain field or integer literal
+arguments. Put computed arguments in the preceding projection. This keeps
+substitution free of repeated or discarded arithmetic. Expressions support
+checked BIGINT addition, subtraction and multiplication, least/greatest,
+comparisons, AND/OR and searched CASE with ELSE. Each expression is limited
+to 16 operations. No external tables, filters, recursive calls or I/O are
+available. Limits are 16 KiB of SQL, 32 function declarations, 2–32 input
+words, 24 projections with at most 16 columns each and 64 KiB of plan bytes.
+
 ## SQL with a Kaitai Struct schema
 
 The schema supplies an anonymous input table named by `meta.id`. Compile SQL and

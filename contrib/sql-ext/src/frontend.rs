@@ -25,7 +25,7 @@ fn aliases(a: &TableAlias) -> Result<Vec<String>> {
         .collect()
 }
 
-fn check_columns(cols: &Columns, limit: usize) -> Result<()> {
+pub(crate) fn check_columns(cols: &Columns, limit: usize) -> Result<()> {
     ensure!(
         (1..=limit).contains(&cols.len()),
         "expected 1..{limit} columns"
@@ -38,7 +38,7 @@ fn check_columns(cols: &Columns, limit: usize) -> Result<()> {
     Ok(())
 }
 
-fn modifiers(q: &Query, allow_order: bool) -> Result<()> {
+pub(crate) fn modifiers(q: &Query, allow_order: bool) -> Result<()> {
     ensure!(
         (allow_order || (q.order_by.is_none() && q.limit_clause.is_none()))
             && q.fetch.is_none()
@@ -52,7 +52,7 @@ fn modifiers(q: &Query, allow_order: bool) -> Result<()> {
     Ok(())
 }
 
-fn select(body: &SetExpr, grouping: bool) -> Result<&Select> {
+pub(crate) fn select(body: &SetExpr, grouping: bool) -> Result<&Select> {
     let SetExpr::Select(s) = body else {
         bail!("expected SELECT")
     };
@@ -118,12 +118,19 @@ fn values(names: Vec<String>, v: &Values) -> Result<Table> {
     virtual_table(names, rows)
 }
 fn virtual_table(names: Vec<String>, rows: Vec<Vec<Bound>>) -> Result<Table> {
+    bounded_values(names, rows, 16)
+}
+pub(crate) fn bounded_values(
+    names: Vec<String>,
+    rows: Vec<Vec<Bound>>,
+    limit: usize,
+) -> Result<Table> {
     let mut columns: Columns = names
         .into_iter()
         .map(|n| Column::new(n, K::Unknown.ty(false)))
         .collect();
     if !columns.is_empty() {
-        check_columns(&columns, 16)?
+        check_columns(&columns, limit)?
     }
     ensure!(!rows.is_empty(), "empty VALUES");
     for row in &rows {
@@ -410,6 +417,7 @@ fn input_table(plan: &mut Plan, s: &Select, scope: &mut Scope) -> Result<Table> 
         let cond = Binder {
             plan,
             columns: &t.columns,
+            transition: None,
         }
         .predicate(on, 0)?;
         if kind == JoinType::Left {
@@ -429,7 +437,7 @@ fn input_table(plan: &mut Plan, s: &Select, scope: &mut Scope) -> Result<Table> 
     }
     Ok(t)
 }
-fn emit(output_mapping: Vec<i32>) -> Option<pb::RelCommon> {
+pub(crate) fn emit(output_mapping: Vec<i32>) -> Option<pb::RelCommon> {
     Some(pb::RelCommon {
         emit_kind: Some(pb::rel_common::EmitKind::Emit(pb::rel_common::Emit {
             output_mapping,
@@ -501,6 +509,7 @@ fn project(plan: &mut Plan, s: &Select, scope: &mut Scope) -> Result<Table> {
     let mut b = Binder {
         plan,
         columns: &columns,
+        transition: None,
     };
     if let Some(condition) = &s.selection {
         rel = Rel {
@@ -739,6 +748,20 @@ fn schema_table(mut reader: Plan, plan: &mut Plan) -> Result<Table> {
     Ok(Table { rel, columns })
 }
 
+pub(crate) fn new_plan() -> Plan {
+    Plan {
+        version: Some(pb::Version {
+            minor_number: 110,
+            producer: "substrait-l2core/1".into(),
+            ..Default::default()
+        }),
+        execution_behavior: Some(pb::ExecutionBehavior {
+            variable_eval_mode: pb::execution_behavior::VariableEvaluationMode::PerPlan as i32,
+        }),
+        ..Default::default()
+    }
+}
+
 fn build_inner(sql: &str, schema: Option<(String, Plan)>) -> Result<Plan> {
     ensure!(
         sql.len() <= crate::MAX_SQL && !sql.contains('\0'),
@@ -756,17 +779,7 @@ fn build_inner(sql: &str, schema: Option<(String, Plan)>) -> Result<Plan> {
         bail!("expected a read-only query")
     };
     modifiers(&q, true)?;
-    let mut plan = Plan {
-        version: Some(pb::Version {
-            minor_number: 110,
-            producer: "substrait-l2core/1".into(),
-            ..Default::default()
-        }),
-        execution_behavior: Some(pb::ExecutionBehavior {
-            variable_eval_mode: pb::execution_behavior::VariableEvaluationMode::PerPlan as i32,
-        }),
-        ..Default::default()
-    };
+    let mut plan = new_plan();
     let mut scope = Scope {
         tables: HashMap::new(),
         schema: schema.is_some(),
@@ -836,6 +849,10 @@ fn build_inner(sql: &str, schema: Option<(String, Plan)>) -> Result<Plan> {
     }
     let t = finish(project(&mut plan, select(&q.body, true)?, &mut scope)?, &q)?;
     ensure!(scope.tables.is_empty(), "unused CTE or schema table");
+    Ok(root(plan, t))
+}
+
+pub(crate) fn root(mut plan: Plan, t: Table) -> Plan {
     let root = pb::RelRoot {
         input: Some(t.rel),
         names: t.columns.into_iter().map(|c| c.name).collect(),
@@ -844,5 +861,5 @@ fn build_inner(sql: &str, schema: Option<(String, Plan)>) -> Result<Plan> {
         rel_type: Some(pb::plan_rel::RelType::Root(root)),
         ..Default::default()
     });
-    Ok(plan)
+    plan
 }

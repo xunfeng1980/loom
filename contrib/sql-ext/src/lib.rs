@@ -9,6 +9,8 @@ pub mod distribution;
 mod expr;
 #[cfg(feature = "frontend")]
 mod frontend;
+#[cfg(feature = "frontend")]
+pub mod transition;
 
 pub const MAX_INPUT: usize = loom_decode::program::MAX_ROWS as usize + 3;
 pub const MAX_SQL: usize = 16 * 1024;

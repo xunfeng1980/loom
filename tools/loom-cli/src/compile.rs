@@ -6,7 +6,7 @@ use loom_runtime::{Program, MAX_PLAN_BYTES};
 use loom_sql::distribution::kaitai;
 
 pub const USAGE: &str =
-    "loom compile (QUERY.sql [--schema FORMAT.ksy] | FORMAT.ksy) [--ksy-import NAME=FILE.ksy]... -o PROGRAM.substrait";
+    "loom compile (QUERY.sql [--schema FORMAT.ksy] | FORMAT.ksy) [--ksy-import NAME=FILE.ksy]... -o PROGRAM.substrait\n  loom compile STAGES.sql --transition STATE,EVENT,... [--functions RULES.sql] -o PLAN.substrait";
 
 fn read(path: &str, limit: usize) -> Result<String, String> {
     let file = File::open(path).map_err(|e| format!("open {path}: {e}"))?;
@@ -35,6 +35,8 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     }
     let mut output = None;
     let mut schema = None;
+    let mut transition = None;
+    let mut functions = None;
     let mut grants = BTreeMap::new();
     let mut seen = HashSet::new();
     while let Some(flag) = args.next() {
@@ -45,6 +47,8 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
         match flag.as_str() {
             "-o" | "--output" if output.is_none() => output = Some(value),
             "--schema" if schema.is_none() => schema = Some(value),
+            "--transition" => transition = Some(value),
+            "--functions" => functions = Some(value),
             "--ksy-import" => {
                 let (name, file) = value.split_once('=').ok_or(USAGE)?;
                 if grants.len() >= kaitai::MAX_IMPORTS
@@ -57,6 +61,9 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
         }
     }
     let output = output.ok_or(USAGE)?;
+    if functions.is_some() && transition.is_none() {
+        return Err("--functions requires --transition".into());
+    }
     let sql = if path.ends_with(".ksy") {
         if schema.replace(path).is_some() {
             return Err("--schema needs a SQL query".into());
@@ -65,7 +72,19 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     } else {
         Some(read(&path, loom_sql::MAX_SQL)?)
     };
-    let bytes = if let Some(name) = schema {
+    let bytes = if let Some(fields) = transition {
+        if schema.is_some() || !grants.is_empty() {
+            return Err("--transition cannot use Kaitai schemas or imports".into());
+        }
+        let mut source = String::new();
+        if let Some(path) = functions {
+            source = read(&path, loom_sql::MAX_SQL)?;
+            source.push('\n');
+        }
+        source.push_str(sql.as_deref().ok_or(USAGE)?);
+        let inputs: Vec<_> = fields.split(',').map(str::trim).collect();
+        loom_sql::transition::compile(&source, &inputs)
+    } else if let Some(name) = schema {
         let spec = read(&name, kaitai::MAX_KSY)?;
         let mut remaining = kaitai::MAX_BUNDLE - spec.len();
         let mut imports = BTreeMap::new();
