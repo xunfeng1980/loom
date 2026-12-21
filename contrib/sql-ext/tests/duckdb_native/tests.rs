@@ -143,3 +143,38 @@ fn impossible_predicates_cannot_skip_record_validation() -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(all(feature = "frontend", feature = "jit"))]
+#[test]
+fn native_vectors_match_verified_jit_across_chunk_boundary() -> Result<()> {
+    use substrait_l2core::{Backend, HostCatalog, Program, RunLimits};
+    if !enabled() {
+        return Ok(());
+    }
+    let size = vector_size()?;
+    let values: Vec<i32> = (0..=size).map(|i| (i % 101) as i32 - 50).collect();
+    let expected = execute(
+        "SELECT COUNT(*), CAST(SUM(c0) AS BIGINT) FROM loom_input() WHERE c0 >= 7",
+        &[false],
+        values.len(),
+        &[false, false],
+        |start, vectors| {
+            let [Vector::I32(batch)] = vectors else {
+                bail!("expected one integer vector")
+            };
+            batch.copy_from_slice(&values[start..start + batch.len()]);
+            Ok(())
+        },
+    )?;
+    let input: Vec<u8> = values.into_iter().flat_map(i32::to_le_bytes).collect();
+    let bytes = loom_sql::distribution::compile(
+        "SELECT count(*), sum(value) FROM input_i32le WHERE value >= 7",
+    )?;
+    let actual = Program::load(&bytes)?.run_with_backend(
+        &HostCatalog::new().with_input(input),
+        Backend::Jit,
+        &RunLimits::default(),
+    )?;
+    assert_eq!(actual.rows, expected);
+    Ok(())
+}

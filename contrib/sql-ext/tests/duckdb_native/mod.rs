@@ -3,9 +3,9 @@
 //! are all private to one invocation of execute.
 mod ffi;
 
-use crate::Cell;
 use anyhow::{anyhow, ensure, Context, Result};
 use ffi::{api, Api, Handle, QueryResult, API, BIGINT, DOUBLE, INTEGER};
+use loom_jit::Cell;
 use std::{
     ffi::{c_char, CString},
     panic::{catch_unwind, AssertUnwindSafe},

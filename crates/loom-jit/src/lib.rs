@@ -1,10 +1,5 @@
 //! Shared execution for checked L2S1 plans. Public hosts enter through
 //! `substrait-l2core`, which validates the plan and binds host-owned inputs.
-#[cfg(feature = "duckdb")]
-mod duckdb;
-// The native DuckDB vector bridge is a test oracle only.
-#[cfg(all(test, feature = "duckdb-native"))]
-mod duckdb_native;
 #[cfg(feature = "jit")]
 mod jit;
 #[cfg(feature = "jit")]
@@ -20,31 +15,9 @@ use anyhow::{bail, ensure, Context, Result};
 use prost::Message;
 use substrait_prost::rel::RelType;
 
-#[derive(Debug, Clone, Copy, Eq, PartialEq)]
-pub enum Backend {
-    Interpreter,
-    Auto,
-    Jit,
-    DuckDb,
-    DuckDbNative,
-}
-
-impl Backend {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Interpreter => "interp",
-            Self::Auto => "auto",
-            Self::Jit => "jit",
-            Self::DuckDb => "duckdb",
-            Self::DuckDbNative => "duckdb-native",
-        }
-    }
-}
-
 #[derive(Debug)]
 pub struct Execution {
     pub rows: Vec<Vec<Cell>>,
-    pub backend: Backend,
     pub cache_hit: Option<bool>,
 }
 
@@ -354,41 +327,27 @@ impl Query<'_> {
         stages(self, self.checked.root().input.as_ref())
     }
 
-    /// Compatibility adapter for callers using only integer projections.
-    pub fn execute(&self) -> Result<Vec<Vec<Option<i64>>>> {
-        self.execute_with(&Limits::default())?
-            .into_iter()
-            .map(|row| {
-                row.into_iter()
-                    .map(|x| match x {
-                        Cell::Null => Ok(None),
-                        Cell::Int(i) => Ok(Some(i)),
-                        _ => bail!("use execute_with for non-integer results"),
-                    })
-                    .collect()
-            })
-            .collect()
-    }
-    /// Automatic selection accepts only a supported JIT plan. Interpreter
-    /// requests and unsupported automatic execution fail without a fallback.
-    pub fn run(&self, backend: Backend, limits: &Limits) -> Result<Execution> {
+    /// Execute only through the LLVM JIT. Backend selection belongs to the host runtime.
+    pub fn run(&self, limits: &Limits) -> Result<Execution> {
         if self.indexed.is_none() {
             self.checked
                 .authorize_buffer(self.input.is_some())
                 .map_err(anyhow::Error::msg)?;
         }
         if let (Some(decoder), Some(data)) = (self.decoder, self.input) {
-            check_input_len(decoder, data.len(), backend, limits)?;
+            check_input_len(decoder, data.len(), limits)?;
         }
-        let result = self.dispatch(backend, limits)?;
-        ensure!(
-            backend == Backend::Auto || result.backend == backend,
-            "unexpected backend change"
-        );
-        self.check_rows(&result.rows, limits)?;
-        Ok(result)
+        #[cfg(feature = "jit")]
+        {
+            let result = jit::run(self, limits)?;
+            self.check_rows(&result.rows, limits)?;
+            Ok(result)
+        }
+        #[cfg(not(feature = "jit"))]
+        bail!("backend_unavailable: rebuild loom-jit with --features jit")
     }
 
+    #[cfg(feature = "jit")]
     pub(crate) fn check_rows(&self, rows: &[Vec<Cell>], limits: &Limits) -> Result<()> {
         let types = self.checked.output_types();
         limits.check_output(rows.len(), types.len(), 0)?;
@@ -400,60 +359,19 @@ impl Query<'_> {
         }
         Ok(())
     }
-
-    fn dispatch(&self, backend: Backend, limits: &Limits) -> Result<Execution> {
-        match backend {
-            Backend::Interpreter => bail!("backend_unavailable: Rust Interpreter was removed"),
-            Backend::DuckDbNative => {
-                bail!("backend_unavailable: DuckDB native is a test-only reference");
-            }
-            Backend::DuckDb => {
-                #[cfg(feature = "duckdb")]
-                return duckdb::run(self, limits);
-                #[cfg(not(feature = "duckdb"))]
-                bail!("DuckDB adapter not enabled");
-            }
-            Backend::Jit | Backend::Auto => {}
-        }
-        #[cfg(feature = "jit")]
-        match jit::run(self, limits) {
-            Err(error) if backend == Backend::Auto && error.is::<jit::Unsupported>() => {
-                bail!("backend_unavailable: {error:#}")
-            }
-            result => result,
-        }
-        #[cfg(not(feature = "jit"))]
-        {
-            let _ = limits;
-            bail!("backend_unavailable: rebuild loom-jit with --features jit")
-        }
-    }
-
-    pub fn execute_with(&self, limits: &Limits) -> Result<Vec<Vec<Cell>>> {
-        Ok(self.run(Backend::Auto, limits)?.rows)
-    }
 }
 
 fn check_input_len(
     decoder: &loom_substrait_scan::PortableInput,
     len: usize,
-    backend: Backend,
     limits: &Limits,
 ) -> Result<()> {
     use loom_substrait_scan::PortableInput;
-    #[cfg(not(feature = "duckdb"))]
-    let _ = backend;
     let row_limit = match decoder {
         PortableInput::Record(record) => record
             .fixed_layout()
             .map_or_else(|| decoder.max_rows(), |layout| layout.max_rows()),
         PortableInput::Fold(_) => decoder.max_rows(),
-    };
-    #[cfg(feature = "duckdb")]
-    let row_limit = if backend == Backend::DuckDb {
-        row_limit.min(loom_duckdb_plan::MAX_BUFFER_ROWS)
-    } else {
-        row_limit
     };
     match decoder {
         PortableInput::Fold(input) => {
@@ -486,12 +404,15 @@ pub struct Limits {
 impl Limits {
     /// Minimum storage for fixed cells. Text and operators with retained
     /// state additionally charge their variable-sized data while running.
-    fn check_output(&self, rows: usize, width: usize, scratch: usize) -> Result<()> {
+    pub fn check_output(&self, rows: usize, width: usize, scratch: usize) -> Result<()> {
         ensure!(
             width != 0 && rows <= self.max_cells / width,
             "result cell budget exceeded"
         );
-        let row_bytes = 64 + width * std::mem::size_of::<Cell>();
+        let row_bytes = width
+            .checked_mul(std::mem::size_of::<Cell>())
+            .and_then(|bytes| bytes.checked_add(64))
+            .context("materialization byte budget exceeded")?;
         ensure!(
             scratch <= self.max_bytes && rows <= (self.max_bytes - scratch) / row_bytes,
             "materialization byte budget exceeded"

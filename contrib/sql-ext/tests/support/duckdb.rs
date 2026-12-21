@@ -1,10 +1,20 @@
-//! Opt-in host adapter for checked L2S1 plans. Send only a generated read-only
+//! Test-only reference for checked L2S1 plans. Send only a generated read-only
 //! query with bounded integer values to the host's DuckDB CLI. No file names,
 //! source SQL, extension loading, or catalog grants cross this boundary.
-use crate::{runtime::decode, value::argument, Backend, Cell, Execution, Limits, Query};
 use anyhow::{bail, ensure, Context, Result};
 use loom_duckdb_plan as duckdb;
-use loom_substrait_scan::PortableInput as Decoder;
+use loom_jit::{Cell, Limits};
+use loom_substrait_scan::{
+    program::{self, Op},
+    ValidatedPlan,
+};
+#[path = "decoder.rs"]
+mod decoder;
+use substrait_prost::{
+    extensions::simple_extension_declaration::MappingType, function_argument::ArgType,
+    FunctionArgument,
+};
+
 use std::{
     io::Write,
     process::{Command, Stdio},
@@ -16,6 +26,103 @@ use substrait_prost::{
     rel::RelType as R,
     Expression, Rel,
 };
+
+// Resolve only declarations from the checked plan, independently of LLVM.
+struct Query<'a> {
+    checked: ValidatedPlan,
+    input: Option<&'a [u8]>,
+}
+
+type Sink<'a> = dyn FnMut(&[Cell]) -> Result<()> + 'a;
+
+fn argument(a: &FunctionArgument) -> Result<&Expression> {
+    let Some(ArgType::Value(x)) = &a.arg_type else {
+        bail!("expected value argument")
+    };
+    Ok(x)
+}
+
+impl Query<'_> {
+    fn columns(&self) -> &[String] {
+        &self.checked.root().names
+    }
+
+    fn program(&self, rel: &Rel) -> Result<program::Program> {
+        let decoder = decoder::read(self.checked.plan(), rel)?;
+        decoder
+            .bind(self.input.context("missing input")?)
+            .map_err(anyhow::Error::msg)
+    }
+
+    fn signature(&self, anchor: u32) -> Result<&str> {
+        let Some(MappingType::ExtensionFunction(f)) = self
+            .checked
+            .plan()
+            .extensions
+            .get(anchor as usize)
+            .and_then(|d| d.mapping_type.as_ref())
+        else {
+            bail!("unknown function")
+        };
+        ensure!(f.function_anchor == anchor, "unknown anchor");
+        Ok(&f.name)
+    }
+    fn op(&self, anchor: u32) -> Result<&str> {
+        Ok(self
+            .signature(anchor)?
+            .split_once(':')
+            .context("invalid function")?
+            .0)
+    }
+}
+
+fn decode(p: &program::Program, mut input: &[u8], emit: &mut Sink<'_>) -> Result<()> {
+    let mut prev = 0;
+    let mut stack = Vec::with_capacity(program::MAX_OPS);
+    for i in 0..p.rows {
+        stack.clear();
+        prev = decode_value(
+            if i == 0 { &p.first } else { &p.next },
+            &mut input,
+            prev,
+            &mut stack,
+        )?;
+        emit(&[Cell::Int(i64::from(prev))])?;
+    }
+    ensure!(input.is_empty(), "trailing input bytes");
+    Ok(())
+}
+
+fn decode_value(ops: &[Op], input: &mut &[u8], prev: i32, stack: &mut Vec<i32>) -> Result<i32> {
+    for op in ops {
+        let value = match op {
+            Op::Previous => prev,
+            Op::ReadI32Le => {
+                i32::from_le_bytes(input.split_off(..4).context("truncated seed")?.try_into()?)
+            }
+            Op::ReadU8 => i32::from(*input.split_off_first().context("missing byte")?),
+            Op::ReadI16Le => i32::from(i16::from_le_bytes(
+                input.split_off(..2).context("truncated word")?.try_into()?,
+            )),
+            Op::ReadI8 => i32::from(*input.split_off_first().context("missing byte")? as i8),
+            Op::Add | Op::Sub | Op::Xor => {
+                let rhs = stack.pop().context("missing right operand")?;
+                let lhs: i32 = stack.pop().context("missing left operand")?;
+                if *op == Op::Add {
+                    lhs.checked_add(rhs)
+                } else if *op == Op::Sub {
+                    lhs.checked_sub(rhs)
+                } else {
+                    Some(lhs ^ rhs)
+                }
+                .context("decoder INTEGER overflow")?
+            }
+            _ => bail!("unsupported decoder instruction"),
+        };
+        stack.push(value);
+    }
+    stack.pop().context("missing decoded value")
+}
 
 #[derive(Debug)]
 pub(crate) struct Unsupported;
@@ -62,9 +169,6 @@ enum Source<'a> {
 }
 
 fn source<'a>(q: &'a Query<'_>) -> Result<Source<'a>> {
-    if matches!(q.decoder, Some(Decoder::Record(_))) {
-        bail!(Unsupported)
-    }
     let root = q.checked.root();
     // Avoid shell metacommands, multi-line SQL and ambiguous JSON keys.
     ensure!(
@@ -78,10 +182,10 @@ fn source<'a>(q: &'a Query<'_>) -> Result<Source<'a>> {
     if let Some(R::Read(r)) = &input.rel_type {
         // The portable profile rejects Read filters, projections and mappings.
         ensure!(
-            q.decoder.is_some() && matches!(r.read_type, Some(ReadType::ExtensionTable(_))),
+            q.input.is_some() && matches!(r.read_type, Some(ReadType::ExtensionTable(_))),
             Unsupported
         );
-        let [name] = q.columns()? else {
+        let [name] = q.columns() else {
             bail!(Unsupported)
         };
         return Ok(Source::Decoded {
@@ -138,7 +242,7 @@ fn source<'a>(q: &'a Query<'_>) -> Result<Source<'a>> {
             }
             Some(R::Read(r)) => {
                 return match &r.read_type {
-                    Some(ReadType::ExtensionTable(_)) if q.decoder.is_some() => {
+                    Some(ReadType::ExtensionTable(_)) if q.input.is_some() => {
                         Ok(Source::Decoded { rel, direct: None })
                     }
                     Some(ReadType::VirtualTable(v)) => Ok(Source::Values(values(v)?)),
@@ -153,7 +257,7 @@ fn source<'a>(q: &'a Query<'_>) -> Result<Source<'a>> {
 
 fn lower(q: &Query, limits: &Limits) -> Result<(String, usize)> {
     let source = source(q)?;
-    let width = q.columns()?.len();
+    let width = q.columns().len();
     limits.check_output(1, width, 0)?;
     match source {
         Source::Decoded { rel, direct } => {
@@ -199,7 +303,14 @@ fn lower(q: &Query, limits: &Limits) -> Result<(String, usize)> {
     }
 }
 
-pub(super) fn run(q: &Query, limits: &Limits) -> Result<Execution> {
+pub(super) fn run(sql: &str, input: Option<&[u8]>, limits: &Limits) -> Result<Vec<Vec<Cell>>> {
+    let bytes = loom_sql::distribution::compile(sql)?;
+    let checked = loom_substrait_scan::validate_plan(&bytes, 0).map_err(anyhow::Error::msg)?;
+    ensure!(!checked.has_opaque_extensions(), "unverified extension");
+    checked
+        .authorize_buffer(input.is_some())
+        .map_err(anyhow::Error::msg)?;
+    let q = &Query { checked, input };
     let (sql, expected) = lower(q, limits)?;
     // Only the host selects the executable. A plan cannot opt into this backend.
     let bin = std::env::var_os("DUCKDB_CLI").unwrap_or_else(|| "duckdb".into());
@@ -227,11 +338,11 @@ pub(super) fn run(q: &Query, limits: &Limits) -> Result<Execution> {
     let mut rows = Vec::with_capacity(expected);
     for record in records {
         ensure!(
-            record.len() == types.len() && types.len() == q.columns()?.len(),
+            record.len() == types.len() && types.len() == q.columns().len(),
             "DuckDB schema mismatch"
         );
         let mut row = Vec::new();
-        for (name, ty) in q.columns()?.iter().zip(types) {
+        for (name, ty) in q.columns().iter().zip(types) {
             let value = record.get(name).context("missing DuckDB column")?;
             let cell = match &ty.kind {
                 _ if value.is_null() => Cell::Null, // the common result gate checks nullability
@@ -242,15 +353,12 @@ pub(super) fn run(q: &Query, limits: &Limits) -> Result<Execution> {
                 Some(Kind::Fp64(_)) => Cell::double(value.as_f64().context("expected DOUBLE")?)?,
                 _ => bail!(Unsupported),
             };
+            ensure!(cell.matches(ty), "DuckDB value outside verified schema");
             row.push(cell);
         }
         rows.push(row);
     }
-    Ok(Execution {
-        rows,
-        backend: Backend::DuckDb,
-        cache_hit: None,
-    })
+    Ok(rows)
 }
 
 #[cfg(test)]

@@ -1,11 +1,15 @@
-//! Emit directly into one caller-owned DuckDB chunk. The cached module
+//! Emit directly into one caller-owned vector batch. The cached module
 //! contains only offsets, integer operations and vector element types.
 use super::*;
-use crate::duckdb_native::Vector;
 use std::{
     mem::{offset_of, size_of},
     ptr,
 };
+
+enum Vector<'a> {
+    I32(&'a mut [i32]),
+    I64(&'a mut [i64]),
+}
 
 // Same limit as the verified record profile. The output argument starts
 // with the same error slot as a SQL kernel, followed by vector addresses.
@@ -16,14 +20,14 @@ struct Chunk {
     columns: [*mut u8; MAX_COLUMNS],
 }
 
-pub(crate) struct VectorKernel {
+struct VectorKernel {
     layout: FixedLayout,
     wide: Vec<bool>,
     ir: String,
 }
 
 impl VectorKernel {
-    pub(crate) fn lower(layout: &FixedLayout, columns: &[usize]) -> Result<Self> {
+    fn lower(layout: &FixedLayout, columns: &[usize]) -> Result<Self> {
         ensure!(columns.len() <= MAX_COLUMNS, "too many JIT vectors");
         let mut e = Emitter::default();
         // Emit all input guards before any store, even for an empty projection.
@@ -56,14 +60,8 @@ impl VectorKernel {
         })
     }
 
-    pub(crate) fn fill(
-        &self,
-        data: &[u8],
-        row_offset: usize,
-        vectors: &mut [Vector<'_>],
-    ) -> Result<()> {
-        // The host charged the whole scan's step budget before calling
-        // DuckDB. Prove the extent of this individual chunk independently.
+    fn fill(&self, data: &[u8], row_offset: usize, vectors: &mut [Vector<'_>]) -> Result<()> {
+        // Prove the extent of this individual chunk independently.
         let n = self
             .layout
             .rows(data.len(), usize::MAX)

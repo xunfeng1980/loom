@@ -1,7 +1,10 @@
 #![cfg(feature = "frontend")]
 #![cfg(feature = "jit")]
-use loom_sql::{compile, Backend, Limits};
+mod support;
+use loom_jit::Limits;
 use serde_json::json;
+use substrait_l2core::{Backend, HostCatalog, Program, RunLimits};
+use support::compile;
 
 const FOO: &str = include_str!("../examples/foozip.sql");
 const FUSED: &str = include_str!("../examples/fused.sql");
@@ -11,11 +14,9 @@ const TOTAL: &str = "SELECT sum(val) AS total FROM decoded WHERE val > 103;";
 fn compare(sql: &str, bytes: Option<&[u8]>) {
     let q = compile(sql, bytes).unwrap_or_else(|e| panic!("{sql}: {e}"));
     let l = Limits::default();
-    let actual = q
-        .run(Backend::Jit, &l)
-        .unwrap_or_else(|e| panic!("{sql}: {e}"));
-    assert_eq!(actual.backend, Backend::Jit);
-    let warm = q.run(Backend::Auto, &l).unwrap();
+    let actual = q.run(&l).unwrap_or_else(|e| panic!("{sql}: {e}"));
+
+    let warm = q.run(&l).unwrap();
     assert_eq!(warm.cache_hit, Some(true));
     assert_eq!(warm.rows, actual.rows);
 }
@@ -24,7 +25,7 @@ fn rows(sql: &str) -> serde_json::Value {
     json!(
         compile(sql, None)
             .unwrap_or_else(|e| panic!("{sql}: {e}"))
-            .run(Backend::Jit, &Limits::default())
+            .run(&Limits::default())
             .unwrap_or_else(|e| panic!("{sql}: {e}"))
             .rows
     )
@@ -66,19 +67,19 @@ fn decoder_fuses_and_reuses_across_files() {
         "DecodeScan -> Filter -> Project -> SUM"
     );
     let l = Limits::default();
-    let cold = q.run(Backend::Jit, &l).unwrap();
+    let cold = q.run(&l).unwrap();
     assert_eq!(cold.cache_hit, Some(false));
     assert_eq!(json!(cold.rows), json!([[656]]));
     let different = [103, 0, 0, 0, 1, 255, 2, 4, 128];
     let second = compile(FUSED, Some(&different)).unwrap();
     assert_ne!(q.to_substrait(), second.to_substrait());
-    let warm = second.run(Backend::Jit, &l).unwrap();
+    let warm = second.run(&l).unwrap();
     assert_eq!(warm.cache_hit, Some(true));
-    assert_eq!(warm.rows, second.execute_with(&l).unwrap());
+    assert_eq!(warm.rows, second.run(&l).unwrap().rows);
     assert_eq!(json!(warm.rows), json!([[975]]));
     let changed = compile(&FUSED.replace("val * 3", "val * 2"), Some(DATA))
         .unwrap()
-        .run(Backend::Jit, &l)
+        .run(&l)
         .unwrap();
     assert_eq!(changed.cache_hit, Some(false));
     assert_eq!(json!(changed.rows), json!([[442]]));
@@ -103,44 +104,44 @@ fn signed_decode_and_seed_only() {
 }
 #[test]
 fn overflow_and_resource_limits_do_not_retry() {
-    for b in [Backend::Jit, Backend::Auto] {
-        for sql in [
-            "SELECT 2147483647+1",
-            "SELECT -2147483648-1",
-            "SELECT 50000*50000",
-            "SELECT CASE WHEN FALSE THEN 1 ELSE 2147483647+1 END",
-        ] {
-            assert!(compile(sql, None)
-                .unwrap()
-                .run(b, &Limits::default())
-                .unwrap_err()
-                .to_string()
-                .contains("overflow"));
+    for sql in [
+        "SELECT 2147483647+1",
+        "SELECT -2147483648-1",
+        "SELECT 50000*50000",
+        "SELECT CASE WHEN FALSE THEN 1 ELSE 2147483647+1 END",
+    ] {
+        let bytes = loom_sql::distribution::compile(sql).unwrap();
+        let program = Program::load(&bytes).unwrap();
+        for backend in [Backend::Jit, Backend::Auto] {
+            let error = program
+                .run_with_backend(&HostCatalog::new(), backend, &RunLimits::default())
+                .unwrap_err();
+            assert!(error.to_string().contains("overflow"), "{error}");
         }
-        let data = [255, 255, 255, 127, 1];
-        assert!(compile(FOO, Some(&data))
-            .unwrap()
-            .run(b, &Limits::default())
-            .unwrap_err()
-            .to_string()
-            .contains("overflow"));
-        let q = compile(FOO, Some(DATA)).unwrap();
-        for l in [
-            Limits {
-                max_steps: 3,
-                ..Default::default()
-            },
-            Limits {
-                max_cells: 0,
-                ..Default::default()
-            },
-            Limits {
-                max_bytes: 1,
-                ..Default::default()
-            },
-        ] {
-            assert!(q.run(b, &l).unwrap_err().to_string().contains("budget"));
-        }
+    }
+    let data = [255, 255, 255, 127, 1];
+    assert!(compile(FOO, Some(&data))
+        .unwrap()
+        .run(&Limits::default())
+        .unwrap_err()
+        .to_string()
+        .contains("overflow"));
+    let q = compile(FOO, Some(DATA)).unwrap();
+    for l in [
+        Limits {
+            max_steps: 3,
+            ..Default::default()
+        },
+        Limits {
+            max_cells: 0,
+            ..Default::default()
+        },
+        Limits {
+            max_bytes: 1,
+            ..Default::default()
+        },
+    ] {
+        assert!(q.run(&l).unwrap_err().to_string().contains("budget"));
     }
 }
 
@@ -148,33 +149,33 @@ fn overflow_and_resource_limits_do_not_retry() {
 fn native_sort_has_an_independent_row_budget() {
     let q = compile("SELECT x FROM (VALUES(3),(1),(2)) AS t(x) ORDER BY x", None).unwrap();
     let error = q
-        .run(
-            Backend::Jit,
-            &Limits {
-                max_sort_rows: 2,
-                ..Limits::default()
-            },
-        )
+        .run(&Limits {
+            max_sort_rows: 2,
+            ..Limits::default()
+        })
         .unwrap_err();
     assert!(error.to_string().contains("sort row budget"), "{error}");
     assert_eq!(
-        json!(q.run(Backend::Jit, &Limits::default()).unwrap().rows),
+        json!(q.run(&Limits::default()).unwrap().rows),
         json!([[1], [2], [3]])
     );
 }
 
 #[test]
 fn auto_rejects_other_verified_plans_without_fallback() {
-    for sql in [
-        include_str!("../examples/report.sql"),
-        "SELECT avg(x) FROM (VALUES(1.5),(2.5)) AS t(x)",
-    ] {
-        let q = compile(sql, None).unwrap();
-        assert!(q.run(Backend::Jit, &Limits::default()).is_err());
-        let error = q.run(Backend::Auto, &Limits::default()).unwrap_err();
+    let report = loom_sql::distribution::compile(include_str!("../examples/report.sql")).unwrap();
+    let error = Program::load(&report).err().unwrap();
+    assert_eq!(error.code(), "unsupported_relation");
+    let sql = "SELECT avg(x) FROM (VALUES(1.5),(2.5)) AS t(x)";
+    let bytes = loom_sql::distribution::compile(sql).unwrap();
+    let program = Program::load(&bytes).unwrap();
+    let catalog = HostCatalog::new();
+    let bound = program.bind(&catalog).unwrap();
+    for backend in [Backend::Jit, Backend::Auto, Backend::Interpreter] {
+        let error = bound
+            .run_with_backend(backend, &RunLimits::default())
+            .unwrap_err();
         assert!(error.to_string().contains("backend_unavailable"), "{error}");
-        let error = q.run(Backend::Interpreter, &Limits::default()).unwrap_err();
-        assert!(error.to_string().contains("backend_unavailable"));
     }
 }
 #[test]

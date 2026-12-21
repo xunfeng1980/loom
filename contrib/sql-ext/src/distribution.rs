@@ -12,7 +12,7 @@ const PRODUCER: &str = "substrait-l2core/1";
 
 #[cfg(feature = "frontend")]
 pub fn compile(sql: &str) -> anyhow::Result<Vec<u8>> {
-    finish(crate::frontend::build(sql, crate::decode::Input::Deferred)?)
+    finish(crate::frontend::build(sql)?)
 }
 
 /// Compile one schema as an anonymous read. The SQL table is named by

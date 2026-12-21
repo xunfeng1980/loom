@@ -5,9 +5,8 @@ use sqlparser::{ast::*, dialect::AnsiDialect, parser::Parser, tokenizer::Tokeniz
 use std::collections::{HashMap, HashSet};
 use substrait_prost::{self as pb, expression::nested, r#type as ty, rel::RelType as R, Plan, Rel};
 
-struct Scope<'a> {
+struct Scope {
     tables: HashMap<String, Table>,
-    input: decode::Input<'a>,
     schema: bool,
 }
 
@@ -312,7 +311,7 @@ fn rename(t: &mut Table, labels: Vec<String>) -> Result<()> {
     }
     Ok(())
 }
-fn source(plan: &mut Plan, f: &TableFactor, scope: &mut Scope<'_>) -> Result<Table> {
+fn source(plan: &mut Plan, f: &TableFactor, scope: &mut Scope) -> Result<Table> {
     let (mut table, q) = if let TableFactor::Derived {
         lateral: false,
         subquery,
@@ -331,7 +330,6 @@ fn source(plan: &mut Plan, f: &TableFactor, scope: &mut Scope<'_>) -> Result<Tab
         let mut t = if n == "input_i32le" {
             decode::table(
                 plan,
-                scope.input,
                 "value",
                 &[loom_substrait_scan::program::Op::ReadI32Le],
             )?
@@ -384,7 +382,7 @@ fn equi(x: &Expr, cols: &[Column], split: usize, depth: usize) -> Result<()> {
         _ => bail!("only equal column keys joined with AND are supported"),
     }
 }
-fn input_table(plan: &mut Plan, s: &Select, scope: &mut Scope<'_>) -> Result<Table> {
+fn input_table(plan: &mut Plan, s: &Select, scope: &mut Scope) -> Result<Table> {
     use pb::join_rel::JoinType;
     if s.from.is_empty() {
         return virtual_table(vec![], vec![vec![]]);
@@ -502,7 +500,7 @@ fn measure(b: &mut Binder, f: &Function) -> Result<(pb::aggregate_rel::Measure, 
         ty,
     ))
 }
-fn project(plan: &mut Plan, s: &Select, scope: &mut Scope<'_>) -> Result<Table> {
+fn project(plan: &mut Plan, s: &Select, scope: &mut Scope) -> Result<Table> {
     let Table { mut rel, columns } = input_table(plan, s, scope)?;
     let mut b = Binder {
         plan,
@@ -696,12 +694,12 @@ fn finish(mut t: Table, q: &Query) -> Result<Table> {
     Ok(t)
 }
 
-pub(crate) fn build(sql: &str, input: decode::Input<'_>) -> Result<Plan> {
-    build_inner(sql, input, None)
+pub(crate) fn build(sql: &str) -> Result<Plan> {
+    build_inner(sql, None)
 }
 
 pub(crate) fn build_with_schema(sql: &str, schema: (String, Plan)) -> Result<Plan> {
-    build_inner(sql, decode::Input::Deferred, Some(schema))
+    build_inner(sql, Some(schema))
 }
 
 // The physical read retains its original schema. Logical field names (e.g.
@@ -745,11 +743,7 @@ fn schema_table(mut reader: Plan, plan: &mut Plan) -> Result<Table> {
     Ok(Table { rel, columns })
 }
 
-fn build_inner(
-    sql: &str,
-    input: decode::Input<'_>,
-    schema: Option<(String, Plan)>,
-) -> Result<Plan> {
+fn build_inner(sql: &str, schema: Option<(String, Plan)>) -> Result<Plan> {
     ensure!(
         sql.len() <= crate::MAX_SQL && !sql.contains('\0'),
         "invalid SQL size or NUL byte"
@@ -779,7 +773,6 @@ fn build_inner(
     };
     let mut scope = Scope {
         tables: HashMap::new(),
-        input,
         schema: schema.is_some(),
     };
     let mut seen = HashSet::new();
@@ -826,7 +819,6 @@ fn build_inner(
                             select(right, false)?,
                             &n,
                             &labels,
-                            input,
                         )?
                     }
                 }

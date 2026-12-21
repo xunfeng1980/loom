@@ -78,7 +78,7 @@ impl Serialize for Cell {
     }
 }
 impl Cell {
-    pub(crate) fn matches(&self, ty: &substrait_prost::Type) -> bool {
+    pub fn matches(&self, ty: &substrait_prost::Type) -> bool {
         use substrait_prost::r#type::Nullability;
         let (valid, nullability) = match &ty.kind {
             Some(Kind::I32(t)) => (
@@ -100,12 +100,7 @@ impl Cell {
         ensure!(v.is_finite(), "REAL overflow");
         Ok(Float(Real32(if v == 0.0 { 0 } else { v.to_bits() })))
     }
-    #[cfg(any(
-        feature = "jit",
-        feature = "duckdb",
-        all(test, feature = "duckdb-native")
-    ))]
-    pub(crate) fn double(v: f64) -> Result<Self> {
+    pub fn double(v: f64) -> Result<Self> {
         ensure!(v.is_finite(), "DOUBLE overflow");
         Ok(Double(Real(if v == 0.0 { 0 } else { v.to_bits() })))
     }

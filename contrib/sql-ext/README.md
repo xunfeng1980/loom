@@ -85,10 +85,10 @@ let rows = program.run(
 ```
 
 `compile_with_schema(sql, ksy)` adds a Kaitai-defined table, and
-`distribution::kaitai::compile(ksy)` compiles a schema directly. The old
-`loom_sql::compile` checked-plan constructor is internal compatibility support
-for host-adapter tests, not a second distribution profile or public execution
-API.
+`distribution::kaitai::compile(ksy)` compiles a schema directly. Both return
+plan bytes. The producer has no runtime or LLVM dependency. The host binds
+data and selects the backend through `Program`. Features `jit`, `duckdb` and
+`duckdb-native` enable integration tests only.
 
 ## SQL producer profile
 
