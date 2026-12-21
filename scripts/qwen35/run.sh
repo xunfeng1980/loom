@@ -48,7 +48,7 @@ fi
         else
             echo "SET VARIABLE token=(SELECT id FROM generated WHERE t=$pos);"
         fi
-        echo "SET VARIABLE x=(SELECT w::DOUBLE[] FROM embedding WHERE i=var_('token'));"
+        echo "SET VARIABLE x=(SELECT head_(w,var_('token')%32,1024)::DOUBLE[] FROM embedding WHERE i=var_('token')//32);"
         l=0
         while [ "$l" -lt 24 ]; do
             echo "SET VARIABLE layer=$l;"

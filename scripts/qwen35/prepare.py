@@ -37,8 +37,9 @@ def save_rows(name, values):
     schema = pa.schema([("i", pa.int32()), ("w", pa.list_(pa.float32()))])
     with pq.ParquetWriter(ROOT / (name + ".parquet"), schema, compression="zstd",
                           use_dictionary=False, use_byte_stream_split=["w.list.element"]) as out:
-        for start in range(0, len(values), 2048):
-            data = values[start:start + 2048]
+        chunk = min(2048, max(1, (2**21)//width))
+        for start in range(0, len(values), chunk):
+            data = values[start:start + chunk]
             if data.dtype == np.uint16:
                 data = (data.astype("<u4") << 16).view("<f4")
             rows = pa.FixedSizeListArray.from_arrays(pa.array(data.ravel()), width)
@@ -83,7 +84,15 @@ def main():
         dtype = {"BF16": "<u2", "F32": "<f4"}[info["dtype"]]
         data = np.memmap(model, mode="r", offset=8+n+info["data_offsets"][0],
                          dtype=dtype, shape=tuple(info["shape"]))
-        save_rows(name, data.reshape(-1, data.shape[-1]))
+        # A row of a matrix file is now one contiguous tile. No arithmetic
+        # on model values. Norm vectors and depthwise filters stay unblocked.
+        if data.ndim == 2:
+            rows = min(32, data.shape[0])
+            if data.shape[0] % rows:
+                raise ValueError(f"partial tile in {name}")
+            save_rows(name + ".tiles", data.reshape(-1, rows * data.shape[1]))
+        else:
+            save_rows(name, data.reshape(-1, data.shape[-1]))
     print("Qwen3.5-0.8B text matrices prepared in", ROOT)
 
 

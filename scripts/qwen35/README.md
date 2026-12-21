@@ -11,7 +11,9 @@ Allow about 3 GiB of disk for the checkpoint and derived files. The preparation
 step needs Python 3.10+, NumPy, PyArrow and curl. It checks the checkpoint and
 tokenizer SHA-256 values, expands BF16 losslessly into FP32 and stores rows
 and BPE metadata in Parquet under `target/qwen35/`. It performs no inference.
-Use a trusted local directory for the derived files.
+Use a trusted local directory for the derived files. Rerun preparation when
+upgrading from the row-at-a-time demo. Matrix files now use 32-row tiles
+(`*.tiles.parquet`). Preparation reuses the downloaded weights.
 
 ```sh
 python3 -m venv target/qwen-env
@@ -28,7 +30,7 @@ sh scripts/qwen35/run.sh 760 6511 314 9338 369
 ```
 
 The first and last commands generate ` Paris.` (IDs 11751 and 13).
-The CLI also prints the six JIT registrations and each winning logit.
+The CLI prints the residual UDF registration and each winning logit.
 The shell schedules SQL statements and passes numeric token IDs. No model
 server, Python or ML library runs during generation.
 
@@ -36,7 +38,7 @@ server, Python or ML library runs during generation.
   Use `--text` for continuation or `--chat` for a single user turn without thinking.
   Text is limited to 256 UTF-8 bytes. For consecutive whitespace, special tokens
   or custom chat templates, supply token IDs directly. No vision input or tools.
-- [init.sql](init.sql) defines the six Loom scalar functions and DuckDB macros.
+- [init.sql](init.sql) defines the residual function and DuckDB macros.
   The 18 [linear attention](linear.sql) blocks apply a four-tap causal convolution
   and gated delta updates. Each cached key and delta represents one rank-one
   update to the recurrent state. The six [full attention](full.sql) blocks use
@@ -48,11 +50,36 @@ server, Python or ML library runs during generation.
   64. Display ends at the first end marker. An incomplete UTF-8 suffix is shown
   as hex. This short-context implementation scans history and streams matrices
   from Parquet on each step.
-- DuckDB runs matrix-vector products, reductions, transcendental functions and
-  state management in DOUBLE. Loom verifies and JIT-compiles the scalar functions
-  for scaling, products, residuals, delta updates, gating and rotations. The SQL
-  script and file access remain under DuckDB's control. This demo makes no
-  whole-model L2S1 verification or BF16 bitwise parity claim.
+
+## What runs in Loom
+
+DuckDB reads Parquet, selects and orders the rows for each layer, keeps history,
+tokenizes and chooses the top token. The residual is a SQL-defined Loom scalar.
+The following built-ins run [verified tensor projections](../../crates/loom-runtime/src/tensor.rs)
+through LLVM ORC with no SQL fallback. All operands are required lists of finite
+DOUBLE values. The JIT accepts magnitudes up to 1e12. A missing JIT build,
+NULL element, inconsistent shape or invalid position aborts generation.
+
+| Function | First input | Second input | Output |
+| --- | --- | --- | --- |
+| `loom_matvec` | Row-major matrix tile, 1–32 rows | Vector, width 1–4096 | One dot product per row |
+| `loom_rms` | Vector, width 1–4096 | Matching gamma | RMSNorm with offset gamma |
+| `loom_swiglu` | Gate, width 1–4096 | Matching up projection | SiLU(gate) × up |
+| `loom_conv` | Four depthwise coefficients | Last 1–4 samples | Scalar causal convolution with SiLU |
+| `loom_rope` | 256-channel query or key | 256 gamma values and integer position 0–63 | Normalized head with partial rotation |
+| `loom_attention` | Query and gate, 256 channels each | 1–64 chronological key/value pairs | Scaled scores, stable softmax, weighted values and gate |
+| `loom_delta` | Q, K, V, Z and gamma of width 128, then a, b, dt bias and log rate | 1–64 records of K, delta and cumulative log decay | Next 257-value record followed by 128 gated channels |
+
+At position zero the delta input is a single all-zero record. The log rate must
+be in [-80, 80] and history log decays nonpositive and nonincreasing.
+The [LLVM templates](../../crates/loom-jit/src/jit/tensor) use fixed math
+helpers. A plan cannot supply code or symbol names.
+
+The authorization and resource checks apply per projection call. The host
+still controls file access, input provenance, layer ordering and the overall
+64-token cap. A checksum at preparation time does not protect subsequent
+changes to local Parquet files. This is FP64 inference with BF16 weights,
+with no claim of bitwise parity with production BF16 inference.
 
 ## Check the calculation
 

@@ -121,8 +121,8 @@ def check():
     )
     if "prompt_ids\n" + " ".join(map(str, expected)) + "\n" not in result.stdout:
         raise ValueError("SQL tokenizer did not reproduce the expected IDs")
-    if result.stdout.count("|LOOM_L2S1_JIT") != 6:
-        raise ValueError("missing Loom scalar registrations")
+    if "residual|LOOM_L2S1_JIT" not in result.stdout:
+        raise ValueError("missing Loom scalar registration")
     if not result.stdout.endswith("completion\n Paris.\n"):
         raise ValueError("unexpected decoded completion")
     rows = [line.split("|") for line in result.stdout.splitlines()]
