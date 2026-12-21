@@ -5,6 +5,9 @@ physical reads and scalar expressions. Physical plans use typed read extensions.
 The current execution model is policy-governed and bounded, with host-owned
 grants and limits on every run.
 
+Quick task 261221-ivj completed on 2026-12-21. [Four-way aggregate comparison](quick/261221-ivj-publish-four-way-aggregate-policy-compar/261221-ivj-SUMMARY.md)
+measures Native, Wasm and two Loom policy modes against the same oracle.
+
 Quick task 261221-gxb completed on 2026-12-21. [Host-defined aggregate authorization](quick/261221-gxb-semantic-verification-for-trusted-record/261221-gxb-SUMMARY.md)
 checks a trusted record layout, allowed fields and global aggregates before input access.
 
@@ -268,6 +271,7 @@ scalar wire format. Regenerate old artifacts using the [producer guide](../docs/
 | 261221-dut | Extend numeric SQL functions and check a Qwen3.5 projection | 2026-12-21 | 99bc02e, 22d2343 | [Summary](quick/261221-dut-multi-argument-numeric-loom-udfs-for-duc/261221-dut-SUMMARY.md) |
 | 261221-e58 | Generate text using DuckDB and Loom SQL with Qwen3.5-0.8B | 2026-12-21 | 486876d, 584ff2f | [Summary](quick/261221-e58-full-text-generation-demo-for-qwen3-5-0-/261221-e58-SUMMARY.md) |
 | 261221-ed2 | Run Qwen3.5 matrix projections and attention on verified LLVM kernels | 2026-12-21 | a24e026, cadfc07, 8c62714 | [Summary](quick/261221-ed2-verified-l2s1-matrix-and-attention-jit-f/261221-ed2-SUMMARY.md) |
+| 261221-ivj | Publish four-way aggregate benchmark | 2026-12-21 | 2e4dd9c, dfb0766, a3e3c17 | [Summary](quick/261221-ivj-publish-four-way-aggregate-policy-compar/261221-ivj-SUMMARY.md) |
 | 261221-gxb | Authorize fixed record aggregates before input | 2026-12-21 | 795e337, 7548ef9, cad46c9, 13b8eb2 | [Summary](quick/261221-gxb-semantic-verification-for-trusted-record/261221-gxb-SUMMARY.md) |
 | 261221-gpz | Compare record computation and verification | 2026-12-21 | 49aa7ff, 3758b65, c6428f5 | [Summary](quick/261221-gpz-compare-native-wasm-and-loom-decode-aggr/261221-gpz-SUMMARY.md) |
 | 261221-g7t | Authorize registered MCP order reads with SQL | 2026-12-21 | 6f684e3, caf2b03, 9d8bbed, af7661b | [Summary](quick/261221-g7t-loom-sql-policy-engine-for-mcp-orders/261221-g7t-SUMMARY.md) |
