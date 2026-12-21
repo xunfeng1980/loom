@@ -1,4 +1,4 @@
-"""Three in-memory hosts, one synthetic fixture. See docs/compute-comparison.md."""
+"""Four in-memory variants, one synthetic fixture. See docs/compute-comparison.md."""
 
 import argparse
 import hashlib
@@ -64,7 +64,12 @@ def build(work, name, sql, define=None):
     run([*cmd, HERE / "native.c", "-o", native])
     run([*cmd, *WASM, "-o", wasm])
     plan = compile_plan(work, name, sql)
-    return {"native": [native], "wasm": [*NODE, wasm], "loom": [HOST, plan]}
+    return {
+        "native": [native],
+        "wasm": [*NODE, wasm],
+        "loom": [HOST, "baseline", plan],
+        "semantic": [HOST, "semantic", plan],
+    }
 
 
 def fixture(path, records):
@@ -83,6 +88,8 @@ def measure(cmd, path, repeats, expected):
     output = json.loads(run([*cmd, path, str(repeats)]))
     assert output["row"] == expected, (cmd, output, expected)
     assert len(output["warm_ns"]) == repeats
+    if cmd[0] == HOST:
+        assert output["auth_ns"] > 0
     return output
 
 
@@ -115,6 +122,10 @@ def verify(work, base, sql):
             [4242, 20],
         ),
     }
+    denials = {
+        "private": "input column denied",
+        "raw": "aggregate policy requires a global aggregate",
+    }
     cases = {}
     for name, (hosts, expected) in variants.items():
         # Verify before touching the data. No metadata from the input path exists.
@@ -128,7 +139,14 @@ def verify(work, base, sql):
             assert info["hash"] != cases["baseline"]["loom"]["hash"]
             if name != "raw":
                 assert info["requirements"] == cases["baseline"]["loom"]["requirements"]
-        checks = {k: measure(v, one, 1, expected) for k, v in hosts.items()}
+        denial = denials.get(name)
+        if denial:
+            run([*hosts["semantic"], missing, "1"], denial)
+        checks = {
+            k: measure(v, one, 1, expected)
+            for k, v in hosts.items()
+            if k != "semantic" or not denial
+        }
         column_denial = checks["loom"]["reading_only_grant_denial"]
         assert "untrusted physical schema" in column_denial
         cases[name] = {
@@ -136,8 +154,11 @@ def verify(work, base, sql):
             "loom": info,
             "wasm_interface": abi,
             "loom_column_denial": column_denial,
+            "semantic_denial": denial,
         }
-        print(f"{name:10} all returned {expected}, Loom hash {info['hash'][:12]}")
+        print(
+            f"{name:10} {expected}, Loom hash {info['hash'][:12]}, semantic: {denial or 'allowed'}"
+        )
 
     more = fixture(
         work / "edge.bin",
@@ -168,6 +189,8 @@ def verify(work, base, sql):
         run([*cmd, too_big, "1"], "input exceeds 8 MiB")
 
     plan = base["loom"][-1]
+    run([HOST, "unknown", plan, missing, "1"], "unknown policy mode")
+    run([*base["semantic"], missing, "1"], "No such file")
     raw = variants["raw"][0]["loom"][-1]
     malformed = work / "broken"
     malformed.write_bytes(plan.read_bytes()[:5])
