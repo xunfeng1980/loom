@@ -1,0 +1,296 @@
+"""Three in-memory hosts, one synthetic fixture. See docs/compute-comparison.md."""
+
+import argparse
+import hashlib
+import json
+import os
+import platform
+import random
+import statistics
+import struct
+import subprocess
+import tempfile
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+BIN = ROOT / os.environ.get("CARGO_TARGET_DIR", "target") / "release"
+LOOM = BIN / "loom"
+RUNTIME = BIN / "loom-runtime"
+HOST = BIN / "examples/compute_comparison"
+NODE = ["node", HERE / "wasm.cjs"]
+CC = [os.environ.get("CLANG", "clang"), "-O3", "-std=c11"]
+WASM = [
+    "--target=wasm32",
+    "-msimd128",
+    "-nostdlib",
+    (
+        "-Wl,--no-entry,--export-memory,--export=input,--export=compute,"
+        "--initial-memory=8519680,--max-memory=8519680"
+    ),
+]
+GRANT = [
+    "--allow-capabilities",
+    "decode,compare,aggregate",
+    "--allow-functions",
+    "count:,gte:any_any,sum:i32",
+]
+RECORD = struct.Struct("<ii")
+LIMIT = 8 << 20
+SEED = 20261221
+
+
+def run(args, failure=None):
+    p = subprocess.run(args, text=True, capture_output=True, check=False, timeout=30)
+    if failure is not None:
+        assert p.returncode > 0 and not p.stdout and failure in p.stderr, (args, p)
+        return failure
+    if p.returncode:
+        raise RuntimeError(f"{args}: {p.stderr}")
+    return p.stdout.strip()
+
+
+def build(work, name, sql, define=None):
+    native, wasm, plan = [
+        work / (name + ext) for ext in (".native", ".wasm", ".substrait")
+    ]
+    cmd = [*CC, *([f"-D{define}"] if define else []), HERE / "kernel.c"]
+    run([*cmd, HERE / "native.c", "-o", native])
+    run([*cmd, *WASM, "-o", wasm])
+    source = work / (name + ".sql")
+    source.write_text(sql)
+    run([LOOM, "compile", source, "--schema", HERE / "record.ksy", "-o", plan])
+    return {"native": [native], "wasm": [*NODE, wasm], "loom": [HOST, plan]}
+
+
+def fixture(path, records):
+    with path.open("wb") as f:
+        for pair in records:
+            f.write(RECORD.pack(*pair))
+    return path
+
+
+def oracle(path):
+    selected = [v for _, v in RECORD.iter_unpack(path.read_bytes()) if v >= 20]
+    return [len(selected), sum(selected) if selected else None]
+
+
+def measure(cmd, path, repeats, expected):
+    output = json.loads(run([*cmd, path, str(repeats)]))
+    assert output["row"] == expected, (cmd, output, expected)
+    assert len(output["warm_ns"]) == repeats
+    return output
+
+
+def verify(work, base, sql):
+    # Exactly one row qualifies. Even a single aggregate can then identify that row.
+    one = fixture(work / "one.bin", [(7, 19), (4242, 20)])
+    missing = work / "missing.bin"
+    variants = {
+        "baseline": (base, [1, 20]),
+        "private": (
+            build(
+                work,
+                "private",
+                sql.replace("sum(reading)", "sum(private_id)"),
+                "PRIVATE_SUM=1",
+            ),
+            [1, 4242],
+        ),
+        "threshold": (
+            build(work, "threshold", sql.replace(">= 20", ">= 21"), "THRESHOLD=21"),
+            [0, None],
+        ),
+        "raw": (
+            build(
+                work,
+                "raw",
+                "SELECT private_id AS samples, reading AS total FROM sensor WHERE reading >= 20;",
+                "ONE_ROW=1",
+            ),
+            [4242, 20],
+        ),
+    }
+    cases = {}
+    for name, (hosts, expected) in variants.items():
+        # Verify before touching the data. No metadata from the input path exists.
+        plan = hosts["loom"][-1]
+        run([RUNTIME, "verify", plan, "--input", missing, *GRANT])
+        info = json.loads(run([RUNTIME, "inspect", plan]))
+        abi = json.loads(run([*hosts["wasm"], "--inspect"]))
+        assert abi["growth"] == "denied" and abi["memory_bytes"] == 8519680
+        if name != "baseline":
+            assert abi == cases["baseline"]["wasm_interface"]
+            assert info["hash"] != cases["baseline"]["loom"]["hash"]
+            if name != "raw":
+                assert info["requirements"] == cases["baseline"]["loom"]["requirements"]
+        checks = {k: measure(v, one, 1, expected) for k, v in hosts.items()}
+        column_denial = checks["loom"]["reading_only_grant_denial"]
+        assert "untrusted physical schema" in column_denial
+        cases[name] = {
+            "row": expected,
+            "loom": info,
+            "wasm_interface": abi,
+            "loom_column_denial": column_denial,
+        }
+        print(f"{name:10} all returned {expected}, Loom hash {info['hash'][:12]}")
+
+    more = fixture(
+        work / "edge.bin",
+        [
+            (-3, -(1 << 31)),
+            (0, -1),
+            (4, 19),
+            (8, 20),
+            (92, 21),
+            (200, (1 << 31) - 1),
+            (201, (1 << 31) - 1),
+        ],
+    )
+    for path in (
+        more,
+        fixture(work / "empty.bin", []),
+        fixture(work / "none.bin", [(1, 19), (2, -1)]),
+    ):
+        for cmd in base.values():
+            measure(cmd, path, 1, oracle(path))
+
+    truncated, too_big = work / "partial.bin", work / "oversized.bin"
+    truncated.write_bytes(more.read_bytes()[:-1])
+    with too_big.open("wb") as f:
+        f.truncate(LIMIT + RECORD.size)
+    for cmd in base.values():
+        run([*cmd, truncated, "1"], "truncated record")
+        run([*cmd, too_big, "1"], "input exceeds 8 MiB")
+
+    plan = base["loom"][-1]
+    raw = variants["raw"][0]["loom"][-1]
+    malformed = work / "broken"
+    malformed.write_bytes(plan.read_bytes()[:5])
+    run([RUNTIME, "run", malformed, "--input", missing], "invalid_protobuf")
+    malformed.write_bytes(base["wasm"][-1].read_bytes()[:5])
+    run([*NODE, malformed, missing, "1"], "WebAssembly.Module")
+    # A valid module that asks for an extra host function must also be refused.
+    extra = work / "import.c"
+    extra.write_text("extern void log_event(void); void report(void) { log_event(); }")
+    imported = work / "import.wasm"
+    run(
+        [
+            *CC,
+            *WASM,
+            "-Wl,--allow-undefined,--export=report",
+            HERE / "kernel.c",
+            extra,
+            "-o",
+            imported,
+        ]
+    )
+    run([*NODE, imported, missing, "1"], "imports forbidden")
+    # Explicitly contrast the denial stage with a permitted call on the missing path.
+    run([RUNTIME, "run", plan, "--input", missing, *GRANT], "open ")
+    probes = [
+        (plan, missing, ["--allow-capabilities", "decode,compare"], "policy_denied"),
+        (
+            plan,
+            missing,
+            ["--allow-functions", "count:,gte:any_any"],
+            "function denied: sum:i32",
+        ),
+        (raw, missing, ["--stream"], "backend_unavailable"),
+        (raw, more, ["--max-cells", "2"], "output_cell_budget"),
+        (plan, more, ["--max-input-bytes", "8"], "input_budget"),
+        (plan, more, ["--max-steps", "1"], "step_budget"),
+        (plan, more, ["--max-bytes", "1"], "output_byte_budget"),
+    ]
+    for program, path, options, reason in probes:
+        run([RUNTIME, "run", program, "--input", path, *options], reason)
+    # Streaming requires a global aggregate, yet the private sum also qualifies.
+    private = variants["private"][0]["loom"][-1]
+    result = run([RUNTIME, "run", private, "--stream", "--input", one, *GRANT])
+    assert json.loads(result)["rows"] == [[1, 4242]]
+    print(
+        "PASS edges, malformed artifacts, truncation, host budgets and pre-input checks"
+    )
+    return {
+        "variants": cases,
+        "loom_rejections": [
+            [prog.name, path.name, options, reason]
+            for prog, path, options, reason in probes
+        ],
+    }
+
+
+def benchmark(work, smoke):
+    sql = (HERE / "query.sql").read_text()
+    base = build(work, "sensor", sql)
+    checks = verify(work, base, sql)
+    n, rounds, repeats = (4096, 1, 3) if smoke else (1 << 20, 6, 31)
+    rng = random.Random(SEED)
+    data = fixture(
+        work / "sensor.bin", ((i + 1, rng.randrange(-100, 151)) for i in range(n))
+    )
+    expected = oracle(data)
+    print(
+        f"{n:,} records, expected {expected}; {rounds} processes/host × {repeats} warm runs"
+    )
+    samples = {name: [] for name in base}
+    names = list(base)
+    for i in range(rounds):
+        offset = i % len(names)
+        for name in names[offset:] + names[:offset]:
+            samples[name].append(measure(base[name], data, repeats, expected))
+    stats = {}
+    for name, results in samples.items():
+        warm = [ns for r in results for ns in r["warm_ns"]]
+        median = statistics.median(warm)
+        summary = {
+            k: statistics.median(r[k] for r in results)
+            for k in ("setup_ns", "copy_ns", "first_ns")
+        }
+        summary["median_ns"] = median
+        summary["first_with_setup_ns"] = statistics.median(
+            r["setup_ns"] + r["copy_ns"] + r["first_ns"] for r in results
+        )
+        summary["p95_ns"] = statistics.quantiles(warm, n=20, method="inclusive")[18]
+        summary["process_medians_ns"] = [
+            statistics.median(r["warm_ns"]) for r in results
+        ]
+        summary["mib_s"] = data.stat().st_size * 1e9 / (median * (1 << 20))
+        summary["artifact_bytes"] = base[name][-1].stat().st_size
+        stats[name] = summary
+        print(name, json.dumps(summary))
+    return {
+        "platform": platform.platform(),
+        "machine": platform.machine(),
+        "compiler": run([CC[0], "--version"]).splitlines()[0],
+        "flags": CC[1:],
+        "wasm_flags": WASM,
+        "node": run(["node", "-v"]),
+        "v8": run(["node", "-p", "process.versions.v8"]),
+        "rust": run(["rustc", "-V"]),
+        "seed": SEED,
+        "records": n,
+        "warmups": 5,
+        "rounds": rounds,
+        "repeats": repeats,
+        "input_sha256": hashlib.sha256(data.read_bytes()).hexdigest(),
+        "row": expected,
+        "summary": stats,
+        "samples": samples,
+        "checks": checks,
+    }
+
+
+if __name__ == "__main__":
+    if not __debug__:
+        raise SystemExit("Run without -O to keep validation enabled")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--smoke", action="store_true", help="small correctness run only"
+    )
+    parser.add_argument("--json", type=Path, help="write timings and probe results")
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory() as directory:
+        report = benchmark(Path(directory), args.smoke)
+    if args.json:
+        args.json.write_text(json.dumps(report, indent=2) + "\n")
