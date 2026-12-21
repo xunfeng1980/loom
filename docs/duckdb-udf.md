@@ -31,10 +31,17 @@ from the repository root to compare ten million rows with a strict SQL baseline.
 The [parser extension](../contrib/duckdb-ext/loom_udf_sql.cpp) recognizes
 `USING LOOM`. DuckDB parses the declaration and expression. The adapter accepts
 1 to 16 named arguments of one type (`BIGINT`, `FLOAT` or `DOUBLE`). Numeric
-literals use that type. Each of up to 16 binary operations (`+`, `-`, `*`,
-`least` and `greatest`) must depend on at least one argument. The adapter builds one in-memory L2S1 projection for the shared
-authorized scalar JIT. There is no plan file, Python process or SQL fallback.
+literals use that type. The adapter builds one in-memory L2S1 projection for the
+shared authorized scalar JIT. There is no plan file, Python process or SQL fallback.
 
+- Numeric operations include `+`, `-`, `*`, `least` and `greatest`.
+- BIGINT also accepts `CASE WHEN ... THEN ... ELSE ... END`. Conditions can
+  compare BIGINT expressions with `=`, `<>`, `<`, `<=`, `>` and `>=` and combine
+  comparisons with `AND` and `OR`. The adapter emits Substrait IfThen. Each
+  arithmetic operation and comparison must depend on an argument. Each
+  CASE, comparison, arithmetic operation and binary connective counts toward
+  the 16-operation limit. The private bridge also limits input to 4096 bytes.
+  An unselected arm cannot raise an arithmetic overflow at execution time.
 - The return type matches the arguments. A NULL in any position yields NULL without running
   the body, matching `loom_apply`. DuckDB's bare `greatest(0, NULL)` returns
   zero, so the differential test uses an explicit NULL guard. Overflow aborts
@@ -85,9 +92,23 @@ ports 50000 and 8080. This lets the client control SYN, sequence numbers and FIN
 without raw sockets. A regular TCP client cannot speak this protocol.
 
 The server binds each packet as a BLOB to [step.sql](../scripts/tcp/step.sql).
-DuckDB owns the session state and selects reply flags and data. The shared
-[Loom functions](../scripts/tcp/fields.sql) decode 32-bit fields and compute
-sequence increments. Python handles socket I/O, reply packing and limits.
+DuckDB unpacks the fixed header, passes numeric values to the [Loom SQL
+rules](../scripts/tcp/rules.sql), slices the payload and records each step.
+The rules classify the segment, check ports and sequence numbers, choose the
+event and next state, and compute both counters, reply flags and echo length.
+They use the [shared numeric functions](../scripts/tcp/fields.sql).
+
+```sql
+-- State codes 0..4 represent LISTEN, SYN_RCVD, ESTABLISHED, LAST_ACK and CLOSED.
+CREATE FUNCTION tcp_phase(st BIGINT, ev BIGINT) AS CASE
+    WHEN ev=2 THEN 1 WHEN ev=5 THEN 2 WHEN ev=7 THEN 3 WHEN ev=8 THEN 4
+    ELSE st END USING LOOM;
+```
+
+Each rule is independently validated, authorized and executed by the L2S1
+scalar JIT. Their composition, session history and I/O remain host-controlled.
+Python handles socket I/O, reply packing, peer binding and limits.
+
 Expect `Echo: Hello Loom` on the client and `CLOSE CLOSED 112 512` on the server.
 The client combines its echo ACK with FIN. The server replies with ACK and FIN
 immediately and exits on the final ACK.

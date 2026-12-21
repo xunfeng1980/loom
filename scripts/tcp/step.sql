@@ -1,38 +1,27 @@
--- One bound datagram per step. Only the SQL transition chooses reply flags
--- and payload. The host appends at most 64 rows for one loopback peer.
+-- DuckDB binds and unpacks the segment, connects scalar programs and stores
+-- their outputs. All protocol branches are in rules.sql.
 INSERT INTO history
 WITH prev AS (FROM history ORDER BY step DESC LIMIT 1),
 wire AS (SELECT hex(?::BLOB) AS h),
 packet AS (
-    SELECT starts_with(h,'C3501F90') AND substr(h,25,2)='50' AS valid,
+    SELECT ('0x'||substr(h,1,4))::BIGINT AS src, ('0x'||substr(h,5,4))::BIGINT AS dst,
+           ('0x'||substr(h,25,2))::BIGINT AS hdr, ('0x'||substr(h,27,2))::BIGINT AS flags,
            word32(h,9) AS seq_no, word32(h,17) AS ack_no,
-           ('0x'||substr(h,27,2))::BIGINT AS flags, unhex(substr(h,41)) AS payload
+           substr(h,41) AS payload_hex, length(payload_hex)//2 AS n,
+           tcp_kind(flags,n,ack_no) AS kind
     FROM wire
 ),
 decision AS (
-    SELECT step, phase, cn, sn, seq_no, flags, payload, n, CASE
-        WHEN NOT valid THEN 'BAD_HEADER'
-        WHEN phase='LISTEN' AND flags=2 AND n=0 AND ack_no=0 THEN 'SYN'
-        WHEN phase='SYN_RCVD' AND flags=2 AND n=0 AND ack_no=0
-             AND advance_seq(seq_no,0,2)=cn THEN 'RESEND_SYN_ACK'
-        WHEN phase='LISTEN' THEN 'IGNORE'
-        WHEN phase='ESTABLISHED' AND flags=24 AND n>0 AND seq_no<>cn THEN 'REPEAT_ACK'
-        WHEN ack_no<>sn OR seq_no<>cn THEN 'IGNORE'
-        WHEN phase='SYN_RCVD' AND flags=16 AND n=0 THEN 'OPEN'
-        WHEN phase='ESTABLISHED' AND flags=24 AND n>0 THEN 'ECHO'
-        WHEN phase='ESTABLISHED' AND flags=17 AND n=0 THEN 'FIN'
-        WHEN phase='LAST_ACK' AND flags=16 AND n=0 THEN 'CLOSE'
-        ELSE 'IGNORE' END AS action
-    FROM prev CROSS JOIN packet CROSS JOIN LATERAL (SELECT octet_length(payload) AS n)
+    SELECT step, phase, cn, sn, seq_no, payload_hex, n,
+           tcp_event(src,dst,hdr,
+                     tcp_special(phase,kind,seq_no,cn,tcp_wrap(tcp_next(seq_no,0,1,0))),
+                     seq_no,cn,ack_no,sn,tcp_in_order(phase,kind)) AS ev
+    FROM prev CROSS JOIN packet
 )
-SELECT step+1, action,
-    CASE action WHEN 'SYN' THEN 'SYN_RCVD' WHEN 'OPEN' THEN 'ESTABLISHED'
-        WHEN 'FIN' THEN 'LAST_ACK' WHEN 'CLOSE' THEN 'CLOSED' ELSE phase END,
-    CASE WHEN action IN ('SYN','ECHO','FIN') THEN advance_seq(seq_no,n,flags) ELSE cn END,
-    CASE WHEN action IN ('SYN','ECHO','FIN') THEN advance_seq(sn,n,flags) ELSE sn END,
-    CASE WHEN action='RESEND_SYN_ACK' THEN sn-1 ELSE sn END,
-    CASE action WHEN 'SYN' THEN [18] WHEN 'RESEND_SYN_ACK' THEN [18]
-        WHEN 'ECHO' THEN [24] WHEN 'REPEAT_ACK' THEN [16] WHEN 'FIN' THEN [16,17] ELSE [] END,
-    CASE WHEN action='ECHO' THEN payload ELSE ''::BLOB END
+SELECT step+1, ev, tcp_phase(phase,ev),
+       tcp_wrap(tcp_advance(cn,seq_no,n,ev)), tcp_wrap(tcp_advance(sn,sn,n,ev)),
+       tcp_reply_seq(sn,ev),
+       [tcp_reply_flags(ev,1),tcp_reply_flags(ev,2)][:tcp_reply_count(ev)],
+       unhex(substr(payload_hex,1,2*tcp_echo_bytes(ev,n)))
 FROM decision
 RETURNING event, phase, cn, sn, reply_seq, reply_flags, chunk;

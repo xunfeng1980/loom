@@ -1,4 +1,4 @@
-"""One loopback session. SQL decides state and replies, Python owns UDP I/O."""
+"""One loopback session. Loom SQL decides state and replies, Python owns UDP I/O."""
 import argparse
 import socket
 import struct
@@ -11,16 +11,25 @@ HERE = Path(__file__).resolve().parent
 EXT = HERE.parents[1] / "target/udf-jit/loom.duckdb_extension"
 HEADER = struct.Struct("!HHIIBBHHH")
 
+EVENTS = ("IGNORE", "BAD_HEADER", "SYN", "RESEND_SYN_ACK", "REPEAT_ACK",
+          "OPEN", "ECHO", "FIN", "CLOSE")
+PHASES = ("LISTEN", "SYN_RCVD", "ESTABLISHED", "LAST_ACK", "CLOSED")
 
-def serve(db, sock):
+
+def initialize(db):
     db.load_extension(str(EXT))
     db.execute((HERE / "fields.sql").read_text())
+    db.execute((HERE / "rules.sql").read_text())
     db.execute("""
-        CREATE TEMP TABLE history(step INTEGER, event VARCHAR, phase VARCHAR,
+        CREATE TEMP TABLE history(step INTEGER, event BIGINT, phase BIGINT,
             cn BIGINT, sn BIGINT, reply_seq BIGINT, reply_flags INTEGER[], chunk BLOB);
-        INSERT INTO history VALUES (0,'START','LISTEN',0,500,500,[],''::BLOB);
+        INSERT INTO history VALUES (0,0,0,0,500,500,[],''::BLOB);
     """)
-    step = (HERE / "step.sql").read_text()
+    return (HERE / "step.sql").read_text()
+
+
+def serve(db, sock):
+    step = initialize(db)
     print("Listening", *sock.getsockname(), flush=True)
     peer = None
     deadline = time.monotonic() + 60
@@ -35,6 +44,7 @@ def serve(db, sock):
         if not HEADER.size <= len(packet) <= HEADER.size + 1024:
             continue
         event, phase, cn, sn, seq, replies, chunk = db.execute(step, [packet]).fetchone()
+        event, phase = EVENTS[event], PHASES[phase]
         print(event, phase, cn, sn, flush=True)
         if event == "SYN":
             peer = addr
@@ -42,7 +52,7 @@ def serve(db, sock):
             header = HEADER.pack(8080, 50000, seq, cn, 0x50, flags, 65535, 0, 0)
             sock.sendto(header + chunk, addr)
         if phase == "CLOSED":
-            chunks = db.execute("SELECT chunk FROM history WHERE event='ECHO' ORDER BY step")
+            chunks = db.execute("SELECT chunk FROM history ORDER BY step")
             print("Delivered", b"".join(row[0] for row in chunks.fetchall()))
             return
     raise SystemExit("session budget exhausted")

@@ -38,6 +38,17 @@ class LoopbackTest(unittest.TestCase):
                 if server.poll() is None:
                     server.kill()
 
+    def test_rule_backends(self):
+        import duckdb
+
+        with duckdb.connect(config={"allow_unsigned_extensions": "true"}) as db:
+            db.load_extension(str(HERE.parents[1] / "target/udf-jit/loom.duckdb_extension"))
+            rules = db.extract_statements((HERE / "rules.sql").read_text())
+            self.assertEqual(len(rules), 11)
+            for statement in rules:
+                name, backend = db.execute(statement).fetchone()
+                self.assertEqual(backend, "LOOM_L2S1_JIT", name)
+
     def test_echo(self):
         self.assertEqual(self.session("Hello Loom"), [
             "SYN SYN_RCVD 101 501", "OPEN ESTABLISHED 101 501",
