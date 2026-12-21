@@ -5,10 +5,6 @@ edition = "2021"
 description = "Loopback-only supervised host for the Loom JIT runtime"
 
 [dependencies]
-blake3.workspace = true
+loom-host = { path = "../../crates/loom-host" }
 httparse = "=1.10.1"
-rustix = { version = "=1.1.4", features = ["process"] }
-serde.workspace = true
-serde_json.workspace = true
 subtle = "=2.6.1"
-tempfile.workspace = true

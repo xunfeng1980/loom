@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
 
 use crate::Credential;
-use loom_compute_node::{worker, Config, MAX_PLAN_BYTES};
+use loom_host::{Config, MAX_PLAN_BYTES};
 
 const BAD_REQUEST: &str = "400 Bad Request";
 const TIMEOUT: &str = "408 Request Timeout";
@@ -102,7 +102,7 @@ fn request(
         .path
         .and_then(|p| p.strip_prefix("/v1/datasets/"))
         .and_then(|p| p.strip_suffix("/execute"))
-        .and_then(|id| config.dataset(principal, id))
+        .and_then(|id| config.grant(principal, id))
         .ok_or("403 Forbidden")?;
     let len = header("Content-Length")?
         .filter(|v| v.iter().all(u8::is_ascii_digit))
@@ -120,7 +120,7 @@ fn request(
     while offset < len {
         offset += read(&mut bytes[offset..])?;
     }
-    worker::execute(config, dataset, &bytes).map_err(|e| match e.kind() {
+    dataset.execute(&bytes).map_err(|e| match e.kind() {
         io::ErrorKind::PermissionDenied => "403 Forbidden",
         io::ErrorKind::TimedOut => "504 Gateway Timeout",
         io::ErrorKind::InvalidData => "422 Unprocessable Entity",

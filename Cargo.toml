@@ -15,6 +15,7 @@ members = [
     "crates/loom-safetensors-layout",
     "crates/loom-substrait-scan",
     "crates/substrait-l2core",
+    "crates/loom-host",
     "contrib/compute-node",
     "contrib/duckdb-ext/rust",
     "contrib/duckdb-ext/plan",
