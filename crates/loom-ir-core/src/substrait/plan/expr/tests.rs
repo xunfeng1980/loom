@@ -65,7 +65,7 @@ fn signatures_are_urn_qualified_and_exact() {
 }
 
 #[test]
-fn typed_values_are_range_checked_and_escaped() {
+fn typed_values_are_range_checked_without_emitting_fragments() {
     let f = Functions::new(&Plan::default()).unwrap();
     for bad in [
         LiteralType::I8(128),
@@ -78,7 +78,7 @@ fn typed_values_are_range_checked_and_escaped() {
     let value = f
         .expr(&lit(LiteralType::String("x');--".into())), &[])
         .unwrap();
-    assert!(value.sql.contains("'x'');--'"));
+    assert!(value.fragment.is_empty());
     let decimal = |precision| {
         lit(LiteralType::Decimal(expression::literal::Decimal {
             value: (-42i128).to_le_bytes().to_vec(),
@@ -87,7 +87,7 @@ fn typed_values_are_range_checked_and_escaped() {
         }))
     };
     assert!(f.expr(&decimal(1), &[]).is_err());
-    assert!(f.expr(&decimal(2), &[]).unwrap().sql.contains("-0.42"));
+    assert!(f.expr(&decimal(2), &[]).is_ok());
 }
 
 #[test]
@@ -110,11 +110,7 @@ fn aggregate_and_window_output_types_follow_the_declaration() {
     };
     assert!(f.window(&w, &[], &[], &[]).is_err());
     w.bounds_type = 1;
-    assert!(f
-        .window(&w, &[], &[], &[])
-        .unwrap()
-        .sql
-        .contains("UNBOUNDED FOLLOWING"));
+    assert_eq!(f.window(&w, &[], &[], &[]).unwrap().ty, i64_type(true));
 }
 
 #[test]
@@ -143,7 +139,10 @@ fn numeric_sum_requires_a_matching_extension_type_and_complete_phase() {
         phase: AggregationPhase::InitialToResult as i32,
         ..Default::default()
     };
-    assert!(f.agg(&call, &[], None).unwrap().sql.contains("HUGEINT"));
+    assert_eq!(
+        f.agg(&call, &[], None).unwrap().ty,
+        typed(K::UserDefined(wide.clone()))
+    );
     call.phase = AggregationPhase::InitialToIntermediate as i32;
     assert!(f.agg(&call, &[], None).is_err());
     call.phase = AggregationPhase::InitialToResult as i32;
@@ -292,8 +291,7 @@ mod lambdas {
             .expr(&invoke(target(0), vec![lit(L::I64(42))]), &[])
             .unwrap();
         assert_eq!(value.ty, i64_type(false));
-        assert_eq!(value.sql.matches("42").count(), 1);
-        assert!(!value.sql.contains("user-supplied"));
+        assert!(value.fragment.is_empty());
         for args in [
             vec![],
             vec![lit(L::I32(42))],
@@ -337,7 +335,7 @@ mod lambdas {
         };
         assert!(f.expr(&call(call(parameter(2, 0))), &[]).is_err());
         let value = f.expr(&call(call(parameter(1, 0))), &[]).unwrap();
-        assert!(value.sql.contains("struct_extract_at(__loom_lambda_0, 1)"));
+        assert_eq!(value.ty, i64_type(false));
         assert!(f.expr(&parameter(0, 0), &[]).is_err());
     }
 
@@ -367,17 +365,12 @@ mod lambdas {
             lambda_reference: 0,
         }));
         let result = f.scalar(&named_call, &[]).unwrap();
-        assert!(result.sql.contains("list_transform"));
         assert_eq!(result.ty, ty);
         let f = Functions::new(&plan("list", "filter:list_func")).unwrap();
         let predicate = call(RexType::Lambda(Box::new(def(lit(L::Null(bool_type(
             true,
         )))))));
-        assert!(f
-            .scalar(&predicate, &[])
-            .unwrap()
-            .sql
-            .contains("list_filter"));
+        assert_eq!(f.scalar(&predicate, &[]).unwrap().ty, ty);
         assert!(f
             .scalar(&call(RexType::Lambda(Box::new(def(parameter(0, 0))))), &[])
             .is_err());

@@ -125,7 +125,7 @@ impl Walk {
 }
 
 pub(super) fn decode(bytes: &[u8]) -> Result<Plan> {
-    if bytes.is_empty() || bytes.len() > 1 << 20 {
+    if bytes.is_empty() || bytes.len() > super::LOOM_PLAN_MAX_BYTES {
         return Err("expected a non-empty binary Plan of at most 1 MiB".into());
     }
     let desc = DESCRIPTORS.get_message_by_name("substrait.Plan").unwrap();

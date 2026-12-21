@@ -13,13 +13,17 @@ impl Planner<'_> {
             .as_ref()
             .ok_or("missing ReadRel.base_schema")?;
         let types = self.schema_types(schema)?;
-        let fields = names::source(&types, &schema.names, alias)?;
+        names::validate(&types, &schema.names)?;
+        let fields = match &self.pass {
+            Pass::Render(r) => r.project(&types, &schema.names, Some(alias))?,
+            _ => Vec::new(),
+        };
         self.read_source(r, alias, schema, types, fields)
     }
 
     pub(super) fn schema(&self, schema: &NamedStruct) -> Result<Vec<Type>> {
         let types = self.schema_types(schema)?;
-        names::source(&types, &schema.names, "t")?;
+        names::validate(&types, &schema.names)?;
         Ok(types)
     }
 
@@ -55,11 +59,13 @@ impl Planner<'_> {
                             return Err("missing catalog identifier".into());
                         }
                         self.require(Need::Table(t.names.clone()));
-                        t.names
-                            .iter()
-                            .map(|n| ident(n))
-                            .collect::<Result<Vec<_>>>()?
-                            .join(".")
+                        for name in &t.names {
+                            ident(name)?;
+                        }
+                        match &self.pass {
+                            Pass::Render(r) => r.table(&t.names)?,
+                            _ => String::new(),
+                        }
                     }
                     ReadType::LocalFiles(files) => self.local(files, schema)?,
                     ReadType::ExtensionTable(ext) => self.physical(schema, ext)?,
@@ -86,26 +92,34 @@ impl Planner<'_> {
                 if let Pass::Render(renderer) = &self.pass {
                     let mut cols = Vec::new();
                     for (field, ty) in fields.iter().zip(&types) {
-                        let sql = renderer.source(field, &expr::sql_type(ty)?, expr::nullable(ty)?);
+                        let fragment = renderer.source(
+                            field,
+                            &(self.functions.emit)(Step::Type(ty))?,
+                            expr::nullable(ty)?,
+                        );
                         cols.push(Expr {
-                            sql,
+                            fragment,
                             ty: ty.clone(),
                         });
                     }
-                    Query::select(cols, format!("FROM {source} AS {alias}"))?
+                    Query::select(
+                        self.functions.emit,
+                        cols,
+                        (self.functions.emit)(Step::Source(&source, alias))?,
+                    )?
                 } else {
                     Query::schema(types)
                 }
             }
         };
-        let cols = q.cols(alias);
+        let cols = q.cols(alias, self.functions.emit)?;
         if let Some(filter) = &r.best_effort_filter {
             // The hint can be dropped, but must still be a valid predicate.
             boolean(self.eval(filter, &cols, &r.common)?)?;
         }
         if let Some(filter) = &r.filter {
             let predicate = boolean(self.eval(filter, &cols, &r.common)?)?;
-            q.sql = format!("SELECT * FROM ({}) {alias} WHERE {predicate}", q.sql);
+            q.fragment = (self.functions.emit)(Step::Filter(&q.fragment, alias, &predicate))?;
         }
         if let Some(mask) = &r.projection {
             let items = &mask
@@ -125,7 +139,11 @@ impl Planner<'_> {
                         .clone(),
                 );
             }
-            q = Query::select(projection, format!("FROM ({}) {alias}", q.sql))?;
+            q = Query::select(
+                self.functions.emit,
+                projection,
+                (self.functions.emit)(Step::From(&q.fragment, alias))?,
+            )?;
         }
         Ok(q)
     }
@@ -133,10 +151,6 @@ impl Planner<'_> {
     fn values(&self, t: &read_rel::VirtualTable, types: &[Type]) -> Result<Query> {
         let mut rows = Vec::new();
         let mut bytes = 0;
-        let raw = types
-            .iter()
-            .map(expr::sql_type)
-            .collect::<Result<Vec<_>>>()?;
         for row in &t.expressions {
             if row.fields.len() != types.len() {
                 return Err("virtual row width mismatch".into());
@@ -149,16 +163,17 @@ impl Planner<'_> {
                     return Err("nullable value in required field".into());
                 }
                 if matches!(self.pass, Pass::Render(_)) {
-                    fields.push(format!("CAST({} AS {})", x.sql, raw[i]));
+                    fields.push((self.functions.emit)(Step::Cast(
+                        &x.fragment,
+                        &types[i],
+                        false,
+                    ))?);
                 }
             }
             if matches!(self.pass, Pass::Check(_)) {
                 continue;
             }
-            if fields.is_empty() {
-                fields.push("1".into())
-            }
-            let tuple = format!("({})", fields.join(","));
+            let tuple = (self.functions.emit)(Step::Row(&fields))?;
             bytes += tuple.len();
             check_len(bytes)?;
             rows.push(tuple);
@@ -166,24 +181,8 @@ impl Planner<'_> {
         if matches!(self.pass, Pass::Check(_)) {
             return Ok(Query::schema(types.to_vec()));
         }
-        let sql = if rows.is_empty() {
-            let cols = types
-                .iter()
-                .zip(&raw)
-                .map(|(t, s)| Expr {
-                    sql: format!("NULL::{s}"),
-                    ty: t.clone(),
-                })
-                .collect();
-            return Query::select(cols, "WHERE FALSE".into());
-        } else {
-            let names = (0..types.len().max(1))
-                .map(|i| format!("c{i}"))
-                .collect::<Vec<_>>()
-                .join(",");
-            format!("SELECT * FROM (VALUES {}) AS v({names})", rows.join(","))
-        };
-        Ok(Query::known(sql, types.to_vec()))
+        let fragment = (self.functions.emit)(Step::Rows(&rows, types))?;
+        Ok(Query::known(fragment, types.to_vec()))
     }
 
     fn local(&mut self, files: &read_rel::LocalFiles, schema: &NamedStruct) -> Result<String> {
@@ -317,21 +316,15 @@ impl Planner<'_> {
         if !f.options.is_empty() || f.arguments.len() != 3 {
             return Err("generate_series requires three arguments and no options".into());
         }
-        let (field, cast) = match self.functions.anchor(f.function_reference)? {
-            ("table", "generate_series", "i32_i32_i32") => (
-                ty::Kind::I32(ty::I32 {
-                    nullability: REQUIRED,
-                    ..Default::default()
-                }),
-                "INTEGER",
-            ),
-            ("table", "generate_series", "i64_i64_i64") => (
-                ty::Kind::I64(ty::I64 {
-                    nullability: REQUIRED,
-                    ..Default::default()
-                }),
-                "BIGINT",
-            ),
+        let field = match self.functions.anchor(f.function_reference)? {
+            ("table", "generate_series", "i32_i32_i32") => ty::Kind::I32(ty::I32 {
+                nullability: REQUIRED,
+                ..Default::default()
+            }),
+            ("table", "generate_series", "i64_i64_i64") => ty::Kind::I64(ty::I64 {
+                nullability: REQUIRED,
+                ..Default::default()
+            }),
             _ => return Err("unsupported table function signature".into()),
         };
         let ty = Type { kind: Some(field) };
@@ -350,12 +343,9 @@ impl Planner<'_> {
             };
             let value = self.eval(e, &[], &t.common)?;
             same_type(&value.ty, &ty)?;
-            args.push(value.sql);
+            args.push(value.fragment);
         }
-        let sql = format!(
-            "SELECT CAST(v AS {cast}) AS c0 FROM system.main.generate_series({}) AS g(v)",
-            args.join(",")
-        );
-        Ok(Query::known(sql, vec![ty]))
+        let fragment = (self.functions.emit)(Step::Series(&args, &ty))?;
+        Ok(Query::known(fragment, vec![ty]))
     }
 }

@@ -2,11 +2,11 @@ use super::*;
 use expand_rel::expand_field::FieldType;
 use set_rel::SetOp;
 
-fn union_sql(pieces: Vec<Query>, op: &str) -> Result<Query> {
+fn combine(emit: Emit, pieces: Vec<Query>, op: SetOp) -> Result<Query> {
     let mut items = pieces.into_iter();
     let first = items.next().ok_or("missing set input")?;
     let mut types = first.types;
-    let mut parts = vec![format!("({})", first.sql)];
+    let mut parts = vec![first.fragment];
     for q in items {
         if q.types.len() != types.len() {
             return Err("set column count mismatch".into());
@@ -14,19 +14,21 @@ fn union_sql(pieces: Vec<Query>, op: &str) -> Result<Query> {
         for (a, b) in types.iter_mut().zip(q.types) {
             same_type(a, &b)?;
             let nullable = match op {
-                "INTERSECT" | "INTERSECT ALL" => expr::nullable(a)? && expr::nullable(&b)?,
-                "UNION" | "UNION ALL" => expr::nullable(a)? || expr::nullable(&b)?,
+                SetOp::IntersectionMultiset | SetOp::IntersectionMultisetAll => {
+                    expr::nullable(a)? && expr::nullable(&b)?
+                }
+                SetOp::UnionDistinct | SetOp::UnionAll => expr::nullable(a)? || expr::nullable(&b)?,
                 _ => expr::nullable(a)?,
             };
             if expr::nullable(a)? != nullable {
                 *a = b
             }
         }
-        parts.push(format!("({})", q.sql));
+        parts.push(q.fragment);
     }
-    let sql = parts.join(&format!(" {op} "));
-    check_len(sql.len())?;
-    Ok(Query::known(sql, types))
+    let fragment = emit(Step::Set(&parts, op))?;
+    check_len(fragment.len())?;
+    Ok(Query::known(fragment, types))
 }
 
 impl Planner<'_> {
@@ -43,35 +45,39 @@ impl Planner<'_> {
                 let q = self
                     .rel(Some(r))
                     .map_err(|e| format!("set.inputs[{i}]: {e}"))?;
-                size += q.sql.len();
+                size += q.fragment.len();
                 check_len(size)?;
                 Ok(q)
             })
             .collect::<Result<Vec<_>>>()?;
         let op = match x.op() {
-            SetOp::UnionAll => "UNION ALL",
-            SetOp::UnionDistinct => "UNION",
-            SetOp::IntersectionMultiset => "INTERSECT",
-            SetOp::IntersectionMultisetAll => "INTERSECT ALL",
-            SetOp::MinusPrimary => "EXCEPT",
-            SetOp::MinusPrimaryAll => "EXCEPT ALL",
+            SetOp::UnionAll
+            | SetOp::UnionDistinct
+            | SetOp::IntersectionMultiset
+            | SetOp::IntersectionMultisetAll
+            | SetOp::MinusPrimary
+            | SetOp::MinusPrimaryAll => x.op(),
             SetOp::IntersectionPrimary | SetOp::MinusMultiset => {
                 let (op, sec) = if x.op() == SetOp::IntersectionPrimary {
-                    ("INTERSECT", "UNION")
+                    (SetOp::IntersectionMultiset, SetOp::UnionDistinct)
                 } else {
-                    ("EXCEPT", "INTERSECT")
+                    (SetOp::MinusPrimary, SetOp::IntersectionMultiset)
                 };
                 let first = inputs.remove(0);
-                return union_sql(vec![first, union_sql(inputs, sec)?], op);
+                return combine(
+                    self.functions.emit,
+                    vec![first, combine(self.functions.emit, inputs, sec)?],
+                    op,
+                );
             }
             _ => return Err("missing set operation".into()),
         };
-        union_sql(inputs, op)
+        combine(self.functions.emit, inputs, op)
     }
 
     pub(super) fn group(&mut self, x: &AggregateRel, alias: &str) -> Result<Query> {
         let q = self.rel(x.input.as_deref())?;
-        let cols = q.cols(alias);
+        let cols = q.cols(alias, self.functions.emit)?;
         check_width(x.grouping_expressions.len() + x.measures.len())?;
         if (x.groupings.is_empty() && x.measures.is_empty()) || x.groupings.len() > 128 {
             return Err("invalid grouping set count".into());
@@ -117,7 +123,7 @@ impl Planner<'_> {
                         return Err("duplicate grouping key".into());
                     }
                     seen.insert(idx);
-                    parts.push(key.sql.clone());
+                    parts.push(key.fragment.clone());
                 }
             }
             let mut result = vec![];
@@ -126,7 +132,7 @@ impl Planner<'_> {
                     k.clone()
                 } else {
                     Expr {
-                        sql: format!("NULL::{}", expr::sql_type(&k.ty)?),
+                        fragment: (self.functions.emit)(Step::Null(&k.ty))?,
                         ty: expr::make_nullable(&k.ty)?,
                     }
                 });
@@ -134,7 +140,7 @@ impl Planner<'_> {
             result.extend(measures.clone());
             if x.groupings.len() > 1 {
                 result.push(Expr {
-                    sql: format!("{n}::INTEGER"),
+                    fragment: (self.functions.emit)(Step::Ordinal(n, false))?,
                     ty: Type {
                         kind: Some(ty::Kind::I32(ty::I32 {
                             nullability: ty::Nullability::Required as i32,
@@ -143,30 +149,27 @@ impl Planner<'_> {
                     },
                 })
             }
-            let by = if parts.is_empty() {
-                "()".to_string()
-            } else {
-                parts.join(", ")
-            };
             let branch = Query::select(
+                self.functions.emit,
                 result,
-                format!("FROM __loom_group_{alias} {alias} GROUP BY {by}"),
+                (self.functions.emit)(Step::Group(alias, &parts))?,
             )?;
-            bytes += branch.sql.len();
+            bytes += branch.fragment.len();
             check_len(bytes)?;
             branches.push(branch);
         }
         if seen.len() != keys.len() {
             return Err("unused grouping expression".into());
         }
-        let mut result = union_sql(branches, "UNION ALL")?;
-        result.sql = format!("WITH __loom_group_{alias} AS ({}) {}", q.sql, result.sql);
+        let mut result = combine(self.functions.emit, branches, SetOp::UnionAll)?;
+        result.fragment =
+            (self.functions.emit)(Step::Bind(alias, &q.fragment, &result.fragment, false))?;
         Ok(result)
     }
 
     pub(super) fn expand(&mut self, x: &ExpandRel, alias: &str) -> Result<Query> {
         let q = self.rel(x.input.as_deref())?;
-        let cols = q.cols(alias);
+        let cols = q.cols(alias, self.functions.emit)?;
         if x.fields.len() > cols.len() {
             return Err("too many expand fields".into());
         }
@@ -207,14 +210,14 @@ impl Planner<'_> {
                     row.push(v.clone());
                 } else {
                     row.push(Expr {
-                        sql: format!("NULL::{}", expr::sql_type(&values[0].ty)?),
+                        fragment: (self.functions.emit)(Step::Null(&values[0].ty))?,
                         ty: expr::make_nullable(&values[0].ty)?,
                     });
                 }
             }
             row.extend_from_slice(&cols[fields.len()..]);
             row.push(Expr {
-                sql: format!("{i}::BIGINT"),
+                fragment: (self.functions.emit)(Step::Ordinal(i, true))?,
                 ty: Type {
                     kind: Some(ty::Kind::I64(ty::I64 {
                         nullability: ty::Nullability::Required as i32,
@@ -222,13 +225,18 @@ impl Planner<'_> {
                     })),
                 },
             });
-            let branch = Query::select(row, format!("FROM __loom_expand_{alias} {alias}"))?;
-            bytes += branch.sql.len();
+            let branch = Query::select(
+                self.functions.emit,
+                row,
+                (self.functions.emit)(Step::Expand(alias))?,
+            )?;
+            bytes += branch.fragment.len();
             check_len(bytes)?;
             copies.push(branch);
         }
-        let mut result = union_sql(copies, "UNION ALL")?;
-        result.sql = format!("WITH __loom_expand_{alias} AS ({}) {}", q.sql, result.sql);
+        let mut result = combine(self.functions.emit, copies, SetOp::UnionAll)?;
+        result.fragment =
+            (self.functions.emit)(Step::Bind(alias, &q.fragment, &result.fragment, true))?;
         Ok(result)
     }
 }

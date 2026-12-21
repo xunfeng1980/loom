@@ -63,13 +63,13 @@ impl Functions {
             let id = named.lambda_anchor;
             let def = self.lambdas.get(id)?;
             // Validate even unused definitions. The placeholders are typed
-            // from the declared parameters, and their SQL is never emitted.
+            // from the declared parameters, and their backend code is never emitted.
             let params = self.lambda_parameters(def)?;
             let placeholders = params
                 .into_iter()
                 .map(|ty| Expr {
                     ty,
-                    sql: "NULL".into(),
+                    fragment: String::new(),
                 })
                 .collect();
             self.lambda_body(def, Some(id), placeholders, &[])
@@ -114,8 +114,8 @@ impl Functions {
         result
     }
 
-    fn lambda_symbol(&self) -> String {
-        format!("__loom_lambda_{}", self.lambdas.frames.borrow().len())
+    fn lambda_symbol(&self) -> Result<String> {
+        (self.emit)(Step::LambdaSymbol(self.lambdas.frames.borrow().len()))
     }
 
     pub(super) fn invoke(
@@ -144,26 +144,20 @@ impl Functions {
             return Err("lambda invocation arity mismatch".into());
         }
         let args = self.exprs(args, cols)?;
-        let symbol = self.lambda_symbol();
+        let symbol = self.lambda_symbol()?;
         let mut parameters = Vec::new();
         for (i, (value, ty)) in args.iter().zip(expected).enumerate() {
             if value.ty != ty {
                 return Err(format!("lambda argument[{i}] type mismatch"));
             }
             parameters.push(Expr {
-                sql: format!("struct_extract_at({symbol}, {})", i + 1),
+                fragment: (self.emit)(Step::Field(&symbol, i))?,
                 ty,
             });
         }
         let mut result = self.lambda_body(def, id, parameters, cols)?;
         if !args.is_empty() {
-            // Bind arguments by value exactly once, even for multiple uses of
-            // the same parameter. No plan-supplied name enters the SQL.
-            result.sql = format!(
-                "list_extract(list_transform([row({})], lambda {symbol}: {}), 1)",
-                join(&args, ", "),
-                result.sql
-            );
+            result.fragment = (self.emit)(Step::Invoke(&args, &symbol, &result.fragment))?;
         }
         Ok(result)
     }
@@ -202,45 +196,27 @@ impl Functions {
         if self.lambda_parameters(def)?.as_slice() != std::slice::from_ref(element) {
             return Err("list element and lambda parameter types do not match".into());
         }
-        let symbol = self.lambda_symbol();
+        let symbol = self.lambda_symbol()?;
         let body = self.lambda_body(
             def,
             id,
             vec![Expr {
-                sql: symbol.clone(),
+                fragment: symbol.clone(),
                 ty: element.clone(),
             }],
             cols,
         )?;
-        let args = format!("{}, lambda {symbol}: {}", input.sql, body.sql);
-        let (ty, sql) = match name {
-            "transform" => {
-                let result = typed(K::List(Box::new(ty::List {
-                    r#type: Some(Box::new(body.ty)),
-                    nullability: list.nullability,
-                    ..Default::default()
-                })));
-                (result, format!("list_transform({args})"))
-            }
+        let ty = match name {
+            "transform" => typed(K::List(Box::new(ty::List {
+                r#type: Some(Box::new(body.ty)),
+                nullability: list.nullability,
+                ..Default::default()
+            }))),
             _ if body.ty != bool_type(true) => {
                 return Err("list predicate must return nullable boolean".into())
             }
-            "filter" => (input.ty, format!("list_filter({args})")),
-            "any_match" | "all_match" => {
-                // list_reduce with an explicit identity preserves SQL's
-                // three-valued logic, including null elements and empty lists.
-                let (op, identity) = if name == "any_match" {
-                    ("OR", "FALSE")
-                } else {
-                    ("AND", "TRUE")
-                };
-                (
-                    bool_type(true),
-                    format!(
-                        "list_reduce(list_transform({args}), lambda a,b: a {op} b, {identity})"
-                    ),
-                )
-            }
+            "filter" => input.ty,
+            "any_match" | "all_match" => bool_type(true),
             _ => return Err("unsupported list function".into()),
         };
         let declared = self.resolve_type(
@@ -251,6 +227,9 @@ impl Functions {
         if declared != ty {
             return Err("list function output_type mismatch".into());
         }
-        cast_sql(&sql, &ty)
+        self.cast_result(
+            Step::ListCall(name, &input.fragment, &symbol, &body.fragment),
+            &ty,
+        )
     }
 }

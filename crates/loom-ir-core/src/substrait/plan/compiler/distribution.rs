@@ -113,7 +113,7 @@ impl Planner<'_> {
                 None => return Err(format!("missing ExchangeRel.targets[{i}].target_type")),
             }
         }
-        let cols = input.cols("exchange_input");
+        let cols = input.cols("exchange_input", self.functions.emit)?;
         match x
             .exchange_kind
             .as_ref()

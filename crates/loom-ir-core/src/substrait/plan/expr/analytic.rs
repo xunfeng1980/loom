@@ -205,7 +205,7 @@ impl Functions {
         {
             return Err("numeric extension requires a complete aggregate".into());
         }
-        let mut fun = name;
+        let mut distribution = None;
         let integer_average = name == "avg" && sig.starts_with('i');
         let expected = if merge {
             1
@@ -221,13 +221,10 @@ impl Functions {
                 let Some(ArgType::Enum(value)) = &a.arg_type else {
                     return Err("expected distribution enum".into());
                 };
-                fun = match (name, value.to_ascii_uppercase().as_str()) {
-                    ("std_dev", "SAMPLE") => "stddev_samp",
-                    ("std_dev", "POPULATION") => "stddev_pop",
-                    ("variance", "SAMPLE") => "var_samp",
-                    ("variance", "POPULATION") => "var_pop",
-                    _ => return Err("invalid distribution enum".into()),
-                };
+                if !matches!(value.to_ascii_uppercase().as_str(), "SAMPLE" | "POPULATION") {
+                    return Err("invalid distribution enum".into());
+                }
+                distribution = Some(value.as_str());
                 continue;
             }
             let Some(ArgType::Value(value)) = &a.arg_type else {
@@ -279,74 +276,62 @@ impl Functions {
                 "{name} output_type mismatch (including nullability)"
             ));
         }
-        if call
+        let keep_nulls = call
             .option(name, sig)?
-            .is_some_and(|choice| choice.eq_ignore_ascii_case("FALSE"))
-        {
-            if frame.is_some() && distinct {
-                return Err("unsupported DISTINCT with windowed first_value".into());
-            }
-            fun = if frame.is_some() {
-                "first_value"
-            } else {
-                "first"
-            };
+            .is_some_and(|v| v.eq_ignore_ascii_case("FALSE"));
+        if keep_nulls && frame.is_some() && distinct {
+            return Err("unsupported DISTINCT with windowed first_value".into());
         }
         if name == "nth_value" {
-            args[1].sql = checked_offset(&args[1].sql, "d > 0");
+            args[1].fragment = (self.emit)(Step::Offset(&args[1].fragment, OffsetCheck::Positive))?;
         }
-        let mut input = join(&args, ", ");
-        if name == "count" && args.is_empty() {
-            // COUNT(* ORDER BY ...) is not valid DuckDB syntax.
-            input = if sorts.is_empty() { "*" } else { "1" }.into();
-        }
-        if distinct {
-            input.insert_str(0, "DISTINCT ");
-        }
-        let mut suffix = String::new();
+        let mut order = vec![];
+        let mut window = None;
         if let Some(frame) = frame {
             if matches!(name, "first_value" | "last_value")
                 && (nullable(&args[0].ty)? || !frame.includes_current())
             {
                 return Err("unsupported possibly null result of required value window".into());
             }
-            suffix = self.over(frame, cols, sorts)?;
+            window = Some(self.over(frame, cols, sorts)?);
         } else if !sorts.is_empty() {
-            let keys = self.sort_keys(sorts, cols)?;
+            order = self.sort_keys(sorts, cols)?;
             if distinct
-                && keys
-                    .iter()
-                    .any(|(key, _)| !args.iter().any(|a| a.sql == key.sql))
+                && !sorts.iter().all(|s| {
+                    call.arguments.iter().any(
+                    |a| matches!(&a.arg_type,Some(ArgType::Value(v)) if Some(v)==s.expr.as_ref()),
+                )
+                })
             {
                 return Err("unsupported DISTINCT order outside aggregate arguments".into());
             }
-            input.push_str(" ORDER BY ");
-            input.push_str(&order_terms(&keys));
-            if name == "mode" && keys.len() == 1 {
-                // DuckDB interprets a constant MODE argument with a single
-                // sort key as a percentile. A constant second key preserves ties.
-                input.push_str(", CAST(1 AS INTEGER)");
-            }
         }
-        if let Some(filter) = filter {
+        let filter = if let Some(filter) = filter {
             let f = self
                 .expr(filter, cols)
                 .map_err(|e| format!("filter: {e}"))?;
             if !matches!(kind(&f.ty)?, K::Bool(_)) {
                 return Err("aggregate filter must be boolean".into());
             }
-            suffix = format!(" FILTER (WHERE {})", f.sql);
-        }
-        // Cast after FILTER / OVER. DuckDB widens integer SUM to HUGEINT
-        // and uses floating-point AVG, which loses precision for i64 inputs.
-        let sql = if integer_average {
-            format!("(sum({input}){suffix} // NULLIF(count({input}){suffix}, 0))")
-        } else if name == "sum0" || name == "count" && merge {
-            format!("coalesce(sum({input}){suffix}, 0)")
+            Some(f.fragment)
         } else {
-            format!("{fun}({input}){suffix}")
+            None
         };
-        cast_sql(&sql, &ty)
+        self.cast_result(
+            Step::Aggregate(Aggregate {
+                name,
+                distribution,
+                args: &args,
+                order: &order,
+                distinct,
+                merge,
+                integer_average,
+                keep_nulls,
+                filter: filter.as_deref(),
+                window: window.as_deref(),
+            }),
+            &ty,
+        )
     }
 }
 
@@ -396,21 +381,13 @@ fn return_type(group: &str, name: &str, sig: &str, args: &[Expr]) -> Result<Type
     }
 }
 
-type SortKey = (Expr, &'static str);
-
-fn order_terms(keys: &[SortKey]) -> String {
-    keys.iter()
-        .map(|(e, d)| format!("{} {d}", e.sql))
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
+type SortKey = (Expr, SortDirection);
 impl Functions {
     pub(in super::super) fn order(&self, sorts: &[SortField], cols: &[Expr]) -> Result<String> {
         if sorts.is_empty() {
             return Err("missing sort fields".into());
         }
-        Ok(order_terms(&self.sort_keys(sorts, cols)?))
+        (self.emit)(Step::Order(&self.sort_keys(sorts, cols)?))
     }
 
     fn sort_keys(&self, sorts: &[SortField], cols: &[Expr]) -> Result<Vec<SortKey>> {
@@ -425,15 +402,10 @@ impl Functions {
                     return Err("unsupported custom sort comparator".to_string());
                 }
             };
-            let term = match direction {
-                // A total order is one valid clustering of equal values.
-                SortDirection::AscNullsFirst | SortDirection::Clustered => "ASC NULLS FIRST",
-                SortDirection::AscNullsLast => "ASC NULLS LAST",
-                SortDirection::DescNullsFirst => "DESC NULLS FIRST",
-                SortDirection::DescNullsLast => "DESC NULLS LAST",
-                SortDirection::Unspecified => return Err("missing sort direction".into()),
-            };
-            Ok((expr, term))
+            if direction == SortDirection::Unspecified {
+                return Err("missing sort direction".into());
+            }
+            Ok((expr, direction))
         };
         sorts
             .iter()
@@ -443,56 +415,44 @@ impl Functions {
     }
 
     fn over(&self, frame: Frame, cols: &[Expr], sorts: &[SortField]) -> Result<String> {
-        let mut clauses = Vec::new();
-        if !frame.partition.is_empty() {
-            let partition = self
-                .exprs(frame.partition, cols)
-                .map_err(|e| format!("partition: {e}"))?;
-            clauses.push(format!("PARTITION BY {}", join(&partition, ", ")));
-        }
-        let mut keys = self.sort_keys(sorts, cols)?;
-        let mode = match BoundsType::try_from(frame.mode) {
-            Ok(BoundsType::Rows) => "ROWS",
-            Ok(BoundsType::Range) => "RANGE",
+        let partitions = self
+            .exprs(frame.partition, cols)
+            .map_err(|e| format!("partition: {e}"))?;
+        let keys = self.sort_keys(sorts, cols)?;
+        let range = match BoundsType::try_from(frame.mode) {
+            Ok(BoundsType::Rows) => false,
+            Ok(BoundsType::Range) => true,
             _ => return Err("invalid or missing bounds_type".into()),
         };
-        if mode == "RANGE" && frame.has_offset() {
-            let [(key, _)] = &mut keys[..] else {
+        if range && frame.has_offset() {
+            if keys.len() != 1 {
                 return Err("RANGE offset requires exactly one sort field".into());
             };
             if sorts[0].sort_kind == Some(SortKind::Direction(SortDirection::Clustered as i32)) {
                 return Err("RANGE offset requires an ordered sort field".into());
             }
-            if matches!(kind(&key.ty)?, K::I8(_) | K::I16(_) | K::I32(_) | K::I64(_)) {
-                // Keep v +/- offset in range even at the extremes of i64.
-                key.sql = format!("CAST({} AS HUGEINT)", key.sql);
-            }
         }
-        let range_key = if mode == "RANGE" {
+        let range_key = if range {
             keys.first().map(|k| &k.0.ty)
         } else {
             None
         };
-        if !keys.is_empty() {
-            clauses.push(format!("ORDER BY {}", order_terms(&keys)));
-        }
-        let render = |bound: Option<&Bound>, lower: bool| -> Result<String> {
-            let side = if lower { "PRECEDING" } else { "FOLLOWING" };
+        let render = |bound: Option<&Bound>| -> Result<FrameEndpoint> {
             // 0.110.0 consumers still have to read plans with only offset.
             #[allow(deprecated)]
             let (legacy, expr, direction) = match bound {
-                None => return Ok(format!("UNBOUNDED {side}")),
+                None => return Ok(FrameEndpoint::Unbounded),
                 Some(b) => match b.kind.as_ref().ok_or("missing bound kind")? {
-                    bound::Kind::Unbounded(_) => return Ok(format!("UNBOUNDED {side}")),
-                    bound::Kind::CurrentRow(_) => return Ok("CURRENT ROW".into()),
-                    bound::Kind::Preceding(v) => (v.offset, v.offset_expr.as_deref(), "PRECEDING"),
-                    bound::Kind::Following(v) => (v.offset, v.offset_expr.as_deref(), "FOLLOWING"),
+                    bound::Kind::Unbounded(_) => return Ok(FrameEndpoint::Unbounded),
+                    bound::Kind::CurrentRow(_) => return Ok(FrameEndpoint::Current),
+                    bound::Kind::Preceding(v) => (v.offset, v.offset_expr.as_deref(), true),
+                    bound::Kind::Following(v) => (v.offset, v.offset_expr.as_deref(), false),
                 },
             };
             // offset_expr takes precedence even for dual-written legacy bounds.
             let distance = if let Some(e) = expr {
                 let v = self.expr(e, cols)?;
-                frame_distance(e, v, range_key)?
+                frame_distance(e, v, range_key, self.emit)?
             } else {
                 if legacy <= 0 {
                     return Err("missing or nonpositive legacy offset".into());
@@ -504,31 +464,17 @@ impl Functions {
                 }
                 legacy.to_string()
             };
-            Ok(format!("{distance} {direction}"))
+            Ok(FrameEndpoint::Offset(distance, direction))
         };
-        let zero = match range_key.and_then(|t| t.kind.as_ref()) {
-            Some(K::Date(_) | K::PrecisionTimestamp(_)) => "INTERVAL '0 day'",
-            _ => "0",
-        };
-        let mut lower = render(frame.lower, true).map_err(|e| format!("lower_bound: {e}"))?;
-        let mut upper = render(frame.upper, false).map_err(|e| format!("upper_bound: {e}"))?;
-        // Substrait permits empty frames. Use a zero distance to express
-        // CURRENT ROW when DuckDB's parser requires matching directions.
-        if frame.lower_follows() && frame.upper_precedes() {
-            if mode == "RANGE" {
-                return Err("unsupported crossed RANGE offsets".into());
-            }
-            let value = lower
-                .strip_suffix(" FOLLOWING")
-                .ok_or("invalid frame start")?;
-            lower = format!("-({value}) PRECEDING");
-        } else if frame.lower_follows() && upper == "CURRENT ROW" {
-            upper = format!("{zero} FOLLOWING");
-        } else if frame.upper_precedes() && lower == "CURRENT ROW" {
-            lower = format!("{zero} PRECEDING");
-        }
-        clauses.push(format!("{mode} BETWEEN {lower} AND {upper}"));
-        Ok(format!(" OVER ({})", clauses.join(" ")))
+        let lower = render(frame.lower).map_err(|e| format!("lower_bound: {e}"))?;
+        let upper = render(frame.upper).map_err(|e| format!("upper_bound: {e}"))?;
+        (self.emit)(Step::Frame {
+            partitions: &partitions,
+            keys: &keys,
+            range,
+            lower,
+            upper,
+        })
     }
 }
 
@@ -560,26 +506,24 @@ impl Frame<'_> {
 
 // For ROWS, Substrait requires i64. For RANGE the offset D must satisfy
 // add(T,D) -> T and subtract(T,D) -> T for the ordering type T.
-fn frame_distance(e: &Expression, v: Expr, range_key: Option<&Type>) -> Result<String> {
+fn frame_distance(e: &Expression, v: Expr, range_key: Option<&Type>, emit: Emit) -> Result<String> {
     let ty = kind(&v.ty)?;
     let guard = match (range_key.map(kind).transpose()?, ty) {
-        (None, K::I64(_)) => "d >= 0",
+        (None, K::I64(_)) => OffsetCheck::NonNegative,
         (None, _) => return Err("ROWS offset_expr must be i64".into()),
-        (Some(K::Date(_) | K::PrecisionTimestamp(_)), K::IntervalYear(_)) => {
-            "d >= INTERVAL '0 day'"
-        }
+        (Some(K::Date(_) | K::PrecisionTimestamp(_)), K::IntervalYear(_)) => OffsetCheck::Interval,
         (Some(K::PrecisionTimestamp(t)), K::IntervalDay(d)) if d.precision == Some(t.precision) => {
-            "d >= INTERVAL '0 day'"
+            OffsetCheck::Interval
         }
         (Some(K::I8(_)), K::I8(_))
         | (Some(K::I16(_)), K::I16(_))
         | (Some(K::I32(_)), K::I32(_))
-        | (Some(K::I64(_)), K::I64(_)) => "d >= 0",
-        (Some(K::Fp32(_)), K::Fp32(_)) | (Some(K::Fp64(_)), K::Fp64(_)) => "isfinite(d) AND d >= 0",
+        | (Some(K::I64(_)), K::I64(_)) => OffsetCheck::NonNegative,
+        (Some(K::Fp32(_)), K::Fp32(_)) | (Some(K::Fp64(_)), K::Fp64(_)) => OffsetCheck::Finite,
         _ => return Err("unsupported or incompatible RANGE offset and ordering type".into()),
     };
     let Some(RexType::Literal(l)) = &e.rex_type else {
-        return Ok(checked_offset(&v.sql, guard));
+        return emit(Step::Offset(&v.fragment, guard));
     };
     let positive = match &l.literal_type {
         Some(L::I8(1..) | L::I16(1..) | L::I32(1..) | L::I64(1..)) => true,
@@ -596,13 +540,7 @@ fn frame_distance(e: &Expression, v: Expr, range_key: Option<&Type>) -> Result<S
     if !positive {
         return Err("literal offset must be positive, use CurrentRow for zero".into());
     }
-    Ok(v.sql)
-}
-
-// Bind once per row, including for a computed offset. A null value falls
-// through the CASE guard and fails just like a negative value.
-fn checked_offset(sql: &str, guard: &'static str) -> String {
-    format!("list_transform([{sql}], lambda d: CASE WHEN {guard} THEN d ELSE error('invalid window offset') END)[1]")
+    Ok(v.fragment)
 }
 
 #[cfg(test)]
@@ -649,28 +587,32 @@ mod tests {
             phase: AggregationPhase::IntermediateToResult as i32,
             ..Default::default()
         };
-        let sql = f.agg(&a, &[], None).unwrap().sql;
-        assert!(sql.contains("coalesce(sum(") && sql.contains(", 0)"));
+        assert_eq!(
+            f.agg(&a, &[], None).unwrap().ty,
+            *a.output_type.as_ref().unwrap()
+        );
         a.arguments.clear();
         assert!(f.agg(&a, &[], None).is_err());
     }
 
     #[test]
-    fn ordered_mode_and_any_value_respect_duckdb_call_syntax() {
+    fn ordered_mode_and_any_value_check_null_options() {
         let mut a = sum();
         let f = Functions::new(&plan("arithmetic", "mode:i32")).unwrap();
         a.output_type = Some(make_nullable(&f.expr(&lit(L::I32(1)), &[]).unwrap().ty).unwrap());
         a.sorts.push(order_by(L::I32(2)));
-        let sql = f.agg(&a, &[], None).unwrap().sql;
-        assert!(sql.contains("DESC NULLS FIRST, CAST(1 AS INTEGER)"));
+        assert_eq!(
+            f.agg(&a, &[], None).unwrap().ty,
+            *a.output_type.as_ref().unwrap()
+        );
         let f = Functions::new(&plan("aggregate_generic", "any_value:any")).unwrap();
         a.options.push(FunctionOption {
             name: "IGNORE_NULLS".into(),
             preference: vec!["false".into(), "true".into()],
         });
-        assert!(f.agg(&a, &[], None).unwrap().sql.contains("first("));
+        assert!(f.agg(&a, &[], None).is_ok());
         a.options[0].preference.reverse();
-        assert!(f.agg(&a, &[], None).unwrap().sql.contains("any_value("));
+        assert!(f.agg(&a, &[], None).is_ok());
     }
 
     #[test]
@@ -680,10 +622,7 @@ mod tests {
         a.invocation = AggregationInvocation::Distinct as i32;
         a.output_type = Some(make_nullable(&f.expr(&lit(L::I32(2)), &[]).unwrap().ty).unwrap());
         a.sorts.push(order_by(L::I32(9)));
-        let sql = f.agg(&a, &[], Some(&lit(L::Boolean(true)))).unwrap().sql;
-        for term in ["DISTINCT", "DESC NULLS FIRST", "FILTER (WHERE", " // "] {
-            assert!(sql.contains(term), "{sql}");
-        }
+        assert!(f.agg(&a, &[], Some(&lit(L::Boolean(true)))).is_ok());
         assert!(f.agg(&a, &[], Some(&lit(L::I32(1)))).is_err());
         a.sorts.push(SortField::default());
         assert!(f.agg(&a, &[], None).unwrap_err().contains("sorts[1]"));
@@ -726,7 +665,7 @@ mod tests {
             arg_type: Some(ArgType::Enum(value.into())),
         };
         a.arguments = vec![choice("PoPuLaTiOn"), arg(x)];
-        assert!(f.agg(&a, &[], None).unwrap().sql.contains("stddev_pop("));
+        assert!(f.agg(&a, &[], None).is_ok());
         a.arguments[0] = choice("sample); --");
         assert!(f.agg(&a, &[], None).is_err());
         a.arguments[0] = arg(lit(L::String("sample".into())));
@@ -747,7 +686,7 @@ mod tests {
             assert!(f.order(std::slice::from_ref(&s), &[]).is_err());
         }
         s.sort_kind = Some(SortKind::Direction(SortDirection::Clustered as i32));
-        assert!(f.order(&[s], &[]).unwrap().ends_with("ASC NULLS FIRST"));
+        assert!(f.order(&[s], &[]).is_ok());
     }
 
     #[allow(deprecated)]
@@ -814,10 +753,11 @@ mod tests {
             partitions: vec![lit(L::Boolean(true))],
             ..Default::default()
         };
-        let sql = f.window_expr(&x, &[]).unwrap().sql;
-        assert_eq!(sql, f.window(&w, &[], &x.partitions, &x.sorts).unwrap().sql);
-        assert!(sql.contains("PARTITION BY") && sql.contains("UNBOUNDED FOLLOWING"));
-        assert!(sql.contains('3') && !sql.contains("17"));
+        assert_eq!(
+            f.window_expr(&x, &[]).unwrap().ty,
+            f.window(&w, &[], &x.partitions, &x.sorts).unwrap().ty
+        );
+
         for invalid in [
             preceding(0, None),
             preceding(-1, None),

@@ -55,7 +55,7 @@ impl Planner<'_> {
             .rel(left.as_deref())
             .map_err(|e| format!("join.left: {e}"))?;
         let l = self.alias();
-        let mut lc = a.cols(&l);
+        let mut lc = a.cols(&l, self.functions.emit)?;
         if lateral {
             if !matches!(
                 kind,
@@ -76,25 +76,27 @@ impl Planner<'_> {
             self.outer.pop();
         }
         let rr = self.alias();
-        let mut rc = b.cols(&rr);
+        let mut rc = b.cols(&rr, self.functions.emit)?;
         let mut conditions = match r {
             R::HashJoin(x) => self.keys(&x.keys, &lc, &rc)?,
             R::MergeJoin(x) => self.keys(&x.keys, &lc, &rc)?,
-            R::NestedLoopJoin(_) if condition.is_none() => vec!["TRUE".into()],
+            R::NestedLoopJoin(_) if condition.is_none() => {
+                vec![(self.functions.emit)(Step::Always)?]
+            }
             _ => vec![],
         };
         if let Some(e) = condition {
             let mut cols = lc.clone();
             cols.extend_from_slice(&rc);
             let s = boolean(self.eval(e, &cols, common)?)?;
-            conditions.push(format!("({s})"));
+            conditions.push(s);
         }
         if conditions.is_empty() {
             return Err("missing join predicate".into());
         }
-        let on = conditions.join(" AND ");
-        let mut a = format!("({}) {l}", a.sql);
-        let mut b = format!("({}) {rr}", b.sql);
+        let on = (self.functions.emit)(Step::Conditions(&conditions))?;
+        let mut a = (self.functions.emit)(Step::Aliased(&a.fragment, &l))?;
+        let mut b = (self.functions.emit)(Step::Aliased(&b.fragment, &rr))?;
         let reverse = matches!(
             kind,
             J::RightSemi | J::RightAnti | J::RightMark | J::RightSingle
@@ -105,44 +107,39 @@ impl Planner<'_> {
         }
         let mut output = match kind {
             J::LeftSemi | J::RightSemi | J::LeftAnti | J::RightAnti => {
-                let not = if matches!(kind, J::LeftAnti | J::RightAnti) {
-                    "NOT "
-                } else {
-                    ""
-                };
+                let anti = matches!(kind, J::LeftAnti | J::RightAnti);
                 Query::select(
+                    self.functions.emit,
                     lc,
-                    format!("FROM {a} WHERE {not}EXISTS (SELECT 1 FROM {b} WHERE {on})"),
+                    (self.functions.emit)(Step::Semi(&a, &b, &on, anti))?,
                 )?
             }
             J::LeftMark | J::RightMark => {
                 lc.push(Expr {
-                    sql: format!("(TRUE = ANY (SELECT ({on}) FROM {b}))"),
+                    fragment: (self.functions.emit)(Step::Mark(&b, &on))?,
                     ty: subquery::bool_type(true),
                 });
-                Query::select(lc, format!("FROM {a}"))?
+                Query::select(
+                    self.functions.emit,
+                    lc,
+                    (self.functions.emit)(Step::MarkSource(&a))?,
+                )?
             }
             J::LeftSingle | J::RightSingle => {
                 let alias = self.alias();
                 if rc.is_empty() {
                     return Err("single join requires non-empty dependent input".into());
                 }
-                let mut singles = vec![];
+                let from = (self.functions.emit)(Step::Single(&a, &b, &on, &alias, &rc))?;
                 for (i, c) in rc.iter_mut().enumerate() {
-                    singles.push(format!("first({}) AS c{i}", c.sql));
-                    c.sql = format!("{alias}.c{i}");
+                    c.fragment = (self.functions.emit)(Step::Column(&alias, i))?;
                     c.ty = expr::make_nullable(&c.ty)?;
                 }
                 if reverse {
                     std::mem::swap(&mut lc, &mut rc)
                 }
                 lc.extend(rc);
-                let from = format!(
-                    "FROM {a} CROSS JOIN LATERAL (SELECT {}, count(*) AS n FROM {b} WHERE {on}) {alias} \
-                     WHERE CASE WHEN {alias}.n>1 THEN error('single join matched multiple rows') ELSE TRUE END",
-                    singles.join(",")
-                );
-                Query::select(lc, from)?
+                Query::select(self.functions.emit, lc, from)?
             }
             J::Inner | J::Left | J::Right | J::Outer => {
                 if matches!(kind, J::Right | J::Outer) {
@@ -156,21 +153,20 @@ impl Planner<'_> {
                     }
                 }
                 lc.extend(rc);
-                let op = match kind {
-                    J::Left => "LEFT",
-                    J::Right => "RIGHT",
-                    J::Outer => "FULL OUTER",
-                    _ => "INNER",
-                };
-                let lateral = if lateral { "LATERAL " } else { "" };
-                Query::select(lc, format!("FROM {a} {op} JOIN {lateral}{b} ON {on}"))?
+                Query::select(
+                    self.functions.emit,
+                    lc,
+                    (self.functions.emit)(Step::Join(&a, &b, &on, kind, lateral))?,
+                )?
             }
             _ => return Err("unspecified join type".into()),
         };
         if let Some(e) = post {
             let alias = self.alias();
-            let condition = boolean(self.eval(e, &output.cols(&alias), common)?)?;
-            output.sql = format!("SELECT * FROM ({}) {alias} WHERE {condition}", output.sql);
+            let condition =
+                boolean(self.eval(e, &output.cols(&alias, self.functions.emit)?, common)?)?;
+            output.fragment =
+                (self.functions.emit)(Step::Filter(&output.fragment, &alias, &condition))?;
         }
         Ok((output, common.as_ref()))
     }
@@ -203,16 +199,17 @@ impl Planner<'_> {
                 else {
                     return Err("unsupported custom join key comparator".into());
                 };
-                Ok(match SimpleComparisonType::try_from(*op) {
-                    Ok(SimpleComparisonType::Eq) => format!("({} = {})", a.sql, b.sql),
-                    Ok(SimpleComparisonType::IsNotDistinctFrom) => {
-                        format!("({} IS NOT DISTINCT FROM {})", a.sql, b.sql)
-                    }
-                    Ok(SimpleComparisonType::MightEqual) => {
-                        format!("(({} = {}) IS NOT FALSE)", a.sql, b.sql)
-                    }
-                    _ => return Err("invalid key comparison".into()),
-                })
+                let op =
+                    SimpleComparisonType::try_from(*op).map_err(|_| "invalid key comparison")?;
+                if !matches!(
+                    op,
+                    SimpleComparisonType::Eq
+                        | SimpleComparisonType::IsNotDistinctFrom
+                        | SimpleComparisonType::MightEqual
+                ) {
+                    return Err("invalid key comparison".into());
+                }
+                (self.functions.emit)(Step::JoinKey(&a.fragment, &b.fragment, op))
             })
             .collect()
     }

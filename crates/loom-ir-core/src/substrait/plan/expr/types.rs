@@ -1,4 +1,4 @@
-//! Typed boundary between positional Substrait values and DuckDB.
+//! Substrait type rules and bounded alias expansion.
 use super::*;
 
 // Prost duplicates this pair of fields on every concrete type. Keep one
@@ -130,80 +130,62 @@ pub(super) fn short(t: &Type) -> Result<&'static str> {
     })
 }
 
-pub(in super::super) fn sql_type(t: &Type) -> Result<String> {
-    render(t, 0, &mut 4096)
-}
-
-fn render(t: &Type, depth: usize, remaining: &mut usize) -> Result<String> {
-    if depth >= MAX_DEPTH || *remaining == 0 {
-        return Err("type exceeds depth or field limit".into());
-    }
-    *remaining -= 1;
-    nullable(t)?;
-    let mut child = |c: &Type| render(c, depth + 1, remaining);
-    Ok(match kind(t)? {
-        K::Bool(_) => "BOOLEAN",
-        K::I8(_) => "TINYINT",
-        K::I16(_) => "SMALLINT",
-        K::I32(_) => "INTEGER",
-        K::I64(_) => "BIGINT",
-        // expand() resolves the plan-local reference before rendering.
-        K::UserDefined(t) if t.type_parameters.is_empty() => "HUGEINT",
-        K::Fp32(_) => "FLOAT",
-        K::Fp64(_) => "DOUBLE",
-        K::String(_) => "VARCHAR",
-        K::Binary(_) => "BLOB",
-        K::Date(_) => "DATE",
-        K::Uuid(_) => "UUID",
-        K::IntervalYear(_) => "INTERVAL",
-        K::IntervalDay(x) if matches!(x.precision, Some(0..=6)) => "INTERVAL",
-        K::IntervalCompound(x) if (0..=6).contains(&x.precision) => "INTERVAL",
-        K::FixedChar(x) if x.length > 0 => "VARCHAR",
-        K::Varchar(x) if x.length > 0 => "VARCHAR",
-        K::FixedBinary(x) if x.length > 0 => "BLOB",
-        K::PrecisionTime(x) if (0..=6).contains(&x.precision) => "TIME",
-        K::PrecisionTimestampTz(x) if (0..=6).contains(&x.precision) => "TIMESTAMPTZ",
-        K::PrecisionTimestamp(x) => match x.precision {
-            0 => "TIMESTAMP_S",
-            3 => "TIMESTAMP_MS",
-            6 => "TIMESTAMP",
-            9 => "TIMESTAMP_NS",
-            _ => return Err("unsupported timestamp precision".into()),
-        },
-        K::Decimal(x)
-            if (1..=38).contains(&x.precision) && (0..=x.precision).contains(&x.scale) =>
-        {
-            return Ok(format!("DECIMAL({},{})", x.precision, x.scale))
+/// Type costs count expanded nodes, independent of any backend spelling.
+pub(super) fn check_type(t: &Type) -> Result<usize> {
+    fn visit(t: &Type, depth: usize, remaining: &mut usize) -> Result<()> {
+        if depth >= MAX_DEPTH || *remaining == 0 {
+            return Err("type exceeds depth or field limit".into());
         }
-        K::Struct(s) if !s.types.is_empty() => {
-            let mut fields = Vec::new();
-            for (i, c) in s.types.iter().enumerate() {
-                fields.push(format!("f{i} {}", child(c)?));
+        *remaining -= 1;
+        nullable(t)?;
+        let mut child = |c: &Type| visit(c, depth + 1, remaining);
+        match kind(t)? {
+            K::Bool(_) => (),
+            K::I8(_) => (),
+            K::I16(_) => (),
+            K::I32(_) => (),
+            K::I64(_) => (),
+            K::UserDefined(t) if t.type_parameters.is_empty() => (),
+            K::Fp32(_) => (),
+            K::Fp64(_) => (),
+            K::String(_) => (),
+            K::Binary(_) => (),
+            K::Date(_) => (),
+            K::Uuid(_) => (),
+            K::IntervalYear(_) => (),
+            K::IntervalDay(x) if matches!(x.precision, Some(0..=9)) => (),
+            K::IntervalCompound(x) if (0..=9).contains(&x.precision) => (),
+            K::FixedChar(x) if x.length > 0 => (),
+            K::Varchar(x) if x.length > 0 => (),
+            K::FixedBinary(x) if x.length > 0 => (),
+            K::PrecisionTime(x) if (0..=9).contains(&x.precision) => (),
+            K::PrecisionTimestampTz(x) if (0..=9).contains(&x.precision) => (),
+            K::PrecisionTimestamp(x) if (0..=9).contains(&x.precision) => (),
+            K::Decimal(x)
+                if (1..=38).contains(&x.precision) && (0..=x.precision).contains(&x.scale) => {}
+            K::Struct(s) if !s.types.is_empty() => {
+                for c in &s.types {
+                    child(c)?;
+                }
             }
-            return Ok(format!("STRUCT({})", fields.join(", ")));
+            K::List(l) => child(l.r#type.as_deref().ok_or("missing list element type")?)?,
+            K::Map(m) => {
+                child(m.key.as_deref().ok_or("missing map key type")?)?;
+                child(m.value.as_deref().ok_or("missing map value type")?)?;
+            }
+            _ => return Err("unsupported type or invalid type parameters".into()),
         }
-        K::List(l) => {
-            return Ok(format!(
-                "{}[]",
-                child(l.r#type.as_deref().ok_or("missing list element type")?)?
-            ))
-        }
-        K::Map(m) => {
-            return Ok(format!(
-                "MAP({}, {})",
-                child(m.key.as_deref().ok_or("missing map key type")?)?,
-                child(m.value.as_deref().ok_or("missing map value type")?)?
-            ))
-        }
-        _ => return Err("unsupported type or invalid type parameters".into()),
+        Ok(())
     }
-    .into())
-}
 
+    let mut remaining = 4096;
+    visit(t, 0, &mut remaining)?;
+    Ok(4096 - remaining)
+}
 impl Functions {
     pub(in super::super) fn resolve_type(&self, t: &Type) -> Result<Type> {
         let t = self.expand(t, 0, &mut Vec::new())?;
-        sql_type(&t)?;
+        check_type(&t)?;
         Ok(t)
     }
 

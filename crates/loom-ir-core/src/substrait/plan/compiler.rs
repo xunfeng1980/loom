@@ -1,10 +1,10 @@
-//! Relational lowering uses ordinal columns throughout. User names enter SQL
+//! Relational lowering uses ordinal columns throughout. User names enter backend code
 //! only at the authorized catalog boundary and at the final projection.
 use super::{
     expr::{self, Functions},
     ident,
     policy::{Facts, Need, Requirement},
-    Expr, Renderer, Result, RowOp, ValidatedPlan,
+    Emit, Expr, Renderer, Result, RowOp, Step, ValidatedPlan,
 };
 use std::collections::HashSet;
 use substrait_prost::{expression::RexType, plan_rel, r#type as ty, rel::RelType as R, *};
@@ -20,7 +20,7 @@ mod reads;
 mod subquery;
 
 const MAX_COLS: usize = 1024;
-const MAX_SQL: usize = 4 << 20;
+const MAX_FRAGMENT_BYTES: usize = 4 << 20;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Shape {
@@ -32,14 +32,14 @@ enum Shape {
 #[derive(Clone)]
 struct Query {
     shape: Shape,
-    sql: String,
+    fragment: String,
     types: Vec<Type>,
 }
 
 impl Query {
-    fn known(sql: String, types: Vec<Type>) -> Self {
+    fn known(fragment: String, types: Vec<Type>) -> Self {
         Self {
-            sql,
+            fragment,
             types,
             shape: Shape::Known,
         }
@@ -63,38 +63,30 @@ impl Query {
         }
     }
 
-    fn cols(&self, alias: &str) -> Vec<Expr> {
+    fn cols(&self, alias: &str, emit: Emit) -> Result<Vec<Expr>> {
         self.types
             .iter()
             .enumerate()
-            .map(|(n, t)| Expr {
-                sql: format!("{alias}.c{n}"),
-                ty: t.clone(),
+            .map(|(n, t)| {
+                Ok(Expr {
+                    fragment: emit(Step::Column(alias, n))?,
+                    ty: t.clone(),
+                })
             })
             .collect()
     }
 
-    fn select(cols: Vec<Expr>, rest: String) -> Result<Self> {
+    fn select(emit: Emit, cols: Vec<Expr>, rest: String) -> Result<Self> {
         if cols.len() > MAX_COLS {
             return Err("column budget exceeded".into());
         }
-        let (parts, types): (Vec<_>, Vec<_>) = cols
-            .into_iter()
-            .enumerate()
-            .map(|(i, e)| (format!("{} AS c{i}", e.sql), e.ty))
-            .unzip();
-        // Preserve the cardinality of a zero-field relation inside a plan.
-        let projection = if parts.is_empty() {
-            "1 AS __empty".into()
-        } else {
-            parts.join(", ")
-        };
-        let sql = format!("SELECT {projection} {rest}");
-        check_len(sql.len())?;
-        Ok(Self::known(sql, types))
+        let fragment = emit(Step::Project(&cols, &rest))?;
+        let types = cols.into_iter().map(|e| e.ty).collect();
+        check_len(fragment.len())?;
+        Ok(Self::known(fragment, types))
     }
 
-    fn emit(self, common: Option<&RelCommon>) -> Result<Self> {
+    fn emit(self, render: Emit, common: Option<&RelCommon>) -> Result<Self> {
         let Some(rel_common::EmitKind::Emit(emit)) = common.and_then(|c| c.emit_kind.as_ref())
         else {
             return Ok(self);
@@ -113,7 +105,7 @@ impl Query {
             }
             return Ok(self);
         }
-        let cols = self.cols("src");
+        let cols = self.cols("src", render)?;
         let projection = emit
             .output_mapping
             .iter()
@@ -123,13 +115,17 @@ impl Query {
                     .ok_or_else(|| format!("invalid emit field {i}"))
             })
             .collect::<Result<_>>()?;
-        Self::select(projection, format!("FROM ({}) src", self.sql))
+        Self::select(
+            render,
+            projection,
+            render(Step::From(&self.fragment, "src"))?,
+        )
     }
 }
 
 pub(super) fn check_len(n: usize) -> Result<()> {
-    if n > MAX_SQL {
-        Err("plan SQL budget exceeded".into())
+    if n > MAX_FRAGMENT_BYTES {
+        Err("plan fragment budget exceeded".into())
     } else {
         Ok(())
     }
@@ -146,7 +142,7 @@ fn boolean(e: Expr) -> Result<String> {
     if !matches!(e.ty.kind, Some(ty::Kind::Bool(_))) {
         return Err("expected boolean expression".into());
     }
-    Ok(e.sql)
+    Ok(e.fragment)
 }
 
 fn same_type(a: &Type, b: &Type) -> Result<()> {
@@ -194,7 +190,7 @@ pub(super) fn analyze(
 
 pub fn lower(checked: &ValidatedPlan, renderer: &mut dyn Renderer) -> Result<()> {
     // The physical verifier already checked this exact immutable tree.
-    // Reject any divergence between the two passes before exposing SQL.
+    // Reject any divergence between the two passes before exposing backend code.
     match walk(checked.plan(), checked.root, Pass::Render(renderer))? {
         Analysis::Checked(facts) if facts == checked.facts => Ok(()),
         _ => Err("backend lowering changed the validated plan requirements or result".into()),
@@ -236,7 +232,13 @@ fn walk<'a>(plan: &'a Plan, root: usize, pass: Pass<'a>) -> Result<Analysis> {
     }
     let mut planner = Planner {
         plan,
-        functions: Functions::new(plan)?,
+        functions: Functions::with_emitter(
+            plan,
+            match &pass {
+                Pass::Check(_) => super::fragments::discard,
+                Pass::Render(r) => r.emitter(),
+            },
+        )?,
         current: 0,
         missing_schema: false,
         incomplete: None,
@@ -254,19 +256,19 @@ fn walk<'a>(plan: &'a Plan, root: usize, pass: Pass<'a>) -> Result<Analysis> {
     for (i, entry) in plan.relations.iter().enumerate() {
         let query = planner.entry(i)?;
         if let Some(plan_rel::RelType::Root(r)) = &entry.rel_type {
-            let fields = if query.shape == Shape::Opaque {
+            if query.shape == Shape::Opaque {
                 // Names cannot establish the semantics or width of a custom
                 // operator. Check only what is known about the envelope.
                 for name in &r.names {
                     ident(name)?;
                 }
-                vec![]
             } else {
-                names::output(&query.types, &r.names)
+                names::validate(&query.types, &r.names)
                     .map_err(|e| format!("relations[{i}].root.names: {e}"))?
             };
             if root_count == root {
                 if let Pass::Render(renderer) = &mut planner.pass {
+                    let fields = renderer.project(&query.types, &r.names, None)?;
                     renderer.fields(fields);
                 }
                 selected = Some((i, query.types));
@@ -349,7 +351,7 @@ impl Planner<'_> {
         self.current = previous;
         self.outer = outer;
         if let Pass::Render(renderer) = &mut self.pass {
-            q.sql = renderer.entry(i, &q.sql)?;
+            q.fragment = renderer.entry(i, &q.fragment)?;
         }
         self.outputs[i] = Some(q.clone());
         self.visiting.remove(&i);
@@ -382,12 +384,12 @@ impl Planner<'_> {
             .ok_or("missing input relation")?;
         let (q, c) = self.lower(r)?;
         self.depth -= 1;
-        let mut out = q.emit(c)?;
+        let mut out = q.emit(self.functions.emit, c)?;
         if matches!(self.pass, Pass::Check(_)) {
             // Do not accumulate subquery text during semantic analysis.
-            out.sql = String::new();
+            out.fragment = String::new();
         }
-        check_len(out.sql.len())?;
+        check_len(out.fragment.len())?;
         Ok(out)
     }
     fn lower<'r>(&mut self, r: &'r R) -> Result<(Query, Option<&'r RelCommon>)> {
@@ -397,7 +399,7 @@ impl Planner<'_> {
             R::Reference(x) => (self.entry(x.subtree_ordinal as usize)?, &x.common),
             R::Filter(x) => {
                 let q = self.rel(x.input.as_deref())?;
-                let cols = q.cols(&alias);
+                let cols = q.cols(&alias, self.functions.emit)?;
                 let cond = self.eval(
                     x.condition
                         .as_deref()
@@ -405,13 +407,13 @@ impl Planner<'_> {
                     &cols,
                     &x.common,
                 )?;
-                let sql = self.rows(&q, &alias, RowOp::Filter(boolean(cond)?));
-                (Query::known(sql, q.types), &x.common)
+                let fragment = self.rows(&q, &alias, RowOp::Filter(boolean(cond)?));
+                (Query::known(fragment, q.types), &x.common)
             }
             R::Project(x) => {
                 let q = self.rel(x.input.as_deref())?;
                 check_width(q.types.len() + x.expressions.len())?;
-                let cols = q.cols(&alias);
+                let cols = q.cols(&alias, self.functions.emit)?;
                 let mut output = cols.clone();
                 for (i, e) in x.expressions.iter().enumerate() {
                     self.prepare(e, &cols, &x.common)?;
@@ -422,13 +424,17 @@ impl Planner<'_> {
                     );
                 }
                 (
-                    Query::select(output, format!("FROM ({}) {alias}", q.sql))?,
+                    Query::select(
+                        self.functions.emit,
+                        output,
+                        (self.functions.emit)(Step::From(&q.fragment, &alias))?,
+                    )?,
                     &x.common,
                 )
             }
             R::Window(x) => {
                 let q = self.rel(x.input.as_deref())?;
-                let cols = q.cols(&alias);
+                let cols = q.cols(&alias, self.functions.emit)?;
                 let mut output = cols.clone();
                 if x.window_functions.is_empty() {
                     return Err("missing window functions".into());
@@ -454,33 +460,39 @@ impl Planner<'_> {
                     )?);
                 }
                 (
-                    Query::select(output, format!("FROM ({}) {alias}", q.sql))?,
+                    Query::select(
+                        self.functions.emit,
+                        output,
+                        (self.functions.emit)(Step::From(&q.fragment, &alias))?,
+                    )?,
                     &x.common,
                 )
             }
             R::Sort(x) => {
                 let mut q = self.rel(x.input.as_deref())?;
-                let sorts = self.sorts(&x.sorts, &q.cols(&alias), &x.common)?;
-                q.sql = self.rows(&q, &alias, RowOp::Sort(sorts));
+                let sorts =
+                    self.sorts(&x.sorts, &q.cols(&alias, self.functions.emit)?, &x.common)?;
+                q.fragment = self.rows(&q, &alias, RowOp::Sort(sorts));
                 (q, &x.common)
             }
             R::Fetch(x) => {
                 let mut q = self.rel(x.input.as_deref())?;
                 let (count, offset) =
                     self.bounds(x.count_expr.as_deref(), x.offset_expr.as_deref())?;
-                q.sql = self.rows(&q, &alias, RowOp::Fetch { count, offset });
+                q.fragment = self.rows(&q, &alias, RowOp::Fetch { count, offset });
                 (q, &x.common)
             }
             R::TopN(x) => {
                 let mut q = self.rel(x.input.as_deref())?;
-                let sorts = self.sorts(&x.sorts, &q.cols(&alias), &x.common)?;
+                let sorts =
+                    self.sorts(&x.sorts, &q.cols(&alias, self.functions.emit)?, &x.common)?;
                 let (count, offset) = self.bounds(x.count.as_deref(), x.offset.as_deref())?;
                 let with_ties = match x.mode() {
                     FetchMode::RowsOnly => false,
                     FetchMode::WithTies => true,
                     _ => return Err("missing TopN mode".into()),
                 };
-                q.sql = self.rows(
+                q.fragment = self.rows(
                     &q,
                     &alias,
                     RowOp::TopN {
@@ -499,12 +511,18 @@ impl Planner<'_> {
                 let a = self.rel(x.left.as_deref())?;
                 let b = self.rel(x.right.as_deref())?;
                 let right = self.alias();
-                let mut cols = a.cols(&alias);
-                cols.extend(b.cols(&right));
+                let mut cols = a.cols(&alias, self.functions.emit)?;
+                cols.extend(b.cols(&right, self.functions.emit)?);
                 (
                     Query::select(
+                        self.functions.emit,
                         cols,
-                        format!("FROM ({}) {alias} CROSS JOIN ({}) {right}", a.sql, b.sql),
+                        (self.functions.emit)(Step::Cross(
+                            &a.fragment,
+                            &alias,
+                            &b.fragment,
+                            &right,
+                        ))?,
                     )?,
                     &x.common,
                 )
@@ -556,7 +574,7 @@ impl Planner<'_> {
     fn rows(&self, q: &Query, alias: &str, op: RowOp) -> String {
         match &self.pass {
             Pass::Check(_) => String::new(),
-            Pass::Render(renderer) => renderer.rows(&q.sql, alias, op),
+            Pass::Render(renderer) => renderer.rows(&q.fragment, alias, op),
         }
     }
 
@@ -573,7 +591,7 @@ impl Planner<'_> {
             ) {
                 return Err("fetch requires integer expressions".into());
             }
-            Ok(val.sql)
+            Ok(val.fragment)
         };
         Ok((
             count.map(limit).transpose()?,

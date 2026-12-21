@@ -5,6 +5,9 @@ use substrait_prost::{
     read_rel::local_files::{file_or_files::FileFormat, FileOrFiles},
     NamedStruct,
 };
+mod dialect;
+mod names;
+pub use plan::LOOM_PLAN_MAX_BYTES;
 type Result<T> = std::result::Result<T, String>;
 
 fn check_len(n: usize) -> Result<()> {
@@ -65,6 +68,9 @@ fn capability(req: &Requirement) -> Result<()> {
 
 pub fn check_capabilities(checked: &ValidatedPlan) -> Result<()> {
     checked.requirements().iter().try_for_each(capability)?;
+    for ty in checked.output_types() {
+        dialect::render(plan::Step::Type(ty))?;
+    }
     if checked.output_types().is_empty() {
         return Err("unsupported: DuckDB requires at least one result column".into());
     }
@@ -172,6 +178,24 @@ impl Renderer {
 }
 
 impl plan::Renderer for Renderer {
+    fn emitter(&self) -> plan::Emit {
+        dialect::render
+    }
+    fn project(
+        &self,
+        types: &[substrait_prost::Type],
+        names: &[String],
+        alias: Option<&str>,
+    ) -> Result<Vec<String>> {
+        names::project(types, names, alias)
+    }
+    fn table(&self, names: &[String]) -> Result<String> {
+        Ok(names
+            .iter()
+            .map(|n| names::ident(n))
+            .collect::<Result<Vec<_>>>()?
+            .join("."))
+    }
     fn rows(&self, input: &str, alias: &str, op: plan::RowOp) -> String {
         use plan::RowOp;
         let bound = |expr: Option<String>, default: i64| match expr {
