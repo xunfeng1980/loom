@@ -6,6 +6,9 @@ execution and audit. The host selects a read-only backend at startup.
 All backends expose `loom.capabilities`, `loom.verify` and `loom.execute`.
 No Docker or model is required.
 
+The [SQL policy demo](#sql-policy-for-registered-order-reads) adds a session
+quota and checks both sides of an HTTP read.
+
 ## Pinned L2S1 plans
 
 On Unix the host can serve reviewed Substrait plans using the same policy
@@ -232,6 +235,81 @@ must still exist when releasing its data.
 This is a bounded exploration of observable events. Replay reruns the
 specified order against the current binary and fixture. It does not replay
 CPU instructions, virtualize time or control every internal thread schedule.
+
+## SQL policy for registered order reads
+
+One trusted launcher assigns one agent and one tenant to a stdio session.
+The [order policy](../../assets/mcp-registry/orders-policy.sql) grants ten
+dispatches across **all** registered names in that session. A second decision
+controls which fields may leave the gateway. These checks run in the same
+long-lived [transition worker](../../docs/transitions.md) for every call.
+
+### Run the trial
+
+From the repository root with LLVM and the Python MCP client installed as
+above, run the following commands.
+
+```sh
+cargo build --release --locked -p loom-cli -p loom-runner --features jit
+cargo build --release --locked -p loom-mcp --no-default-features
+.tools/loom-mcp/bin/python scripts/mcp-policy.py
+```
+
+The [trial](../../scripts/mcp-policy.py) starts a local order API and drives
+the real MCP server. It checks that the eleventh request never hits HTTP,
+revokes a registration during a GET, and retries with a same-name replacement.
+It also recompiles the SQL with a two-request limit and status-only output,
+then starts a new session with that plan and the same MCP binary.
+
+### Configure the host
+
+Use the private grants file described [above](#bind-the-services). Keep only
+order grants, add a positive integer `tenant_id` to each, and bind each service
+to an exact positive `order_id` in `orders`. Allowed fields are `status` (a subset
+of pending, paid, shipped and cancelled) and `item_count` (unsigned integer).
+The API must return the trusted tenant ID in addition to the key and fields.
+For example, a response can contain
+`{"tenant_id":7,"order_id":1001,"status":"paid","item_count":2}`.
+
+```sh
+target/release/loom-mcp registry --grants "$config_dir/grants.json" \
+  --admin-port 8090 --manifest assets/mcp-registry/order.json \
+  --tenant-id 7 --policy assets/mcp-registry/orders-policy.substrait
+```
+
+The host must protect the plan, grants, launch options, server and sibling
+`loom-runtime` executable. Scoped grants require both options. The agent
+still submits only `{"ir":{"op":"order.status","order_id":1001}}`.
+
+| Stage | Decision |
+| --- | --- |
+| Discover and verify | Restrict to the host tenant and registered operation. Verification spends nothing. Field lists show the maximum permitted by the manifest. |
+| Dispatch | Check the current registration and ask SQL for a permit. Charge at approval, including a later HTTP error, cancellation or revocation. |
+| Release | Check the reply tenant, key and registration identity again. Return the order ID plus the intersection of the grant, manifest and SQL field mask. Suppress the entire reply if that intersection is empty. |
+
+The runtime receives only integers. Its state is the number of permits used.
+Events contain `[phase, agent_tenant, resource_tenant, reply_tenant, active]`.
+Action 0 denies, 1 permits dispatch and 2 permits release. Mask bits 1 and 2
+select status and item count. The host owns request/reply pairing, performs
+the GET and withholds stale replies even after a same-name re-registration.
+Revocation cannot undo a dispatched request.
+
+To change the rules, compile a new trusted plan and select it with `--policy`
+on the next launch.
+
+```sh
+work=$(mktemp -d)
+target/release/loom compile assets/mcp-registry/orders-policy.sql \
+  --transition used,phase,agent_tenant,resource_tenant,reply_tenant,active \
+  -o "$work/orders-policy.substrait"
+```
+
+The plan loads once. A restart resets the quota. The launcher must control
+session creation if agents must not reset their own allowance. The worker
+allows 1,024 transitions including a startup probe, denials and release checks.
+A failed or interrupted exchange, a three-second decision timeout, or a
+protocol violation disables policy execution for the rest of that session.
+There is no automatic restart or unrestricted fallback.
 
 ## Order aggregates with DuckDB
 
