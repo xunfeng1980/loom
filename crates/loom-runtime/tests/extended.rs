@@ -1,5 +1,3 @@
-#[cfg(feature = "jit")]
-use loom_runtime::proto::FetchRel;
 use loom_runtime::{
     builder::{self, aggregate, field, literal, local_file, sort, values, PlanBuilder},
     proto::{
@@ -14,9 +12,10 @@ use loom_runtime::{
         sort_field::SortDirection,
         Plan, ReadRel, Rel, Type,
     },
-    Backend, Cell, HostCatalog, HostPolicy, LocalFile, PhysicalInput, Program, RunLimits,
-    StreamOptions,
+    Backend, HostCatalog, Program, RunLimits,
 };
+#[cfg(feature = "jit")]
+use loom_runtime::{proto::FetchRel, Cell, HostPolicy, LocalFile, PhysicalInput, StreamOptions};
 use prost::Message;
 use std::{
     fs,
@@ -963,6 +962,7 @@ fn local_plan(uri: &str) -> Plan {
     PlanBuilder::new().root(local_file(uri, schema, &physical).unwrap(), names(&["x"]))
 }
 
+#[cfg(feature = "jit")]
 fn physical(data: &[u8]) -> PhysicalInput {
     PhysicalInput::record(&record_layout(), data.to_vec()).unwrap()
 }
@@ -996,6 +996,7 @@ fn uri(path: &Path) -> String {
     format!("file://{}", path.display())
 }
 
+#[cfg(feature = "jit")]
 fn grant(path: &Path, data: &[u8]) -> LocalFile {
     LocalFile::new(
         loom_source_ingress::regular_file(path),

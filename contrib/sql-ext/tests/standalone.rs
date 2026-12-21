@@ -10,6 +10,7 @@ const CLIP: &str = include_str!("../examples/clip.sql");
 const ORDERS: &str = include_str!("../examples/orders.sql");
 const SEQUENCE: &str = include_str!("../examples/sequence.sql");
 const FOO: &str = include_str!("../examples/foozip.sql");
+#[cfg(feature = "jit")]
 const SAMPLE: &[u8] = include_bytes!("../../../assets/foozip/sample.bin");
 const TOTAL: &str = "SELECT sum(val) AS total FROM decoded WHERE val > 103;";
 
@@ -17,6 +18,7 @@ fn compile(sql: &str) -> Vec<u8> {
     distribution::compile(sql).unwrap_or_else(|error| panic!("{sql}: {error:#}"))
 }
 
+#[cfg(feature = "jit")]
 fn load(sql: &str) -> Program {
     Program::load(&compile(sql)).unwrap_or_else(|error| panic!("{sql}: {error}"))
 }

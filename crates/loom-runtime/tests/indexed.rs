@@ -12,8 +12,10 @@ use loom_runtime::{
         rel::RelType,
         Plan, Rel, Type,
     },
-    Backend, Capability, Cell, HostCatalog, IndexedInput, IndexedSource, Program, RunLimits,
+    Backend, Capability, HostCatalog, IndexedInput, IndexedSource, Program,
 };
+#[cfg(feature = "jit")]
+use loom_runtime::{Cell, RunLimits};
 use prost::Message;
 
 fn i64_type() -> Type {
@@ -133,6 +135,7 @@ fn program(plan: &IndexedPlan, bytes: &[u8], threshold: i32) -> Program {
     Program::load(&plan.encode_to_vec()).unwrap()
 }
 
+#[cfg(feature = "jit")]
 fn projection_program(plan: &IndexedPlan, bytes: &[u8], column: usize) -> Program {
     let overlay = plan
         .overlay(vec![(bytes.len() as u64, compute_chunk_hash(bytes))])
@@ -415,6 +418,7 @@ fn indexed_execution_error_never_falls_back_and_poisons_the_session() {
     assert_eq!(error.error().code(), "window_poisoned");
 }
 
+#[cfg(feature = "jit")]
 fn four_column_plan() -> IndexedPlan {
     IndexedPlan {
         version: None,
@@ -458,6 +462,7 @@ fn four_column_plan() -> IndexedPlan {
     }
 }
 
+#[cfg(feature = "jit")]
 fn four_column_bytes() -> Vec<u8> {
     let mut bytes = vec![];
     for value in [1_i32, 2, 100, 200] {
@@ -472,6 +477,7 @@ fn four_column_bytes() -> Vec<u8> {
     bytes
 }
 
+#[cfg(feature = "jit")]
 fn four_column_program(plan: &IndexedPlan, bytes: &[u8]) -> Program {
     let overlay = plan
         .overlay(vec![(bytes.len() as u64, compute_chunk_hash(bytes))])

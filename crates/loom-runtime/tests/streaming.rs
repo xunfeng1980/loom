@@ -7,8 +7,10 @@ use loom_runtime::{
         Plan, Type,
     },
     record::{record_field::Kind, record_input::Repeat, RecordField, RecordInput},
-    Backend, Cell, HostCatalog, Program, RunLimits, StreamEvent, StreamOptions,
+    Backend, HostCatalog, Program, RunLimits, StreamOptions,
 };
+#[cfg(feature = "jit")]
+use loom_runtime::{Cell, StreamEvent};
 use prost::Message;
 
 fn integer64() -> Type {

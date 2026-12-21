@@ -1,6 +1,7 @@
+#[cfg(feature = "jit")]
+use loom_runtime::program::Op;
 use loom_runtime::{
     builder::{self, cast, field, filter, if_then, literal, named, project, values, PlanBuilder},
-    program::Op,
     proto::{
         expression::literal::LiteralType,
         plan_rel,
@@ -305,7 +306,7 @@ fn fixed_record_empty_input_uses_jit_or_reports_unavailable() {
     let projected = PlanBuilder::new().root(projected, names(&["n"]));
     let data = [1_i32, 2].map(|n| n.to_le_bytes()).concat();
 
-    for (plan, expected) in [
+    for (plan, _expected) in [
         (projected, vec![vec![Cell::Int(1)], vec![Cell::Int(2)]]),
         (filtered, vec![vec![Cell::Int(2)]]),
     ] {
@@ -344,7 +345,7 @@ fn fixed_record_empty_input_uses_jit_or_reports_unavailable() {
         #[cfg(feature = "jit")]
         assert_eq!(
             program.run(&nonempty, &RunLimits::default()).unwrap(),
-            expected
+            _expected
         );
         #[cfg(not(feature = "jit"))]
         assert_eq!(
