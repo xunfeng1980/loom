@@ -5,6 +5,10 @@ physical reads and scalar expressions. Physical plans use typed read extensions.
 The current execution model is policy-governed and bounded, with host-owned
 grants and limits on every run.
 
+Quick task 261221-d9h completed on 2026-12-21. [Standalone file decoding](quick/261221-d9h-run-file-bound-decode-plans-and-discover/261221-d9h-SUMMARY.md)
+covers pinned single-file scans, adjacent plan discovery and L2S1 JIT execution
+without DuckDB. See [file distribution](../docs/program-distribution.md#read-a-file-with-its-plan).
+
 Quick task 261221-cwu completed on 2026-12-21. [Specialized execution and packed input](quick/261221-cwu-unify-specialized-execution-policy-and-n/261221-cwu-SUMMARY.md)
 covers shared scalar and decode policy, per-batch and whole-scan budgets,
 and runtime-owned NamedTable binding.
@@ -213,3 +217,4 @@ scalar wire format. Regenerate old artifacts using the [producer guide](../docs/
 | 261221-aob | Converge host policy, JIT dependencies, DuckDB rendering and stream publication | 2026-12-21 | 6081da1, 46e86e3, 6f24912, d62e7b1, 79039c8, 7a5aa75, 6df4107 | [Summary](quick/261221-aob-converge-l2s1-policies-hosts-and-runtime/261221-aob-SUMMARY.md) |
 | 261221-bgr | Separate compiler, runtime and adapters and gate workspace dependencies | 2026-12-21 | 1474060, 916dbc3, 6152159, bedd8ae, e3050d4, dbefee3, 90f71a8a | [Summary](quick/261221-bgr-separate-loom-compiler-runtime-hosts-and/261221-bgr-SUMMARY.md) |
 | 261221-cwu | Enforce specialized execution policy and move packed NamedTable binding into the runtime | 2026-12-21 | 89bef1a, 0146564 | [Summary](quick/261221-cwu-unify-specialized-execution-policy-and-n/261221-cwu-SUMMARY.md) |
+| 261221-d9h | Run verified file-bound scans in the standalone runtime and discover sibling plans | 2026-12-21 | 24c6006, f75af34 | [Summary](quick/261221-d9h-run-file-bound-decode-plans-and-discover/261221-d9h-SUMMARY.md) |

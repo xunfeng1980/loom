@@ -13,6 +13,15 @@
 
 **随数据一起分发解码程序。** 一份 `.substrait` 计划描述如何将原始字节读成表格。Loom 校验计划和输入文件后，DuckDB 就能查询这张表。文件布局变了，只要 Loom 支持所需的操作，更新计划即可，无需重新编译扩展。生产环境使用标准 Substrait 的 [L2S1 子集](docs/substrait.md#l2s1-production-profile)，支持 `NamedTable`、`VirtualTable` 和类型化 `ExtensionTable`。
 
+## 独立读取文件
+
+```sh
+cargo build --release --locked -p loom-runner --features jit
+target/release/loom-runtime read assets/data.parquet
+```
+
+[独立运行时](docs/program-distribution.md#read-a-file-with-its-plan)自动读取相邻计划，核对文件摘要，再通过 LLVM JIT 解码，返回五行 JSON 数据。这条路径支持部分单文件标量列，无需 DuckDB。
+
 ## 在 DuckDB 里查询模型文件
 
 一份 **267 字节**的计划就能让 DuckDB 直接读取 MiniLM 的 SafeTensors 文件。按[示例步骤](docs/duckdb-safetensors.md#run-the-readme-example)生成计划、加载 Loom，就可以查询词表大小和向量维度。

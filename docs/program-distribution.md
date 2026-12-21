@@ -53,6 +53,47 @@ The last command is a test harness. It compares successful results, rejections
 and budgets against frozen expectations. The [platform workflow](../.github/workflows/runtime-portability.yml)
 compares the evidence on ARM64 macOS, ARM64 Linux and x86-64 Linux.
 
+## Read a file with its plan
+
+Ship the original file and a small Substrait plan. The standalone host needs
+LLVM and the supported physical operations. Format producers stay on the
+development machine.
+
+```sh
+runtime=target/release/loom-runtime
+"$runtime" read assets/data.parquet
+"$runtime" inspect assets/data.parquet.substrait
+"$runtime" verify assets/data.parquet.substrait --input assets/data.parquet
+"$runtime" run assets/foozip/foozip.substrait --input assets/foozip/sample.bin
+"$runtime" run assets/foozip/filtered-total.substrait --input assets/foozip/sample.bin
+```
+
+The first command reads the five-row fixture with nulls and UTF-8 text.
+The last two return `[[100],[103],[105],[109]]` and `[[214]]`.
+`read FILE` is shorthand for `run FILE.substrait --input FILE`. It appends the
+suffix to the entire name and never searches another location or generates
+a plan. Use explicit `run` for other names, including
+`FILE.fixed-width.substrait`, or for standard input via `--input -`.
+
+| Plan | Data contract |
+| --- | --- |
+| Portable L2S1 anonymous input | Reusable with matching input layouts. No file digest is implied by a sibling name. |
+| File-bound DecodeScan | A verified integer fold with a size and BLAKE3 pin. Supported relational operations above the fold run in the same JIT plan. |
+| File-bound IndexedScan or FixedWidthScan | One file with plain contiguous scalar spans. Supports I32, I64, F32 and F64, plus nullable fields and UTF-8 for indexed reads, subject to RecordInput limits. |
+
+`inspect` reports the original plan hash and, for a pinned file, the physical
+type URL and `file_binding`. `verify` checks policy, binding shape and JIT support
+without opening the data. Execution checks the actual bytes before decoding.
+The digest detects a different file. Authenticate the plan separately if its
+publisher matters.
+
+File-bound reads are buffered. The default file budget is 64 MiB. The host
+also charges staging against scratch for indexed and fixed-width scans.
+Staging is capped at 64 MiB and 4,194,304 rows. Streaming, snapshot directories,
+list-valued columns such as embedding matrices, binary fields, split values
+and FSST spans are outside this path. Unsupported shapes fail without switching
+to another engine.
+
 ## Stream files and pipes
 
 ```sh

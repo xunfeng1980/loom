@@ -18,6 +18,17 @@ can change the plan without rebuilding the DuckDB extension. The production
 [L2S1 profile](docs/substrait.md#l2s1-production-profile) uses standard
 Substrait `NamedTable`, `VirtualTable` and typed `ExtensionTable` reads.
 
+## Read a file without DuckDB
+
+```sh
+cargo build --release --locked -p loom-runner --features jit
+target/release/loom-runtime read assets/data.parquet
+```
+
+The [standalone runtime](docs/program-distribution.md#read-a-file-with-its-plan)
+finds the adjacent plan, checks the file digest and returns five rows as JSON.
+It needs LLVM and supports a subset of single-file scans with scalar columns.
+
 ## Query a model file in DuckDB
 
 A **267-byte plan** lets DuckDB read token embeddings directly from MiniLM’s

@@ -118,6 +118,27 @@ Rust unit tests, backend differential tests and integration suites exercise
 these mechanisms and their failure behavior. Native lowering, Arrow interop and
 format readers have their own runtime regression coverage.
 
+### File-bound programs
+
+[FileProgram](../crates/loom-runtime/src/file.rs) imports the supported
+[single-file profiles](program-distribution.md#read-a-file-with-its-plan).
+The runner owns path resolution. The runtime retains the original plan hash,
+file size and BLAKE3 digest alongside a private L2S1 program. The strict
+`Program::load` entry point and the worker profile remain unchanged.
+
+DecodeScan uses the verified first and subsequent instructions as DecodeInput.
+A global aggregate with omitted mapping receives an explicit identity mapping.
+The importer checks the full query before conversion and checks the output
+schema again after L2S1 validation. The same full-scan minimum limits used by
+`DecodeProgram` apply even if an aggregate returns one cell.
+
+For a plain indexed or fixed-width read, the importer verifies all ranges,
+then gathers byte spans into row order after checking the supplied file.
+The staging buffer carries hidden null flags and string lengths. Its size
+counts toward scratch in addition to JIT scratch. RecordInput performs scalar
+decoding. CLI inspection reports the original physical profile and the
+lowered program's policy requirements.
+
 ### Specialized JIT calls
 
 The runtime checks the same `HostPolicy` and five `RunLimits` dimensions for

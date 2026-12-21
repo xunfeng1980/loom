@@ -22,6 +22,18 @@ to omit the Lance, SafeTensors and Parquet producers. The standalone
 `loom-runtime` binary is built with `cargo build --release --locked -p loom-runner --features jit`.
 The sensor example has its own `loom-sensor` command.
 
+## Read an adjacent plan
+
+```sh
+target/release/loom read assets/data.parquet
+target/release/loom run assets/foozip/foozip.substrait --input assets/foozip/sample.bin
+```
+
+Both commands also work with `loom-runtime`. [File-bound scans](program-distribution.md#read-a-file-with-its-plan)
+check the supplied data against the declared length and digest. `read` accepts
+the same policy and budget options as `run` and fixes the input to the supplied
+file. The host appends `.substrait` to find the plan.
+
 ## Check a plan before reading input
 
 ```sh
@@ -92,7 +104,7 @@ Unregistered payloads are rejected before execution.
 
 ## Validate a relational adapter plan
 
-`loom run` and `loom inspect` accept the L2S1 runtime profile. For the separate
+`loom run` and `loom inspect` accept L2S1 and supported file-bound scans. For the separate
 DuckDB relational-plan adapter, offline stages remain available:
 
 ```sh
