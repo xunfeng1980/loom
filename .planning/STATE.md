@@ -5,6 +5,9 @@ physical reads and scalar expressions. Physical plans use typed read extensions.
 The current execution model is policy-governed and bounded, with host-owned
 grants and limits on every run.
 
+Quick task 261221-fyr completed on 2026-12-21. [SQL OS](quick/261221-fyr-sql-os-demo-on-unchanged-transition-runt/261221-fyr-SUMMARY.md)
+runs process scheduling and memory ownership in one plan on the unchanged transition runtime.
+
 Quick task 261221-foa completed on 2026-12-21. [Standalone demo runs](quick/261221-foa-standalone-qwen-and-binary-tcp-via-loom-/261221-foa-SUMMARY.md)
 cover Qwen text generation and binary TCP replay without DuckDB or Python.
 
@@ -256,6 +259,7 @@ scalar wire format. Regenerate old artifacts using the [producer guide](../docs/
 | 261221-dut | Extend numeric SQL functions and check a Qwen3.5 projection | 2026-12-21 | 99bc02e, 22d2343 | [Summary](quick/261221-dut-multi-argument-numeric-loom-udfs-for-duc/261221-dut-SUMMARY.md) |
 | 261221-e58 | Generate text using DuckDB and Loom SQL with Qwen3.5-0.8B | 2026-12-21 | 486876d, 584ff2f | [Summary](quick/261221-e58-full-text-generation-demo-for-qwen3-5-0-/261221-e58-SUMMARY.md) |
 | 261221-ed2 | Run Qwen3.5 matrix projections and attention on verified LLVM kernels | 2026-12-21 | a24e026, cadfc07, 8c62714 | [Summary](quick/261221-ed2-verified-l2s1-matrix-and-attention-jit-f/261221-ed2-SUMMARY.md) |
+| 261221-fyr | Simulate a kernel in SQL | 2026-12-21 | d854892, 4e38763, 1b450f0 | [Summary](quick/261221-fyr-sql-os-demo-on-unchanged-transition-runt/261221-fyr-SUMMARY.md) |
 | 261221-foa | Run Qwen and TCP via the CLI | 2026-12-21 | aa8e998, 412de22, cfe2f00 | [Summary](quick/261221-foa-standalone-qwen-and-binary-tcp-via-loom-/261221-foa-SUMMARY.md) |
 | 261221-fas | Execute bounded state transitions with action grants | 2026-12-21 | 0323104, f4f6076, 33a9bfc, c50b2ef | [Summary](quick/261221-fas-verified-state-transitions-and-bounded-a/261221-fas-SUMMARY.md) |
 | 261221-f5i | Run live TCP protocol rules through Loom SQL | 2026-12-21 | 4ae7e37, c929417 | [Summary](quick/261221-f5i-run-live-tcp-decisions-through-loom-jit/261221-f5i-SUMMARY.md) |
