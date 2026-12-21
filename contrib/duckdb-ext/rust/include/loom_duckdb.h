@@ -39,6 +39,8 @@ typedef struct LoomHttp LoomHttp;
 
 typedef struct LoomIndex LoomIndex;
 
+typedef struct LoomTensor LoomTensor;
+
 typedef struct LoomUdfJitHandle LoomUdfJitHandle;
 
 typedef struct LoomSqlResult {
@@ -381,6 +383,31 @@ int32_t loom_plan_compile(const uint8_t *bytes,
                           const char *input,
                           uintptr_t root,
                           char **out);
+
+/**
+ * # Safety
+ * name points to len readable bytes. Close a non-null result once, after all calls.
+ */
+struct LoomTensor *loom_tensor_open(const uint8_t *name, uintptr_t len, bool scalar);
+
+/**
+ * # Safety
+ * h is a live immutable handle. a,b are aligned readable arrays of na,nb
+ * doubles. out is disjoint, aligned and initialized for cap doubles.
+ */
+int32_t loom_tensor_run(const struct LoomTensor *h,
+                        const double *a,
+                        uintptr_t na,
+                        const double *b,
+                        uintptr_t nb,
+                        double *out,
+                        uintptr_t cap);
+
+/**
+ * # Safety
+ * h must be null or a uniquely owned live result of loom_tensor_open.
+ */
+void loom_tensor_close(struct LoomTensor *h);
 
 /**
  * Validate and normalize an ExtendedExpression for the shared L2S1 scalar JIT.

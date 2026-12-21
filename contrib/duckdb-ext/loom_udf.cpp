@@ -232,7 +232,13 @@ LoomSqlBatch BindLoomExpression(const string &expression, idx_t arity, const Log
 #endif
 }
 
+#ifdef LOOM_UDF_JIT
+void RegisterLoomTensors(ExtensionLoader &loader);
+#endif
 void RegisterLoomUdf(ExtensionLoader &loader) {
+#ifdef LOOM_UDF_JIT
+    RegisterLoomTensors(loader);
+#endif
     RegisterLoomSqlUdf(loader);
 #ifdef LOOM_UDF_JIT
     const bind_scalar_function_t bind = BindApply;

@@ -22,4 +22,6 @@ pub mod http;
 pub mod indexed_scan;
 pub mod plan;
 pub mod scan;
+#[cfg(feature = "jit")]
+mod tensor;
 pub mod udf;

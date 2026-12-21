@@ -213,6 +213,32 @@ def check_qwen35_projection():
     print("PASS Qwen3.5-0.8B in_proj_a, 16 outputs, max absolute error", max(errors))
 
 
+def check_tensor_functions():
+    rows, _ = query("""
+        SELECT loom_matvec([1,2,3,4,5,6],[2,-1,3]);
+        SELECT count(*) FROM range(10003) r(i) WHERE i%5<>0 AND
+            loom_matvec([i,1,2,i],[2,3]) IS DISTINCT FROM [i*2+3,4+i*3]::DOUBLE[];
+        SELECT loom_conv([1,2,3,4],[0]), loom_swiglu([0,0],[1,2]);
+        SELECT list_sum(loom_rope(repeat([0.0],256),repeat([0.0],257))),
+               list_sum(loom_rms([0,0],[1,1]));
+        SELECT list_sum(loom_attention(repeat([0.0],512),
+               list_concat(repeat([0.0],256),repeat([2.0],256))));
+        SELECT len(loom_delta(repeat([0.0],644), repeat([0.0],257)));
+    """)
+    assert rows == ['"[9.0, 21.0]"', "0", '0.0,"[0.0, 0.0]"',
+                    "0.0,0.0", "256.0", "385"], rows
+    for expr, reason in [
+        ("loom_matvec([1,2],[1,2,3])", "tensor shape"),
+        ("loom_matvec([1,NULL],[1,2])", "NULL tensor element"),
+        ("loom_matvec(NULL::DOUBLE[],[1])", "non-null lists"),
+        ("loom_matvec(['NaN'::DOUBLE],[1])", "invalid numeric input"),
+        ("loom_attention(repeat([0.0],512),repeat([0.0],513))", "tensor shape"),
+        ("loom_conv([0,1,2,3],[]::DOUBLE[])", "tensor length"),
+    ]:
+        query(f"SELECT {expr};", reason)
+    print("PASS L2S1 tensor JIT, multi-row tiles, filtered chunks and rejected inputs")
+
+
 def check_numeric_definition(jit):
     affine = "CREATE FUNCTION affine(x FLOAT, w FLOAT, b FLOAT) AS x*w+b USING LOOM;"
     if not jit:
@@ -492,6 +518,7 @@ if __name__ == "__main__":
         generate_cases(fixtures)
         check_sql_definition(args.jit)
         if args.jit:
+            check_tensor_functions()
             if args.qwen35:
                 check_qwen35_projection()
             check(args.bench, "loom_apply", fixtures)
