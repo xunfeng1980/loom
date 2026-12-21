@@ -7,7 +7,6 @@ description = "SQL and Kaitai Struct producers for L2S1"
 
 [dependencies]
 anyhow = "1"
-loom-jit = { path = "../../crates/loom-jit" }
 loom-substrait-scan = { path = "../../crates/loom-substrait-scan" }
 prost = "0.14"
 sqlparser = { version = "=0.61.0", default-features = false, features = ["std"], optional = true }
@@ -20,12 +19,16 @@ path = "src/main.rs"
 required-features = ["frontend"]
 
 [features]
-duckdb-native = ["loom-jit/duckdb-native"]
 default = ["frontend"]
 frontend = ["dep:sqlparser", "dep:yaml-rust2"]
-duckdb = ["loom-jit/duckdb"]
+# Opt-in integration tests. The producer never links execution backends.
+duckdb = []
+duckdb-native = []
 jit = ["loom-jit/jit", "substrait-l2core/jit"]
 
 [dev-dependencies]
+loom-jit = { path = "../../crates/loom-jit" }
+loom-duckdb-plan = { path = "../duckdb-ext/plan" }
+libloading = "0.8"
 serde_json = { workspace = true, features = ["float_roundtrip"] }
 substrait-l2core = { path = "../../crates/substrait-l2core" }

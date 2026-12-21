@@ -13,11 +13,11 @@ pub use decode::DecodeKernel;
 pub(crate) use engine::preflight_fixed_sum;
 #[doc(hidden)]
 pub use stream::DirectStream;
-#[cfg(all(test, feature = "duckdb-native"))]
+#[cfg(test)]
 mod vectors;
 use crate::{
     value::{argument, index},
-    Backend, Cell, Execution, Limits, Query,
+    Cell, Execution, Limits, Query,
 };
 use anyhow::{bail, ensure, Context, Result};
 use emit::{Emitter, Slot, SlotType};
@@ -1607,7 +1607,6 @@ fn finish_with_rows(
     };
     Ok(Execution {
         rows,
-        backend: Backend::Jit,
         cache_hit: Some(hit),
     })
 }
@@ -1650,7 +1649,7 @@ mod tests {
                 .sum();
             let data = [7i32.to_le_bytes().as_slice(), &vec![1; stride * 2]].concat();
             let query = Query::from_checked(query.checked.clone(), Some(&decoder), Some(&data));
-            assert_eq!(query.run(Backend::Jit, &Limits::default())?.rows.len(), 3);
+            assert_eq!(query.run(&Limits::default())?.rows.len(), 3);
         }
         Ok(())
     }

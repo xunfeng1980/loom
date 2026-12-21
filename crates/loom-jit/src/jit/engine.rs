@@ -417,7 +417,6 @@ overflow:
         );
         Ok(Execution {
             rows: vec![row],
-            backend: Backend::Jit,
             cache_hit: Some(hit),
         })
     }

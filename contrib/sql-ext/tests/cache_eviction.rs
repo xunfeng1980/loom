@@ -1,14 +1,16 @@
 #![cfg(all(feature = "frontend", feature = "jit"))]
 // LRU order is process-wide. Use a separate test executable so no query
 // in a parallel integration test inserts entries between these calls.
-use loom_sql::{compile, Backend, Limits};
+mod support;
+use loom_jit::Limits;
+use support::compile;
 
 #[test]
 fn bounded_native_cache_evicts_oldest_entry() {
     let hit = |n| {
         compile(&format!("SELECT {n}"), None)
             .unwrap()
-            .run(Backend::Jit, &Limits::default())
+            .run(&Limits::default())
             .unwrap()
             .cache_hit
     };

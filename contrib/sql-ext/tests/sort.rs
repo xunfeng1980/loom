@@ -1,7 +1,8 @@
 #![cfg(all(feature = "frontend", feature = "jit"))]
 
 use anyhow::{ensure, Result};
-use loom_sql::{compile, Backend, Execution, Limits, Query};
+mod support;
+use loom_jit::{Execution, Limits, Query};
 use prost::Message;
 use serde_json::{json, Value as Json};
 use substrait_prost::{
@@ -10,9 +11,10 @@ use substrait_prost::{
     rel::RelType as R,
     Expression, Plan, Rel,
 };
+use support::compile;
 
 fn run_jit(q: &Query, limits: &Limits) -> Result<Execution> {
-    q.run(Backend::Jit, limits)
+    q.run(limits)
 }
 
 fn rows(execution: &Execution) -> Json {

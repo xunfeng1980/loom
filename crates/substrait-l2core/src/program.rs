@@ -3,9 +3,9 @@ use crate::{
     Error, Result, Stage,
 };
 use loom_ir_core::execution::StaticBounds;
-#[cfg(feature = "jit")]
-use loom_jit::{Backend as EngineBackend, DirectKernel, DirectStream, Query};
 use loom_jit::{Cell, Limits};
+#[cfg(feature = "jit")]
+use loom_jit::{DirectKernel, DirectStream, Query};
 pub use loom_jit::{StreamEnd, StreamOptions};
 use loom_substrait_scan::{
     program::{self, Op},
@@ -36,27 +36,6 @@ pub enum Backend {
     Interpreter,
     Jit,
     Auto,
-}
-
-impl Backend {
-    #[cfg(feature = "jit")]
-    fn engine(self) -> EngineBackend {
-        match self {
-            Self::Interpreter => EngineBackend::Interpreter,
-            Self::Jit => EngineBackend::Jit,
-            Self::Auto => EngineBackend::Auto,
-        }
-    }
-
-    #[cfg(feature = "jit")]
-    fn from_engine(backend: EngineBackend) -> Self {
-        match backend {
-            EngineBackend::Interpreter => Self::Interpreter,
-            EngineBackend::Jit => Self::Jit,
-            EngineBackend::Auto => Self::Auto,
-            _ => unreachable!("L2S1 does not select external database backends"),
-        }
-    }
 }
 
 #[derive(Debug)]
@@ -1209,11 +1188,11 @@ impl BoundProgram<'_> {
                 .query(input)
                 .with_kernel(self.kernel.get().expect("preflighted kernel").as_ref());
             let execution = query
-                .run(backend.engine(), &limits.engine())
+                .run(&limits.engine())
                 .map_err(|error| execution_error(&format!("{error:#}")))?;
             Ok(Execution {
                 rows: execution.rows,
-                backend: Backend::from_engine(execution.backend),
+                backend: Backend::Jit,
                 cache_hit: execution.cache_hit,
             })
         }
@@ -1374,11 +1353,11 @@ impl IndexedWindowSession<'_> {
                     .expect("preflighted Indexed kernel")
                     .as_ref(),
             )
-            .run(EngineBackend::Jit, &self.remaining.engine())
+            .run(&self.remaining.engine())
             .map_err(|error| execution_error(&format!("{error:#}")))?;
         let execution = Execution {
             rows: execution.rows,
-            backend: Backend::from_engine(execution.backend),
+            backend: Backend::Jit,
             cache_hit: execution.cache_hit,
         };
         let usage = self
@@ -1406,7 +1385,7 @@ fn stream_event(event: loom_jit::StreamEvent) -> StreamEvent {
             last: window.last,
             execution: Execution {
                 rows: window.execution.rows,
-                backend: Backend::from_engine(window.execution.backend),
+                backend: Backend::Jit,
                 cache_hit: window.execution.cache_hit,
             },
         }),
