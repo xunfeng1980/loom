@@ -1,5 +1,5 @@
-//! DuckDB scalar UDFs accept Substrait ExtendedExpression protobufs only as
-//! producer input. The FFI boundary normalizes them to an L2S1 Plan for the
+//! DuckDB scalar UDFs accept ExtendedExpression files or checked SQL expressions.
+//! The adapter normalizes both to an L2S1 Plan for the
 //! shared scalar JIT; host-owned scalar buffers cross the C ABI.
 #[cfg(feature = "jit")]
 use loom_runtime::{HostPolicy, ScalarProgram};
@@ -26,12 +26,32 @@ pub struct LoomUdfJitHandle {
 #[cfg(feature = "jit")]
 #[no_mangle]
 pub unsafe extern "C" fn loom_udf_jit_load(bytes: *const u8, len: usize) -> *mut LoomUdfJitHandle {
+    unsafe { load(bytes, len, substrait::normalize) }
+}
+
+/// Compile a private, bounded DuckDB expression for CREATE FUNCTION USING LOOM.
+///
+/// # Safety
+/// Supply len readable bytes. Release a successful result exactly once with
+/// loom_udf_jit_close after all calls have finished.
+#[cfg(feature = "jit")]
+#[no_mangle]
+pub unsafe extern "C" fn loom_udf_sql_load(bytes: *const u8, len: usize) -> *mut LoomUdfJitHandle {
+    unsafe { load(bytes, len, substrait::from_duckdb) }
+}
+
+#[cfg(feature = "jit")]
+unsafe fn load(
+    bytes: *const u8,
+    len: usize,
+    normalize: fn(&[u8]) -> Option<Vec<u8>>,
+) -> *mut LoomUdfJitHandle {
     if bytes.is_null() || len == 0 || len > LOOM_UDF_MAX_BYTES {
         return std::ptr::null_mut();
     }
     let input = unsafe { std::slice::from_raw_parts(bytes, len) };
     catch_unwind(AssertUnwindSafe(|| {
-        let plan = substrait::normalize(input)?;
+        let plan = normalize(input)?;
         let policy = HostPolicy::only(&["arithmetic", "compare"]).ok()?;
         let program = ScalarProgram::load_authorized(&plan, &policy).ok()?;
         Some(Box::into_raw(Box::new(LoomUdfJitHandle { program })))

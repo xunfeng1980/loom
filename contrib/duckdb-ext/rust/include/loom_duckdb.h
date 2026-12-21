@@ -390,6 +390,15 @@ int32_t loom_plan_compile(const uint8_t *bytes,
 struct LoomUdfJitHandle *loom_udf_jit_load(const uint8_t *bytes, uintptr_t len);
 
 /**
+ * Compile a private, bounded DuckDB expression for CREATE FUNCTION USING LOOM.
+ *
+ * # Safety
+ * Supply len readable bytes. Release a successful result exactly once with
+ * loom_udf_jit_close after all calls have finished.
+ */
+struct LoomUdfJitHandle *loom_udf_sql_load(const uint8_t *bytes, uintptr_t len);
+
+/**
  * Execute a contiguous non-null BIGINT run through the shared L2S1 JIT.
  * Returns 0 on success, 1 on checked BIGINT overflow, and 2 on any other error.
  *

@@ -1,7 +1,7 @@
 // loom_apply and loom_apply_jit are aliases for the LOOM_L2S1_JIT scalar backend.
 // File I/O and ExtendedExpression normalization stay outside vector execution.
 #include "duckdb.hpp"
-#include "loom_service.hpp"
+#include "loom_udf_sql.hpp"
 #include <algorithm>
 extern "C" {
 #include "loom_duckdb.h"
@@ -12,9 +12,14 @@ namespace {
 #ifdef LOOM_UDF_JIT
 class LoomUdfJit {
 public:
-    explicit LoomUdfJit(const string &bytes)
-        : handle(loom_udf_jit_load(reinterpret_cast<const uint8_t *>(bytes.data()), bytes.size())) {
+    enum class Source { FILE_EXPRESSION, SQL };
+    explicit LoomUdfJit(const string &bytes, Source source = Source::FILE_EXPRESSION)
+        : handle((source == Source::SQL ? loom_udf_sql_load : loom_udf_jit_load)(
+              reinterpret_cast<const uint8_t *>(bytes.data()), bytes.size())) {
         if (!handle) {
+            if (source == Source::SQL) {
+                throw BinderException("USING LOOM rejected expression: expected up to 16 input-dependent BIGINT operations");
+            }
             throw BinderException("loom_apply[LOOM_L2S1_JIT] rejected IR: expected a Substrait 0.110.0 BIGINT ExtendedExpression");
         }
     }
@@ -146,7 +151,20 @@ LoomBatch BindLoomBatch(ClientContext &context, const string &path) {
 #endif
 }
 
+LoomBatch BindLoomExpression(const string &expression) {
+#ifdef LOOM_UDF_JIT
+    auto plan = make_shared_ptr<const LoomUdfJit>(expression, LoomUdfJit::Source::SQL);
+    return [plan](Vector &input, Vector &output, idx_t count) {
+        Apply(*plan, input, output, count);
+    };
+#else
+    (void)expression;
+    throw BinderException("backend_unavailable: USING LOOM requires LOOM_UDF_JIT=ON");
+#endif
+}
+
 void RegisterLoomUdf(ExtensionLoader &loader) {
+    RegisterLoomSqlUdf(loader);
 #ifdef LOOM_UDF_JIT
     const bind_scalar_function_t bind = BindApply;
 #else

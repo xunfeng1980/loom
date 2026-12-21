@@ -15,6 +15,8 @@ use substrait_prost::{
 
 mod decimal;
 mod expr;
+#[cfg(feature = "jit")]
+pub(crate) use expr::{Expr, ExprOp};
 mod relation;
 #[cfg(test)]
 mod tests;
@@ -29,7 +31,7 @@ type Result<T> = std::result::Result<T, &'static CStr>;
 // By default serde also accepts positional arrays for structs and tagged
 // variants. Require named fields across this bridge so a missing or reordered
 // key can never be interpreted as an unrelated attribute.
-struct Object<T>(T);
+pub(crate) struct Object<T>(pub(crate) T);
 
 impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
     fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {

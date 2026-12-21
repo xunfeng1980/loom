@@ -1,0 +1,170 @@
+// The parser hook runs only after DuckDB rejects the original statement.
+// DuckDB parses the ordinary CREATE FUNCTION prefix, including its expression.
+#include "loom_udf_sql.hpp"
+#include "duckdb/catalog/catalog_entry/duck_schema_entry.hpp"
+#include "duckdb/catalog/catalog_entry/scalar_function_catalog_entry.hpp"
+#include "duckdb/function/scalar_macro_function.hpp"
+#include "duckdb/parser/expression/columnref_expression.hpp"
+#include "duckdb/parser/expression/function_expression.hpp"
+#include "duckdb/parser/parsed_data/create_macro_info.hpp"
+#include "duckdb/parser/parsed_data/create_scalar_function_info.hpp"
+#include "duckdb/parser/parser.hpp"
+#include "duckdb/parser/parser_extension.hpp"
+#include "duckdb/parser/statement/create_statement.hpp"
+extern "C" {
+#include "loom_duckdb.h"
+}
+
+using namespace duckdb;
+
+namespace {
+struct Definition : ParserExtensionParseData {
+    string sql, name, expression;
+    unique_ptr<ParserExtensionParseData> Copy() const override {
+        return make_uniq<Definition>(*this);
+    }
+    string ToString() const override { return sql; }
+};
+
+// Use the existing private DuckDB expression bridge. The only strings copied
+// into JSON are allowlisted operation names and decimal integer literals.
+string Translate(const ParsedExpression &e, const string &argument, idx_t depth = 0) {
+    if (depth > 16 || e.HasAlias()) throw ParserException("USING LOOM: excessive depth or alias");
+    if (e.GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+        auto &names = e.Cast<ColumnRefExpression>().column_names;
+        if (names.size() == 1 && StringUtil::CIEquals(names[0], argument)) {
+            return R"({"op":"col","index":0})";
+        }
+    } else if (e.GetExpressionClass() == ExpressionClass::CONSTANT) {
+        auto &v = e.Cast<ConstantExpression>().value;
+        if (!v.IsNull() && (v.type() == LogicalType::INTEGER || v.type() == LogicalType::BIGINT)) {
+            return R"({"op":"lit","ty":"BIGINT","value":")" + std::to_string(v.GetValue<int64_t>()) + "\"}";
+        }
+    } else if (e.GetExpressionClass() == ExpressionClass::FUNCTION) {
+        auto &fn = e.Cast<FunctionExpression>();
+        auto &op = fn.function_name;
+        if (fn.schema.empty() && fn.catalog.empty() && fn.children.size() == 2 && !fn.filter &&
+            !fn.distinct && !fn.export_state && (!fn.order_bys || fn.order_bys->orders.empty()) &&
+            (op == "+" || op == "-" || op == "*" || op == "least" || op == "greatest")) {
+            return R"({"op":"call","ty":"BIGINT","name":")" + op + R"(","args":[)" +
+                   Translate(*fn.children[0], argument, depth + 1) + "," +
+                   Translate(*fn.children[1], argument, depth + 1) + "]}";
+        }
+    }
+    throw ParserException("USING LOOM expects the argument, integers, +, -, *, least or greatest");
+}
+
+ParserExtensionParseResult Parse(ParserExtensionInfo *, const string &sql) {
+    if (sql.size() > LOOM_SQL_MAX_BYTES || sql.find('\0') != string::npos) return {};
+    auto tokens = Parser::Tokenize(sql);
+    auto word = [&](idx_t i) {
+        auto end = i + 1 < tokens.size() ? tokens[i + 1].start : sql.size();
+        auto text = sql.substr(tokens[i].start, end - tokens[i].start);
+        StringUtil::Trim(text);
+        return StringUtil::Lower(text);
+    };
+    auto n = tokens.size();
+    if (n && word(n - 1) == ";") --n;
+    if (n < 5 || word(n - 2) != "using" || word(n - 1) != "loom") return {};
+    idx_t first = 0;
+    while (first < n && tokens[first].type == SimplifiedTokenType::SIMPLIFIED_TOKEN_COMMENT) ++first;
+    if (first + 2 >= n || word(first) != "create" || word(first + 1) != "function") return {};
+
+    ParserOptions options;
+    options.extensions = nullptr;
+    options.max_expression_depth = 64;
+    Parser parser(options);
+    parser.ParseQuery(sql.substr(0, tokens[n - 2].start));
+    if (parser.statements.size() != 1 || parser.statements[0]->type != StatementType::CREATE_STATEMENT) return {};
+    auto &info = *parser.statements[0]->Cast<CreateStatement>().info;
+    if (info.type != CatalogType::MACRO_ENTRY) return {};
+    auto &create = info.Cast<CreateMacroInfo>();
+    if (!create.schema.empty() || !create.catalog.empty() || create.macros.size() != 1 ||
+        create.on_conflict != OnCreateConflict::ERROR_ON_CONFLICT || create.name.empty()) {
+        throw ParserException("USING LOOM requires one unqualified function name");
+    }
+    auto &macro = create.macros[0]->Cast<ScalarMacroFunction>();
+    // Parameter types are still UNBOUND in DuckDB's parser. Accept only
+    // the built-in BIGINT spelling, without resolving user-defined types.
+    if (macro.parameters.size() != 1 || macro.types.size() != 1 || !StringUtil::CIEquals(macro.types[0].ToString(), "BIGINT") ||
+        !macro.default_parameters.empty()) {
+        throw ParserException("USING LOOM requires one BIGINT argument");
+    }
+    auto &arg = macro.parameters[0]->Cast<ColumnRefExpression>().column_names;
+    if (arg.size() != 1) throw ParserException("USING LOOM requires a named argument");
+    auto data = make_uniq<Definition>();
+    data->name = create.name;
+    data->sql = sql;
+    data->expression = Translate(*macro.expression, arg[0]);
+    return ParserExtensionParseResult(std::move(data));
+}
+
+struct CreateData : TableFunctionData {
+    string name;
+    LoomBatch batch;
+};
+struct Invocation : GlobalTableFunctionState {
+    bool done = false;
+};
+
+unique_ptr<FunctionData> Bind(ClientContext &, TableFunctionBindInput &input,
+                              vector<LogicalType> &types, vector<string> &names) {
+    auto data = make_uniq<CreateData>();
+    data->name = StringValue::Get(input.inputs[0]);
+    data->batch = BindLoomExpression(StringValue::Get(input.inputs[1]));
+    types = {LogicalType::VARCHAR, LogicalType::VARCHAR};
+    names = {"function_name", "backend"};
+    return data;
+}
+
+// Publish only during execution, in the calling connection's temporary catalog.
+void Execute(ClientContext &context, TableFunctionInput &input, DataChunk &out) {
+    auto &state = input.global_state->Cast<Invocation>();
+    if (state.done) return;
+    state.done = true;
+    auto &data = input.bind_data->Cast<CreateData>();
+    if (Catalog::GetEntry(context, INVALID_CATALOG, INVALID_SCHEMA,
+                          EntryLookupInfo(CatalogType::SCALAR_FUNCTION_ENTRY, data.name),
+                          OnEntryNotFound::RETURN_NULL)) {
+        throw CatalogException("USING LOOM function %s already exists", data.name);
+    }
+    ScalarFunction function(data.name, {LogicalType::BIGINT}, LogicalType::BIGINT,
+        [batch = data.batch](DataChunk &args, ExpressionState &, Vector &result) {
+            batch(args.data[0], result, args.size());
+        });
+    function.SetFallible();
+    CreateScalarFunctionInfo info(std::move(function));
+    info.temporary = true;
+    info.internal = false;
+    info.schema = DEFAULT_SCHEMA;
+    // DuckDB 1.5.3 FunctionEntry copies internal but skips temporary.
+    // Set the flag on the entry before inserting into the temp catalog.
+    auto &catalog = Catalog::GetCatalog(context, TEMP_CATALOG);
+    auto &schema = catalog.GetSchema(context, DEFAULT_SCHEMA).Cast<DuckSchemaEntry>();
+    auto entry = make_uniq<ScalarFunctionCatalogEntry>(catalog, schema, info);
+    entry->temporary = true;
+    schema.AddEntry(catalog.GetCatalogTransaction(context), std::move(entry), OnCreateConflict::ERROR_ON_CONFLICT);
+    out.SetValue(0, 0, Value(data.name));
+    out.SetValue(1, 0, Value("LOOM_L2S1_JIT"));
+    out.SetCardinality(1);
+}
+
+ParserExtensionPlanResult Plan(ParserExtensionInfo *, ClientContext &, unique_ptr<ParserExtensionParseData> data) {
+    auto &def = static_cast<Definition &>(*data);
+    ParserExtensionPlanResult result;
+    result.function = TableFunction("loom_create_function", {LogicalType::VARCHAR, LogicalType::VARCHAR},
+        Execute, Bind, [](ClientContext &, TableFunctionInitInput &) -> unique_ptr<GlobalTableFunctionState> {
+            return make_uniq<Invocation>();
+        });
+    result.parameters = {Value(def.name), Value(def.expression)};
+    result.return_type = StatementReturnType::QUERY_RESULT;
+    return result;
+}
+} // namespace
+
+void RegisterLoomSqlUdf(ExtensionLoader &loader) {
+    ParserExtension extension;
+    extension.parse_function = Parse;
+    extension.plan_function = Plan;
+    ParserExtension::Register(DBConfig::GetConfig(loader.GetDatabaseInstance()), std::move(extension));
+}

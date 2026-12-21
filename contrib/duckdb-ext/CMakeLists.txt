@@ -68,6 +68,7 @@ add_library(loom_loadable_extension SHARED
     "${CMAKE_SOURCE_DIR}/audit/bound.cpp"
     "${CMAKE_SOURCE_DIR}/audit/session.cpp"
     "${CMAKE_SOURCE_DIR}/loom_udf.cpp"
+    "${CMAKE_SOURCE_DIR}/loom_udf_sql.cpp"
     "${CMAKE_SOURCE_DIR}/loom_service.cpp"
 )
 option(LOOM_UDF_BENCHMARK "Register the native C++ benchmark controls" OFF)

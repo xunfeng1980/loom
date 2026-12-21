@@ -23,11 +23,11 @@ use substrait_prost::{
 
 mod average;
 
-pub(super) type Expr = Object<ExprOp>;
+pub(crate) type Expr = Object<ExprOp>;
 
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
-pub(super) enum ExprOp {
+pub(crate) enum ExprOp {
     Col {
         index: usize,
     },

@@ -86,6 +86,63 @@ fn required_i64() -> Type {
     }
 }
 
+fn call_expr(
+    builder: &mut PlanBuilder,
+    op: ScalarOp,
+    left: Expression,
+    right: Expression,
+) -> Expression {
+    let (library, signature) = match op {
+        ScalarOp::Add => ("arithmetic", "add:i64_i64"),
+        ScalarOp::Subtract => ("arithmetic", "subtract:i64_i64"),
+        ScalarOp::Multiply => ("arithmetic", "multiply:i64_i64"),
+        ScalarOp::Least => ("comparison", "least:any"),
+        ScalarOp::Greatest => ("comparison", "greatest:any"),
+    };
+    builder.function(library, signature, vec![left, right], required_i64())
+}
+
+// Consume only the DuckDB adapter's private expression bridge. This input
+// never crosses the portable plan boundary and is never evaluated as SQL.
+#[cfg(feature = "jit")]
+pub(super) fn from_duckdb(bytes: &[u8]) -> Option<Vec<u8>> {
+    use crate::audit::{Expr, ExprOp};
+    fn visit(e: &Expr, builder: &mut PlanBuilder, calls: &mut usize) -> Option<(Expression, bool)> {
+        match &e.0 {
+            ExprOp::Col { index: 0 } => Some((builder::field(0), true)),
+            ExprOp::Lit { ty, value } if ty == "BIGINT" => Some((
+                builder::literal(LiteralType::I64(value.parse().ok()?)),
+                false,
+            )),
+            ExprOp::Call { name, ty, args } if ty == "BIGINT" && *calls < LOOM_UDF_MAX_OPS => {
+                let op = match name.as_str() {
+                    "+" => ScalarOp::Add,
+                    "-" => ScalarOp::Subtract,
+                    "*" => ScalarOp::Multiply,
+                    "least" => ScalarOp::Least,
+                    "greatest" => ScalarOp::Greatest,
+                    _ => return None,
+                };
+                *calls += 1;
+                let [left, right] = args.as_slice() else {
+                    return None;
+                };
+                let (left, a) = visit(left, builder, calls)?;
+                let (right, b) = visit(right, builder, calls)?;
+                (a || b).then(|| (call_expr(builder, op, left, right), true))
+            }
+            _ => None,
+        }
+    }
+    let mut builder = PlanBuilder::new();
+    let root = serde_json::from_slice(bytes).ok()?;
+    let (expression, depends) = visit(&root, &mut builder, &mut 0)?;
+    if !depends {
+        return None;
+    }
+    finish(builder, expression, "x".into(), vec!["result".into()])
+}
+
 fn normalize_expression(
     expression: &Expression,
     functions: &HashMap<u32, ScalarOp>,
@@ -133,17 +190,7 @@ fn normalize_expression(
             if *operations > LOOM_UDF_MAX_OPS {
                 return None;
             }
-            let (library, signature) = match op {
-                ScalarOp::Add => ("arithmetic", "add:i64_i64"),
-                ScalarOp::Subtract => ("arithmetic", "subtract:i64_i64"),
-                ScalarOp::Multiply => ("arithmetic", "multiply:i64_i64"),
-                ScalarOp::Least => ("comparison", "least:any"),
-                ScalarOp::Greatest => ("comparison", "greatest:any"),
-            };
-            Some((
-                builder.function(library, signature, vec![left, right], required_i64()),
-                true,
-            ))
+            Some((call_expr(builder, op, left, right), true))
         }
         _ => None,
     }
@@ -198,10 +245,24 @@ pub(super) fn normalize(bytes: &[u8]) -> Option<Vec<u8>> {
     if !depends_on_input {
         return None;
     }
-    let schema = builder::schema(vec![schema.names.first()?.clone()], vec![required_i64()]);
+    finish(
+        builder,
+        expression,
+        schema.names.first()?.clone(),
+        projection.output_names.clone(),
+    )
+}
+
+fn finish(
+    builder: PlanBuilder,
+    expression: Expression,
+    input: String,
+    outputs: Vec<String>,
+) -> Option<Vec<u8>> {
+    let schema = builder::schema(vec![input], vec![required_i64()]);
     let values = builder::values(schema, vec![vec![builder::literal(LiteralType::I64(0))]]);
     let project = builder::project(values, vec![expression]).ok()?;
-    let plan = builder.root(project, projection.output_names.clone());
+    let plan = builder.root(project, outputs);
     let bytes = plan.encode_to_vec();
     (bytes.len() <= MAX_PLAN_BYTES).then_some(bytes)
 }
@@ -505,6 +566,36 @@ mod tests {
             assert!(bytes.len() < LOOM_UDF_MAX_BYTES);
             assert_eq!(normalize(&bytes).is_some(), count <= LOOM_UDF_MAX_OPS);
         }
+    }
+
+    #[cfg(feature = "jit")]
+    #[test]
+    fn duckdb_arguments_and_expression_budget_are_checked_again_at_the_bridge() {
+        use serde_json::json;
+        let x = json!({"op":"col","index":0});
+        let one = json!({"op":"lit","ty":"BIGINT","value":"1"});
+        let add = |a, b| json!({"op":"call","ty":"BIGINT","name":"+","args":[a,b]});
+        let lower = |e: serde_json::Value| from_duckdb(&serde_json::to_vec(&e).unwrap());
+        for bad in [
+            json!({"op":"col","index":1}),
+            json!({"op":"col","index":0,"extra":true}),
+            json!({"op":"call","ty":"BIGINT","name":"/","args":[x,one]}),
+            add(one.clone(), one.clone()),
+            add(
+                x.clone(),
+                json!({"op":"lit","ty":"BIGINT","value":"9223372036854775808"}),
+            ),
+        ] {
+            assert!(lower(bad).is_none());
+        }
+        let mut tree = x.clone();
+        for _ in 0..4 {
+            tree = add(tree.clone(), tree);
+        }
+        let at_limit = add(tree, one.clone());
+        let plan = lower(at_limit.clone()).unwrap();
+        assert!(loom_runtime::Program::load(&plan).is_ok());
+        assert!(lower(add(at_limit, one)).is_none());
     }
 
     #[test]

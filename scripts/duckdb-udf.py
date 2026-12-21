@@ -186,6 +186,47 @@ def check_alias_differential():
     print("PASS loom_apply and loom_apply_jit execute identically through LOOM_L2S1_JIT")
 
 
+def check_sql_definition(jit):
+    create = f"CREATE FUNCTION score(x BIGINT) AS {SQL['clip']} USING LOOM;"
+    if not jit:
+        query(create, "backend_unavailable")
+        return
+    rows, _ = query(f"""
+        SET threads=4;
+        SET enable_external_access=false;
+        BEGIN;
+        {create}
+        SELECT score(3);
+        ROLLBACK;
+        SELECT count(*) FROM duckdb_functions() WHERE function_name='score';
+        {create}
+        CREATE FUNCTION bonus(v BIGINT) AS v * v - 5 USING LOOM;
+        SELECT function_type, database_name, return_type
+        FROM duckdb_functions() WHERE function_name='score';
+        SELECT score(-5), score(3), score(100), score(NULL::BIGINT) IS NULL, bonus(5);
+        WITH vals AS (SELECT i, CASE WHEN i%11<>0 THEN i%201-100 END AS x
+                      FROM range(500003) t(i))
+        SELECT count(*) FROM vals WHERE i%5<>0 AND
+            (score(x) IS DISTINCT FROM CASE WHEN x IS NOT NULL THEN {SQL['clip']} END
+             OR bonus(x) IS DISTINCT FROM x*x-5);
+    """)
+    registered = "score,LOOM_L2S1_JIT"
+    assert rows == [registered, "16", "0", registered, "bonus,LOOM_L2S1_JIT",
+                    "scalar,temp,BIGINT", "0,16,100,true,20", "0"], rows
+    query(create + "\n" + create, "already exists")
+    query(create + "\nSELECT score(9223372036854775807);", "BIGINT overflow")
+    query("CREATE FUNCTION abs(x BIGINT) AS x USING LOOM;", "already exists")
+    for signature, body in [
+        ("x INTEGER", "x+1"), ("x BIGINT, y BIGINT", "x+y"),
+        ("x BIGINT", "x/2"), ("x BIGINT", "x + y"),
+        ("x BIGINT", "(SELECT 1)"), ("x BIGINT", "random()"),
+        ("x BIGINT", "7"), ("x BIGINT", "x" + "+1"*17),
+    ]:
+        query(f"CREATE FUNCTION bad({signature}) AS {body} USING LOOM;", "USING LOOM")
+    query("SELECT score(1);", "does not exist")
+    print("PASS SQL-defined JIT scalars, isolation, rollback, NULLs, overflow and rejection")
+
+
 def check_jit_cache(fixtures, function):
     commands = [
         f"PREPARE pinned AS SELECT sum({function}('assets/udf/double.substrait',i)) FROM range(10) t(i);",
@@ -362,6 +403,7 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as directory:
         fixtures = Path(directory)
         generate_cases(fixtures)
+        check_sql_definition(args.jit)
         if args.jit:
             check(args.bench, "loom_apply", fixtures)
             check(args.bench, "loom_apply_jit", fixtures)
