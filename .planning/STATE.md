@@ -5,6 +5,10 @@ physical reads and scalar expressions. Physical plans use typed read extensions.
 The current execution model is policy-governed and bounded, with host-owned
 grants and limits on every run.
 
+Quick task 261221-e58 completed on 2026-12-21. [Qwen3.5-0.8B generation](quick/261221-e58-full-text-generation-demo-for-qwen3-5-0-/261221-e58-SUMMARY.md)
+covers SQL tokenization, all 24 text blocks and greedy decoding in DuckDB with
+Loom scalar JIT functions. See the [demo](../scripts/qwen35/README.md).
+
 Quick task 261221-dut completed on 2026-12-21. [Multi-argument SQL scalars](quick/261221-dut-multi-argument-numeric-loom-udfs-for-duc/261221-dut-SUMMARY.md)
 covers numeric arguments and the first RMSNorm and in_proj_a projection of
 [Qwen3.5-0.8B](../scripts/duckdb-qwen35.sql).
@@ -228,3 +232,4 @@ scalar wire format. Regenerate old artifacts using the [producer guide](../docs/
 | 261221-d9h | Run verified file-bound scans in the standalone runtime and discover sibling plans | 2026-12-21 | 24c6006, f75af34 | [Summary](quick/261221-d9h-run-file-bound-decode-plans-and-discover/261221-d9h-SUMMARY.md) |
 | 261221-dnl | Demonstrate SQL-defined DuckDB scalar functions with the existing L2S1 JIT | 2026-12-21 | c5bcdc2, fa84b9b | [Summary](quick/261221-dnl-duckdb-create-function-using-loom-scalar/261221-dnl-SUMMARY.md) |
 | 261221-dut | Extend numeric SQL functions and check a Qwen3.5 projection | 2026-12-21 | 99bc02e, 22d2343 | [Summary](quick/261221-dut-multi-argument-numeric-loom-udfs-for-duc/261221-dut-SUMMARY.md) |
+| 261221-e58 | Generate text using DuckDB and Loom SQL with Qwen3.5-0.8B | 2026-12-21 | 486876d, 584ff2f | [Summary](quick/261221-e58-full-text-generation-demo-for-qwen3-5-0-/261221-e58-SUMMARY.md) |

@@ -23,7 +23,7 @@ target/qwen-env/bin/python scripts/qwen35/prepare.py
 
 ```sh
 sh scripts/qwen35/run.sh --text 'The capital of France is'
-NEW_TOKENS=3 sh scripts/qwen35/run.sh --chat '中国的首都是哪里？'
+NEW_TOKENS=6 sh scripts/qwen35/run.sh --chat '中国的首都是哪里？'
 sh scripts/qwen35/run.sh 760 6511 314 9338 369
 ```
 
