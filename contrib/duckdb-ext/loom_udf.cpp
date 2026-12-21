@@ -3,6 +3,7 @@
 #include "duckdb.hpp"
 #include "loom_udf_sql.hpp"
 #include <algorithm>
+#include <cstring>
 extern "C" {
 #include "loom_duckdb.h"
 }
@@ -12,16 +13,23 @@ namespace {
 #ifdef LOOM_UDF_JIT
 class LoomUdfJit {
 public:
-    enum class Source { FILE_EXPRESSION, SQL };
-    explicit LoomUdfJit(const string &bytes, Source source = Source::FILE_EXPRESSION)
-        : handle((source == Source::SQL ? loom_udf_sql_load : loom_udf_jit_load)(
-              reinterpret_cast<const uint8_t *>(bytes.data()), bytes.size())) {
+    explicit LoomUdfJit(const string &bytes)
+        : handle(loom_udf_jit_load(reinterpret_cast<const uint8_t *>(bytes.data()), bytes.size())) {
         if (!handle) {
-            if (source == Source::SQL) {
-                throw BinderException("USING LOOM rejected expression: expected up to 16 input-dependent BIGINT operations");
-            }
             throw BinderException("loom_apply[LOOM_L2S1_JIT] rejected IR: expected a Substrait 0.110.0 BIGINT ExtendedExpression");
         }
+    }
+    LoomUdfJit(const string &bytes, idx_t arity, uint8_t float_bits)
+        : handle(loom_udf_sql_load(reinterpret_cast<const uint8_t *>(bytes.data()), bytes.size(), arity, float_bits)) {
+        if (!handle) {
+            throw BinderException("USING LOOM rejected expression: expected up to 16 input-dependent numeric operations");
+        }
+    }
+    void run_packed(const vector<int64_t> &words, vector<int64_t> &output) const {
+        auto status = loom_udf_sql_run(handle, words.data(), words.size(), output.data(), output.size());
+        if (status == 1) throw OutOfRangeException("USING LOOM BIGINT overflow");
+        if (status == 3) throw OutOfRangeException("USING LOOM non-finite input or result");
+        if (status != 0) throw IOException("USING LOOM L2S1 execution failed");
     }
     ~LoomUdfJit() {
         loom_udf_jit_close(handle);
@@ -115,6 +123,60 @@ void Apply(const LoomUdfJit &plan, Vector &input, Vector &result, idx_t count) {
     }
 }
 
+// Pack only fully valid selected rows. Each DuckDB column has its own
+// selection vector, including repeated constants and dictionary vectors.
+template <class T>
+void ApplyNumeric(const LoomUdfJit &plan, DataChunk &args, Vector &result) {
+    const auto arity = args.ColumnCount();
+    const bool constant = args.AllConstant();
+    const auto count = constant ? 1 : args.size();
+    vector<UnifiedVectorFormat> columns(arity);
+    for (idx_t j = 0; j < arity; ++j) args.data[j].ToUnifiedFormat(args.size(), columns[j]);
+    vector<int64_t> words;
+    vector<idx_t> selected;
+    words.reserve(count * arity);
+    selected.reserve(count);
+    result.SetVectorType(VectorType::FLAT_VECTOR);
+    auto &valid = FlatVector::Validity(result);
+    valid.SetAllValid(count);
+    for (idx_t i = 0; i < count; ++i) {
+        const auto start = words.size();
+        for (const auto &col : columns) {
+            const auto row = col.sel->get_index(i);
+            if (!col.validity.RowIsValid(row)) {
+                words.resize(start);
+                valid.SetInvalid(i);
+                break;
+            }
+            const T v = col.GetData<T>()[row];
+            int64_t word;
+            if constexpr (sizeof(T) == 4) {
+                uint32_t bits;
+                std::memcpy(&bits, &v, sizeof(bits));
+                word = bits;
+            } else {
+                std::memcpy(&word, &v, sizeof(word));
+            }
+            words.push_back(word);
+        }
+        if (words.size() > start) selected.push_back(i);
+    }
+    if (!selected.empty()) {
+        vector<int64_t> output(selected.size());
+        plan.run_packed(words, output);
+        auto dst = FlatVector::GetData<T>(result);
+        for (idx_t i = 0; i < selected.size(); ++i) {
+            if constexpr (sizeof(T) == 4) {
+                uint32_t bits = static_cast<uint32_t>(output[i]);
+                std::memcpy(dst + selected[i], &bits, sizeof(bits));
+            } else {
+                std::memcpy(dst + selected[i], &output[i], sizeof(T));
+            }
+        }
+    }
+    if (constant) result.SetVectorType(VectorType::CONSTANT_VECTOR);
+}
+
 unique_ptr<FunctionData> BindApply(ClientContext &context, ScalarFunction &fn,
                                    vector<unique_ptr<Expression>> &args) {
     if (!args[0]->IsFoldable()) {
@@ -151,14 +213,21 @@ LoomBatch BindLoomBatch(ClientContext &context, const string &path) {
 #endif
 }
 
-LoomBatch BindLoomExpression(const string &expression) {
+LoomSqlBatch BindLoomExpression(const string &expression, idx_t arity, const LogicalType &type) {
 #ifdef LOOM_UDF_JIT
-    auto plan = make_shared_ptr<const LoomUdfJit>(expression, LoomUdfJit::Source::SQL);
-    return [plan](Vector &input, Vector &output, idx_t count) {
-        Apply(*plan, input, output, count);
+    const uint8_t bits = type == LogicalType::FLOAT ? 32 : type == LogicalType::DOUBLE ? 64 : 0;
+    auto plan = make_shared_ptr<const LoomUdfJit>(expression, arity, bits);
+    return [plan, bits, arity](DataChunk &args, Vector &output) {
+        if (args.size() == 0) return;
+        if (bits == 32) return ApplyNumeric<float>(*plan, args, output);
+        if (bits == 64) return ApplyNumeric<double>(*plan, args, output);
+        if (arity == 1) return Apply(*plan, args.data[0], output, args.size());
+        ApplyNumeric<int64_t>(*plan, args, output);
     };
 #else
     (void)expression;
+    (void)arity;
+    (void)type;
     throw BinderException("backend_unavailable: USING LOOM requires LOOM_UDF_JIT=ON");
 #endif
 }

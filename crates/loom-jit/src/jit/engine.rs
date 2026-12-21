@@ -104,6 +104,7 @@ pub(super) fn invoke(
     match (code, &kernel.layout) {
         (0, _) => {}
         (1, _) => bail!("JIT INTEGER overflow"),
+        (-1, Layout::Words(_)) => bail!("non-finite scalar arithmetic result"),
         (group::GROUP_LIMIT, _) if kernel.group_keys != 0 => {
             bail!("group or materialization byte budget exceeded")
         }

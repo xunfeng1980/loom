@@ -19,7 +19,8 @@ using namespace duckdb;
 
 namespace {
 struct Definition : ParserExtensionParseData {
-    string sql, name, expression;
+    string sql, name, expression, dtype;
+    idx_t arity;
     unique_ptr<ParserExtensionParseData> Copy() const override {
         return make_uniq<Definition>(*this);
     }
@@ -27,18 +28,21 @@ struct Definition : ParserExtensionParseData {
 };
 
 // Use the existing private DuckDB expression bridge. The only strings copied
-// into JSON are allowlisted operation names and decimal integer literals.
-string Translate(const ParsedExpression &e, const string &argument, idx_t depth = 0) {
+// into JSON are allowlisted operation names, types, numeric literals and argument ordinals.
+string Translate(const ParsedExpression &e, const vector<string> &arguments, const string &dtype, idx_t depth = 0) {
     if (depth > 16 || e.HasAlias()) throw ParserException("USING LOOM: excessive depth or alias");
     if (e.GetExpressionClass() == ExpressionClass::COLUMN_REF) {
         auto &names = e.Cast<ColumnRefExpression>().column_names;
-        if (names.size() == 1 && StringUtil::CIEquals(names[0], argument)) {
-            return R"({"op":"col","index":0})";
+        for (idx_t i = 0; i < arguments.size(); ++i) {
+            if (names.size() == 1 && StringUtil::CIEquals(names[0], arguments[i])) {
+                return R"({"op":"col","index":)" + std::to_string(i) + "}";
+            }
         }
     } else if (e.GetExpressionClass() == ExpressionClass::CONSTANT) {
         auto &v = e.Cast<ConstantExpression>().value;
-        if (!v.IsNull() && (v.type() == LogicalType::INTEGER || v.type() == LogicalType::BIGINT)) {
-            return R"({"op":"lit","ty":"BIGINT","value":")" + std::to_string(v.GetValue<int64_t>()) + "\"}";
+        if (!v.IsNull() && (v.type() == LogicalType::INTEGER || v.type() == LogicalType::BIGINT ||
+            (dtype != "BIGINT" && (v.type().id() == LogicalTypeId::DECIMAL || v.type() == LogicalType::DOUBLE)))) {
+            return R"({"op":"lit","ty":")" + dtype + R"(","value":")" + v.ToString() + "\"}";
         }
     } else if (e.GetExpressionClass() == ExpressionClass::FUNCTION) {
         auto &fn = e.Cast<FunctionExpression>();
@@ -46,12 +50,12 @@ string Translate(const ParsedExpression &e, const string &argument, idx_t depth 
         if (fn.schema.empty() && fn.catalog.empty() && fn.children.size() == 2 && !fn.filter &&
             !fn.distinct && !fn.export_state && (!fn.order_bys || fn.order_bys->orders.empty()) &&
             (op == "+" || op == "-" || op == "*" || op == "least" || op == "greatest")) {
-            return R"({"op":"call","ty":"BIGINT","name":")" + op + R"(","args":[)" +
-                   Translate(*fn.children[0], argument, depth + 1) + "," +
-                   Translate(*fn.children[1], argument, depth + 1) + "]}";
+            return R"({"op":"call","ty":")" + dtype + R"(","name":")" + op + R"(","args":[)" +
+                   Translate(*fn.children[0], arguments, dtype, depth + 1) + "," +
+                   Translate(*fn.children[1], arguments, dtype, depth + 1) + "]}";
         }
     }
-    throw ParserException("USING LOOM expects the argument, integers, +, -, *, least or greatest");
+    throw ParserException("USING LOOM expects named arguments, numbers, +, -, *, least or greatest");
 }
 
 ParserExtensionParseResult Parse(ParserExtensionInfo *, const string &sql) {
@@ -84,24 +88,40 @@ ParserExtensionParseResult Parse(ParserExtensionInfo *, const string &sql) {
         throw ParserException("USING LOOM requires one unqualified function name");
     }
     auto &macro = create.macros[0]->Cast<ScalarMacroFunction>();
-    // Parameter types are still UNBOUND in DuckDB's parser. Accept only
-    // the built-in BIGINT spelling, without resolving user-defined types.
-    if (macro.parameters.size() != 1 || macro.types.size() != 1 || !StringUtil::CIEquals(macro.types[0].ToString(), "BIGINT") ||
-        !macro.default_parameters.empty()) {
-        throw ParserException("USING LOOM requires one BIGINT argument");
+    // Parameter types are UNBOUND at this point. Accept built-in names only.
+    const auto arity = macro.parameters.size();
+    if (!arity || arity > LOOM_UDF_MAX_ARGS || macro.types.size() != arity || !macro.default_parameters.empty()) {
+        throw ParserException("USING LOOM requires 1 to 16 named arguments without defaults");
     }
-    auto &arg = macro.parameters[0]->Cast<ColumnRefExpression>().column_names;
-    if (arg.size() != 1) throw ParserException("USING LOOM requires a named argument");
+    vector<string> arguments;
+    string dtype;
+    for (idx_t i = 0; i < arity; ++i) {
+        auto name = UnboundType::TryDefaultBind(macro.types[i]).ToString();
+        if (i == 0) dtype = name;
+        if (name != dtype || (name != "BIGINT" && name != "FLOAT" && name != "DOUBLE")) {
+            throw ParserException("USING LOOM requires arguments of the same type (BIGINT, FLOAT or DOUBLE), got %s", name);
+        }
+        const auto &arg = macro.parameters[i]->Cast<ColumnRefExpression>().column_names;
+        if (arg.size() != 1) throw ParserException("USING LOOM requires named arguments");
+        for (const auto &previous : arguments) {
+            if (StringUtil::CIEquals(previous, arg[0])) throw ParserException("USING LOOM requires distinct argument names");
+        }
+        arguments.push_back(arg[0]);
+    }
     auto data = make_uniq<Definition>();
     data->name = create.name;
     data->sql = sql;
-    data->expression = Translate(*macro.expression, arg[0]);
+    data->arity = arity;
+    data->dtype = dtype;
+    data->expression = Translate(*macro.expression, arguments, dtype);
     return ParserExtensionParseResult(std::move(data));
 }
 
 struct CreateData : TableFunctionData {
     string name;
-    LoomBatch batch;
+    idx_t arity;
+    LogicalType dtype;
+    LoomSqlBatch batch;
 };
 struct Invocation : GlobalTableFunctionState {
     bool done = false;
@@ -111,7 +131,10 @@ unique_ptr<FunctionData> Bind(ClientContext &, TableFunctionBindInput &input,
                               vector<LogicalType> &types, vector<string> &names) {
     auto data = make_uniq<CreateData>();
     data->name = StringValue::Get(input.inputs[0]);
-    data->batch = BindLoomExpression(StringValue::Get(input.inputs[1]));
+    data->arity = input.inputs[2].GetValue<uint64_t>();
+    auto &name = StringValue::Get(input.inputs[3]);
+    data->dtype = name == "FLOAT" ? LogicalType::FLOAT : name == "DOUBLE" ? LogicalType::DOUBLE : LogicalType::BIGINT;
+    data->batch = BindLoomExpression(StringValue::Get(input.inputs[1]), data->arity, data->dtype);
     types = {LogicalType::VARCHAR, LogicalType::VARCHAR};
     names = {"function_name", "backend"};
     return data;
@@ -128,9 +151,9 @@ void Execute(ClientContext &context, TableFunctionInput &input, DataChunk &out) 
                           OnEntryNotFound::RETURN_NULL)) {
         throw CatalogException("USING LOOM function %s already exists", data.name);
     }
-    ScalarFunction function(data.name, {LogicalType::BIGINT}, LogicalType::BIGINT,
+    ScalarFunction function(data.name, vector<LogicalType>(data.arity, data.dtype), data.dtype,
         [batch = data.batch](DataChunk &args, ExpressionState &, Vector &result) {
-            batch(args.data[0], result, args.size());
+            batch(args, result);
         });
     function.SetFallible();
     CreateScalarFunctionInfo info(std::move(function));
@@ -152,11 +175,12 @@ void Execute(ClientContext &context, TableFunctionInput &input, DataChunk &out) 
 ParserExtensionPlanResult Plan(ParserExtensionInfo *, ClientContext &, unique_ptr<ParserExtensionParseData> data) {
     auto &def = static_cast<Definition &>(*data);
     ParserExtensionPlanResult result;
-    result.function = TableFunction("loom_create_function", {LogicalType::VARCHAR, LogicalType::VARCHAR},
+    result.function = TableFunction("loom_create_function",
+        {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::UBIGINT, LogicalType::VARCHAR},
         Execute, Bind, [](ClientContext &, TableFunctionInitInput &) -> unique_ptr<GlobalTableFunctionState> {
             return make_uniq<Invocation>();
         });
-    result.parameters = {Value(def.name), Value(def.expression)};
+    result.parameters = {Value(def.name), Value(def.expression), Value::UBIGINT(def.arity), Value(def.dtype)};
     result.return_type = StatementReturnType::QUERY_RESULT;
     return result;
 }

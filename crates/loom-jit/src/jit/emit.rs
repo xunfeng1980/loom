@@ -10,6 +10,7 @@ pub(super) struct Emitter {
     pub globals: String,
     pub allow_bigint: bool,
     pub word_values: bool,
+    pub scalar_projection: bool,
     counter: usize,
     validity: HashMap<String, String>,
     text: HashMap<String, Text>,
@@ -237,7 +238,11 @@ impl Emitter {
         ));
         value
     }
-    fn float_compare(&mut self, cond: &str, a: &Slot, b: &Slot) -> Result<String> {
+    fn float_operands(
+        &mut self,
+        a: &Slot,
+        b: &Slot,
+    ) -> Result<(&'static str, u32, String, String)> {
         ensure!(a.ty == b.ty, "floating comparison type mismatch");
         let (native, bits) = match a.ty {
             SlotType::Float32 => ("float", 32),
@@ -256,6 +261,36 @@ impl Emitter {
         };
         let af = self.temp(format!("bitcast i{bits} {av} to {native}"));
         let bf = self.temp(format!("bitcast i{bits} {bv} to {native}"));
+        Ok((native, bits, af, bf))
+    }
+
+    fn float_math(&mut self, op: &str, a: &Slot, b: &Slot, active: &str) -> Result<String> {
+        let (native, bits, af, bf) = self.float_operands(a, b)?;
+        let inst = match op {
+            "add" => "fadd",
+            "subtract" => "fsub",
+            "multiply" => "fmul",
+            _ => return Err(Unsupported.into()),
+        };
+        // No fast-math flags. Check each intermediate before a later clamp
+        // could hide an infinity or NaN from the caller.
+        let v = self.temp(format!("{inst} {native} {af}, {bf}"));
+        let raw = self.temp(format!("bitcast {native} {v} to i{bits}"));
+        let (word, mask) = if bits == 32 {
+            (self.temp(format!("zext i32 {raw} to i64")), 0x7f800000_i64)
+        } else {
+            (raw, 0x7ff0000000000000_i64)
+        };
+        let exp = self.temp(format!("and i64 {word}, {mask}"));
+        let bad = self.test("eq", &exp, &mask.to_string());
+        let fail = self.both(active, &bad);
+        let n = self.unique();
+        self.body.push_str(&format!("  br i1 {fail}, label %fp_bad{n}, label %fp_ok{n}\nfp_bad{n}:\n  ret i32 -1\nfp_ok{n}:\n"));
+        Ok(word)
+    }
+
+    fn float_compare(&mut self, cond: &str, a: &Slot, b: &Slot) -> Result<String> {
+        let (native, _, af, bf) = self.float_operands(a, b)?;
         Ok(self.temp(format!("fcmp {cond} {native} {af}, {bf}")))
     }
     fn text_compare(&mut self, op: &str, a: &Slot, b: &Slot) -> Result<String> {
@@ -542,6 +577,23 @@ impl Emitter {
                         ),
                 };
                 let value = match op {
+                    "add" | "subtract" | "multiply"
+                        if self.scalar_projection
+                            && matches!(a.ty, SlotType::Float32 | SlotType::Float64) =>
+                    {
+                        ensure!(a.ty == ty, "floating result type mismatch");
+                        let active = self.both(live, &both_valid);
+                        self.float_math(op, &a, &b, &active)?
+                    }
+                    "least" | "greatest"
+                        if self.scalar_projection
+                            && matches!(a.ty, SlotType::Float32 | SlotType::Float64) =>
+                    {
+                        ensure!(a.ty == ty, "floating result type mismatch");
+                        let cmp =
+                            self.float_compare(if op == "least" { "ole" } else { "oge" }, &a, &b)?;
+                        self.choose(&cmp, &a.value, &b.value)
+                    }
                     "add" | "subtract" | "multiply" => {
                         ensure!(
                             matches!(a.ty, SlotType::Integer | SlotType::BigInt)

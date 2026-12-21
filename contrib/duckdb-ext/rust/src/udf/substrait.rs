@@ -91,30 +91,83 @@ fn call_expr(
     op: ScalarOp,
     left: Expression,
     right: Expression,
+    ty: Type,
 ) -> Expression {
-    let (library, signature) = match op {
-        ScalarOp::Add => ("arithmetic", "add:i64_i64"),
-        ScalarOp::Subtract => ("arithmetic", "subtract:i64_i64"),
-        ScalarOp::Multiply => ("arithmetic", "multiply:i64_i64"),
-        ScalarOp::Least => ("comparison", "least:any"),
-        ScalarOp::Greatest => ("comparison", "greatest:any"),
+    let operand = match &ty.kind {
+        Some(Kind::Fp32(_)) => "fp32",
+        Some(Kind::Fp64(_)) => "fp64",
+        _ => "i64",
     };
-    builder.function(library, signature, vec![left, right], required_i64())
+    let (library, signature) = match op {
+        ScalarOp::Add => ("arithmetic", format!("add:{operand}_{operand}")),
+        ScalarOp::Subtract => ("arithmetic", format!("subtract:{operand}_{operand}")),
+        ScalarOp::Multiply => ("arithmetic", format!("multiply:{operand}_{operand}")),
+        ScalarOp::Least => ("comparison", "least:any".to_owned()),
+        ScalarOp::Greatest => ("comparison", "greatest:any".to_owned()),
+    };
+    builder.function(library, &signature, vec![left, right], ty)
 }
 
-// Consume only the DuckDB adapter's private expression bridge. This input
-// never crosses the portable plan boundary and is never evaluated as SQL.
+// Only the DuckDB adapter's private expression bridge reaches this code.
+// Input ordinals, signatures and literals must agree with the SQL declaration.
 #[cfg(feature = "jit")]
-pub(super) fn from_duckdb(bytes: &[u8]) -> Option<Vec<u8>> {
+pub(super) fn from_duckdb(bytes: &[u8], arity: usize, float_bits: u8) -> Option<Vec<u8>> {
     use crate::audit::{Expr, ExprOp};
-    fn visit(e: &Expr, builder: &mut PlanBuilder, calls: &mut usize) -> Option<(Expression, bool)> {
+    use substrait_prost::r#type::{Fp32, Fp64};
+    if !(1..=super::LOOM_UDF_MAX_ARGS).contains(&arity) {
+        return None;
+    }
+    let nullability = Nullability::Required as i32;
+    let (name, output) = match float_bits {
+        0 => ("BIGINT", required_i64()),
+        32 => (
+            "FLOAT",
+            Type {
+                kind: Some(Kind::Fp32(Fp32 {
+                    nullability,
+                    ..Default::default()
+                })),
+            },
+        ),
+        64 => (
+            "DOUBLE",
+            Type {
+                kind: Some(Kind::Fp64(Fp64 {
+                    nullability,
+                    ..Default::default()
+                })),
+            },
+        ),
+        _ => return None,
+    };
+    fn literal(ty: &str, value: &str) -> Option<LiteralType> {
+        match ty {
+            "BIGINT" => Some(LiteralType::I64(value.parse().ok()?)),
+            "FLOAT" => {
+                let n = value.parse::<f32>().ok()?;
+                n.is_finite().then_some(LiteralType::Fp32(n))
+            }
+            "DOUBLE" => {
+                let n = value.parse::<f64>().ok()?;
+                n.is_finite().then_some(LiteralType::Fp64(n))
+            }
+            _ => None,
+        }
+    }
+    fn visit(
+        e: &Expr,
+        builder: &mut PlanBuilder,
+        calls: &mut usize,
+        arity: usize,
+        dtype: &str,
+        output: &Type,
+    ) -> Option<(Expression, bool)> {
         match &e.0 {
-            ExprOp::Col { index: 0 } => Some((builder::field(0), true)),
-            ExprOp::Lit { ty, value } if ty == "BIGINT" => Some((
-                builder::literal(LiteralType::I64(value.parse().ok()?)),
-                false,
-            )),
-            ExprOp::Call { name, ty, args } if ty == "BIGINT" && *calls < LOOM_UDF_MAX_OPS => {
+            ExprOp::Col { index } if *index < arity => Some((builder::field(*index), true)),
+            ExprOp::Lit { ty, value } if ty == dtype => {
+                Some((builder::literal(literal(ty, value)?), false))
+            }
+            ExprOp::Call { name, ty, args } if ty == dtype && *calls < LOOM_UDF_MAX_OPS => {
                 let op = match name.as_str() {
                     "+" => ScalarOp::Add,
                     "-" => ScalarOp::Subtract,
@@ -127,20 +180,29 @@ pub(super) fn from_duckdb(bytes: &[u8]) -> Option<Vec<u8>> {
                 let [left, right] = args.as_slice() else {
                     return None;
                 };
-                let (left, a) = visit(left, builder, calls)?;
-                let (right, b) = visit(right, builder, calls)?;
-                (a || b).then(|| (call_expr(builder, op, left, right), true))
+                let (left, a) = visit(left, builder, calls, arity, dtype, output)?;
+                let (right, b) = visit(right, builder, calls, arity, dtype, output)?;
+                (a || b)
+                    .then(|| call_expr(builder, op, left, right, output.clone()))
+                    .map(|e| (e, true))
             }
             _ => None,
         }
     }
     let mut builder = PlanBuilder::new();
     let root = serde_json::from_slice(bytes).ok()?;
-    let (expression, depends) = visit(&root, &mut builder, &mut 0)?;
+    let (expression, depends) = visit(&root, &mut builder, &mut 0, arity, name, &output)?;
     if !depends {
         return None;
     }
-    finish(builder, expression, "x".into(), vec!["result".into()])
+    finish(
+        builder,
+        expression,
+        (0..arity).map(|i| format!("arg{i}")).collect(),
+        output,
+        literal(name, "0")?,
+        vec!["result".into()],
+    )
 }
 
 fn normalize_expression(
@@ -190,7 +252,7 @@ fn normalize_expression(
             if *operations > LOOM_UDF_MAX_OPS {
                 return None;
             }
-            Some((call_expr(builder, op, left, right), true))
+            Some((call_expr(builder, op, left, right, required_i64()), true))
         }
         _ => None,
     }
@@ -248,7 +310,9 @@ pub(super) fn normalize(bytes: &[u8]) -> Option<Vec<u8>> {
     finish(
         builder,
         expression,
-        schema.names.first()?.clone(),
+        schema.names.clone(),
+        required_i64(),
+        LiteralType::I64(0),
         projection.output_names.clone(),
     )
 }
@@ -256,11 +320,14 @@ pub(super) fn normalize(bytes: &[u8]) -> Option<Vec<u8>> {
 fn finish(
     builder: PlanBuilder,
     expression: Expression,
-    input: String,
+    inputs: Vec<String>,
+    ty: Type,
+    zero: LiteralType,
     outputs: Vec<String>,
 ) -> Option<Vec<u8>> {
-    let schema = builder::schema(vec![input], vec![required_i64()]);
-    let values = builder::values(schema, vec![vec![builder::literal(LiteralType::I64(0))]]);
+    let n = inputs.len();
+    let schema = builder::schema(inputs, vec![ty; n]);
+    let values = builder::values(schema, vec![vec![builder::literal(zero); n]]);
     let project = builder::project(values, vec![expression]).ok()?;
     let plan = builder.root(project, outputs);
     let bytes = plan.encode_to_vec();
@@ -575,7 +642,7 @@ mod tests {
         let x = json!({"op":"col","index":0});
         let one = json!({"op":"lit","ty":"BIGINT","value":"1"});
         let add = |a, b| json!({"op":"call","ty":"BIGINT","name":"+","args":[a,b]});
-        let lower = |e: serde_json::Value| from_duckdb(&serde_json::to_vec(&e).unwrap());
+        let lower = |e: serde_json::Value| from_duckdb(&serde_json::to_vec(&e).unwrap(), 1, 0);
         for bad in [
             json!({"op":"col","index":1}),
             json!({"op":"col","index":0,"extra":true}),

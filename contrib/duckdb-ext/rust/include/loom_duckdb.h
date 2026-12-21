@@ -19,6 +19,8 @@
 
 #define LOOM_UDF_MAX_BYTES 4096
 
+#define LOOM_UDF_MAX_ARGS 16
+
 typedef enum LoomDecodeOp {
   LoomDecodeEnd,
   LoomReadI8,
@@ -391,12 +393,16 @@ struct LoomUdfJitHandle *loom_udf_jit_load(const uint8_t *bytes, uintptr_t len);
 
 /**
  * Compile a private, bounded DuckDB expression for CREATE FUNCTION USING LOOM.
+ * float_bits is 0 for BIGINT, 32 for FLOAT or 64 for DOUBLE.
  *
  * # Safety
  * Supply len readable bytes. Release a successful result exactly once with
  * loom_udf_jit_close after all calls have finished.
  */
-struct LoomUdfJitHandle *loom_udf_sql_load(const uint8_t *bytes, uintptr_t len);
+struct LoomUdfJitHandle *loom_udf_sql_load(const uint8_t *bytes,
+                                           uintptr_t len,
+                                           uintptr_t arity,
+                                           uint8_t float_bits);
 
 /**
  * Execute a contiguous non-null BIGINT run through the shared L2S1 JIT.
@@ -408,6 +414,21 @@ struct LoomUdfJitHandle *loom_udf_sql_load(const uint8_t *bytes, uintptr_t len);
  */
 int32_t loom_udf_jit_run(const struct LoomUdfJitHandle *handle,
                          const int64_t *src,
+                         int64_t *dst,
+                         uintptr_t len);
+
+/**
+ * Run packed numeric words in declaration order. Returns 1 for integer
+ * overflow, 3 for a non-finite value, 2 for other failures, 0 on success.
+ *
+ * # Safety
+ * The live handle owns the validated layout. src and dst must be aligned,
+ * non-overlapping and valid for input_words readable and len writable i64s.
+ * FLOAT uses zero-extended IEEE bits and DOUBLE uses all 64 bits.
+ */
+int32_t loom_udf_sql_run(const struct LoomUdfJitHandle *handle,
+                         const int64_t *src,
+                         uintptr_t input_words,
                          int64_t *dst,
                          uintptr_t len);
 

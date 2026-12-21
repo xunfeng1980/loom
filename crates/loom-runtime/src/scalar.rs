@@ -28,6 +28,12 @@ impl ScalarProgram {
         })
     }
 
+    pub fn arity(&self) -> usize {
+        self.kernel.arity()
+    }
+
+    /// Arguments are row-major words. Required FLOAT/DOUBLE use their IEEE
+    /// bits (zero-extended for FLOAT), including the single output per row.
     pub fn run(&self, input: &[i64], output: &mut [i64]) -> Result<bool> {
         self.run_authorized(input, output, &RunLimits::default(), &self.policy)
     }
@@ -41,14 +47,14 @@ impl ScalarProgram {
         policy: &HostPolicy,
     ) -> Result<bool> {
         self.program.authorize(policy)?;
-        if input.is_empty() || input.len() != output.len() {
+        if output.is_empty() || output.len().checked_mul(self.arity()) != Some(input.len()) {
             return Err(Error::bind(
                 "invalid_scalar_input",
-                "scalar buffers require the same nonzero length",
+                "expected nonempty scalar rows with one word per declared argument",
             ));
         }
         let cost = |per_row: usize| {
-            input.len().checked_mul(per_row).ok_or_else(|| {
+            output.len().checked_mul(per_row).ok_or_else(|| {
                 Error::new(
                     Stage::ResourceLimit,
                     "usage_overflow",
@@ -66,6 +72,8 @@ impl ScalarProgram {
         self.kernel.run(input, output).map_err(|error| {
             if error.to_string() == "JIT INTEGER overflow" {
                 Error::new(Stage::Execute, "bigint_overflow", "JIT BIGINT overflow")
+            } else if error.to_string().contains("non-finite") {
+                Error::new(Stage::Execute, "non_finite", error.to_string())
             } else {
                 Error::new(Stage::Execute, "scalar_execution", error.to_string())
             }
@@ -468,7 +476,73 @@ mod tests {
     }
 
     #[test]
-    fn scalar_adapter_requires_one_required_bigint_values_projection() {
+    fn scalar_rows_charge_all_arguments_and_never_publish_partial_results() {
+        let mut b = PlanBuilder::new();
+        let expr = b.function(
+            "arithmetic",
+            "subtract:i64_i64",
+            vec![field(1), field(0)],
+            ty(),
+        );
+        let schema = builder::schema(vec!["a".into(), "b".into()], vec![ty(), ty()]);
+        let values = builder::values(schema, vec![vec![builder::literal(LiteralType::I64(0)); 2]]);
+        let bytes = b
+            .root(
+                builder::project(values, vec![expr]).unwrap(),
+                vec!["out".into()],
+            )
+            .encode_to_vec();
+        let program = ScalarProgram::load(&bytes).unwrap();
+        assert_eq!(program.arity(), 2);
+        let mut out = [0; 2];
+        let allow = HostPolicy::portable();
+        let limits = RunLimits {
+            max_input_bytes: 32,
+            max_output_cells: 2,
+            max_output_bytes: 16,
+            max_scratch_bytes: 48,
+            ..Default::default()
+        };
+        let words = [1, 3, -4, 7];
+        program
+            .run_authorized(&words, &mut out, &limits, &allow)
+            .unwrap();
+        assert_eq!(out, [2, 11]);
+        assert_eq!(
+            program.run(&words[..3], &mut out).unwrap_err().code(),
+            "invalid_scalar_input"
+        );
+        let tight = RunLimits {
+            max_input_bytes: 31,
+            ..limits
+        };
+        assert_eq!(
+            program
+                .run_authorized(&words, &mut out, &tight, &allow)
+                .unwrap_err()
+                .code(),
+            "input_budget"
+        );
+        let deny = HostPolicy::only(&[]).unwrap();
+        assert_eq!(
+            program
+                .run_authorized(&words, &mut out, &limits, &deny)
+                .unwrap_err()
+                .code(),
+            "policy_denied"
+        );
+        assert_eq!(
+            program
+                .run(&[0, 99, -1, i64::MAX], &mut out)
+                .unwrap_err()
+                .code(),
+            "bigint_overflow"
+        );
+        assert_eq!(out, [2, 11]);
+    }
+
+    #[test]
+    fn scalar_adapter_rejects_nullable_input() {
         let mut nullable = ty();
         let Some(crate::proto::r#type::Kind::I64(ty)) = nullable.kind.as_mut() else {
             unreachable!()

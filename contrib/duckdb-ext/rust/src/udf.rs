@@ -10,6 +10,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 mod substrait;
 
 pub const LOOM_UDF_MAX_BYTES: usize = 4096;
+pub const LOOM_UDF_MAX_ARGS: usize = 16;
 #[cfg_attr(not(feature = "jit"), allow(dead_code))]
 const LOOM_UDF_MAX_OPS: usize = 16;
 
@@ -30,21 +31,31 @@ pub unsafe extern "C" fn loom_udf_jit_load(bytes: *const u8, len: usize) -> *mut
 }
 
 /// Compile a private, bounded DuckDB expression for CREATE FUNCTION USING LOOM.
+/// float_bits is 0 for BIGINT, 32 for FLOAT or 64 for DOUBLE.
 ///
 /// # Safety
 /// Supply len readable bytes. Release a successful result exactly once with
 /// loom_udf_jit_close after all calls have finished.
 #[cfg(feature = "jit")]
 #[no_mangle]
-pub unsafe extern "C" fn loom_udf_sql_load(bytes: *const u8, len: usize) -> *mut LoomUdfJitHandle {
-    unsafe { load(bytes, len, substrait::from_duckdb) }
+pub unsafe extern "C" fn loom_udf_sql_load(
+    bytes: *const u8,
+    len: usize,
+    arity: usize,
+    float_bits: u8,
+) -> *mut LoomUdfJitHandle {
+    unsafe {
+        load(bytes, len, |input| {
+            substrait::from_duckdb(input, arity, float_bits)
+        })
+    }
 }
 
 #[cfg(feature = "jit")]
 unsafe fn load(
     bytes: *const u8,
     len: usize,
-    normalize: fn(&[u8]) -> Option<Vec<u8>>,
+    normalize: impl FnOnce(&[u8]) -> Option<Vec<u8>>,
 ) -> *mut LoomUdfJitHandle {
     if bytes.is_null() || len == 0 || len > LOOM_UDF_MAX_BYTES {
         return std::ptr::null_mut();
@@ -75,12 +86,32 @@ pub unsafe extern "C" fn loom_udf_jit_run(
     dst: *mut i64,
     len: usize,
 ) -> i32 {
-    if len == 0 {
+    unsafe { loom_udf_sql_run(handle, src, len, dst, len) }
+}
+
+/// Run packed numeric words in declaration order. Returns 1 for integer
+/// overflow, 3 for a non-finite value, 2 for other failures, 0 on success.
+///
+/// # Safety
+/// The live handle owns the validated layout. src and dst must be aligned,
+/// non-overlapping and valid for input_words readable and len writable i64s.
+/// FLOAT uses zero-extended IEEE bits and DOUBLE uses all 64 bits.
+#[cfg(feature = "jit")]
+#[no_mangle]
+pub unsafe extern "C" fn loom_udf_sql_run(
+    handle: *const LoomUdfJitHandle,
+    src: *const i64,
+    input_words: usize,
+    dst: *mut i64,
+    len: usize,
+) -> i32 {
+    if len == 0 && input_words == 0 {
         return 0;
     }
     if handle.is_null()
         || src.is_null()
         || dst.is_null()
+        || input_words > isize::MAX as usize / std::mem::size_of::<i64>()
         || len > isize::MAX as usize / std::mem::size_of::<i64>()
         || !src.is_aligned()
         || !dst.is_aligned()
@@ -89,11 +120,15 @@ pub unsafe extern "C" fn loom_udf_jit_run(
     }
     catch_unwind(AssertUnwindSafe(|| {
         let program = unsafe { &(*handle).program };
-        let input = unsafe { std::slice::from_raw_parts(src, len) };
+        if len.checked_mul(program.arity()) != Some(input_words) {
+            return 2;
+        }
+        let input = unsafe { std::slice::from_raw_parts(src, input_words) };
         let output = unsafe { std::slice::from_raw_parts_mut(dst, len) };
         match program.run(input, output) {
             Ok(_) => 0,
             Err(error) if error.code() == "bigint_overflow" => 1,
+            Err(error) if error.code() == "non_finite" => 3,
             Err(_) => 2,
         }
     }))

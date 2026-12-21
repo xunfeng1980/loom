@@ -486,7 +486,8 @@ pub(crate) struct Kernel {
     present: Vec<Option<usize>>,
 }
 
-/// A reusable one-column BIGINT projection over host-owned values.
+/// One output over 1..=16 homogeneous, required numeric columns. Each row
+/// occupies one native i64 word per argument, including float bit patterns.
 pub struct ScalarKernel {
     kernel: Kernel,
 }
@@ -505,50 +506,92 @@ impl ScalarKernel {
             kernel: None,
             input: None,
         };
+        let [output] = query.checked.output_types() else {
+            bail!("expected one scalar output");
+        };
+        let slot = match &output.kind {
+            Some(Kind::I64(t)) if t.nullability == Nullability::Required as i32 => SlotType::BigInt,
+            Some(Kind::Fp32(t)) if t.nullability == Nullability::Required as i32 => {
+                SlotType::Float32
+            }
+            Some(Kind::Fp64(t)) if t.nullability == Nullability::Required as i32 => {
+                SlotType::Float64
+            }
+            _ => bail!("expected a required numeric scalar output"),
+        };
+        let Some(R::Project(project)) = query
+            .checked
+            .root()
+            .input
+            .as_ref()
+            .and_then(|r| r.rel_type.as_ref())
+        else {
+            bail!("expected a scalar projection")
+        };
+        let Some(R::Read(read)) = project.input.as_ref().and_then(|r| r.rel_type.as_ref()) else {
+            bail!("expected a direct scalar input")
+        };
+        let types = &read
+            .base_schema
+            .as_ref()
+            .and_then(|s| s.r#struct.as_ref())
+            .context("missing scalar schema")?
+            .types;
         ensure!(
-            matches!(
-                query.checked.output_types(),
-                [Type { kind: Some(Kind::I64(ty)), .. }]
-                    if ty.nullability == Nullability::Required as i32
-            ),
-            "expected required BIGINT scalar input"
+            matches!(&read.read_type, Some(ReadType::VirtualTable(_)))
+                && (1..=16).contains(&types.len())
+                && types.iter().all(|ty| ty == output),
+            "expected homogeneous required numeric VALUES columns"
         );
         let kernel = preflight_with(&query, true, true)?;
         ensure!(
-            matches!(kernel.layout, Layout::Words(1))
+            matches!(kernel.layout, Layout::Words(n) if n == types.len())
                 && !kernel.aggregate
                 && !kernel.post
                 && kernel.width == 1
-                && kernel.types == [SlotType::BigInt],
-            "expected one required BIGINT VALUES projection"
+                && kernel.types == [slot]
+                && kernel.row_stride == Self::WORDS,
+            "expected one direct numeric projection"
         );
         Ok(Self { kernel })
     }
 
+    pub fn arity(&self) -> usize {
+        match self.kernel.layout {
+            Layout::Words(n) => n,
+            _ => unreachable!("validated scalar layout"),
+        }
+    }
+
+    /// FP32 occupies the low 32 bits, FP64 occupies the whole word.
     pub fn run(&self, input: &[i64], output: &mut [i64]) -> Result<bool> {
+        let rows = output.len();
         ensure!(
-            !input.is_empty() && input.len() == output.len(),
-            "scalar input and output must have the same nonzero length"
+            rows != 0 && rows.checked_mul(self.arity()) == Some(input.len()),
+            "invalid packed scalar input length"
         );
-        let size = input
-            .len()
+        match self.kernel.types[0] {
+            SlotType::Float32 => ensure!(
+                input
+                    .iter()
+                    .all(|&x| u32::try_from(x).is_ok_and(|bits| f32::from_bits(bits).is_finite())),
+                "invalid or non-finite FLOAT input"
+            ),
+            SlotType::Float64 => ensure!(
+                input.iter().all(|&x| f64::from_bits(x as u64).is_finite()),
+                "non-finite DOUBLE input"
+            ),
+            _ => {}
+        }
+        let size = rows
             .checked_mul(Self::WORDS)
             .context("scalar output size overflow")?;
-        let byte_len = input
-            .len()
-            .checked_mul(std::mem::size_of::<i64>())
-            .context("scalar input size overflow")?;
-        // SAFETY: input is initialized and readable for byte_len bytes. The JIT
-        // reads exactly one native i64 per row and retains no pointers.
+        let byte_len = size_of_val(input);
+        // SAFETY: the checked layout reads exactly rows * arity aligned
+        // native words, with no pointers retained by the kernel.
         let bytes = unsafe { std::slice::from_raw_parts(input.as_ptr().cast::<u8>(), byte_len) };
         let mut scratch = vec![0_i64; size];
-        let hit = engine::invoke(
-            &self.kernel,
-            &Source::Words(bytes),
-            input.len(),
-            &mut scratch,
-            0,
-        )?;
+        let hit = engine::invoke(&self.kernel, &Source::Words(bytes), rows, &mut scratch, 0)?;
         ensure!(
             scratch
                 .chunks_exact(Self::WORDS)
@@ -763,6 +806,7 @@ fn preflight_with(q: &Query, allow_bigint: bool, word_values: bool) -> Result<Ke
     let mut e = Emitter::default();
     e.allow_bigint = allow_bigint;
     e.word_values = word_values || post;
+    e.scalar_projection = word_values;
     let (layout, mut fields) = scan(q, rel, &mut e)?;
     let mut start = String::new();
     let mut phis = String::new();
