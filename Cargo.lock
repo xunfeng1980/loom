@@ -3256,13 +3256,10 @@ dependencies = [
  "anyhow",
  "blake3",
  "cc",
- "libloading",
- "loom-duckdb-plan",
  "loom-ir-core",
  "loom-substrait-scan",
  "prost",
  "serde",
- "serde_json",
  "substrait-prost",
 ]
 
@@ -3365,6 +3362,8 @@ name = "loom-sql"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "libloading",
+ "loom-duckdb-plan",
  "loom-jit",
  "loom-substrait-scan",
  "prost",
