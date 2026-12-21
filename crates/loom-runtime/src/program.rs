@@ -496,6 +496,11 @@ impl Program {
         source_read(&self.plan)
     }
 
+    /// Only anonymous record and fold inputs take an unlabelled byte buffer.
+    pub fn expects_anonymous_input(&self) -> bool {
+        matches!(self.source, Source::Anonymous)
+    }
+
     pub fn load(bytes: &[u8]) -> Result<Self> {
         if bytes.is_empty() || bytes.len() > MAX_PLAN_BYTES {
             return Err(Error::load(

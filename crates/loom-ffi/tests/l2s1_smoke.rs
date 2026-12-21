@@ -974,3 +974,78 @@ fn buffer_preflight_checks_the_binding_before_file_access() {
         }
     }
 }
+
+#[test]
+fn packed_named_scalars_round_trip_through_arrow() {
+    let columns = ["flag", "number", "count", "ratio", "price"];
+    let plan = encode(
+        builder::named(
+            names(&["db", "sensor"]),
+            builder::schema(
+                names(&columns),
+                vec![
+                    boolean(false),
+                    i32_type(false),
+                    i64_type(false),
+                    fp32_type(false),
+                    fp64_type(false),
+                ],
+            ),
+        ),
+        &columns,
+    );
+    let named = unsafe { load(&plan) };
+    let table = CString::new("db.sensor").unwrap();
+    let mut input = vec![1];
+    input.extend((-42_i32).to_le_bytes());
+    input.extend(91_i64.to_le_bytes());
+    input.extend(0.5_f32.to_le_bytes());
+    input.extend(1.25_f64.to_le_bytes());
+    let bytes = unsafe { run(named, Some(&table), Some(&input)) };
+    loom_l2s1_close(named);
+    let batches = decode_ipc(&bytes);
+    let batch = &batches[0];
+    assert_eq!(batch.num_rows(), 1);
+    assert!(batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<BooleanArray>()
+        .unwrap()
+        .value(0));
+    assert_eq!(
+        batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap()
+            .value(0),
+        -42
+    );
+    assert_eq!(
+        batch
+            .column(2)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0),
+        91
+    );
+    assert_eq!(
+        batch
+            .column(3)
+            .as_any()
+            .downcast_ref::<Float32Array>()
+            .unwrap()
+            .value(0),
+        0.5
+    );
+    assert_eq!(
+        batch
+            .column(4)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap()
+            .value(0),
+        1.25
+    );
+}

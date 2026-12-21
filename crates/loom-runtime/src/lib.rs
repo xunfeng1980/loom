@@ -4,6 +4,7 @@ mod analysis;
 pub mod builder;
 mod error;
 pub mod indexed;
+mod packed;
 #[path = "program.rs"]
 mod runtime;
 #[cfg(feature = "jit")]

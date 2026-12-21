@@ -17,12 +17,10 @@ use arrow_array::{
 use arrow_ipc::writer::StreamWriter;
 use arrow_schema::{DataType, Field, Schema as ArrowSchema};
 use loom_runtime::proto::r#type::{Kind, Nullability};
-use loom_runtime::proto::read_rel::ReadType;
-use loom_runtime::record::{record_field, record_input, RecordField, RecordInput};
 use loom_runtime::{
-    Backend as CoreBackend, BoundProgram, Cell, HostCatalog, HostPolicy, InputStream,
-    PhysicalInput, Program, PublicationError, PublicationProgress, RunLimits, StreamEvent,
-    StreamOptions, SupportComponent, SupportResult, SupportStatus,
+    Backend as CoreBackend, BoundProgram, Cell, HostCatalog, HostPolicy, InputStream, Program,
+    PublicationError, PublicationProgress, RunLimits, StreamEvent, StreamOptions, SupportComponent,
+    SupportResult, SupportStatus,
 };
 
 pub const LOOM_L2S1_ABI_VERSION: u32 = 1;
@@ -611,57 +609,6 @@ fn parse_policy(data: &[u8]) -> Result<HostPolicy, FfiError> {
     Ok(policy)
 }
 
-fn named_record_layout(program: &Program) -> Result<RecordInput, FfiError> {
-    let read = program
-        .source_read()
-        .map_err(|e| FfiError::run(e.to_string()))?;
-    if !matches!(read.read_type, Some(ReadType::NamedTable(_))) {
-        return Err(FfiError::invalid(
-            "table_name requires a program whose source is NamedTable",
-        ));
-    }
-    let schema = read
-        .base_schema
-        .as_ref()
-        .ok_or_else(|| FfiError::run("NamedTable has no base schema"))?;
-    let structure = schema
-        .r#struct
-        .as_ref()
-        .ok_or_else(|| FfiError::run("NamedTable has no struct schema"))?;
-    if schema.names.len() != structure.types.len() || structure.types.is_empty() {
-        return Err(FfiError::run("NamedTable schema is empty or ragged"));
-    }
-    let mut row = Vec::with_capacity(structure.types.len());
-    for (name, ty) in schema.names.iter().zip(&structure.types) {
-        let (kind, nullability) =
-            match ty.kind.as_ref() {
-                Some(Kind::Bool(ty)) => (record_field::Kind::U1, ty.nullability),
-                Some(Kind::I32(ty)) => (record_field::Kind::S4le, ty.nullability),
-                Some(Kind::I64(ty)) => (record_field::Kind::S8le, ty.nullability),
-                Some(Kind::Fp32(ty)) => (record_field::Kind::F4le, ty.nullability),
-                Some(Kind::Fp64(ty)) => (record_field::Kind::F8le, ty.nullability),
-                _ => return Err(FfiError::unsupported_layout(
-                    "NamedTable direct input supports only Bool/I32/I64/Fp32/Fp64 scalar fields",
-                )),
-            };
-        if nullability != Nullability::Required as i32 {
-            return Err(FfiError::unsupported_layout(
-                "NamedTable direct input does not define a nullable wire representation",
-            ));
-        }
-        row.push(RecordField {
-            name: name.clone(),
-            kind: kind as i32,
-            ..Default::default()
-        });
-    }
-    Ok(RecordInput {
-        row,
-        repeat: record_input::Repeat::Eos as i32,
-        ..Default::default()
-    })
-}
-
 fn check_input_budget(input: Option<&[u8]>, limits: &RunLimits) -> Result<(), FfiError> {
     if input.is_some_and(|bytes| bytes.len() > limits.max_input_bytes) {
         return Err(FfiError::run(
@@ -685,18 +632,22 @@ fn catalog(
     let name = unsafe { CStr::from_ptr(table_name) }
         .to_str()
         .map_err(|_| FfiError::invalid("table_name is not valid UTF-8"))?;
-    let names: Vec<String> = name.split('.').map(str::to_owned).collect();
-    if names.iter().any(|part| part.is_empty()) {
-        return Err(FfiError::invalid(
-            "table_name must contain non-empty dot-separated UTF-8 name parts",
-        ));
-    }
-    let layout = named_record_layout(program)?;
-    let physical = PhysicalInput::record(&layout, input.unwrap_or_default().to_vec())
-        .map_err(|error| FfiError::invalid(format!("invalid NamedTable input: {error}")))?;
-    let mut catalog = program.catalog();
-    catalog.insert_named(names, physical);
-    Ok(catalog)
+    program
+        .packed_named_catalog(name, input.unwrap_or_default(), &program.policy)
+        .map_err(|error| match error.code() {
+            "unsupported_layout" => FfiError::unsupported_layout(error.detail()),
+            "invalid_binding" => FfiError::invalid(error.detail()),
+            "policy_denied" => error.into(),
+            _ => FfiError::invalid(format!("invalid NamedTable input: {error}")),
+        })
+}
+
+fn preflight_catalog(
+    program: &LoadedProgram,
+    table_name: *const c_char,
+) -> Result<HostCatalog, FfiError> {
+    let needs_bytes = !table_name.is_null() || program.expects_anonymous_input();
+    catalog(program, table_name, needs_bytes.then_some(&[][..]))
 }
 
 fn arrow_type(ty: &loom_runtime::proto::Type) -> Result<(DataType, bool), FfiError> {
@@ -1059,27 +1010,7 @@ pub unsafe extern "C" fn loom_l2s1_preflight(
             .ok_or_else(|| {
                 FfiError::new(LOOM_L2S1_INVALID_HANDLE, "handle is closed or invalid")
             })?;
-        let input = if table_name.is_null()
-            && matches!(
-                program
-                    .source_read()
-                    .map_err(|e| FfiError::run(e.to_string()))?
-                    .read_type,
-                Some(ReadType::ExtensionTable(_))
-            ) {
-            Some(&[][..])
-        } else {
-            None
-        };
-        let catalog = catalog(
-            &program,
-            table_name,
-            if table_name.is_null() {
-                input
-            } else {
-                Some(&[])
-            },
-        )?;
+        let catalog = preflight_catalog(&program, table_name)?;
         let selected = program.preflight(&catalog, backend.into_core())?;
         if !out_backend.is_null() {
             unsafe { out_backend.write(LoomBackend::from_core(selected)?) };
@@ -1102,27 +1033,7 @@ fn support_impl(
         .get(&(handle as usize))
         .cloned()
         .ok_or_else(|| FfiError::new(LOOM_L2S1_INVALID_HANDLE, "handle is closed or invalid"))?;
-    let input = if table_name.is_null()
-        && matches!(
-            program
-                .source_read()
-                .map_err(|e| FfiError::run(e.to_string()))?
-                .read_type,
-            Some(ReadType::ExtensionTable(_))
-        ) {
-        Some(&[][..])
-    } else {
-        None
-    };
-    let catalog = match catalog(
-        &program,
-        table_name,
-        if table_name.is_null() {
-            input
-        } else {
-            Some(&[])
-        },
-    ) {
+    let catalog = match preflight_catalog(&program, table_name) {
         Ok(catalog) => catalog,
         Err(error) if !error.unsupported_layout => {
             return Ok(SupportResult::limited(
