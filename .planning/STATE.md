@@ -5,6 +5,10 @@ physical reads and scalar expressions. Physical plans use typed read extensions.
 The current execution model is policy-governed and bounded, with host-owned
 grants and limits on every run.
 
+Quick task 261221-dut completed on 2026-12-21. [Multi-argument SQL scalars](quick/261221-dut-multi-argument-numeric-loom-udfs-for-duc/261221-dut-SUMMARY.md)
+covers numeric arguments and the first RMSNorm and in_proj_a projection of
+[Qwen3.5-0.8B](../scripts/duckdb-qwen35.sql).
+
 Quick task 261221-dnl completed on 2026-12-21. [SQL-defined DuckDB scalars](quick/261221-dnl-duckdb-create-function-using-loom-scalar/261221-dnl-SUMMARY.md)
 covers session-local CREATE FUNCTION USING LOOM and the existing L2S1 JIT.
 See the [score example](../scripts/duckdb-create-function.sql).
@@ -223,3 +227,4 @@ scalar wire format. Regenerate old artifacts using the [producer guide](../docs/
 | 261221-cwu | Enforce specialized execution policy and move packed NamedTable binding into the runtime | 2026-12-21 | 89bef1a, 0146564 | [Summary](quick/261221-cwu-unify-specialized-execution-policy-and-n/261221-cwu-SUMMARY.md) |
 | 261221-d9h | Run verified file-bound scans in the standalone runtime and discover sibling plans | 2026-12-21 | 24c6006, f75af34 | [Summary](quick/261221-d9h-run-file-bound-decode-plans-and-discover/261221-d9h-SUMMARY.md) |
 | 261221-dnl | Demonstrate SQL-defined DuckDB scalar functions with the existing L2S1 JIT | 2026-12-21 | c5bcdc2, fa84b9b | [Summary](quick/261221-dnl-duckdb-create-function-using-loom-scalar/261221-dnl-SUMMARY.md) |
+| 261221-dut | Extend numeric SQL functions and check a Qwen3.5 projection | 2026-12-21 | 99bc02e, 22d2343 | [Summary](quick/261221-dut-multi-argument-numeric-loom-udfs-for-duc/261221-dut-SUMMARY.md) |
