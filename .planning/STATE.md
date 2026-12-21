@@ -5,6 +5,10 @@ physical reads and scalar expressions. Physical plans use typed read extensions.
 The current execution model is policy-governed and bounded, with host-owned
 grants and limits on every run.
 
+Quick task 261221-ed2 completed on 2026-12-21. [Tensor JIT replay](quick/261221-ed2-verified-l2s1-matrix-and-attention-jit-f/261221-ed2-SUMMARY.md)
+covers matrix-vector tiles and both attention types in the Qwen3.5 SQL demo.
+Rebuild the JIT extension and rerun weight preparation before use.
+
 Quick task 261221-e58 completed on 2026-12-21. [Qwen3.5-0.8B generation](quick/261221-e58-full-text-generation-demo-for-qwen3-5-0-/261221-e58-SUMMARY.md)
 covers SQL tokenization, all 24 text blocks and greedy decoding in DuckDB with
 Loom scalar JIT functions. See the [demo](../scripts/qwen35/README.md).
@@ -233,3 +237,4 @@ scalar wire format. Regenerate old artifacts using the [producer guide](../docs/
 | 261221-dnl | Demonstrate SQL-defined DuckDB scalar functions with the existing L2S1 JIT | 2026-12-21 | c5bcdc2, fa84b9b | [Summary](quick/261221-dnl-duckdb-create-function-using-loom-scalar/261221-dnl-SUMMARY.md) |
 | 261221-dut | Extend numeric SQL functions and check a Qwen3.5 projection | 2026-12-21 | 99bc02e, 22d2343 | [Summary](quick/261221-dut-multi-argument-numeric-loom-udfs-for-duc/261221-dut-SUMMARY.md) |
 | 261221-e58 | Generate text using DuckDB and Loom SQL with Qwen3.5-0.8B | 2026-12-21 | 486876d, 584ff2f | [Summary](quick/261221-e58-full-text-generation-demo-for-qwen3-5-0-/261221-e58-SUMMARY.md) |
+| 261221-ed2 | Run Qwen3.5 matrix projections and attention on verified LLVM kernels | 2026-12-21 | a24e026, cadfc07, 8c62714 | [Summary](quick/261221-ed2-verified-l2s1-matrix-and-attention-jit-f/261221-ed2-SUMMARY.md) |
