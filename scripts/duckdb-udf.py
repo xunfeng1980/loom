@@ -339,10 +339,32 @@ def check_sql_definition(jit):
     query(create + "\n" + create, "already exists")
     query(create + "\nSELECT score(9223372036854775807);", "BIGINT overflow")
     query("CREATE FUNCTION abs(x BIGINT) AS x USING LOOM;", "already exists")
+    case = """CASE WHEN x <= 0 AND y <> 2 THEN 7
+                   WHEN x >= 3 OR y < 0 THEN x - y
+                   WHEN x = 1 AND y > 0 THEN y ELSE x END"""
+    rows, _ = query(f"""
+        CREATE FUNCTION choose_int(x BIGINT, y BIGINT) AS {case} USING LOOM;
+        WITH inputs AS (SELECT i%17-7 x, i%23-8 y FROM range(10003) t(i))
+        SELECT count(*) FROM inputs WHERE choose_int(x,y) IS DISTINCT FROM {case};
+        SELECT choose_int(NULL,2) IS NULL, choose_int(5,NULL) IS NULL;
+        CREATE FUNCTION guarded(x BIGINT) AS CASE WHEN x=9223372036854775807
+            THEN x ELSE x+1 END USING LOOM;
+        SELECT guarded(9223372036854775807);
+    """)
+    assert rows == ["choose_int,LOOM_L2S1_JIT", "0", "true,true",
+                    "guarded,LOOM_L2S1_JIT", "9223372036854775807"], rows
+    query("CREATE FUNCTION inc(x BIGINT) AS CASE WHEN x>0 THEN x+1 ELSE x END USING LOOM;\n"
+          "SELECT inc(9223372036854775807);", "BIGINT overflow")
     for signature, body in [
         ("x INTEGER", "x+1"), ("x BIGINT, y DOUBLE", "x+y"),
         ("x BIGINT", "x/2"), ("x BIGINT", "x + y"),
         ("x BIGINT", "(SELECT 1)"), ("x BIGINT", "random()"),
+        ("x BIGINT", "CASE WHEN x>0 THEN x END"),
+        ("x BIGINT", "CASE WHEN x THEN 1 ELSE 0 END"),
+        ("x BIGINT", "CASE WHEN x=1 THEN 0 ELSE random() END"),
+        ("x BIGINT", "CASE WHEN " + " AND ".join(["x=0"] * 9) + " THEN 0 ELSE 1 END"),
+        ("x BIGINT", "x=1"),
+        ("x DOUBLE", "CASE WHEN x=1 THEN x ELSE 0 END"),
         ("x BIGINT", "7"), ("x BIGINT", "x" + "+1"*17),
     ]:
         query(f"CREATE FUNCTION bad({signature}) AS {body} USING LOOM;", "USING LOOM")

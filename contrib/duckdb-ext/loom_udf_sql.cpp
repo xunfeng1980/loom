@@ -4,7 +4,10 @@
 #include "duckdb/catalog/catalog_entry/duck_schema_entry.hpp"
 #include "duckdb/catalog/catalog_entry/scalar_function_catalog_entry.hpp"
 #include "duckdb/function/scalar_macro_function.hpp"
+#include "duckdb/parser/expression/case_expression.hpp"
 #include "duckdb/parser/expression/columnref_expression.hpp"
+#include "duckdb/parser/expression/comparison_expression.hpp"
+#include "duckdb/parser/expression/conjunction_expression.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
 #include "duckdb/parser/parsed_data/create_macro_info.hpp"
 #include "duckdb/parser/parsed_data/create_scalar_function_info.hpp"
@@ -44,6 +47,43 @@ string Translate(const ParsedExpression &e, const vector<string> &arguments, con
             (dtype != "BIGINT" && (v.type().id() == LogicalTypeId::DECIMAL || v.type() == LogicalType::DOUBLE)))) {
             return R"({"op":"lit","ty":")" + dtype + R"(","value":")" + v.ToString() + "\"}";
         }
+    } else if (dtype == "BIGINT" && e.GetExpressionClass() == ExpressionClass::CASE) {
+        const auto &choice = e.Cast<CaseExpression>();
+        if (!choice.else_expr || choice.case_checks.empty()) throw ParserException("USING LOOM requires CASE with ELSE");
+        string args;
+        for (const auto &arm : choice.case_checks) {
+            args += Translate(*arm.when_expr, arguments, dtype, depth + 1) + ",";
+            args += Translate(*arm.then_expr, arguments, dtype, depth + 1) + ",";
+        }
+        return R"({"op":"call","ty":"BIGINT","name":"if_then","args":[)" + args +
+               Translate(*choice.else_expr, arguments, dtype, depth + 1) + "]}";
+    } else if (dtype == "BIGINT" && e.GetExpressionClass() == ExpressionClass::COMPARISON) {
+        const auto &cmp = e.Cast<ComparisonExpression>();
+        string name;
+        switch (e.GetExpressionType()) {
+        case ExpressionType::COMPARE_EQUAL: name = "equal"; break;
+        case ExpressionType::COMPARE_NOTEQUAL: name = "not_equal"; break;
+        case ExpressionType::COMPARE_LESSTHAN: name = "lt"; break;
+        case ExpressionType::COMPARE_LESSTHANOREQUALTO: name = "lte"; break;
+        case ExpressionType::COMPARE_GREATERTHAN: name = "gt"; break;
+        case ExpressionType::COMPARE_GREATERTHANOREQUALTO: name = "gte"; break;
+        default: throw ParserException("USING LOOM unsupported comparison");
+        }
+        return R"({"op":"call","ty":"BOOLEAN","name":")" + name + R"(","args":[)" +
+               Translate(*cmp.left, arguments, dtype, depth + 1) + "," +
+               Translate(*cmp.right, arguments, dtype, depth + 1) + "]}";
+    } else if (dtype == "BIGINT" && e.GetExpressionClass() == ExpressionClass::CONJUNCTION) {
+        string name, args;
+        switch (e.GetExpressionType()) {
+        case ExpressionType::CONJUNCTION_AND: name = "and"; break;
+        case ExpressionType::CONJUNCTION_OR: name = "or"; break;
+        default: throw ParserException("USING LOOM unsupported conjunction");
+        }
+        for (const auto &child : e.Cast<ConjunctionExpression>().children) {
+            if (!args.empty()) args += ",";
+            args += Translate(*child, arguments, dtype, depth + 1);
+        }
+        return R"({"op":"call","ty":"BOOLEAN","name":")" + name + R"(","args":[)" + args + "]}";
     } else if (e.GetExpressionClass() == ExpressionClass::FUNCTION) {
         auto &fn = e.Cast<FunctionExpression>();
         auto &op = fn.function_name;
@@ -55,7 +95,7 @@ string Translate(const ParsedExpression &e, const vector<string> &arguments, con
                    Translate(*fn.children[1], arguments, dtype, depth + 1) + "]}";
         }
     }
-    throw ParserException("USING LOOM expects named arguments, numbers, +, -, *, least or greatest");
+    throw ParserException("USING LOOM expects named arguments, numbers, +, -, *, least, greatest or BIGINT CASE");
 }
 
 ParserExtensionParseResult Parse(ParserExtensionInfo *, const string &sql) {

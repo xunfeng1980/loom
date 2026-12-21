@@ -27,7 +27,7 @@ pub struct LoomUdfJitHandle {
 #[cfg(feature = "jit")]
 #[no_mangle]
 pub unsafe extern "C" fn loom_udf_jit_load(bytes: *const u8, len: usize) -> *mut LoomUdfJitHandle {
-    unsafe { load(bytes, len, substrait::normalize) }
+    unsafe { load(bytes, len, &["arithmetic", "compare"], substrait::normalize) }
 }
 
 /// Compile a private, bounded DuckDB expression for CREATE FUNCTION USING LOOM.
@@ -45,7 +45,7 @@ pub unsafe extern "C" fn loom_udf_sql_load(
     float_bits: u8,
 ) -> *mut LoomUdfJitHandle {
     unsafe {
-        load(bytes, len, |input| {
+        load(bytes, len, &["arithmetic", "compare", "boolean"], |input| {
             substrait::from_duckdb(input, arity, float_bits)
         })
     }
@@ -55,6 +55,7 @@ pub unsafe extern "C" fn loom_udf_sql_load(
 unsafe fn load(
     bytes: *const u8,
     len: usize,
+    grants: &[&str],
     normalize: impl FnOnce(&[u8]) -> Option<Vec<u8>>,
 ) -> *mut LoomUdfJitHandle {
     if bytes.is_null() || len == 0 || len > LOOM_UDF_MAX_BYTES {
@@ -63,7 +64,7 @@ unsafe fn load(
     let input = unsafe { std::slice::from_raw_parts(bytes, len) };
     catch_unwind(AssertUnwindSafe(|| {
         let plan = normalize(input)?;
-        let policy = HostPolicy::only(&["arithmetic", "compare"]).ok()?;
+        let policy = HostPolicy::only(grants).ok()?;
         let program = ScalarProgram::load_authorized(&plan, &policy).ok()?;
         Some(Box::into_raw(Box::new(LoomUdfJitHandle { program })))
     }))

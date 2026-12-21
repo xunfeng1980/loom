@@ -154,6 +154,55 @@ pub(super) fn from_duckdb(bytes: &[u8], arity: usize, float_bits: u8) -> Option<
             _ => None,
         }
     }
+    fn predicate(
+        e: &Expr,
+        builder: &mut PlanBuilder,
+        calls: &mut usize,
+        arity: usize,
+        output: &Type,
+    ) -> Option<Expression> {
+        let ExprOp::Call { name, ty, args } = &e.0 else {
+            return None;
+        };
+        if ty != "BOOLEAN" || args.len() < 2 {
+            return None;
+        }
+        // DuckDB flattens AND/OR. Charge each binary operation before descending.
+        *calls += args.len() - 1;
+        if *calls > LOOM_UDF_MAX_OPS {
+            return None;
+        }
+        let boolean = Type {
+            kind: Some(Kind::Bool(substrait_prost::r#type::Boolean {
+                nullability: Nullability::Required as i32,
+                ..Default::default()
+            })),
+        };
+        if matches!(name.as_str(), "and" | "or") {
+            let signature = if name == "and" { "and:bool" } else { "or:bool" };
+            let mut result = predicate(&args[0], builder, calls, arity, output)?;
+            for next in &args[1..] {
+                let rhs = predicate(next, builder, calls, arity, output)?;
+                result = builder.function("boolean", signature, vec![result, rhs], boolean.clone());
+            }
+            return Some(result);
+        }
+        let [left, right] = args.as_slice() else {
+            return None;
+        };
+        let signature = match name.as_str() {
+            "equal" => "equal:any_any",
+            "not_equal" => "not_equal:any_any",
+            "lt" => "lt:any_any",
+            "lte" => "lte:any_any",
+            "gt" => "gt:any_any",
+            "gte" => "gte:any_any",
+            _ => return None,
+        };
+        let (left, a) = visit(left, builder, calls, arity, "BIGINT", output)?;
+        let (right, b) = visit(right, builder, calls, arity, "BIGINT", output)?;
+        (a || b).then(|| builder.function("comparison", signature, vec![left, right], boolean))
+    }
     fn visit(
         e: &Expr,
         builder: &mut PlanBuilder,
@@ -168,6 +217,21 @@ pub(super) fn from_duckdb(bytes: &[u8], arity: usize, float_bits: u8) -> Option<
                 Some((builder::literal(literal(ty, value)?), false))
             }
             ExprOp::Call { name, ty, args } if ty == dtype && *calls < LOOM_UDF_MAX_OPS => {
+                if name == "if_then" && dtype == "BIGINT" {
+                    let (fallback, pairs) = args.split_last()?;
+                    if pairs.is_empty() || pairs.len() % 2 != 0 {
+                        return None;
+                    }
+                    *calls += 1;
+                    let mut arms = Vec::new();
+                    for pair in pairs.chunks_exact(2) {
+                        let test = predicate(&pair[0], builder, calls, arity, output)?;
+                        let (value, _) = visit(&pair[1], builder, calls, arity, dtype, output)?;
+                        arms.push((test, value));
+                    }
+                    let (fallback, _) = visit(fallback, builder, calls, arity, dtype, output)?;
+                    return Some((builder::if_then(arms, fallback), true));
+                }
                 let op = match name.as_str() {
                     "+" => ScalarOp::Add,
                     "-" => ScalarOp::Subtract,
@@ -663,6 +727,35 @@ mod tests {
         let plan = lower(at_limit.clone()).unwrap();
         assert!(loom_runtime::Program::load(&plan).is_ok());
         assert!(lower(add(at_limit, one)).is_none());
+    }
+
+    #[cfg(feature = "jit")]
+    #[test]
+    fn duckdb_case_checks_all_arms_and_requires_boolean_grant() {
+        use loom_runtime::{HostPolicy, ScalarProgram};
+        use serde_json::json;
+        let x = json!({"op":"col","index":0});
+        let one = json!({"op":"lit","ty":"BIGINT","value":"1"});
+        let eq = json!({"op":"call","name":"equal","ty":"BOOLEAN","args":[x,one]});
+        let both = json!({"op":"call","name":"and","ty":"BOOLEAN","args":[eq,eq]});
+        let lower = |args: serde_json::Value| {
+            let tree = json!({"op":"call","name":"if_then","ty":"BIGINT","args":args});
+            from_duckdb(&serde_json::to_vec(&tree).unwrap(), 1, 0)
+        };
+        for invalid in [
+            json!([one]),
+            json!([eq, one]),
+            json!([x, one, x]),
+            json!([eq, one, eq]),
+            json!([eq,one,eq,{"op":"col","index":1},x]),
+        ] {
+            assert!(lower(invalid).is_none());
+        }
+        let plan = lower(json!([both, x, one])).unwrap();
+        let deny = HostPolicy::only(&["arithmetic", "compare"]).unwrap();
+        assert!(ScalarProgram::load_authorized(&plan, &deny).is_err());
+        let allow = HostPolicy::only(&["arithmetic", "compare", "boolean"]).unwrap();
+        ScalarProgram::load_authorized(&plan, &allow).unwrap();
     }
 
     #[test]
