@@ -1,4 +1,4 @@
-# Run the two standalone demos
+# Standalone demos
 
 Build the developer CLI and the smaller runtime from the repository root
 with LLVM available. Both support the same `run` commands below.
@@ -13,6 +13,10 @@ The runners recognize these two profiles by exact plan contents. The filename
 can change. Use an explicit plan with `run`; automatic adjacent-file discovery
 is disabled for these profiles. Neither demo launches Python, DuckDB or a
 network service.
+
+A third example, [SQL OS](../scripts/sql-os/README.md), runs a user-space
+kernel simulation through the generic `loom-runtime transition` command.
+It accepts an ordinary SQL projection plan without a dedicated `run` profile.
 
 ## Replay TCP segments
 

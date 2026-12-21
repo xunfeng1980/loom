@@ -65,6 +65,13 @@ The tests also deny ECHO after a successful handshake and reject out-of-policy
 reply arguments. The [DuckDB tests](../scripts/tcp/test_loopback.py) use the
 same client and expected traces.
 
+## Replay SQL OS
+
+The [SQL OS demo](../scripts/sql-os/README.md) uses the same transition command
+for three simulated processes and two memory slots. Follow a denied read
+through the event log, then revoke WRITE at the host to see how a session
+stops. The entire scheduling and memory policy lives in [SQL](../scripts/sql-os/kernel.sql).
+
 ## Host contract
 
 - Inputs and outputs are required signed 64-bit integers. The initial state
