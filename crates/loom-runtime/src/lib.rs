@@ -32,17 +32,7 @@ pub use support::{
     SupportResult, SupportStatus,
 };
 
-/// Input-pinned DecodeScan with a checked, ordered window interface.
 #[cfg(feature = "jit")]
-pub struct DecodeProgram(loom_jit::DecodeKernel);
-
+mod decode;
 #[cfg(feature = "jit")]
-impl DecodeProgram {
-    pub fn bind(plan: &[u8], input: &[u8]) -> anyhow::Result<Self> {
-        loom_jit::DecodeKernel::lower(plan, input).map(Self)
-    }
-
-    pub fn read(&self, row: u64, previous: i32, output: &mut [i32]) -> anyhow::Result<bool> {
-        self.0.read(row, previous, output)
-    }
-}
+pub use decode::DecodeProgram;

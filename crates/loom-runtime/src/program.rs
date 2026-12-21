@@ -179,6 +179,12 @@ impl RunLimits {
         Ok(())
     }
 
+    /// Check a complete operation without consuming the caller's limits.
+    #[cfg(feature = "jit")]
+    pub(crate) fn check_usage(mut self, usage: ExecutionUsage) -> Result<()> {
+        self.charge(usage)
+    }
+
     #[cfg(feature = "jit")]
     fn engine(self) -> Limits {
         Limits {
@@ -661,15 +667,27 @@ impl Program {
         }
     }
 
+    pub(crate) fn authorize(&self, policy: &HostPolicy) -> Result<()> {
+        policy
+            .authorize_requirements(&self.analysis.requirements, &self.analysis.fallibility)
+            .map_err(|e| Error::bind("policy_denied", e.to_string()))
+    }
+
+    #[cfg(feature = "jit")]
+    pub(crate) fn scalar_row_steps(&self) -> Result<usize> {
+        // A scalar call replaces the VALUES placeholder with host-supplied rows.
+        operator_steps(root(&self.plan)?.input.as_ref())
+            .and_then(|steps| steps.checked_add(1))
+            .ok_or_else(|| Error::validate("invalid_scalar_plan", "unknown scalar operator cost"))
+    }
+
     pub fn bind<'a>(&'a self, catalog: &'a HostCatalog) -> Result<BoundProgram<'a>> {
         let policy = catalog
             .policy
             .as_ref()
             .cloned()
             .unwrap_or_else(HostPolicy::portable);
-        policy
-            .authorize(self)
-            .map_err(|e| Error::bind("policy_denied", e.to_string()))?;
+        self.authorize(&policy)?;
         if !matches!(self.source, Source::Indexed) && catalog.indexed.is_some() {
             return Err(Error::bind(
                 "unexpected_input",

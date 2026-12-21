@@ -1,24 +1,68 @@
-use crate::{Error, Program, Result, Stage};
+use crate::{Error, ExecutionUsage, HostPolicy, Program, Result, RunLimits, Stage};
 use loom_jit::ScalarKernel;
 
 pub struct ScalarProgram {
-    _program: Program,
+    program: Program,
+    policy: HostPolicy,
+    row_steps: usize,
     kernel: ScalarKernel,
 }
 
 impl ScalarProgram {
     pub fn load(plan: &[u8]) -> Result<Self> {
+        Self::load_authorized(plan, &HostPolicy::portable())
+    }
+
+    pub fn load_authorized(plan: &[u8], policy: &HostPolicy) -> Result<Self> {
         let program = Program::load(plan)?;
+        program.authorize(policy)?;
+        let row_steps = program.scalar_row_steps()?;
         let kernel = ScalarKernel::lower(program.encoded()).map_err(|error| {
             Error::new(Stage::Validate, "invalid_scalar_plan", error.to_string())
         })?;
         Ok(Self {
-            _program: program,
+            program,
+            row_steps,
+            policy: policy.clone(),
             kernel,
         })
     }
 
     pub fn run(&self, input: &[i64], output: &mut [i64]) -> Result<bool> {
+        self.run_authorized(input, output, &RunLimits::default(), &self.policy)
+    }
+
+    /// One scalar invocation is one batch. The cached kernel carries no grants.
+    pub fn run_authorized(
+        &self,
+        input: &[i64],
+        output: &mut [i64],
+        limits: &RunLimits,
+        policy: &HostPolicy,
+    ) -> Result<bool> {
+        self.program.authorize(policy)?;
+        if input.is_empty() || input.len() != output.len() {
+            return Err(Error::bind(
+                "invalid_scalar_input",
+                "scalar buffers require the same nonzero length",
+            ));
+        }
+        let cost = |per_row: usize| {
+            input.len().checked_mul(per_row).ok_or_else(|| {
+                Error::new(
+                    Stage::ResourceLimit,
+                    "usage_overflow",
+                    "scalar usage overflow",
+                )
+            })
+        };
+        limits.check_usage(ExecutionUsage {
+            steps: cost(self.row_steps)?,
+            input_bytes: size_of_val(input),
+            output_cells: output.len(),
+            output_bytes: size_of_val(output),
+            scratch_bytes: cost(ScalarKernel::SCRATCH_PER_ROW)?,
+        })?;
         self.kernel.run(input, output).map_err(|error| {
             if error.to_string() == "JIT INTEGER overflow" {
                 Error::new(Stage::Execute, "bigint_overflow", "JIT BIGINT overflow")
@@ -62,6 +106,97 @@ mod tests {
                 vec!["output".into()],
             )
             .encode_to_vec()
+    }
+
+    #[test]
+    fn scalar_batch_rechecks_grants_and_all_limits_on_warm_kernels() {
+        let bytes = plan(|b| {
+            b.function(
+                "arithmetic",
+                "multiply:i64_i64",
+                vec![field(0), builder::literal(LiteralType::I64(2))],
+                ty(),
+            )
+        });
+        let allow = HostPolicy::only(&["arithmetic"]).unwrap();
+        let exact = RunLimits {
+            max_steps: 10,
+            max_input_bytes: 16,
+            max_output_cells: 2,
+            max_output_bytes: 16,
+            max_scratch_bytes: 48,
+        };
+        let program = ScalarProgram::load_authorized(&bytes, &allow).unwrap();
+        let mut out = [0; 2];
+        program
+            .run_authorized(&[2, 3], &mut out, &exact, &allow)
+            .unwrap();
+        assert_eq!(out, [4, 6]);
+        for deny in [
+            HostPolicy::only(&[]).unwrap(),
+            HostPolicy::portable().with_functions(&[]).unwrap(),
+            HostPolicy::portable().reject_fallible(),
+        ] {
+            assert_eq!(
+                ScalarProgram::load_authorized(&bytes, &deny)
+                    .err()
+                    .unwrap()
+                    .code(),
+                "policy_denied"
+            );
+            assert_eq!(
+                program
+                    .run_authorized(&[3, 4], &mut out, &exact, &deny)
+                    .unwrap_err()
+                    .code(),
+                "policy_denied"
+            );
+        }
+        for (limit, code) in [
+            (
+                RunLimits {
+                    max_steps: 9,
+                    ..exact
+                },
+                "step_budget",
+            ),
+            (
+                RunLimits {
+                    max_input_bytes: 15,
+                    ..exact
+                },
+                "input_budget",
+            ),
+            (
+                RunLimits {
+                    max_output_cells: 1,
+                    ..exact
+                },
+                "output_cell_budget",
+            ),
+            (
+                RunLimits {
+                    max_output_bytes: 15,
+                    ..exact
+                },
+                "output_byte_budget",
+            ),
+            (
+                RunLimits {
+                    max_scratch_bytes: 47,
+                    ..exact
+                },
+                "scratch_budget",
+            ),
+        ] {
+            let error = program
+                .run_authorized(&[3, 4], &mut out, &limit, &allow)
+                .unwrap_err();
+            assert_eq!(error.stage(), Stage::ResourceLimit);
+            assert_eq!(error.code(), code);
+        }
+        assert!(program.run(&[1, i64::MAX], &mut out).is_err());
+        assert_eq!(out, [4, 6]);
     }
 
     #[test]

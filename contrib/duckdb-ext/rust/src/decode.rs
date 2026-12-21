@@ -58,7 +58,7 @@ pub unsafe extern "C" fn loom_duckdb_decode_plan(
 }
 
 #[cfg(feature = "jit")]
-use loom_runtime::DecodeProgram;
+use loom_runtime::{DecodeProgram, HostPolicy, RunLimits};
 
 #[cfg(feature = "jit")]
 pub struct LoomDuckdbDecode(DecodeProgram);
@@ -83,13 +83,27 @@ pub unsafe extern "C" fn loom_duckdb_decode_open(
         return 4;
     }
     out.write(std::ptr::null_mut());
-    if plan.is_null() || input.is_null() || !(1..=loom_decode::MAX_BYTES).contains(&plan_len) {
+    if plan.is_null()
+        || input.is_null()
+        || input_len > RunLimits::default().max_input_bytes
+        || !(1..=loom_decode::MAX_BYTES).contains(&plan_len)
+    {
         return 3;
     }
     catch_unwind(|| {
-        let kernel = DecodeProgram::bind(
+        let Ok(policy) = HostPolicy::only(&["decode", "arithmetic"]) else {
+            return 4;
+        };
+        // Preserve the host's existing verified DecodeScan row ceiling.
+        let limits = RunLimits {
+            max_output_cells: program::MAX_ROWS as usize,
+            ..RunLimits::default()
+        };
+        let kernel = DecodeProgram::bind_authorized(
             slice::from_raw_parts(plan, plan_len),
             slice::from_raw_parts(input, input_len),
+            &limits,
+            &policy,
         );
         match kernel {
             Ok(kernel) => {
@@ -130,7 +144,11 @@ pub unsafe extern "C" fn loom_duckdb_decode_read(
     previous: i32,
     output: *mut i32,
 ) -> i32 {
-    if handle.is_null() || output.is_null() || count == 0 {
+    if handle.is_null()
+        || output.is_null()
+        || !output.is_aligned()
+        || !(1..=program::MAX_ROWS as usize).contains(&count)
+    {
         return 2;
     }
     catch_unwind(|| {
@@ -139,7 +157,7 @@ pub unsafe extern "C" fn loom_duckdb_decode_read(
             .read(row, previous, slice::from_raw_parts_mut(output, count))
         {
             Ok(_) => 0,
-            Err(error) if error.to_string().contains("overflow") => 1,
+            Err(error) if error.code() == "integer_overflow" => 1,
             Err(_) => 2,
         }
     })

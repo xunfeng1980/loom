@@ -492,6 +492,10 @@ pub struct ScalarKernel {
 }
 
 impl ScalarKernel {
+    // One selection flag, one value and one validity word per input row.
+    const WORDS: usize = 3;
+    pub const SCRATCH_PER_ROW: usize = Self::WORDS * size_of::<i64>();
+
     pub fn lower(plan: &[u8]) -> Result<Self> {
         let checked = loom_decode::validate_plan(plan, 0).map_err(anyhow::Error::msg)?;
         let query = Query {
@@ -528,7 +532,7 @@ impl ScalarKernel {
         );
         let size = input
             .len()
-            .checked_mul(3)
+            .checked_mul(Self::WORDS)
             .context("scalar output size overflow")?;
         let byte_len = input
             .len()
@@ -545,11 +549,13 @@ impl ScalarKernel {
             &mut scratch,
             0,
         )?;
-        for (row, out) in scratch.chunks_exact(3).zip(output) {
-            ensure!(
-                row[0] == 1 && row[2] != 0,
-                "scalar projection filtered an input row"
-            );
+        ensure!(
+            scratch
+                .chunks_exact(Self::WORDS)
+                .all(|row| row[0] == 1 && row[2] != 0),
+            "scalar projection filtered an input row"
+        );
+        for (row, out) in scratch.chunks_exact(Self::WORDS).zip(output) {
             *out = row[1];
         }
         Ok(hit)

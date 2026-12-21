@@ -2,7 +2,7 @@
 //! producer input. The FFI boundary normalizes them to an L2S1 Plan for the
 //! shared scalar JIT; host-owned scalar buffers cross the C ABI.
 #[cfg(feature = "jit")]
-use loom_runtime::ScalarProgram;
+use loom_runtime::{HostPolicy, ScalarProgram};
 #[cfg(feature = "jit")]
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
@@ -32,7 +32,8 @@ pub unsafe extern "C" fn loom_udf_jit_load(bytes: *const u8, len: usize) -> *mut
     let input = unsafe { std::slice::from_raw_parts(bytes, len) };
     catch_unwind(AssertUnwindSafe(|| {
         let plan = substrait::normalize(input)?;
-        let program = ScalarProgram::load(&plan).ok()?;
+        let policy = HostPolicy::only(&["arithmetic", "compare"]).ok()?;
+        let program = ScalarProgram::load_authorized(&plan, &policy).ok()?;
         Some(Box::into_raw(Box::new(LoomUdfJitHandle { program })))
     }))
     .ok()
