@@ -50,16 +50,20 @@ def run(args, failure=None):
     return p.stdout.strip()
 
 
+def compile_plan(work, name, sql, schema=HERE / "record.ksy"):
+    plan = work / (name + ".substrait")
+    source = work / (name + ".sql")
+    source.write_text(sql)
+    run([LOOM, "compile", source, "--schema", schema, "-o", plan])
+    return plan
+
+
 def build(work, name, sql, define=None):
-    native, wasm, plan = [
-        work / (name + ext) for ext in (".native", ".wasm", ".substrait")
-    ]
+    native, wasm = work / (name + ".native"), work / (name + ".wasm")
     cmd = [*CC, *([f"-D{define}"] if define else []), HERE / "kernel.c"]
     run([*cmd, HERE / "native.c", "-o", native])
     run([*cmd, *WASM, "-o", wasm])
-    source = work / (name + ".sql")
-    source.write_text(sql)
-    run([LOOM, "compile", source, "--schema", HERE / "record.ksy", "-o", plan])
+    plan = compile_plan(work, name, sql)
     return {"native": [native], "wasm": [*NODE, wasm], "loom": [HOST, plan]}
 
 
@@ -220,6 +224,110 @@ def verify(work, base, sql):
     }
 
 
+def check_policy(work):
+    policy = ROOT / "assets/aggregate-policy/reading.json"
+    options = ["--aggregate-policy", policy]
+    missing = work / "absent.bin"
+    data = fixture(work / "readings.bin", [(7, 19), (4242, 20)])
+    sql = (HERE / "query.sql").read_text()
+    original = compile_plan(work, "base", sql)
+    assert original.read_bytes() == policy.with_name("sensor.substrait").read_bytes()
+    allowed = {
+        "baseline": (original, [1, 20]),
+        "threshold": (
+            compile_plan(work, "changed", sql.replace(">= 20", ">= 21")),
+            [0, None],
+        ),
+        "derived": (
+            compile_plan(
+                work, "adjust", sql.replace("sum(reading)", "sum(reading + 1)")
+            ),
+            [1, 21],
+        ),
+        "mean": (
+            compile_plan(work, "mean", "SELECT avg(reading) AS mean FROM sensor;"),
+            [19.5],
+        ),
+    }
+    swapped = work / "swapped.ksy"
+    layout = (HERE / "record.ksy").read_text()
+    swapped.write_text(
+        layout.replace("private_id", "tmp")
+        .replace("reading", "private_id")
+        .replace("tmp", "reading")
+    )
+    blocked = {
+        "private_sum": (
+            sql.replace("sum(reading)", "sum(private_id)"),
+            "input column denied",
+        ),
+        "private_filter": (
+            "SELECT count(*) FROM sensor WHERE private_id >= 20;",
+            "input column denied",
+        ),
+        "alias": (
+            "WITH v AS (SELECT private_id AS reading FROM sensor) SELECT sum(reading) FROM v;",
+            "input column denied",
+        ),
+        "mixed": (
+            "SELECT sum(reading + private_id) FROM sensor;",
+            "input column denied",
+        ),
+        "raw": (
+            "SELECT private_id AS samples, reading AS total FROM sensor WHERE reading >= 20;",
+            "aggregate policy requires a global aggregate",
+        ),
+        "group": (
+            "SELECT reading, count(*) FROM sensor GROUP BY reading;",
+            "aggregate policy requires one global result row",
+        ),
+        "ungranted": ("SELECT max(reading) AS total FROM sensor;", "aggregate denied"),
+        "swapped": (sql, "trusted record layout mismatch"),
+    }
+    results = {}
+    for name, (plan, expected) in allowed.items():
+        Path(f"{data}.substrait").write_bytes(plan.read_bytes())
+        assert json.loads(run([LOOM, "read", data, *options]))["rows"] == [expected]
+        for mode in ([], ["--stream"]):
+            run([RUNTIME, "verify", plan, "--input", missing, *options, *mode])
+            row = json.loads(
+                run([RUNTIME, "run", plan, "--input", data, *options, *mode])
+            )
+            assert row["rows"] == [expected], (name, row)
+        results[name] = expected
+        print(f"ALLOW {name:15} {expected}")
+    run([RUNTIME, "run", original, "--input", missing, *options], "open ")
+    run(
+        [
+            RUNTIME,
+            "run",
+            original,
+            "--input",
+            missing,
+            *options,
+            "--allow-functions",
+            "count:,gte:any_any",
+        ],
+        "function denied",
+    )
+    for name, (query, reason) in blocked.items():
+        schema = swapped if name == "swapped" else HERE / "record.ksy"
+        plan = compile_plan(work, name, query, schema)
+        # Positive control: these are valid programs under ordinary grants.
+        run([RUNTIME, "verify", plan, "--input", missing])
+        Path(f"{missing}.substrait").write_bytes(plan.read_bytes())
+        run([LOOM, "read", missing, *options], "bind_input/policy_denied: " + reason)
+        for cmd in ("verify", "run"):
+            for mode in ([], ["--stream"]):
+                run(
+                    [RUNTIME, cmd, plan, "--input", missing, *options, *mode],
+                    "bind_input/policy_denied: " + reason,
+                )
+        results[name] = reason
+        print(f"DENY  {name:15} {reason} before input")
+    return results
+
+
 def benchmark(work, smoke):
     sql = (HERE / "query.sql").read_text()
     base = build(work, "sensor", sql)
@@ -286,11 +394,19 @@ if __name__ == "__main__":
         raise SystemExit("Run without -O to keep validation enabled")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
+        "--policy-only",
+        action="store_true",
+        help="only run the Loom semantic policy checks",
+    )
+    parser.add_argument(
         "--smoke", action="store_true", help="small correctness run only"
     )
     parser.add_argument("--json", type=Path, help="write timings and probe results")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as directory:
-        report = benchmark(Path(directory), args.smoke)
+        report = {} if args.policy_only else benchmark(Path(directory), args.smoke)
+        policy_work = Path(directory) / "policy"
+        policy_work.mkdir()
+        report["aggregate_policy"] = check_policy(policy_work)
     if args.json:
         args.json.write_text(json.dumps(report, indent=2) + "\n")

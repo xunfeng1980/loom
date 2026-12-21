@@ -58,6 +58,68 @@ still build temporary SQL fragments during the shared walk.
 dataset scopes. MCP HTTP operations and order-specific publication rules
 remain separate host responsibilities.
 
+### Authorize a new aggregate over a trusted record layout
+
+The Rust runtime and the shared `loom` and `loom-runtime` commands support
+an opt-in contract for anonymous fixed-stride integer records. A trusted host
+chooses the layout, dataset, limits and allowed calculations. A submitter can
+change the predicate or the calculation within those grants. Keep the policy
+and its reference plan outside the submitter's control.
+
+The [example policy](../assets/aggregate-policy/reading.json) permits reading
+statistics on the [comparison layout](../scripts/compute-comparison/record.ksy).
+
+```json
+{
+  "trusted_plan": "sensor.substrait",
+  "allow_columns": ["reading"],
+  "allow_aggregates": ["count", "sum", "avg"],
+  "max_output_rows": 1
+}
+```
+
+`trusted_plan` resolves relative to the policy file. The reference supplies
+only the exact validated physical read, including the decoder bytes, field
+order, endianness and base schema. Generate it from a reviewed layout.
+Do not use the incoming plan itself as the trust anchor. The example reference
+is a build of the repository's own `query.sql` and `record.ksy`.
+
+With the JIT binaries built, try a fresh threshold without editing the policy.
+
+```sh
+work=$(mktemp -d)
+policy=assets/aggregate-policy/reading.json
+printf 'SELECT count(*), sum(reading) FROM sensor WHERE reading >= 21;\n' > "$work/query.sql"
+target/release/loom compile "$work/query.sql" --schema scripts/compute-comparison/record.ksy \
+  -o "$work/new.substrait"
+target/release/loom-runtime verify "$work/new.substrait" --aggregate-policy "$policy" \
+  --input "$work/absent.bin"
+printf '\007\000\000\000\025\000\000\000' | target/release/loom-runtime run \
+  "$work/new.substrait" --aggregate-policy "$policy" --stream --input -
+```
+
+Verification succeeds without opening the nonexistent input. The streamed
+record contains ID 7 and reading 21 and produces `[[1,21]]`. The option
+also applies to `read`. It is independent of the default portable profile
+and combines with existing function, capability and runtime limits.
+
+Rust callers use `HostPolicy::with_aggregate_policy(&reference, columns, aggregates)`
+with a trusted `Program` and two nonempty lists of unique names. Call
+`policy.authorize(&candidate)` before acquiring input and bind that same policy
+through `HostCatalog::with_policy` for execution. The verifier permits only a
+single record read, filters and projections, then a global aggregate at the root.
+It checks every projection, condition, cast, CASE branch and measure, including
+unused expressions. Any field outside the allowlist causes denial. Output
+aliases carry no authority. Supported aggregate names are count, sum, avg,
+min and max, subject to the profile's type restrictions. The row limit must
+be exactly 1. Grouping, nested aggregates and raw projections are rejected.
+
+The policy restricts the query's use of decoded values. A trusted decoder
+still consumes the entire record and may validate other fields. A one-row
+aggregate can reveal an allowed value for a singleton group. This feature
+does not enforce minimum cohort sizes, bound information across queries or
+authorize dataset access. The MCP hash grants and C interface are unchanged.
+
 ### Publication and structured support
 
 L2S1 has three explicit publication contracts:

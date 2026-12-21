@@ -163,6 +163,7 @@ jobs:
       - name: Exercise local compute policy and worker isolation
         run: |
           cargo build --release --locked -p loom-runner --features jit
+          python3 scripts/compute-comparison/run.py --policy-only
           cargo build --release --locked -p loom-compute-node
           LOOM_RUNTIME="$PWD/target/release/loom-runtime" cargo test --release --locked -p loom-cli --features jit --test submit -- --include-ignored
           python3 scripts/compute-pushdown.py

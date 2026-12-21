@@ -1,0 +1,6 @@
+{
+  "trusted_plan": "sensor.substrait",
+  "allow_columns": ["reading"],
+  "allow_aggregates": ["count", "sum", "avg"],
+  "max_output_rows": 1
+}

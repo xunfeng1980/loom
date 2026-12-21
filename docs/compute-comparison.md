@@ -124,9 +124,28 @@ the host can inspect and restrict supported query operators before file
 access. This experiment establishes neither a general performance advantage
 nor stronger isolation than Wasm.
 
-For new plans, the next test should let a host fix the input layout, allow
-a new threshold on `reading`, and reject dependencies on `private_id` in
-aggregates, predicates and output before reading bytes. A host-approved
-hash can already restrict execution to an exact plan, including the original
-threshold. A single-row aggregate can still reveal a value, so output release
-and repeated-query protections need separate tests.
+## Repeat with a trusted layout and semantic grants
+
+The timing and disclosure controls above still use the original function
+and capability grants. A separate [aggregate policy](runtime.md#authorize-a-new-aggregate-over-a-trusted-record-layout)
+now checks which source fields can influence a result. The driver runs
+both experiments. To exercise only the new contract with the two Loom
+binaries, without building the C and Wasm hosts, run
+
+```sh
+python3 scripts/compute-comparison/run.py --policy-only
+```
+
+| Candidate | Without the new restriction | With the example policy |
+| --- | --- | --- |
+| Original threshold 20 | `[1, 20]` | `[1, 20]` |
+| New threshold 21 | `[0, null]` | `[0, null]` |
+| Sum of private IDs | `[1, 4242]` | Denied before input |
+| Raw pair | `[4242, 20]` | Denied before input |
+
+The test also allows a derived reading and an average. It rejects private
+filters, aliases and mixed arithmetic, unapproved MAX, a grouping and swapped
+layout fields. Each denied program passes ordinary verification first.
+Both buffered and streaming runs must fail with a policy error and empty
+stdout even when the file is missing. The allowed control reaches the
+file-open error. A plan hash alone would also reject the new threshold.
