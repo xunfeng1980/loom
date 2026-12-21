@@ -1,6 +1,6 @@
 //! Build a real DecodeScan for the recognized one-byte recurrence.
+use crate::decode_program::{LoomDecodeOp, LOOM_DECODE_MAX_OPS};
 use crate::LoomSqlResult;
-use loom_ffi::decode_program::{LoomDecodeOp, LOOM_DECODE_MAX_OPS};
 use loom_substrait_scan::program::{self, Op};
 use std::{panic::catch_unwind, slice};
 
@@ -58,10 +58,10 @@ pub unsafe extern "C" fn loom_duckdb_decode_plan(
 }
 
 #[cfg(feature = "jit")]
-use loom_jit::DecodeKernel;
+use substrait_l2core::DecodeProgram;
 
 #[cfg(feature = "jit")]
-pub struct LoomDuckdbDecode(DecodeKernel);
+pub struct LoomDuckdbDecode(DecodeProgram);
 
 /// Bind an immutable input to the common Substrait/L2S1 decode kernel.
 /// Returns 0 on success, 3 for a rejected plan or source identity, and 4 on
@@ -90,7 +90,7 @@ pub unsafe extern "C" fn loom_duckdb_decode_open(
         return 3;
     }
     catch_unwind(|| {
-        let kernel = DecodeKernel::lower(
+        let kernel = DecodeProgram::bind(
             slice::from_raw_parts(plan, plan_len),
             slice::from_raw_parts(input, input_len),
         );

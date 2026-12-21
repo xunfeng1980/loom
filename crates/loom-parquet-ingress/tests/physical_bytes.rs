@@ -3,9 +3,9 @@
 
 use std::sync::Arc;
 
-use loom_ffi::arrow_array::{Int32Array, Int64Array, RecordBatch};
-use loom_ffi::arrow_schema::{DataType, Field, Schema};
-use loom_ffi::parquet::arrow::ArrowWriter;
+use arrow_array::{Int32Array, Int64Array, RecordBatch};
+use arrow_schema::{DataType, Field, Schema};
+use parquet::arrow::ArrowWriter;
 
 use loom_parquet_ingress::{parquet_column_chunk_hash, read_column_chunk_physical_bytes};
 

@@ -16,5 +16,4 @@ thrift = { version = "0.17", default-features = false }
 crc32fast = "1.5"
 
 [dev-dependencies]
-loom-ffi = { path = "../loom-ffi", default-features = false }
 tempfile = { workspace = true }

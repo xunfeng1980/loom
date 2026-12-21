@@ -2,7 +2,6 @@
 #include <stdexcept>
 #include <string>
 extern "C" {
-#include "loom.h"
 #include "loom_duckdb.h"
 }
 

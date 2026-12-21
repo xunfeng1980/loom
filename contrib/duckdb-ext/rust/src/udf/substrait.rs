@@ -214,7 +214,7 @@ mod tests {
         plan_rel, read_rel::ReadType, rel::RelType, Plan,
     };
 
-    const CLIP: &[u8] = include_bytes!("../../../../assets/udf/clip.substrait");
+    const CLIP: &[u8] = include_bytes!("../../../../../assets/udf/clip.substrait");
 
     fn fixture() -> ExtendedExpression {
         ExtendedExpression::decode(CLIP).unwrap()
@@ -307,7 +307,7 @@ mod tests {
 
     #[test]
     fn clip_and_double_normalize_checked_l2s1_calls() {
-        let double = include_bytes!("../../../../assets/udf/double.substrait");
+        let double = include_bytes!("../../../../../assets/udf/double.substrait");
         let (plan, root) = normalized_projection(double);
         let multiply = normalized_call(&root, 0);
         assert_eq!(function_name(&plan, multiply), "multiply:i64_i64");
@@ -380,7 +380,7 @@ mod tests {
     fn jit_handle_executes_normalized_plan_with_host_bigint_values() {
         use crate::udf::{loom_udf_jit_close, loom_udf_jit_load, loom_udf_jit_run};
 
-        let double = include_bytes!("../../../../assets/udf/double.substrait");
+        let double = include_bytes!("../../../../../assets/udf/double.substrait");
         let handle = unsafe { loom_udf_jit_load(double.as_ptr(), double.len()) };
         assert!(!handle.is_null());
         let input = [0, 1, -2, i64::MIN / 2];
@@ -401,7 +401,7 @@ mod tests {
     fn boundary_rejects_decoder_artifacts_and_oversized_protobufs() {
         assert!(normalize(CLIP).is_some());
         assert!(normalize(b"L2IR\x01\x00").is_none());
-        assert!(normalize(include_bytes!("../../../../assets/quickstart.substrait")).is_none());
+        assert!(normalize(include_bytes!("../../../../../assets/quickstart.substrait")).is_none());
         let mut p = fixture();
         p.version.as_mut().unwrap().producer = "x".repeat(LOOM_UDF_MAX_BYTES);
         assert!(normalize(&p.encode_to_vec()).is_none());

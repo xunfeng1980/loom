@@ -25,7 +25,7 @@
 #endif
 
 extern "C" {
-#include "loom.h"
+#include "loom_duckdb.h"
 }
 
 #include <atomic>

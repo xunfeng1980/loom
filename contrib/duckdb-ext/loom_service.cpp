@@ -1,7 +1,7 @@
 // Connection-local SQL control plane. HTTP invokes only compiled L2S1 JIT plans.
 #include "loom_service.hpp"
 extern "C" {
-#include "loom.h"
+#include "loom_duckdb.h"
 }
 #include <algorithm>
 #include <map>

@@ -1,11 +1,11 @@
 //! Keep bound overloads and casts. Adapt expression types only where
 //! Substrait requires a different decimal intermediate or nullability.
 use super::{decimal::Decimal, Field, Kind, Object, Result};
+use crate::plan::NUMERIC_URN;
 use crate::sql::{
     wire::{arg, col, declare, declare_i128, lit},
     MAX_COLUMNS,
 };
-use loom_ffi::plan::NUMERIC_URN;
 use serde::Deserialize;
 use substrait_prost::{
     aggregate_function::AggregationInvocation,

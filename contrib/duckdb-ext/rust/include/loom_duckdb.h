@@ -13,13 +13,64 @@
 
 #define LOOM_SQL_DECODE_MAX_INPUT (((4 * 1024) * 1024) + 3)
 
+#define LOOM_DECODE_MAX_OPS 16
+
+#define LOOM_PLAN_MAX_BYTES 1048576
+
+#define LOOM_UDF_MAX_BYTES 4096
+
+typedef enum LoomDecodeOp {
+  LoomDecodeEnd,
+  LoomReadI8,
+  LoomReadU8,
+  LoomReadI16LE,
+  LoomReadI32LE,
+  LoomPrevious,
+  LoomAddI32,
+  LoomSubI32,
+  LoomXorI32,
+} LoomDecodeOp;
+
 typedef struct LoomDuckdbDecode LoomDuckdbDecode;
+
+typedef struct LoomHttp LoomHttp;
+
+typedef struct LoomIndex LoomIndex;
+
+typedef struct LoomUdfJitHandle LoomUdfJitHandle;
 
 typedef struct LoomSqlResult {
   uint8_t *bytes;
   uintptr_t len;
   char *text;
 } LoomSqlResult;
+
+typedef struct LoomDecodeProgram {
+  uint64_t rows;
+  uint64_t size;
+  uint8_t digest[32];
+  enum LoomDecodeOp first[LOOM_DECODE_MAX_OPS];
+  enum LoomDecodeOp next[LOOM_DECODE_MAX_OPS];
+} LoomDecodeProgram;
+
+typedef int32_t (*LoomInvoke)(void *context,
+                              const char *name,
+                              int64_t *input,
+                              int64_t *output,
+                              uintptr_t count);
+
+typedef struct LoomHttpEndpoint {
+  uint16_t port;
+  uint8_t token[64];
+} LoomHttpEndpoint;
+
+typedef struct LoomIndexJitUsage {
+  uint64_t steps;
+  uint64_t input_bytes;
+  uint64_t output_cells;
+  uint64_t output_bytes;
+  uint64_t scratch_bytes;
+} LoomIndexJitUsage;
 
 /**
  * Inspect the bound tree supplied by the extension. Returns 0 for verified
@@ -42,7 +93,7 @@ int32_t loom_duckdb_audit(const char *json, struct LoomSqlResult *out);
  */
 int32_t loom_duckdb_decode_plan(const uint8_t *input,
                                 uintptr_t len,
-                                const LoomDecodeOp *ops,
+                                const enum LoomDecodeOp *ops,
                                 uintptr_t count,
                                 struct LoomSqlResult *out);
 
@@ -117,5 +168,247 @@ int32_t loom_duckdb_jit_output_types(const uint8_t *bytes,
  * bytes must be readable for len bytes.
  */
 int32_t loom_duckdb_jit_needs_finalization(const uint8_t *bytes, uintptr_t len);
+
+/**
+ * Verify a Substrait integer stream, returning zero on success.
+ * # Safety
+ * Provide len readable bytes and one disjoint writable output.
+ */
+int32_t loom_decode_verify(const uint8_t *bytes, uintptr_t len, struct LoomDecodeProgram *out);
+
+/**
+ * Check the pinned compressed bytes before JIT compilation.
+ * # Safety
+ * Supply a verified program and len bytes readable for this call.
+ */
+bool loom_decode_matches(const struct LoomDecodeProgram *p, const uint8_t *bytes, uintptr_t len);
+
+/**
+ * Extract a typed Indexed sidecar from an adjacent file or Parquet metadata.
+ *
+ * On success, the encoded sidecar bytes are returned through
+ * `out_bytes`/`out_len`. Release them with [`loom_free_bytes`].
+ *
+ * # Safety
+ *
+ * The path must be a valid C string. Both output pointers must be writable
+ * and disjoint.
+ */
+int32_t loom_extract(const char *file_path, uint8_t **out_bytes, uintptr_t *out_len);
+
+/**
+ * Free a byte buffer returned by [`loom_extract`] or another Loom C API.
+ *
+ * # Safety
+ *
+ * A non-null pointer and length must identify a live allocation returned by
+ * Loom. Free it exactly once.
+ */
+int32_t loom_free_bytes(uint8_t *ptr, uintptr_t len);
+
+/**
+ * Free a C string returned by a Loom C API.
+ *
+ * # Safety
+ *
+ * A non-null pointer must identify a live C string returned by Loom. Free it
+ * exactly once.
+ */
+int32_t loom_free_cstr(char *ptr);
+
+/**
+ * Bind IPv4 loopback, returning an owned handle or NULL on failure.
+ *
+ * # Safety
+ * endpoint must be writable. The callback must be non-null, safe to call from a worker,
+ * never unwind, and borrow its buffers only for the call. context must stay
+ * live and synchronized until loom_http_stop returns.
+ */
+struct LoomHttp *loom_http_start(uint16_t port,
+                                 LoomInvoke invoke,
+                                 void *context,
+                                 struct LoomHttpEndpoint *endpoint);
+
+/**
+ * Stop accepting requests and join the worker.
+ *
+ * # Safety
+ * server must be NULL or a live handle returned by loom_http_start. Call once
+ * from the owning connection, never from the worker or while holding its lock.
+ */
+void loom_http_stop(struct LoomHttp *server);
+
+/**
+ * Open a fixed-width Substrait extension table on a host-supplied local file.
+ * # Safety
+ * Provide a valid C string, readable bytes and disjoint writable outputs.
+ * Release the Arrow schema and the returned LoomIndex independently.
+ */
+int32_t loom_substrait_open(const char *path,
+                            const uint8_t *bytes,
+                            uintptr_t len,
+                            struct LoomIndex **out,
+                            uint64_t *rows,
+                            void *schema);
+
+/**
+ * Dispatch a bound Substrait read to the verified physical scan path.
+ * This only classifies the envelope. Callers must still open and verify it.
+ * # Safety
+ * A non-null pointer must be readable for len bytes.
+ */
+bool loom_substrait_is_bound(const uint8_t *bytes, uintptr_t len);
+
+/**
+ * Open an explicit HOST_NATIVE Indexed adapter for a local host. Version zero
+ * selects the head. Every non-Indexed or invalid plan is rejected.
+ * # Safety
+ * Provide a valid C string, readable bytes and disjoint writable outputs.
+ * Release a returned Arrow schema and index independently.
+ */
+int32_t loom_index_open(const char *path,
+                        uint64_t version,
+                        const uint8_t *bytes,
+                        uintptr_t len,
+                        struct LoomIndex **out,
+                        uint64_t *rows,
+                        void *schema);
+
+/**
+ * Open an explicit L2S1 JIT adapter for a canonical Plan containing the exact
+ * Indexed ExtensionTable ReadRel from the bound sidecar. Only the L2S1 envelope
+ * is normalized; the relation tree and typed physical payload are preserved.
+ * The common Program loader and preflight reject unsupported reads before a
+ * handle is returned.
+ * # Safety
+ * Provide valid C strings, readable plan bytes and disjoint writable outputs.
+ * Release the Arrow schema and returned index independently.
+ */
+int32_t loom_index_open_jit(const char *path,
+                            uint64_t version,
+                            const uint8_t *bytes,
+                            uintptr_t len,
+                            const uint8_t *execution_bytes,
+                            uintptr_t execution_len,
+                            struct LoomIndex **out,
+                            uint64_t *rows,
+                            void *schema);
+
+/**
+ * Execute one independent row window through the common L2S1 runtime.
+ * The first call's limits initialize one cumulative Indexed window session;
+ * later calls retain that session's remaining limits. Errors never invoke the
+ * HOST_NATIVE reader and poison the common session.
+ * # Safety
+ * The index must be a live handle from `loom_index_open_jit`; limits and
+ * disjoint Arrow outputs must be valid. Release both roots with
+ * `loom_l2s1_free_carray` after success.
+ */
+int32_t loom_index_read_jit(const struct LoomIndex *index,
+                            uint64_t row,
+                            uint64_t count,
+                            const LoomRunLimits *limits,
+                            FFI_ArrowArray *out_array,
+                            FFI_ArrowSchema *out_schema);
+
+/**
+ * Execute one row window and return its exact per-window L2S1 usage. The
+ * common session owns cumulative charges across all five budget dimensions.
+ * Errors return zero usage while retaining the session's publication counts.
+ * # Safety
+ * The index must be a live handle from `loom_index_open_jit`; limits, usage and
+ * disjoint Arrow outputs must be valid. Release both Arrow roots with
+ * `loom_l2s1_free_carray` after success.
+ */
+int32_t loom_index_read_jit_usage(const struct LoomIndex *index,
+                                  uint64_t row,
+                                  uint64_t count,
+                                  const LoomRunLimits *limits,
+                                  FFI_ArrowArray *out_array,
+                                  FFI_ArrowSchema *out_schema,
+                                  struct LoomIndexJitUsage *out_usage);
+
+/**
+ * Execute one row window and return the common session's publication counts,
+ * including current-window knowledge and counts retained after an error.
+ * # Safety
+ * The same requirements as `loom_index_read_jit_usage` apply. `out_progress`
+ * must be writable and disjoint from every other argument.
+ */
+int32_t loom_index_read_jit_usage_progress(const struct LoomIndex *index,
+                                           uint64_t row,
+                                           uint64_t count,
+                                           const LoomRunLimits *limits,
+                                           FFI_ArrowArray *out_array,
+                                           FFI_ArrowSchema *out_schema,
+                                           struct LoomIndexJitUsage *out_usage,
+                                           LoomPublicationProgress *out_progress);
+
+/**
+ * Read one projected range through the explicit HOST_NATIVE adapter as a
+ * caller-owned Arrow C Data Interface array. JIT handles are rejected.
+ * # Safety
+ * The index must stay live and the caller must release the returned array.
+ */
+int32_t loom_index_read(const struct LoomIndex *index,
+                        uintptr_t column,
+                        uint64_t row,
+                        uint64_t count,
+                        void *out);
+
+/**
+ * # Safety
+ * Pass null or a unique live index after all reads complete.
+ */
+void loom_index_close(struct LoomIndex *index);
+
+/**
+ * Compile a Substrait Plan with host-granted table names and optional input.
+ * Returns 0 with one SELECT, 3 with a diagnostic, 1 on null arguments or
+ * 4 on panic. Free any non-null output with loom_free_cstr.
+ *
+ * # Safety
+ * bytes must be readable for len bytes. tables must point to table_count
+ * C string pointers (may be null for zero tables). Non-null strings must be
+ * NUL-terminated. out must be writable and disjoint from all inputs.
+ */
+int32_t loom_plan_compile(const uint8_t *bytes,
+                          uintptr_t len,
+                          const char *const *tables,
+                          uintptr_t table_count,
+                          const char *input,
+                          uintptr_t root,
+                          char **out);
+
+/**
+ * Validate and normalize an ExtendedExpression for the shared L2S1 scalar JIT.
+ *
+ * # Safety
+ * Supply len readable bytes. A non-null returned handle must eventually be
+ * passed once to `loom_udf_jit_close`.
+ */
+struct LoomUdfJitHandle *loom_udf_jit_load(const uint8_t *bytes, uintptr_t len);
+
+/**
+ * Execute a contiguous non-null BIGINT run through the shared L2S1 JIT.
+ * Returns 0 on success, 1 on checked BIGINT overflow, and 2 on any other error.
+ *
+ * # Safety
+ * The handle must be live. For nonzero len, src and dst must be aligned,
+ * disjoint, and readable/writable respectively for len i64 elements.
+ */
+int32_t loom_udf_jit_run(const struct LoomUdfJitHandle *handle,
+                         const int64_t *src,
+                         int64_t *dst,
+                         uintptr_t len);
+
+/**
+ * Release a scalar JIT handle. NULL is a no-op.
+ *
+ * # Safety
+ * A non-null handle must be a live token returned by `loom_udf_jit_load` and
+ * must not be used after this call.
+ */
+void loom_udf_jit_close(struct LoomUdfJitHandle *handle);
 
 #endif  /* LOOM_DUCKDB_H */

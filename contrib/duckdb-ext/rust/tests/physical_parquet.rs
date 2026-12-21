@@ -6,7 +6,7 @@ use std::sync::Arc;
 use arrow::ffi::{from_ffi, FFI_ArrowArray, FFI_ArrowSchema};
 use arrow_array::{make_array, ArrayRef, Int32Array, Int64Array, RecordBatch};
 use arrow_schema::{DataType, Field, Schema};
-use loom_ffi::indexed_scan::{loom_index_close, loom_index_open, loom_index_read};
+use loom_duckdb::indexed_scan::{loom_index_close, loom_index_open, loom_index_read};
 use loom_ir_core::sidecar::{compute_chunk_hash, SidecarOverlay};
 use loom_parquet_ingress::generate_physical_sidecar;
 use parquet::arrow::ArrowWriter;
@@ -256,14 +256,14 @@ fn streaming_ffi_reads_windows_and_rejects_invalid_ranges_or_a_changed_host() {
 
 #[test]
 fn historical_dictionary_pages_are_not_plain_values() {
-    let file = include_bytes!("../../../assets/versions/dictionary-parquet-57.parquet");
+    let file = include_bytes!("../../../../assets/versions/dictionary-parquet-57.parquet");
     let error = generate_physical_sidecar(file).unwrap_err();
     assert!(error.0.contains("without dictionary"), "{error}");
 }
 
 #[test]
 fn historical_plain_floats_agree_with_indexed_execution() {
-    let file = include_bytes!("../../../assets/versions/plain-pyarrow-15.parquet");
+    let file = include_bytes!("../../../../assets/versions/plain-pyarrow-15.parquet");
     let overlay = generate_physical_sidecar(file).unwrap();
     let decoded = decode(file, &overlay).unwrap();
     assert_eq!(decoded.num_rows(), 3);

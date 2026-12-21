@@ -2,15 +2,15 @@
 //! Layout discovery is offline. Every input is pinned and checked before rows
 //! are visible; JIT never substitutes a second physical plan or native reader.
 use crate::ffi::LoomSidecarError::{self as Error, *};
-use crate::l2s1::{
-    l2s1_carray::export_batch, record_batch, result_schema, write_publication,
-    LoomPublicationProgress, LoomRunLimits,
-};
 use crate::scan::{check_snapshot, read_at, status};
 use arrow::ffi::{FFI_ArrowArray, FFI_ArrowSchema};
 use arrow_buffer::{Buffer, NullBuffer};
 use arrow_data::ArrayData;
 use arrow_schema::{DataType, Field, Schema};
+use loom_ffi::l2s1::{
+    l2s1_carray::export_batch, record_batch, result_schema, write_publication,
+    LoomPublicationProgress, LoomRunLimits,
+};
 use loom_ir_core::indexed::{Extra, Kind, Plan, Span, FSST_TABLE_SIZE, MAX_VECTOR_BYTES};
 use loom_ir_core::sidecar::SidecarOverlay;
 use prost::Message;

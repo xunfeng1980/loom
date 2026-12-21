@@ -16,3 +16,10 @@ pub struct LoomSqlResult {
     pub len: usize,
     pub text: *mut c_char,
 }
+pub mod decode_program;
+pub mod ffi;
+pub mod http;
+pub mod indexed_scan;
+pub mod plan;
+pub mod scan;
+pub mod udf;

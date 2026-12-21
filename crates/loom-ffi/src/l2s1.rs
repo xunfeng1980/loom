@@ -173,10 +173,11 @@ impl From<PublicationProgress> for LoomPublicationProgress {
     }
 }
 
-pub(crate) unsafe fn write_publication(
-    out: *mut LoomPublicationProgress,
-    progress: PublicationProgress,
-) {
+/// Record successful or partial publication in a C progress sink.
+///
+/// # Safety
+/// A non-null output must be aligned and writable for one progress value.
+pub unsafe fn write_publication(out: *mut LoomPublicationProgress, progress: PublicationProgress) {
     if !out.is_null() {
         unsafe { out.write(progress.into()) };
     }
@@ -267,7 +268,7 @@ pub struct LoomRunLimits {
 }
 
 impl LoomRunLimits {
-    pub(crate) fn into_core(self) -> Result<RunLimits, FfiError> {
+    pub fn into_core(self) -> Result<RunLimits, FfiError> {
         fn convert(name: &str, value: u64) -> Result<usize, FfiError> {
             usize::try_from(value).map_err(|_| {
                 FfiError::new(
@@ -299,7 +300,7 @@ impl From<RunLimits> for LoomRunLimits {
 }
 
 #[derive(Debug)]
-pub(crate) struct FfiError {
+pub struct FfiError {
     code: i32,
     message: String,
     unsupported_layout: bool,
@@ -781,7 +782,7 @@ fn column_values(
     Ok(rows.iter().map(move |row| &row[column]))
 }
 
-pub(crate) fn result_schema(program: &Program) -> Result<ArrowSchema, FfiError> {
+pub fn result_schema(program: &Program) -> Result<ArrowSchema, FfiError> {
     let schema = program.schema();
     if schema.names.len() != schema.types.len() {
         return Err(FfiError::run("program result schema is ragged"));
@@ -794,7 +795,7 @@ pub(crate) fn result_schema(program: &Program) -> Result<ArrowSchema, FfiError> 
     Ok(ArrowSchema::new(fields))
 }
 
-pub(crate) fn record_batch(program: &Program, rows: &[Vec<Cell>]) -> Result<RecordBatch, FfiError> {
+pub fn record_batch(program: &Program, rows: &[Vec<Cell>]) -> Result<RecordBatch, FfiError> {
     let schema = result_schema(program)?;
     let mut columns: Vec<ArrayRef> = Vec::with_capacity(schema.fields().len());
     for (column, field) in schema.fields().iter().enumerate() {

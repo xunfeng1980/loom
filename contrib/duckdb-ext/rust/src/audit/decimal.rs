@@ -1,5 +1,5 @@
 use super::Result;
-use loom_ffi::plan::NUMERIC_URN;
+use crate::plan::NUMERIC_URN;
 use substrait_prost::expression::literal;
 
 #[derive(Clone, Copy, PartialEq, Eq)]

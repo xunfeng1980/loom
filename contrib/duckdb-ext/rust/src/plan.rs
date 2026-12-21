@@ -7,7 +7,9 @@ pub use loom_substrait_scan::validate_plan;
 use std::ffi::{c_char, CStr, CString};
 use std::panic::catch_unwind;
 
+// cbindgen needs a literal for the C header. Guard it against the wire limit.
 pub const LOOM_PLAN_MAX_BYTES: usize = 1048576;
+const _: () = assert!(LOOM_PLAN_MAX_BYTES == loom_duckdb_plan::LOOM_PLAN_MAX_BYTES);
 
 /// Compile a Substrait Plan with host-granted table names and optional input.
 /// Returns 0 with one SELECT, 3 with a diagnostic, 1 on null arguments or

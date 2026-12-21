@@ -4,7 +4,7 @@
 #include "loom_service.hpp"
 #include <algorithm>
 extern "C" {
-#include "loom.h"
+#include "loom_duckdb.h"
 }
 using namespace duckdb;
 

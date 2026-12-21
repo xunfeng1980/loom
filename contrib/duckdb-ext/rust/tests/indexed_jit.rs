@@ -9,17 +9,17 @@ use arrow_array::{Int32Array, Int64Array};
 #[cfg(feature = "jit")]
 use arrow_schema::DataType;
 #[cfg(feature = "jit")]
-use loom_ffi::indexed_scan::{
+use loom_duckdb::indexed_scan::{
     loom_index_close, loom_index_open, loom_index_read, loom_index_read_jit,
     loom_index_read_jit_usage, loom_index_read_jit_usage_progress, LoomIndexJitUsage,
 };
-use loom_ffi::indexed_scan::{loom_index_open_jit, LoomIndex};
+use loom_duckdb::indexed_scan::{loom_index_open_jit, LoomIndex};
 #[cfg(feature = "jit")]
 use loom_ffi::l2s1::l2s1_carray::loom_l2s1_free_carray;
 #[cfg(feature = "jit")]
 use loom_ffi::l2s1::{LoomPublicationProgress, LoomRunLimits};
-use loom_ffi::sidecar::{compute_chunk_hash, SidecarOverlay};
 use loom_ir_core::indexed::{Field, Group, Kind, Plan, Span};
+use loom_ir_core::sidecar::{compute_chunk_hash, SidecarOverlay};
 #[cfg(feature = "jit")]
 use prost::Message;
 #[cfg(feature = "jit")]

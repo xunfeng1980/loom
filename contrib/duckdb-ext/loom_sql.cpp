@@ -8,7 +8,6 @@
 #include "duckdb/catalog/catalog_entry/table_function_catalog_entry.hpp"
 
 extern "C" {
-#include "loom.h"
 #include "loom_duckdb.h"
 }
 

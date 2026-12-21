@@ -1,8 +1,8 @@
 //! Audit a complete DuckDB bound tree without rebinding or running it.
 //! The private JSON bridge carries resolved ordinals, types and table identities.
 
+use crate::plan::{validate_plan, DuckDbPlan, LOOM_PLAN_MAX_BYTES};
 use crate::{sql::MAX_COLUMNS, LoomSqlResult};
-use loom_ffi::plan::{validate_plan, DuckDbPlan, LOOM_PLAN_MAX_BYTES};
 use prost::Message;
 use serde::de::{value::MapAccessDeserializer, Deserializer, MapAccess, Visitor};
 use serde::Deserialize;

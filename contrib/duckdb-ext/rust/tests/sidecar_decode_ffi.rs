@@ -5,9 +5,9 @@ use std::ffi::{c_void, CString};
 use arrow::ffi::{from_ffi, FFI_ArrowArray, FFI_ArrowSchema};
 use arrow_array::Int32Array;
 use arrow_schema::{DataType, Schema};
-use loom_ffi::decode_program::loom_decode_verify;
-use loom_ffi::ffi::{loom_extract, loom_free_bytes};
-use loom_ffi::indexed_scan::{
+use loom_duckdb::decode_program::loom_decode_verify;
+use loom_duckdb::ffi::{loom_extract, loom_free_bytes};
+use loom_duckdb::indexed_scan::{
     loom_index_close, loom_index_open, loom_index_read, loom_substrait_is_bound,
     loom_substrait_open, LoomIndex,
 };

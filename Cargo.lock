@@ -3179,14 +3179,31 @@ dependencies = [
 name = "loom-duckdb"
 version = "0.1.0"
 dependencies = [
+ "arrow",
+ "arrow-array",
+ "arrow-buffer",
+ "arrow-data",
+ "arrow-schema",
+ "blake3",
  "cbindgen",
+ "constant_time_eq",
+ "getrandom 0.3.4",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "loom-duckdb-plan",
  "loom-ffi",
- "loom-jit",
+ "loom-ir-core",
+ "loom-parquet-ingress",
  "loom-substrait-scan",
+ "parquet",
  "prost",
  "serde",
  "serde_json",
+ "substrait-l2core",
  "substrait-prost",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]
@@ -3203,31 +3220,15 @@ dependencies = [
 name = "loom-ffi"
 version = "0.1.0"
 dependencies = [
- "arrow",
  "arrow-array",
- "arrow-buffer",
- "arrow-data",
  "arrow-ipc",
  "arrow-schema",
- "blake3",
  "cbindgen",
- "constant_time_eq",
- "getrandom 0.3.4",
- "http-body-util",
- "hyper",
- "hyper-util",
- "loom-duckdb-plan",
- "loom-ir-core",
- "loom-parquet-ingress",
- "loom-substrait-scan",
- "parquet",
  "prost",
  "serde",
  "serde_json",
  "substrait-l2core",
- "substrait-prost",
  "tempfile",
- "tokio",
 ]
 
 [[package]]
@@ -3269,7 +3270,6 @@ dependencies = [
  "arrow-schema",
  "futures",
  "lance",
- "loom-ffi",
  "loom-source-ingress",
  "tempfile",
  "tokio",
@@ -3309,7 +3309,6 @@ dependencies = [
  "base64",
  "bytes",
  "crc32fast",
- "loom-ffi",
  "loom-ir-core",
  "loom-source-ingress",
  "parquet",

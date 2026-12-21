@@ -3,13 +3,13 @@ use std::fs::File;
 use std::path::Path;
 use std::sync::Arc;
 
+use arrow::ffi::{from_ffi, FFI_ArrowArray, FFI_ArrowSchema};
 use arrow_array::{
     make_array, ArrayRef, BooleanArray, Float32Array, Float64Array, Int32Array, Int64Array,
     RecordBatch, StringArray, StructArray,
 };
 use arrow_schema::{DataType, Field, Schema};
-use loom_ffi::arrow::ffi::{from_ffi, FFI_ArrowArray, FFI_ArrowSchema};
-use loom_ffi::indexed_scan::{loom_index_close, loom_index_open, loom_index_read};
+use loom_duckdb::indexed_scan::{loom_index_close, loom_index_open, loom_index_read};
 use loom_ir_core::{
     indexed::{Kind, Plan},
     sidecar::SidecarOverlay,

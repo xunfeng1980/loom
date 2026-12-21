@@ -2,46 +2,26 @@
 name = "loom-ffi"
 version = "0.1.0"
 edition = "2021"
-description = "Loom sidecar and L2S1 FFI — staticlib/cdylib, Arrow IPC materialization, and optional LLVM JIT backends"
+description = "L2S1 runtime C ABI with Arrow C Data and IPC"
 
 [lib]
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [features]
-# `jit` enables L2S1 LLVM execution. The DuckDB sidecar extension builds with
-# `--no-default-features` so its staticlib carries no LLVM symbols.
 default = ["jit"]
 jit = ["substrait-l2core/jit"]
 
 [dependencies]
-loom-duckdb-plan = { path = "../../contrib/duckdb-ext/plan" }
-constant_time_eq = "=0.4.2"
-getrandom = "=0.3.4"
-http-body-util = "=0.1.3"
-hyper = { version = "=1.10.1", features = ["http1", "server"] }
-hyper-util = { version = "=0.1.20", features = ["tokio"] }
-tokio = { workspace = true, features = ["net", "time", "sync"] }
-blake3 = { workspace = true }
-loom-ir-core = { path = "../loom-ir-core" }
-loom-substrait-scan = { path = "../loom-substrait-scan" }
-loom-parquet-ingress = { path = "../loom-parquet-ingress" }
 substrait-l2core = { path = "../substrait-l2core" }
-arrow         = { workspace = true }
-arrow-array   = { workspace = true }
-arrow-buffer  = { workspace = true }
-arrow-schema  = { workspace = true }
-arrow-data    = { workspace = true }
-arrow-ipc     = { workspace = true }
-parquet       = { workspace = true }
-prost         = "0.14"
-substrait-prost = { version = "=0.110.0", features = ["protox"] }
-serde         = { workspace = true }
-serde_json    = { workspace = true }
+arrow-array = { workspace = true, features = ["ffi"] }
+arrow-schema = { workspace = true }
+arrow-ipc = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 
 [build-dependencies]
 cbindgen = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
-arrow-array = { workspace = true }
-arrow-schema = { workspace = true }
+prost = "0.14"

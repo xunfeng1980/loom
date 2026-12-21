@@ -1,5 +1,5 @@
 use super::*;
-use loom_ffi::{
+use crate::{
     ffi::{loom_free_bytes, loom_free_cstr},
     plan::validate_plan,
 };

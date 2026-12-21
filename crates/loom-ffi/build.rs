@@ -1,26 +1,6 @@
-//! build.rs — runs cbindgen to generate `include/loom.h` from the
-//! crate's `extern "C"` surface.
-//!
-//! # What this does
-//!
-//! 1. Parses the crate for `#[no_mangle] pub extern "C"` functions.
-//! 2. Emits a C header to `include/loom.h`.
-//!
-//! Arrow C Data roots are forward-declared as opaque C structs. Only the L2S1
-//! C Data APIs expose them; sidecar operations use raw byte pointers.
-
+//! Generate the L2S1 C header.
 fn main() {
-    // Re-run this build script only when the FFI source or config changes.
-    println!("cargo:rerun-if-changed=src/ffi.rs");
-    println!("cargo:rerun-if-changed=src/l2s1.rs");
-    println!("cargo:rerun-if-changed=src/l2s1_carray.rs");
-    println!("cargo:rerun-if-changed=src/plan.rs");
-    println!("cargo:rerun-if-changed=src/scan.rs");
-    println!("cargo:rerun-if-changed=src/indexed_scan.rs");
-    println!("cargo:rerun-if-changed=src/decode_program.rs");
-    println!("cargo:rerun-if-changed=src/udf.rs");
-    println!("cargo:rerun-if-changed=src/http.rs");
-    println!("cargo:rerun-if-changed=src/lib.rs");
+    println!("cargo:rerun-if-changed=src");
     println!("cargo:rerun-if-changed=cbindgen.toml");
 
     // Locate the crate root.

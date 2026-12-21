@@ -12,7 +12,6 @@
 #include "duckdb/parser/tableref/table_function_ref.hpp"
 
 extern "C" {
-#include "loom.h"
 #include "loom_duckdb.h"
 
 int32_t loom_l2s1_usage_upper(const LoomL2S1Handle *handle, const char *table_name,

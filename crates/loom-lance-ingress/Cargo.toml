@@ -12,6 +12,5 @@ loom-source-ingress = { path = "../loom-source-ingress" }
 [dev-dependencies]
 arrow-array = { workspace = true }
 futures = { workspace = true }
-loom-ffi = { path = "../loom-ffi", default-features = false }
 tokio = { workspace = true }
 tempfile = { workspace = true }

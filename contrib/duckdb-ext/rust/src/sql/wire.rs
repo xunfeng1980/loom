@@ -1,6 +1,6 @@
 //! Small constructors for the pinned Substrait 0.110.0 wire format.
 
-use loom_ffi::plan::NUMERIC_URN;
+use crate::plan::NUMERIC_URN;
 use substrait_prost::{
     expression::{self, field_reference, reference_segment, RexType},
     extensions::{
