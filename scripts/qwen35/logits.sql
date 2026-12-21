@@ -3,7 +3,7 @@ SET VARIABLE final_g=(SELECT w::DOUBLE[] FROM 'target/qwen35/norm.parquet');
 SET VARIABLE final_x=norm_(var_('x'),var_('final_g'));
 INSERT INTO generated
 WITH tiles AS (
-    SELECT i,loom_matvec(w::DOUBLE[],var_('final_x')) AS logits FROM embedding
+    SELECT i,project_tile(w,var_('final_x')) AS logits FROM embedding
 ), scores AS (
     SELECT i*32+generate_subscripts(logits,1)-1 AS id,unnest(logits) AS score FROM tiles
 )

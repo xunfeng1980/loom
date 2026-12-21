@@ -3,6 +3,11 @@
 set -efu
 cd "$(dirname "$0")/../.."
 duckdb=${DUCKDB_CLI:-.tools/duckdb}
+precision=${LOOM_MATVEC:-fp64}
+case "$precision" in
+    fp64|fp32|bf16) ;;
+    *) echo "LOOM_MATVEC must be fp64, fp32 or bf16" >&2; exit 2 ;;
+esac
 if [ "$#" -eq 0 ]; then set -- --text 'The capital of France is'; fi
 if [ "$1" = --text ] || [ "$1" = --chat ]; then
     mode=$1
@@ -37,6 +42,7 @@ if [ "$steps" -lt 1 ] || [ "$((steps + $#))" -gt 64 ]; then
     exit 2
 fi
 {
+    echo "SET VARIABLE matvec_mode='$precision';"
     echo '.read scripts/qwen35/init.sql'
     echo "SELECT '$*' AS prompt_ids;"
     pos=0

@@ -405,6 +405,19 @@ int32_t loom_tensor_run(const struct LoomTensor *h,
 
 /**
  * # Safety
+ * Same as loom_tensor_run with aligned FP32 buffers. The BF16 variant
+ * rounds both FP32 operands in the kernel, retaining FP32 accumulation.
+ */
+int32_t loom_tensor_run_f32(const struct LoomTensor *h,
+                            const float *a,
+                            uintptr_t na,
+                            const float *b,
+                            uintptr_t nb,
+                            float *out,
+                            uintptr_t cap);
+
+/**
+ * # Safety
  * h must be null or a uniquely owned live result of loom_tensor_open.
  */
 void loom_tensor_close(struct LoomTensor *h);

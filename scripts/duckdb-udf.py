@@ -227,7 +227,20 @@ def check_tensor_functions():
     """)
     assert rows == ['"[9.0, 21.0]"', "0", '0.0,"[0.0, 0.0]"',
                     "0.0,0.0", "256.0", "385"], rows
+    rows, _ = query("""
+        SELECT typeof(loom_matvec_f32([1],[1])), typeof(loom_matvec_bf16([1],[1])),
+               loom_matvec_f32([1.00390625],[1])[1] = 1.00390625::FLOAT,
+               loom_matvec_bf16([1.00390625,1.01171875],[1]) = [1,1.015625]::FLOAT[];
+        SELECT count(*) FROM range(10003) r(i) WHERE i%5<>0 AND (
+            loom_matvec_f32([i,1,2,i,3],[1,1,1,1,1]) IS DISTINCT FROM [2*i+6]::FLOAT[]
+            OR loom_matvec_bf16([i%31,1,2,i%31],[2,3]) IS DISTINCT FROM
+                [2*(i%31)+3,4+3*(i%31)]::FLOAT[]);
+    """)
+    assert rows == ["FLOAT[],FLOAT[],true,true", "0"], rows
     for expr, reason in [
+        ("loom_matvec_bf16([1,NULL],[1,2])", "NULL tensor element"),
+        ("loom_matvec_f32(['NaN'::FLOAT],[1])", "invalid numeric input"),
+        ("loom_matvec_bf16([1,2],[1,2,3])", "tensor shape"),
         ("loom_matvec([1,2],[1,2,3])", "tensor shape"),
         ("loom_matvec([1,NULL],[1,2])", "NULL tensor element"),
         ("loom_matvec(NULL::DOUBLE[],[1])", "non-null lists"),

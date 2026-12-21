@@ -9,9 +9,19 @@ CREATE MACRO var_(key_) AS getvariable(key_);
 CREATE MACRO weights(n) AS TABLE
     FROM read_parquet('target/qwen35/layers.' || var_('layer') || '.' || n || '.parquet');
 CREATE MACRO vector_(n) AS (SELECT w::DOUBLE[] FROM weights(n));
+-- Only the matrix operation changes precision. Restore the existing
+-- DOUBLE list ABI for the rest of the SQL graph.
+CREATE MACRO project_tile(w_, x_) AS (
+    CASE coalesce(var_('matvec_mode'),'fp64')
+        WHEN 'fp64' THEN loom_matvec(w_::DOUBLE[],x_::DOUBLE[])
+        WHEN 'fp32' THEN loom_matvec_f32(w_::FLOAT[],x_::FLOAT[])::DOUBLE[]
+        WHEN 'bf16' THEN loom_matvec_bf16(w_::FLOAT[],x_::FLOAT[])::DOUBLE[]
+        ELSE error('invalid matrix precision')
+    END
+);
 -- Each matrix tile holds up to 32 contiguous rows.
 CREATE MACRO mv(n, vec_) AS (
-    SELECT flatten(list(loom_matvec(w::DOUBLE[],vec_) ORDER BY i)) FROM weights(n||'.tiles')
+    SELECT flatten(list(project_tile(w,vec_) ORDER BY i)) FROM weights(n||'.tiles')
 );
 CREATE MACRO norm_(vec_,gamma_) AS loom_rms(vec_,gamma_);
 CREATE MACRO add_(left_,right_) AS

@@ -51,18 +51,35 @@ server, Python or ML library runs during generation.
   as hex. This short-context implementation scans history and streams matrices
   from Parquet on each step.
 
+## Matrix precision
+
+```sh
+LOOM_MATVEC=fp32 sh scripts/qwen35/run.sh 760 6511 314 9338 369
+LOOM_MATVEC=bf16 sh scripts/qwen35/run.sh 760 6511 314 9338 369
+```
+
+The default `fp64` processes two matrix rows in parallel without changing the
+sum order within each row. Both other modes use four FP32 lanes and combine
+their partial sums as `(s0+s2)+(s1+s3)`. The BF16 mode rounds both operands to
+BF16 precision (nearest, ties to even) before the multiply. It uses portable
+bit operations and FP32 registers, with FP32 accumulation. The Parquet files
+stay unchanged. These modes apply to matrix projections and vocabulary scoring.
+The remaining operations still use DOUBLE. Use the default for the FP64 oracle.
+
 ## What runs in Loom
 
 DuckDB reads Parquet, selects and orders the rows for each layer, keeps history,
 tokenizes and chooses the top token. The residual is a SQL-defined Loom scalar.
 The following built-ins run [verified tensor projections](../../crates/loom-runtime/src/tensor.rs)
 through LLVM ORC with no SQL fallback. All operands are required lists of finite
-DOUBLE values. The JIT accepts magnitudes up to 1e12. A missing JIT build,
+DOUBLE or FLOAT values. The JIT accepts magnitudes up to 1e12. A missing JIT build,
 NULL element, inconsistent shape or invalid position aborts generation.
 
 | Function | First input | Second input | Output |
 | --- | --- | --- | --- |
 | `loom_matvec` | Row-major matrix tile, 1–32 rows | Vector, width 1–4096 | One dot product per row |
+| `loom_matvec_f32` | FLOAT matrix tile, 1–32 rows | FLOAT vector, width 1–4096 | FLOAT dot products |
+| `loom_matvec_bf16` | FLOAT matrix tile, 1–32 rows | FLOAT vector, width 1–4096 | BF16 inputs, FLOAT sums |
 | `loom_rms` | Vector, width 1–4096 | Matching gamma | RMSNorm with offset gamma |
 | `loom_swiglu` | Gate, width 1–4096 | Matching up projection | SiLU(gate) × up |
 | `loom_conv` | Four depthwise coefficients | Last 1–4 samples | Scalar causal convolution with SiLU |
@@ -78,8 +95,7 @@ helpers. A plan cannot supply code or symbol names.
 The authorization and resource checks apply per projection call. The host
 still controls file access, input provenance, layer ordering and the overall
 64-token cap. A checksum at preparation time does not protect subsequent
-changes to local Parquet files. This is FP64 inference with BF16 weights,
-with no claim of bitwise parity with production BF16 inference.
+changes to local Parquet files. Mixed precision can change logits and the selected tokens.
 
 ## Check the calculation
 

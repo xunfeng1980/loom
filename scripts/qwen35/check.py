@@ -116,7 +116,7 @@ def check():
     cache = [{} for _ in range(24)]
     result = subprocess.run(
         ["sh", HERE / "run.sh", "--text", "The capital of France is"], check=True, text=True,
-        env={**os.environ, "NEW_TOKENS": "2", "LOOM_TRACE": "1"},
+        env={**os.environ, "NEW_TOKENS": "2", "LOOM_TRACE": "1", "LOOM_MATVEC": "fp64"},
         stdout=subprocess.PIPE,
     )
     if "prompt_ids\n" + " ".join(map(str, expected)) + "\n" not in result.stdout:
