@@ -27,7 +27,7 @@ from substrait.plan_pb2 import Plan
 from substrait.type_pb2 import Type
 
 ROOT = Path(__file__).resolve().parents[1]
-PROTO = ROOT / "crates/loom-substrait-scan/scan.proto"
+PROTO = ROOT / "crates/loom-decode/scan.proto"
 DUCK = os.getenv("DUCKDB_CLI") or (
     ROOT / ".tools/duckdb" if (ROOT / ".tools/duckdb").exists() else "duckdb"
 )

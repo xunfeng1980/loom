@@ -10,8 +10,8 @@ fn preflight_neither_warms_llvm_nor_authorizes_a_pinned_input() -> Result<()> {
     let data = 7i32.to_le_bytes();
     let other = 8i32.to_le_bytes();
     let template = compile("SELECT value + 123 FROM input_i32le", Some(&data))?;
-    let checked = loom_substrait_scan::validate_plan(&template.to_substrait(), 0)
-        .map_err(anyhow::Error::msg)?;
+    let checked =
+        loom_decode::validate_plan(&template.to_substrait(), 0).map_err(anyhow::Error::msg)?;
     let checked = std::sync::Arc::new(checked);
     let q = Query::from_checked(checked.clone(), None, None);
     let kernel = q.prepare_jit()?.expect("supported pinned input");

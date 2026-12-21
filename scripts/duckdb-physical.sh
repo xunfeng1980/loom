@@ -14,7 +14,7 @@ trap 'rm -rf "$work"' EXIT
 data="$work/values.parquet"
 build=contrib/duckdb-ext/build
 
-cargo build --release --locked --no-default-features -p loom-cli -p loom-ffi
+cargo build --release --locked --no-default-features -p loom-cli -p loom-ffi --features loom-cli/formats
 cmake -S contrib/duckdb-ext -B "$build" -DCMAKE_BUILD_TYPE=Release
 cmake --build "$build"
 cargo run --release --locked --no-default-features -p loom-parquet-ingress --example write_plain -- "$data"

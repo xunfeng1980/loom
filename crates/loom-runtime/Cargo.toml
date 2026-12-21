@@ -2,20 +2,22 @@
 name = "loom-runtime"
 version = "0.1.0"
 edition = "2021"
-description = "Parser-free L2S1 execution host shared by the developer CLI and the standalone runtime"
+description = "Canonical Substrait L2S1 programs with direct JIT execution"
 
 [features]
 default = []
-jit = ["substrait-l2core/jit"]
-
-[[bin]]
-name = "loom-runtime"
-path = "src/main.rs"
-required-features = ["jit"]
+jit = ["loom-jit/jit"]
 
 [dependencies]
-substrait-l2core = { path = "../substrait-l2core" }
-serde_json = { workspace = true, features = ["float_roundtrip"] }
+anyhow = "1"
+blake3 = "1"
+loom-ir = { path = "../loom-ir" }
+loom-jit = { path = "../loom-jit", default-features = false }
+loom-decode = { path = "../loom-decode" }
+prost = "0.14"
+prost-types = "0.14"
+serde.workspace = true
+substrait-prost = { version = "=0.110.0" }
 
 [dev-dependencies]
-serde.workspace = true
+loom-source-ingress = { path = "../../formats/source-ingress" }

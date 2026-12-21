@@ -16,10 +16,10 @@ use arrow_array::{
 };
 use arrow_ipc::writer::StreamWriter;
 use arrow_schema::{DataType, Field, Schema as ArrowSchema};
-use substrait_l2core::proto::r#type::{Kind, Nullability};
-use substrait_l2core::proto::read_rel::ReadType;
-use substrait_l2core::record::{record_field, record_input, RecordField, RecordInput};
-use substrait_l2core::{
+use loom_runtime::proto::r#type::{Kind, Nullability};
+use loom_runtime::proto::read_rel::ReadType;
+use loom_runtime::record::{record_field, record_input, RecordField, RecordInput};
+use loom_runtime::{
     Backend as CoreBackend, BoundProgram, Cell, HostCatalog, HostPolicy, InputStream,
     PhysicalInput, Program, PublicationError, PublicationProgress, RunLimits, StreamEvent,
     StreamOptions, SupportComponent, SupportResult, SupportStatus,
@@ -254,7 +254,7 @@ pub type LoomStreamEmit =
     Option<unsafe extern "C" fn(context: *mut c_void, event: *const LoomStreamEvent) -> i32>;
 
 /// Host-owned execution limits. All fields are required; zero has the same
-/// meaning as in `substrait_l2core::RunLimits`.
+/// meaning as in `loom_runtime::RunLimits`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct LoomRunLimits {
@@ -329,8 +329,8 @@ impl FfiError {
     }
 }
 
-impl From<substrait_l2core::Error> for FfiError {
-    fn from(error: substrait_l2core::Error) -> Self {
+impl From<loom_runtime::Error> for FfiError {
+    fn from(error: loom_runtime::Error) -> Self {
         Self::run(error.to_string())
     }
 }
@@ -699,7 +699,7 @@ fn catalog(
     Ok(catalog)
 }
 
-fn arrow_type(ty: &substrait_l2core::proto::Type) -> Result<(DataType, bool), FfiError> {
+fn arrow_type(ty: &loom_runtime::proto::Type) -> Result<(DataType, bool), FfiError> {
     let (data_type, nullability) = match ty.kind.as_ref() {
         Some(Kind::Bool(ty)) => (DataType::Boolean, ty.nullability),
         Some(Kind::I32(ty)) => (DataType::Int32, ty.nullability),
@@ -1126,7 +1126,7 @@ fn support_impl(
         Ok(catalog) => catalog,
         Err(error) if !error.unsupported_layout => {
             return Ok(SupportResult::limited(
-                substrait_l2core::SupportLimitation::error(
+                loom_runtime::SupportLimitation::error(
                     SupportComponent::PhysicalInput,
                     "invalid_binding",
                     error.message,
@@ -1144,7 +1144,7 @@ fn support_impl(
     let mut support = program.support(&catalog, backend.into_core());
     if support.is_supported() {
         if let Err(error) = result_schema(&program) {
-            support.add_limitation(substrait_l2core::SupportLimitation::unsupported(
+            support.add_limitation(loom_runtime::SupportLimitation::unsupported(
                 SupportComponent::Output,
                 "unsupported_output",
                 error.message,

@@ -14,7 +14,7 @@ other plans can be delegated to the host during planning.
 | Input | Validation and execution |
 | --- | --- |
 | [Relational `Plan`](substrait.md#run-a-complete-query-plan) | A host-boundary input. DuckDB may validate and execute it natively; Loom JIT accepts it only after normalization to L2S1. |
-| [L2S1 `Plan`](substrait.md#l2s1-production-profile) | `substrait-l2core` validates and directly executes the original Plan without a portable rewrite. `NamedTable` uses host catalog grants, `VirtualTable` carries rows, and registered `ExtensionTable` messages describe typed physical inputs. |
+| [L2S1 `Plan`](substrait.md#l2s1-production-profile) | `loom-runtime` validates and directly executes the original Plan without a portable rewrite. `NamedTable` uses host catalog grants, `VirtualTable` carries rows, and registered `ExtensionTable` messages describe typed physical inputs. |
 | `IndexedScan` | A typed L2S1 `ReadRel`. The complete input and relational plan share validation, preflight, limits and publication. JIT Reader is only the ReadRel lowering; the ordinary host-native reader is labeled `HOST_NATIVE` and is not an L2S1 backend. |
 | `FixedWidthScan` | The reader checks the input digest, dimensions and contiguous ranges, then uses the indexed reader. |
 | `DecodeScan` | The LLVM build checks the integer instructions and lowers the first-value and subsequent-value programs through the common L2S1 decode kernel. |
@@ -40,7 +40,7 @@ and execution apply fresh input and limits.
 | Scalar `ExtendedExpression` UDF | Validate functions, types and expression-specific limits, then normalize to L2S1. | Check host file authorization on every bind and compile only a supported Plan through L2S1 JIT. | Bind constant, dictionary and valid NULL runs to the shared JIT, then release compiled code and output buffers. |
 | MCP operation | Validate the closed operation and registration revision. | Authenticate and authorize the application operation, then preflight its application budgets. | Bind authorized application resources, execute, apply publication rules, then release operation state. |
 
-`loom_ir_core::execution` provides `StaticBounds`. The L2S1 runtime owns
+`loom_ir::execution` provides `StaticBounds`. The L2S1 runtime owns
 `HostPolicy`, `RunLimits` and backend selection. A host binds its policy via
 `HostCatalog::with_policy` or the C handle constructor `loom_l2s1_load_with_policy`.
 The default portable profile is permissive within L2S1. Explicit capability
@@ -68,7 +68,7 @@ L2S1 has three explicit publication contracts:
 | Independent row windows | Each successfully returned window is published independently. A later window failure cannot retract earlier windows; the session or scan remains poisoned according to its existing contract. |
 | Incremental record stream | `push` publishes no rows. Clean EOF, final decoding, execution, limit and output-encoding checks must all succeed before the sole result window is emitted, followed by END. |
 
-`substrait_l2core::PublicationMode`, `PublicationProgress` and
+`loom_runtime::PublicationMode`, `PublicationProgress` and
 `PublicationError` describe these contracts for Rust hosts. Progress retains
 `published_input_rows` and `published_output_rows`; current-window counts are
 optional and are reported only when exactly known. A successfully accepted
@@ -120,12 +120,14 @@ format readers have their own runtime regression coverage.
 
 ## Embed Loom
 
-The [C header](../crates/loom-ffi/include/loom.h) defines the ABI used by
-the [DuckDB extension](../contrib/duckdb-ext).
+The [runtime header](../crates/loom-ffi/include/loom.h) exposes the
+`loom_l2s1_*` calls for C, Python and JNI clients. SQL, UDF, HTTP and indexed
+file operations require the [DuckDB adapter](../contrib/duckdb-ext/rust/include/loom_duckdb.h)
+and its library. See [workspace boundaries](architecture.md).
 
 | Task | Entry points |
 | --- | --- |
-| Validate and execute an L2S1 Plan | `substrait-l2core` Rust API; `loom run` for the standalone host |
+| Validate and execute an L2S1 Plan | `loom-runtime` Rust API; `loom run` for the standalone host |
 | Compile a read-only relational query | `loom_plan_compile`, `loom_free_cstr` |
 | Read indexed Arrow columns | `loom_index_open`, `loom_index_read`, `loom_index_close` |
 | Execute an Indexed Project/Filter through L2S1 JIT | `loom_index_open_jit`, `loom_index_read_jit`, `loom_index_read_jit_usage`, `loom_index_read_jit_usage_progress` |
@@ -141,14 +143,17 @@ closed; there is no alternate extraction, verification, routing or decode ABI.
 
 | Directory | Responsibility |
 | --- | --- |
-| [crates](../crates) | Rust workspace. `substrait-l2core` owns the production L2S1 profile and evaluator. [IR core](../crates/loom-ir-core) and [scan extensions](../crates/loom-substrait-scan) define shared typed reads. [loom-ffi](../crates/loom-ffi) implements vector readers, scalar lowering and the supported C ABI. |
-| [contrib](../contrib) | [DuckDB extension](../contrib/duckdb-ext) and the common [L2S1 JIT runtime](../contrib/sql-ext). |
+| [crates](../crates) | Shared [IR](../crates/loom-ir), [typed reads](../crates/loom-decode), [LLVM JIT](../crates/loom-jit), [runtime](../crates/loom-runtime), [C ABI](../crates/loom-ffi) and [worker policy](../crates/loom-host). |
+| [tools](../tools) | Developer CLI and the parser-free standalone worker. |
+| [formats](../formats) | Source readers, format layouts and SDK adapters. |
+| [contrib](../contrib) | [SQL and Kaitai producers](../contrib/sql-ext), [DuckDB](../contrib/duckdb-ext), pandas, Spark, MCP and the compute node. |
+| [examples](../examples) | Sensor reporting demo. |
 | [assets](../assets) | Runnable plans, example inputs and [shared version fixtures](../assets/versions/README.md). |
 | [scripts](../scripts) | Build and integration checks. Crate-specific tests live with each crate. |
 
-The [CLI](../crates/loom-cli) uses the [Lance layout reader](../crates/loom-lance-layout)
-and [SafeTensors layout reader](../crates/loom-safetensors-layout) to generate
-plans. The [Lance SDK adapter](../crates/loom-lance-ingress) stays separate
+The [CLI](../tools/loom-cli) uses the [Lance layout reader](../formats/lance-layout)
+and [SafeTensors layout reader](../formats/safetensors-layout) to generate
+plans. The [Lance SDK adapter](../formats/lance-ingress) stays separate
 so that building the CLI does not pull in the Rust Lance SDK.
 
 For file bindings, use the [producer guide](substrait.md#bind-an-indexedscan-to-files).
@@ -159,8 +164,9 @@ Run from the repository root. Choose the checks for the components you changed.
 
 | Command | Coverage |
 | --- | --- |
-| `cargo test --release --locked --workspace --no-default-features` | Default production workspace, including `substrait-l2core` and the Lance SDK adapter. Requires `protoc` and `rg`. |
-| `cargo test --release --locked -p substrait-l2core --no-default-features` | L2S1 profile, NamedTable/VirtualTable/ExtensionTable behavior, evaluator and limits. |
+| `python3 scripts/check-architecture.py` | Workspace dependencies, SDK isolation and transitive dependencies for runtime, FFI, compiler and the minimal CLI. |
+| `cargo test --release --locked --workspace --no-default-features` | Default production workspace, including `loom-runtime` and the Lance SDK adapter. Requires `protoc` and `rg`. |
+| `cargo test --release --locked -p loom-runtime --no-default-features` | L2S1 profile, NamedTable/VirtualTable/ExtensionTable behavior, evaluator and limits. |
 | `cargo test --manifest-path fuzz/Cargo.toml --locked` | Deterministic buffered-JIT cold/warm and buffered/streaming JIT differential seeds and oracle checks. Coverage-guided runs additionally need nightly and cargo-fuzz; see [fuzz README](../fuzz/README.md). |
 | `node conformance/kaitai/real-check.cjs --offline --suite core --jit` | Ten complete files across four original layouts, four stream chunk sizes per aggregate and 37 structural truncations. |
 | `bash scripts/e2e-full.sh` | C ABI, workspace tests and Rust JIT with LLVM 22. |

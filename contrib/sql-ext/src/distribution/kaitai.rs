@@ -15,7 +15,7 @@ use self::{
     yaml::Node,
 };
 use anyhow::{bail, ensure, Context, Result};
-use loom_substrait_scan::{
+use loom_decode::{
     program::{encode_input, Op},
     record::{
         encode, record_field::Kind, record_input::Repeat, record_term::Kind as Term, RecordExpr,

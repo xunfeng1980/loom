@@ -3,9 +3,7 @@ use crate::{
     plan::{load_buffer, load_stream, LoadedCase},
 };
 use anyhow::{bail, ensure, Context, Result};
-use substrait_l2core::{
-    Backend, BoundProgram, Cell, Execution, HostCatalog, RunLimits, StreamOptions,
-};
+use loom_runtime::{Backend, BoundProgram, Cell, Execution, HostCatalog, RunLimits, StreamOptions};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Comparison {

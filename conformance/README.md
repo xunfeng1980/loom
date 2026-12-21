@@ -6,8 +6,8 @@ plans and [a JSON manifest](v1/cases.json) with anonymous input bytes, host
 limits and expected outcomes. No compiler, source queries or sample generator
 is needed. Expected rows are maintained independently of the producer.
 
-The [Rust adapter](../crates/loom-cli/tests/conformance.rs) loads every plan
-with `substrait_l2core::Program` and runs the execution corpus on JIT. From the
+The [Rust adapter](../tools/loom-cli/tests/conformance.rs) loads every plan
+with `loom_runtime::Program` and runs the execution corpus on JIT. From the
 repository root:
 
 ```sh

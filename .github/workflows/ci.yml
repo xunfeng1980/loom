@@ -40,7 +40,7 @@ jobs:
             ${{ runner.os }}-cargo-
 
       - name: Build workspace (release, no JIT)
-        run: cargo build --release --locked --workspace --no-default-features
+        run: cargo build --release --locked --workspace --no-default-features --features loom-cli/formats
 
       - uses: actions/setup-node@v4
         with:
@@ -62,6 +62,7 @@ jobs:
 
       - name: Check decoder dependencies and FFI invariants
         run: |
+          python3 scripts/check-architecture.py
           bash scripts/check-core-invariants.sh
           bash contrib/duckdb-ext/tests/check-abi.sh
 
@@ -125,6 +126,7 @@ jobs:
           unzip "$RUNNER_TEMP/libduckdb.zip" libduckdb.so -d "$RUNNER_TEMP"
           export DUCKDB_LIBRARY="$RUNNER_TEMP/libduckdb.so"
           cargo test --release --locked -p loom-jit -p loom-sql --features jit,duckdb,duckdb-native
+          cargo test --release --locked -p loom-duckdb -p loom-ffi --features jit
 
       - name: Run deterministic and coverage-guided JIT differential fuzz
         run: |
@@ -160,7 +162,7 @@ jobs:
 
       - name: Exercise local compute policy and worker isolation
         run: |
-          cargo build --release --locked -p loom-runtime --features jit
+          cargo build --release --locked -p loom-runner --features jit
           cargo build --release --locked -p loom-compute-node
           LOOM_RUNTIME="$PWD/target/release/loom-runtime" cargo test --release --locked -p loom-cli --features jit --test submit -- --include-ignored
           python3 scripts/compute-pushdown.py
@@ -229,7 +231,7 @@ jobs:
       - name: Check the standalone Loom MCP server on Parquet and Lance
         run: |
           cargo build --release --locked -p loom-mcp
-          cargo test --release --locked -p loom-mcp
+          cargo test --release --locked -p loom-mcp -p loom-host
           python scripts/mcp-orders.py
           python scripts/mcp-l2s1.py
 

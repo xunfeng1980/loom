@@ -1,5 +1,5 @@
+use loom_decode::{program, validate_plan};
 use loom_duckdb_plan::{self as duckdb, DuckDbPlan};
-use loom_substrait_scan::{program, validate_plan};
 use program::Op::ReadI32Le;
 use prost::Message;
 use substrait_prost::{plan_rel, Plan};

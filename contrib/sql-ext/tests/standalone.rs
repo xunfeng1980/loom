@@ -1,9 +1,9 @@
 #![cfg(feature = "frontend")]
 
+use loom_runtime::Program;
 use loom_sql::{distribution, MAX_SQL};
 use prost::Message;
 use std::process::Command;
-use substrait_l2core::Program;
 use substrait_prost::Plan;
 
 const CLIP: &str = include_str!("../examples/clip.sql");
@@ -154,15 +154,15 @@ fn standalone_binary_only_prints_migration_guidance() {
     let stderr = String::from_utf8(out.stderr).unwrap();
     assert!(stderr.contains("loom compile"), "{stderr}");
     assert!(stderr.contains("loom run"), "{stderr}");
-    assert!(stderr.contains("substrait-l2core"), "{stderr}");
+    assert!(stderr.contains("loom-runtime"), "{stderr}");
 }
 
 #[cfg(feature = "jit")]
 mod execution {
     use super::*;
+    use loom_runtime::{HostCatalog, RunLimits};
     use loom_sql::MAX_INPUT;
     use serde_json::{json, Value};
-    use substrait_l2core::{HostCatalog, RunLimits};
 
     fn execute(sql: &str, input: Option<&[u8]>) -> Value {
         let program = load(sql);

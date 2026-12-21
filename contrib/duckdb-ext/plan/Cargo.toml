@@ -5,8 +5,8 @@ edition = "2021"
 description = "DuckDB bindings and SQL rendering for validated Substrait plans"
 
 [dependencies]
-loom-ir-core = { path = "../../../crates/loom-ir-core" }
-loom-substrait-scan = { path = "../../../crates/loom-substrait-scan" }
+loom-ir = { path = "../../../crates/loom-ir" }
+loom-decode = { path = "../../../crates/loom-decode" }
 substrait-prost = "=0.110.0"
 
 [dev-dependencies]

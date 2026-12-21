@@ -2,8 +2,8 @@
 #![cfg(feature = "jit")]
 mod support;
 use loom_jit::Limits;
+use loom_runtime::{Backend, HostCatalog, Program, RunLimits};
 use serde_json::json;
-use substrait_l2core::{Backend, HostCatalog, Program, RunLimits};
 use support::compile;
 
 const FOO: &str = include_str!("../examples/foozip.sql");

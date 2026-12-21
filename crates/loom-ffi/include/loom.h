@@ -60,7 +60,7 @@ typedef struct LoomL2S1StreamHandle LoomL2S1StreamHandle;
 
 /**
  * Host-owned execution limits. All fields are required; zero has the same
- * meaning as in `substrait_l2core::RunLimits`.
+ * meaning as in `loom_runtime::RunLimits`.
  */
 typedef struct LoomRunLimits {
   uint64_t max_steps;

@@ -1,6 +1,6 @@
 //! DuckDB lowering for checked operations. No fragments are persisted in plans.
 use super::{quote, Result};
-use loom_ir_core::substrait::plan::{Aggregate, Expr, FrameEndpoint, OffsetCheck, Step};
+use loom_ir::substrait::plan::{Aggregate, Expr, FrameEndpoint, OffsetCheck, Step};
 use substrait_prost::{expression, r#type::Kind as K, sort_field::SortDirection, Type};
 mod analytic;
 mod scalar;

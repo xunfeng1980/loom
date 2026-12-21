@@ -229,7 +229,7 @@ def data_files(work):
 @cache
 def physical_types():
     # Use the published protobuf schema independently of the Rust generator.
-    proto = ROOT / "crates/loom-ir-core/physical.proto"
+    proto = ROOT / "crates/loom-ir/physical.proto"
     data = subprocess.check_output(
         ["protoc", "-I", proto.parent, "--descriptor_set_out=/dev/stdout", proto]
     )

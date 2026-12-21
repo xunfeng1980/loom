@@ -1,9 +1,7 @@
 use std::error::Error;
 use std::path::PathBuf;
 
-use loom_sensor::sensor_layout;
-use prost::Message;
-use substrait_l2core::{
+use loom_runtime::{
     builder::{field, if_then, literal, project, PlanBuilder},
     proto::{
         expression::literal::LiteralType,
@@ -12,6 +10,8 @@ use substrait_l2core::{
     },
     record::{record_field, RecordField},
 };
+use loom_sensor::sensor_layout;
+use prost::Message;
 
 fn i32_type() -> Type {
     Type {
@@ -31,7 +31,7 @@ fn boolean() -> Type {
     }
 }
 
-fn text(value: &str) -> substrait_l2core::proto::Expression {
+fn text(value: &str) -> loom_runtime::proto::Expression {
     literal(LiteralType::String(value.into()))
 }
 
@@ -44,7 +44,7 @@ fn detect(variant: &str) -> Result<Plan, Box<dyn Error>> {
             ..Default::default()
         });
     }
-    let input = substrait_l2core::builder::record(&layout)?;
+    let input = loom_runtime::builder::record(&layout)?;
     let mut builder = PlanBuilder::new();
     let reducer = if variant == "both-negative" {
         "greatest:any"
@@ -96,7 +96,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     let plan = detect(&variant)?;
     let bytes = plan.encode_to_vec();
-    substrait_l2core::Program::load(&bytes)?;
+    loom_runtime::Program::load(&bytes)?;
     std::fs::write(output, bytes)?;
     Ok(())
 }

@@ -17,14 +17,14 @@ use loom_ffi::l2s1::{
     LoomL2S1Handle, LoomRunLimits, LOOM_L2S1_INVALID_ARGUMENT, LOOM_L2S1_INVALID_HANDLE,
     LOOM_L2S1_OK, LOOM_L2S1_RUN_ERROR,
 };
+use loom_runtime::builder::{self, field, literal, named, project, PlanBuilder};
+use loom_runtime::proto::expression::literal::LiteralType;
+use loom_runtime::proto::r#type::{self as ty, Nullability};
+use loom_runtime::proto::rel::RelType;
+use loom_runtime::proto::{FetchRel, Rel, Type};
+use loom_runtime::record::{record_field, record_input, RecordField, RecordInput, URL};
+use loom_runtime::RunLimits;
 use prost::Message;
-use substrait_l2core::builder::{self, field, literal, named, project, PlanBuilder};
-use substrait_l2core::proto::expression::literal::LiteralType;
-use substrait_l2core::proto::r#type::{self as ty, Nullability};
-use substrait_l2core::proto::rel::RelType;
-use substrait_l2core::proto::{FetchRel, Rel, Type};
-use substrait_l2core::record::{record_field, record_input, RecordField, RecordInput, URL};
-use substrait_l2core::RunLimits;
 
 const ARROW_FLAG_NULLABLE: i64 = 2;
 const COLUMNS: [&str; 6] = ["b", "i32", "i64", "f32", "f64", "s"];

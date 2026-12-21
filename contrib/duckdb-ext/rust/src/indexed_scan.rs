@@ -11,8 +11,16 @@ use loom_ffi::l2s1::{
     l2s1_carray::export_batch, record_batch, result_schema, write_publication,
     LoomPublicationProgress, LoomRunLimits,
 };
-use loom_ir_core::indexed::{Extra, Kind, Plan, Span, FSST_TABLE_SIZE, MAX_VECTOR_BYTES};
-use loom_ir_core::sidecar::SidecarOverlay;
+use loom_ir::indexed::{Extra, Kind, Plan, Span, FSST_TABLE_SIZE, MAX_VECTOR_BYTES};
+use loom_ir::sidecar::SidecarOverlay;
+use loom_runtime::{
+    builder,
+    proto::{
+        plan_rel, rel::RelType, ExecutionBehavior, Plan as SubstraitPlan, ReadRel, Rel, Version,
+    },
+    Backend, BoundProgram, HostCatalog, IndexedSource, IndexedWindowSession, Program,
+    PublicationProgress, RunLimits,
+};
 use prost::Message;
 use std::{
     collections::HashMap,
@@ -22,14 +30,6 @@ use std::{
     path::Path,
     ptr::NonNull,
     sync::{Arc, Mutex},
-};
-use substrait_l2core::{
-    builder,
-    proto::{
-        plan_rel, rel::RelType, ExecutionBehavior, Plan as SubstraitPlan, ReadRel, Rel, Version,
-    },
-    Backend, BoundProgram, HostCatalog, IndexedSource, IndexedWindowSession, Program,
-    PublicationProgress, RunLimits,
 };
 
 type Result<T> = std::result::Result<T, Error>;
@@ -110,7 +110,7 @@ pub struct LoomIndexJitUsage {
     pub scratch_bytes: u64,
 }
 
-fn indexed_error(error: substrait_l2core::Error) -> Error {
+fn indexed_error(error: loom_runtime::Error) -> Error {
     match error.code() {
         "invalid_indexed_input" => VerificationFailed,
         "backend_unavailable" => BackendUnavailable,
@@ -192,7 +192,7 @@ fn canonical_execution(indexed_plan: &SubstraitPlan, execution_bytes: &[u8]) -> 
     if execution.encode_to_vec() != execution_bytes {
         return Err(DecodeFailed);
     }
-    let expected = loom_ir_core::substrait::read_table(indexed_plan).ok_or(VerificationFailed)?;
+    let expected = loom_ir::substrait::read_table(indexed_plan).ok_or(VerificationFailed)?;
     let [relation] = execution.relations.as_slice() else {
         return Err(BackendUnavailable);
     };
@@ -209,8 +209,8 @@ fn canonical_execution(indexed_plan: &SubstraitPlan, execution_bytes: &[u8]) -> 
         ..Default::default()
     });
     execution.execution_behavior = Some(ExecutionBehavior {
-        variable_eval_mode:
-            substrait_l2core::proto::execution_behavior::VariableEvaluationMode::PerPlan as i32,
+        variable_eval_mode: loom_runtime::proto::execution_behavior::VariableEvaluationMode::PerPlan
+            as i32,
     });
     execution
         .expected_type_urls
@@ -578,7 +578,7 @@ pub unsafe extern "C" fn loom_substrait_open(
         }
         out.write(std::ptr::null_mut());
         let path = Path::new(CStr::from_ptr(path).to_str().map_err(|_| IoError)?);
-        let projection = loom_substrait_scan::decode(std::slice::from_raw_parts(bytes, len))
+        let projection = loom_decode::decode(std::slice::from_raw_parts(bytes, len))
             .map_err(|_| DecodeFailed)?;
         let binding = (projection.file_size, format!("blake3:{}", projection.hash));
         let (index, fields) = LoomIndex::open_verified(
@@ -604,7 +604,7 @@ pub unsafe extern "C" fn loom_substrait_open(
 pub unsafe extern "C" fn loom_substrait_is_bound(bytes: *const u8, len: usize) -> bool {
     !bytes.is_null()
         && std::panic::catch_unwind(|| {
-            loom_ir_core::substrait::is_bound(std::slice::from_raw_parts(bytes, len))
+            loom_ir::substrait::is_bound(std::slice::from_raw_parts(bytes, len))
         })
         .unwrap_or(false)
 }
@@ -633,7 +633,7 @@ pub unsafe extern "C" fn loom_index_open(
         let bytes = std::slice::from_raw_parts(bytes, len);
         let path = Path::new(CStr::from_ptr(path).to_str().map_err(|_| IoError)?);
         let overlay = SidecarOverlay::decode(bytes).map_err(|_| DecodeFailed)?;
-        if !loom_ir_core::substrait::is_indexed(&overlay.ir_bytes) {
+        if !loom_ir::substrait::is_indexed(&overlay.ir_bytes) {
             return Err(VerificationFailed);
         }
         let (index, fields) = LoomIndex::open(path, version, overlay)?;
@@ -680,7 +680,7 @@ pub unsafe extern "C" fn loom_index_open_jit(
         let execution_bytes = std::slice::from_raw_parts(execution_bytes, execution_len);
         let path = Path::new(CStr::from_ptr(path).to_str().map_err(|_| IoError)?);
         let overlay = SidecarOverlay::decode(bytes).map_err(|_| DecodeFailed)?;
-        if !loom_ir_core::substrait::is_indexed(&overlay.ir_bytes) {
+        if !loom_ir::substrait::is_indexed(&overlay.ir_bytes) {
             return Err(VerificationFailed);
         }
         let (index, fields) = LoomIndex::open_jit(path, version, overlay, execution_bytes)?;
@@ -862,9 +862,9 @@ mod tests {
 
     #[test]
     fn canonical_plan_preserves_typed_indexed_read_and_field_indices() {
-        use loom_ir_core::indexed::{Field as IndexedField, Group};
-        use loom_ir_core::sidecar::compute_chunk_hash;
-        use substrait_l2core::builder::{field, PlanBuilder};
+        use loom_ir::indexed::{Field as IndexedField, Group};
+        use loom_ir::sidecar::compute_chunk_hash;
+        use loom_runtime::builder::{field, PlanBuilder};
 
         let host = [0u8; 24];
         let ranges = Plan {
@@ -897,7 +897,7 @@ mod tests {
             .overlay(vec![(host.len() as u64, compute_chunk_hash(&host))])
             .unwrap();
         let indexed = SubstraitPlan::decode(overlay.ir_bytes.as_slice()).unwrap();
-        let expected = loom_ir_core::substrait::read_table(&indexed).unwrap();
+        let expected = loom_ir::substrait::read_table(&indexed).unwrap();
         let input = Rel {
             rel_type: Some(RelType::Read(Box::new(expected.clone()))),
         };
@@ -957,8 +957,8 @@ mod tests {
     #[test]
     fn fsst_windows_check_validation_and_projection() {
         use arrow_array::BinaryArray;
-        use loom_ir_core::indexed::{Field as PlanField, Group};
-        use loom_ir_core::sidecar::compute_chunk_hash;
+        use loom_ir::indexed::{Field as PlanField, Group};
+        use loom_ir::sidecar::compute_chunk_hash;
 
         // Run the real plan validator, binding and Arrow projection.
         for (codes, ends, rows, table_at, expected) in [

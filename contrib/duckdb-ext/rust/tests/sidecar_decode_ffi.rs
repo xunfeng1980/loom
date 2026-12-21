@@ -11,9 +11,9 @@ use loom_duckdb::indexed_scan::{
     loom_index_close, loom_index_open, loom_index_read, loom_substrait_is_bound,
     loom_substrait_open, LoomIndex,
 };
-use loom_ir_core::indexed::{Field, Group, Kind, Plan, Span};
-use loom_ir_core::sidecar::compute_chunk_hash;
-use loom_ir_core::substrait;
+use loom_ir::indexed::{Field, Group, Kind, Plan, Span};
+use loom_ir::sidecar::compute_chunk_hash;
+use loom_ir::substrait;
 use prost::Message;
 use substrait_prost::extensions::AdvancedExtension;
 

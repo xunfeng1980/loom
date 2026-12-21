@@ -15,7 +15,7 @@ cmp -s "$work/loom.h.before" "$header" || {
 dependencies() {
     cargo tree --locked --no-default-features --edges normal --prefix none -p "$1" | awk '{print $1, $2}' | sort -u
 }
-dependencies loom-ir-core > "$work/ir"
+dependencies loom-ir > "$work/ir"
 dependencies loom-ffi > "$work/ffi"
 if grep -E '^(arrow|parquet|lance|sqlparser)(-| )' "$work/ir" ||
    grep -E '^(loom-duckdb|loom-parquet|parquet|hyper|reqwest|lance|melior|llvm-sys|sqlparser)(-| )' "$work/ffi"; then

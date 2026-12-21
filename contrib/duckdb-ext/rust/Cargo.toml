@@ -10,7 +10,7 @@ crate-type = ["staticlib", "rlib"]
 
 [features]
 default = []
-jit = ["loom-ffi/jit", "substrait-l2core/jit"]
+jit = ["loom-ffi/jit", "loom-runtime/jit"]
 
 [dependencies]
 loom-duckdb-plan = { path = "../plan" }
@@ -21,16 +21,16 @@ hyper = { version = "=1.10.1", features = ["http1", "server"] }
 hyper-util = { version = "=0.1.20", features = ["tokio"] }
 tokio = { workspace = true, features = ["net", "time", "sync"] }
 blake3 = { workspace = true }
-loom-ir-core = { path = "../../../crates/loom-ir-core" }
-loom-parquet-ingress = { path = "../../../crates/loom-parquet-ingress" }
-substrait-l2core = { path = "../../../crates/substrait-l2core" }
+loom-ir = { path = "../../../crates/loom-ir" }
+loom-parquet-ingress = { path = "../../../formats/parquet-ingress" }
+loom-runtime = { path = "../../../crates/loom-runtime" }
 arrow-array   = { workspace = true }
 arrow-buffer  = { workspace = true }
 arrow-schema  = { workspace = true }
 arrow-data    = { workspace = true }
 # Link the shared C ABI into the extension archive without the optional LLVM backend.
 loom-ffi = { path = "../../../crates/loom-ffi", default-features = false }
-loom-substrait-scan = { path = "../../../crates/loom-substrait-scan" }
+loom-decode = { path = "../../../crates/loom-decode" }
 prost = "0.14"
 serde = { workspace = true }
 serde_json = { workspace = true }

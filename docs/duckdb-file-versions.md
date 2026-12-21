@@ -9,7 +9,7 @@ ranges. The DuckDB scan does not invoke either Python reader.
 The [frozen reader check](../scripts/duckdb-frozen.sh) builds a consumer in
 a separate directory and runs this matrix with `<file>.substrait` plans
 from the current CLI. Its baseline is the first revision containing the
-[physical extension schema](../crates/loom-ir-core/physical.proto).
+[physical extension schema](../crates/loom-ir/physical.proto).
 Use `LOOM_FROZEN_REF` to specify another revision. Current plans use
 IndexedScan for these typed spans. The [snapshot, embedding and FSST tests](duckdb-ai.md)
 exercise additional IndexedScan layouts with the current consumer.

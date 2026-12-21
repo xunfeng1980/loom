@@ -1,7 +1,7 @@
 use super::*;
 use crate::audit::loom_duckdb_audit;
 use crate::ffi::{loom_free_bytes, loom_free_cstr};
-use loom_substrait_scan::validate_plan;
+use loom_decode::validate_plan;
 use serde_json::{json, Value};
 use std::{ffi::CStr, ptr};
 

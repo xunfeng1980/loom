@@ -1,0 +1,21 @@
+[package]
+name = "loom-runner"
+version = "0.1.0"
+edition = "2021"
+description = "Parser-free L2S1 execution host shared by the developer CLI and the standalone runtime"
+
+[features]
+default = []
+jit = ["loom-runtime/jit"]
+
+[[bin]]
+name = "loom-runtime"
+path = "src/main.rs"
+required-features = ["jit"]
+
+[dependencies]
+loom-runtime = { path = "../../crates/loom-runtime" }
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+
+[dev-dependencies]
+serde.workspace = true

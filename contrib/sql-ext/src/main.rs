@@ -2,7 +2,7 @@ use std::env;
 
 const MIGRATION: &str = "loom-sql standalone execution is retired.\n\
 Use `loom compile QUERY.sql [--schema FORMAT.ksy] -o PROGRAM.substrait` to produce substrait-l2core/1,\n\
-then `loom run PROGRAM.substrait [--input FILE|-]` to execute through substrait-l2core.";
+then `loom run PROGRAM.substrait [--input FILE|-]` to execute through loom-runtime.";
 
 fn main() {
     if env::args()

@@ -12,10 +12,10 @@ use substrait_prost::Plan;
 
 const SCHEMA: &str = include_str!("../../../assets/program-distribution/sensor.ksy");
 
-fn decoded(source: &str) -> loom_substrait_scan::record::Input {
+fn decoded(source: &str) -> loom_decode::record::Input {
     let mut plan = Plan::decode(compile(source).unwrap().as_slice()).unwrap();
     plan.execution_behavior = None;
-    loom_substrait_scan::record::verify_input(&plan.encode_to_vec()).unwrap()
+    loom_decode::record::verify_input(&plan.encode_to_vec()).unwrap()
 }
 
 #[test]
@@ -32,7 +32,7 @@ fn ksy_budget_is_independent_and_display_metadata_is_inert() {
 #[cfg(feature = "jit")]
 #[test]
 fn boolean_guards_require_exactly_the_operands_they_evaluate() {
-    use substrait_l2core::{HostCatalog, Program, RunLimits};
+    use loom_runtime::{HostCatalog, Program, RunLimits};
     for (op, left, expected) in [("and", "n != 0", false), ("or", "n == 0", true)] {
         let source = format!(
             r#"
@@ -64,7 +64,7 @@ instances:
 
 #[test]
 fn a_switched_integer_can_size_the_next_field() {
-    use loom_substrait_scan::record::Value::{Int, Null, Text};
+    use loom_decode::record::Value::{Int, Null, Text};
     let source = r#"
 meta: {id: sample}
 seq:
@@ -96,7 +96,7 @@ seq:
 
 #[test]
 fn sizeof_and_forward_instances_are_checked_at_first_use() {
-    use loom_substrait_scan::record::Value::{Int, Text};
+    use loom_decode::record::Value::{Int, Text};
     let source = r#"
 meta: {id: sample}
 seq:
@@ -136,7 +136,7 @@ instances:
 
 #[test]
 fn nested_repeats_null_pad_and_reject_overflow_including_unread_substream_bytes() {
-    use loom_substrait_scan::record::Value::{Int, Null};
+    use loom_decode::record::Value::{Int, Null};
     let base = r#"
 meta: {id: example}
 seq:
@@ -172,7 +172,7 @@ types:
         assert!(layout.visit(&[2, 7], 1, 0, |_| Ok(())).is_err());
         #[cfg(feature = "jit")]
         {
-            use substrait_l2core::{HostCatalog, Program, RunLimits};
+            use loom_runtime::{HostCatalog, Program, RunLimits};
             let bytes = compile_with_schema(
                 "SELECT tail FROM example",
                 &base.replace("repeat: eos", &format!("repeat: {mode}")),

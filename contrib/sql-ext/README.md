@@ -3,7 +3,7 @@
 `loom-sql` provides the optional SQL and Kaitai Struct producers for Loom. They
 emit canonical Substrait 0.110.0 plans with producer `substrait-l2core/1`.
 Compilation does not execute SQL, open input files, select a backend or grant
-host capabilities. `substrait-l2core` loads the resulting plan, binds fresh
+host capabilities. `loom-runtime` loads the resulting plan, binds fresh
 host-owned input and limits, and executes supported plans through the shared [LLVM JIT](../../crates/loom-jit).
 The runtime does not depend on this producer or its SQL and YAML parsers.
 
@@ -69,10 +69,10 @@ runtime boundaries.
 ## Rust producer and execution APIs
 
 Use `loom_sql::distribution` only to produce bytes, then hand those bytes to
-`substrait-l2core`:
+`loom-runtime`:
 
 ```rust
-use substrait_l2core::{HostCatalog, Program, RunLimits};
+use loom_runtime::{HostCatalog, Program, RunLimits};
 
 let bytes = loom_sql::distribution::compile(
     "SELECT sum(value) AS total FROM input_i32le WHERE value >= 20",
@@ -121,6 +121,6 @@ cargo build --release --locked -p loom-cli --features jit
 ```
 
 The standalone tests inspect the producer and load plans through
-`substrait_l2core::Program`. With JIT enabled, they also execute SQL/Kaitai
+`loom_runtime::Program`. With JIT enabled, they also execute SQL/Kaitai
 queries through that API, reuse one decoder program with different inputs, and
 verify core rejection, overflow and input-limit behavior.

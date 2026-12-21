@@ -16,6 +16,6 @@ These files share the required columns `id: Int32`, `score: Int64`,
 | `dictionary-parquet-57.parquet` | Rust parquet 57.0.0, dictionary encoded | The fixed-width generator must reject the dictionary layout |
 
 The [DuckDB file matrix](../../docs/duckdb-file-versions.md) uses the first
-two files alongside seven generated ones. The [Parquet tests](../../crates/loom-ffi/tests/physical_parquet.rs)
-also check the negative case. The [Lance layout tests](../../crates/loom-lance-layout/src/lib.rs)
+two files alongside seven generated ones. The [Parquet tests](../../contrib/duckdb-ext/rust/tests/physical_parquet.rs)
+also check the negative case. The [Lance layout tests](../../formats/lance-layout/src/lib.rs)
 use the same fragment for corruption checks.

@@ -2,7 +2,7 @@
 
 Stock DuckDB CLI v1.5.3 rejected both a direct scan of the downloaded
 `model.safetensors` and a call to `read_safetensors`. The Rust
-[offline adapter](../crates/loom-safetensors-layout/src/lib.rs) translates
+[offline adapter](../formats/safetensors-layout/src/lib.rs) translates
 the [SafeTensors layout](https://github.com/huggingface/safetensors#format)
 into a Substrait plan for the unmodified checkpoint. Choose the projection
 with `loom sidecar generate model.safetensors --tensor NAME`.
@@ -72,19 +72,19 @@ The producer writes a binary Substrait 0.110.0 `Plan` with one root and one
 The base schema declares the required names, scalar types and lists.
 The `detail` field packs the selected extension in a Protobuf `Any`.
 
-- [`IndexedScan`](../crates/loom-ir-core/physical.proto) describes the
+- [`IndexedScan`](../crates/loom-ir/physical.proto) describes the
   fields, input, row group and column spans. The plan's
   `advanced_extensions.enhancement` holds `loom.physical.v1.Bindings`,
   tying the file size and digest to the unbound plan identity.
-- [`FixedWidthScan`](../crates/loom-substrait-scan/scan.proto) contains the
+- [`FixedWidthScan`](../crates/loom-decode/scan.proto) contains the
   byte length, BLAKE3 digest, row count and one contiguous offset and
   dimension per column. For this matrix the first row starts at byte
   808088 and each row contains 384 float32 values. The
-  [consumer](../crates/loom-substrait-scan/src/lib.rs) limits this compact
+  [consumer](../crates/loom-decode/src/lib.rs) limits this compact
   plan to 64 KiB and checks its schema, type URL, dimensions, ranges and
   per-column budget before lowering to in-memory ranges.
 
-Both use the [same reader](../crates/loom-ffi/src/indexed_scan.rs).
+Both use the [same reader](../contrib/duckdb-ext/rust/src/indexed_scan.rs).
 DuckDB supplies the local file. The reader checks the entire digest at
 bind and reads projected columns in batches. An explicit invalid plan
 fails even if an adjacent valid plan exists. The reader rejects filters,

@@ -43,7 +43,7 @@ loom run simple.substrait --input ../sensor2.bin
 The second plan returns `[[3,25.0,31]]` and `[[4,33.0,50]]`.
 Rust applications can call
 `loom_sql::distribution::compile_with_schema(sql, ksy)` with two source strings.
-Load the resulting bytes with `substrait_l2core::Program::load`. Execution
+Load the resulting bytes with `loom_runtime::Program::load`. Execution
 and authorization remain separate host decisions.
 
 ## Granting imports at compilation
@@ -135,13 +135,13 @@ Single-column `repeat: eos` reads of `s1`, `u1`, `s2le` and `s4le` use
 `if: true` or `valid: {expr: true}` to a plain read produces identical plan
 bytes. Compound expressions and range checks retain their verified operations
 and step costs. Other layouts use the
-[`RecordInput` extension](../crates/loom-substrait-scan/scan.proto). Both are
+[`RecordInput` extension](../crates/loom-decode/scan.proto). Both are
 `ReadRel::ExtensionTable` payloads inside the same L2S1 plan.
 
 The [fixed sensor example](../assets/program-distribution/kaitai/fixed.ksy)
 packs a signed timestamp, unsigned device ID, signed temperature and unsigned
 humidity into 16 bytes. The
-[layout checker](../crates/loom-substrait-scan/src/record/fixed.rs)
+[layout checker](../crates/loom-decode/src/record/fixed.rs)
 recognizes prefix-free EOF streams of signed and unsigned integers
 (1, 2, 4 or 8 bytes, either byte order). Unsized groups can nest.
 Unsigned 64-bit values above the signed 64-bit range fail. The checker
@@ -158,7 +158,7 @@ top-level `repeat: until` or a `pad-right` field can return
 layouts.
 
 Even hidden fields and records dropped by a SQL filter must pass validation.
-The [record reader](../crates/loom-substrait-scan/src/record.rs) rechecks field
+The [record reader](../crates/loom-decode/src/record.rs) rechecks field
 types, child spans, dependencies, nullability, expressions and the declared
 schema on load. Each run starts with a fresh cursor and checks host-supplied
 data. A record plan cannot request a path. `loom inspect` reports static bounds;

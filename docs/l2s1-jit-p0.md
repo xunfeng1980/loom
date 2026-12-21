@@ -28,7 +28,7 @@ A 先冻结报告字段和错误分类。B、C 负责布局及取值，D 负责�
 
 ## A　让“执行成功”可核实
 
-入口为 [check.cjs](../conformance/kaitai/check.cjs)、[real-check.cjs](../conformance/kaitai/real-check.cjs)、[support.rs](../crates/substrait-l2core/src/support.rs) 和 [loom-runtime](../crates/loom-runtime/src/lib.rs)。
+入口为 [check.cjs](../conformance/kaitai/check.cjs)、[real-check.cjs](../conformance/kaitai/real-check.cjs)、[support.rs](../crates/loom-runtime/src/support.rs) 和 [loom-runtime](../tools/loom-runner/src/lib.rs)。
 
 1. 每个用例按原始或裁剪布局、样本来源、整块或流式分行记录。字段至少包括计划哈希、编译状态、预检状态、实际执行后端、执行结果、比对结果、错误阶段与错误码。未运行填 `not_run`。
 2. 使用现有 `SupportResult` 的状态和组件。对匿名输入，CLI 用空绑定做能力预检，确认支持后再打开文件或读取 stdin。真实绑定、授权和限额每次重查。缺目录授权的命名表单独报告，不能虚构授权。预检通过不能算执行成功。
@@ -39,7 +39,7 @@ A 先冻结报告字段和错误分类。B、C 负责布局及取值，D 负责�
 
 ## B　补齐四种格式实际需要的类型
 
-入口为 [emit.rs](../crates/loom-jit/src/jit/emit.rs)、[value.rs](../crates/loom-jit/src/value.rs)、[JIT 主循环](../crates/loom-jit/src/jit/mod.rs) 和 [L2S1 校验](../crates/substrait-l2core/src/analysis.rs)。
+入口为 [emit.rs](../crates/loom-jit/src/jit/emit.rs)、[value.rs](../crates/loom-jit/src/value.rs)、[JIT 主循环](../crates/loom-jit/src/jit/mod.rs) 和 [L2S1 校验](../crates/loom-runtime/src/analysis.rs)。
 
 | 类型 | P0 语义 | 核心负例 |
 |---|---|---|
@@ -55,7 +55,7 @@ LLVM 负责循环、分支、边界检查和表达式。复杂 UTF-8 校验及�
 
 ## C　用格式样本驱动 RecordInput 编译
 
-入口为 [RecordInput](../crates/loom-substrait-scan/src/record.rs)、[定长读取](../crates/loom-jit/src/jit/record.rs)、[变长读取](../crates/loom-jit/src/jit/variable.rs) 和[独立参考读取器](../conformance/kaitai/real-cases.cjs)。从已验证的字段信息直接生成 LLVM，复用布局检查。不得在生产代码里按文件名或格式名选择专用解析器。
+入口为 [RecordInput](../crates/loom-decode/src/record.rs)、[定长读取](../crates/loom-jit/src/jit/record.rs)、[变长读取](../crates/loom-jit/src/jit/variable.rs) 和[独立参考读取器](../conformance/kaitai/real-cases.cjs)。从已验证的字段信息直接生成 LLVM，复用布局检查。不得在生产代码里按文件名或格式名选择专用解析器。
 
 | 顺序 | 原始布局 | 通用能力 | 独立样本期望行 × 列 |
 |---|---|---|---|
@@ -73,7 +73,7 @@ LLVM 负责循环、分支、边界检查和表达式。复杂 UTF-8 校验及�
 
 ## D　拆分整块上限和流式会话预算
 
-入口为 [Program 绑定与流式预检](../crates/substrait-l2core/src/program.rs)、[JIT 流式内核](../crates/loom-jit/src/jit/stream.rs)、[CLI](../crates/loom-runtime/src/lib.rs) 和[大文件脚本](../scripts/stream-input.py)。
+入口为 [Program 绑定与流式预检](../crates/loom-runtime/src/program.rs)、[JIT 流式内核](../crates/loom-jit/src/jit/stream.rs)、[CLI](../tools/loom-runner/src/lib.rs) 和[大文件脚本](../scripts/stream-input.py)。
 
 当前 `BoundProgram::stream` 将 `StreamOptions`、`RunLimits` 和 `self.bounds.max_input_bytes` 三者取最小值。最后一项继承整块读取的 64 MiB 上限。因此单独提高调用者预算仍无法恢复大文件能力。
 
@@ -113,7 +113,7 @@ loom run aggregate.substrait --input large.bin --stream \
 - 现有固定和变长传感器结果、权限拒绝、跨块累计预算、缓存复用、截断无输出均须保持。FFI 或 Arrow 输出路径如暂不支持新增类型，须在输出预检报告明确原因，不得悄悄转换类型。修改共享 ABI 时追加 C、Spark JNI、Pandas 回归。
 
 ```sh
-cargo test --release --locked -p substrait-l2core -p loom-cli -p loom-sql --features loom-cli/jit,loom-sql/jit
+cargo test --release --locked -p loom-runtime -p loom-cli -p loom-sql --features loom-cli/jit,loom-sql/jit
 cargo build --release --locked -p loom-cli --features jit
 npm ci --ignore-scripts --prefix conformance/kaitai
 node conformance/kaitai/check.cjs --jit

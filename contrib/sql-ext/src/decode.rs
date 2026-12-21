@@ -4,7 +4,7 @@ use crate::{
     frontend::{table_name, Table},
 };
 use anyhow::{bail, ensure, Context, Result};
-use loom_substrait_scan::program::{self, Op};
+use loom_decode::program::{self, Op};
 use prost::Message;
 use sqlparser::ast::*;
 use substrait_prost::{plan_rel, Plan};

@@ -45,3 +45,4 @@ The result is **30,522 tokens × 384 dimensions**. You can now use SQL to
 - [Read Parquet and Lance](docs/duckdb.md) with the same DuckDB extension.
 - [Run a scalar expression](docs/duckdb-udf.md) on a column, optionally with LLVM JIT.
 - [Run a Substrait query plan](docs/substrait.md#run-a-complete-query-plan) and see [what Loom verifies](docs/runtime.md#what-runs).
+- [Explore the compiler, runtime and host boundaries](docs/architecture.md).

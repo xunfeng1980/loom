@@ -1,25 +1,28 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/loom-ir-core",
+    "crates/loom-ir",
+    "crates/loom-decode",
     "crates/loom-jit",
-    "crates/loom-ffi",
-    "crates/loom-cli",
     "crates/loom-runtime",
-    "crates/loom-mcp",
-    "examples/sensor",
-    "crates/loom-source-ingress",
-    "crates/loom-lance-ingress",
-    "crates/loom-lance-layout",
-    "crates/loom-parquet-ingress",
-    "crates/loom-safetensors-layout",
-    "crates/loom-substrait-scan",
-    "crates/substrait-l2core",
+    "crates/loom-ffi",
     "crates/loom-host",
+
+    "tools/loom-cli",
+    "tools/loom-runner",
+
+    "formats/source-ingress",
+    "formats/lance-ingress",
+    "formats/lance-layout",
+    "formats/parquet-ingress",
+    "formats/safetensors-layout",
+
     "contrib/compute-node",
-    "contrib/duckdb-ext/rust",
     "contrib/duckdb-ext/plan",
+    "contrib/duckdb-ext/rust",
+    "contrib/mcp-server",
     "contrib/sql-ext",
+    "examples/sensor",
 ]
 exclude = ["fuzz"]
 
@@ -57,7 +60,7 @@ cbindgen = { version = "=0.29.3" }
 #
 # Unwinding *past* an `extern "C"` frame is undefined behavior. The mitigation
 # is a mandatory `std::panic::catch_unwind` wrapper at every `extern "C"` entry
-# point (DUCK-04, see crates/loom-ffi/src/ffi.rs): it catches the panic BEFORE
+# point (DUCK-04, see crates/loom-ffi/src/l2s1.rs): it catches the panic BEFORE
 # it reaches the FFI frame and converts it to an error code, so no unwind ever
 # crosses the boundary.
 #

@@ -2,6 +2,7 @@
 
 Start with the [standalone CLI](cli.md) to run a decoder with Rust alone,
 or [build the DuckDB extension](duckdb.md) to query files with SQL.
+See [workspace boundaries](architecture.md) for library and host responsibilities.
 
 ## Read files
 
@@ -27,7 +28,7 @@ or [build the DuckDB extension](duckdb.md) to query files with SQL.
 - [Substrait query execution](substrait.md#run-a-complete-query-plan) covers table grants, joins, aggregates, windows and execution limits.
 - [DuckDB scalar functions](duckdb-udf.md) covers `loom_apply`, LLVM JIT and the C++ benchmark.
 - [HTTP serving](duckdb-serve.md) registers an expression and serves integer batches from DuckDB.
-- [MCP server](../crates/loom-mcp/README.md) shows how to register, authorize and revoke operations.
+- [MCP server](../contrib/mcp-server/README.md) shows how to register, authorize and revoke operations.
 - [Sensor report](../assets/sensor-report/README.md) tests a host policy for reading, computing and reporting a status.
 
 ## Build and verify

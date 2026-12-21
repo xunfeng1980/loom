@@ -22,7 +22,7 @@ use std::ffi::{c_char, CStr, CString};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
 
-use loom_ir_core::sidecar::SidecarOverlay;
+use loom_ir::sidecar::SidecarOverlay;
 use loom_parquet_ingress::sidecar_parquet::read_embedded;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

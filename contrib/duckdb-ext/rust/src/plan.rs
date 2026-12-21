@@ -1,9 +1,9 @@
 //! Compile one root of an untrusted binary Plan for the DuckDB binder.
 
 use crate::ffi::LoomSidecarError as Status;
+pub use loom_decode::validate_plan;
 pub use loom_duckdb_plan::{compile_plan, DuckDbPlan};
-pub use loom_ir_core::substrait::plan::NUMERIC_URN;
-pub use loom_substrait_scan::validate_plan;
+pub use loom_ir::substrait::plan::NUMERIC_URN;
 use std::ffi::{c_char, CStr, CString};
 use std::panic::catch_unwind;
 

@@ -30,13 +30,13 @@ publish = false
 [dependencies]
 anyhow = "1"
 serde_json = "1"
-substrait-l2core = { path = "%s", features = ["jit"] }
+loom-runtime = { path = "%s", features = ["jit"] }
 """
 
 RUNNER_SOURCE = r"""
 use anyhow::{ensure, Context, Result};
 use std::{env, fs::File, io::{self, Read}};
-use substrait_l2core::{
+use loom_runtime::{
     Backend, BoundProgram, HostCatalog, InputStream, Program, RunLimits, StreamOptions,
 };
 
@@ -53,7 +53,7 @@ fn execute(
     mut stream: InputStream<'_>,
     reader: &mut dyn Read,
     chunk_bytes: usize,
-) -> Result<(Vec<Vec<substrait_l2core::Cell>>, usize, usize)> {
+) -> Result<(Vec<Vec<loom_runtime::Cell>>, usize, usize)> {
     let mut rows = None;
     let mut buffer = vec![0; chunk_bytes];
     let pushed = (|| -> Result<()> {
@@ -124,7 +124,7 @@ fn split_cases(
     limits: &RunLimits,
     options: StreamOptions,
     input: &[u8],
-) -> Result<(Vec<Vec<substrait_l2core::Cell>>, usize, usize)> {
+) -> Result<(Vec<Vec<loom_runtime::Cell>>, usize, usize)> {
     let mut expected = None;
     let mut retained = 0;
     let mut peak = 0;
@@ -199,7 +199,7 @@ def write_if_changed(path, content):
 def build_runner():
     source = TARGET / "l2s1-stream-runner"
     (source / "src").mkdir(parents=True, exist_ok=True)
-    manifest = RUNNER_MANIFEST % (ROOT / "crates/substrait-l2core").as_posix()
+    manifest = RUNNER_MANIFEST % (ROOT / "crates/loom-runtime").as_posix()
     write_if_changed(source / "Cargo.toml", manifest)
     write_if_changed(source / "src/main.rs", RUNNER_SOURCE)
     env = os.environ.copy()

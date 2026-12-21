@@ -1,7 +1,7 @@
 //! Build a real DecodeScan for the recognized one-byte recurrence.
 use crate::decode_program::{LoomDecodeOp, LOOM_DECODE_MAX_OPS};
 use crate::LoomSqlResult;
-use loom_substrait_scan::program::{self, Op};
+use loom_decode::program::{self, Op};
 use std::{panic::catch_unwind, slice};
 
 // One four-byte seed followed by one byte per row.
@@ -58,7 +58,7 @@ pub unsafe extern "C" fn loom_duckdb_decode_plan(
 }
 
 #[cfg(feature = "jit")]
-use substrait_l2core::DecodeProgram;
+use loom_runtime::DecodeProgram;
 
 #[cfg(feature = "jit")]
 pub struct LoomDuckdbDecode(DecodeProgram);
@@ -83,10 +83,7 @@ pub unsafe extern "C" fn loom_duckdb_decode_open(
         return 4;
     }
     out.write(std::ptr::null_mut());
-    if plan.is_null()
-        || input.is_null()
-        || !(1..=loom_substrait_scan::MAX_BYTES).contains(&plan_len)
-    {
+    if plan.is_null() || input.is_null() || !(1..=loom_decode::MAX_BYTES).contains(&plan_len) {
         return 3;
     }
     catch_unwind(|| {

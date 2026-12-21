@@ -22,7 +22,7 @@ output            100         103       105       109
 The [readable plan](../assets/foozip/foozip.json) shows the full Substrait
 0.110.0 root read. The [binary plan](../assets/foozip/foozip.substrait) is
 189 bytes. Its `ReadRel.extension_table.detail` holds a
-[`loom.scan.v1.DecodeScan`](../crates/loom-substrait-scan/scan.proto).
+[`loom.scan.v1.DecodeScan`](../crates/loom-decode/scan.proto).
 The operator lists are the algorithm.
 
 ```json
@@ -120,7 +120,7 @@ parsed SQL tree. It checks two CTEs, a literal local file path, the four-byte
 seed, UNION ALL, a one-byte advance and an upper bound of
 `octet_length(content)`. The step expression may combine the previous value
 with exactly one byte read at the cursor using integer `+`, `-` or `xor`.
-The [producer](../crates/loom-substrait-scan/src/program.rs) derives the row
+The [producer](../crates/loom-decode/src/program.rs) derives the row
 count from byte consumption, binds the input digest and verifies the plan.
 Only the recursive CTE is replaced. DuckDB evaluates the outer SELECT.
 
@@ -200,7 +200,7 @@ Use `--before PATH` and `--no-jit PATH` to run those optional controls.
 
 ## Scope and limits
 
-- The [verifier](../crates/loom-substrait-scan/src/program.rs) checks the
+- The [verifier](../crates/loom-decode/src/program.rs) checks the
   whole plan, the stack, the allowed opcodes and exact input consumption.
   Each row expression has at most 16 operations and must consume at least
   one byte. The plan limit is 64 KiB, the input limit is 64 MiB, and the

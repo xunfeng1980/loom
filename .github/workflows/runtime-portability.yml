@@ -35,10 +35,10 @@ jobs:
           rustup show active-toolchain
       - name: Build runtime independently
         run: |
-          cargo tree --locked -p loom-runtime --features jit -e normal,build > dependencies.txt
+          cargo tree --locked -p loom-runner --features jit -e normal,build > dependencies.txt
           if grep -E 'loom-sql|sqlparser|yaml-rust|duckdb|pyo3|loom-cli' dependencies.txt; then exit 1; fi
-          cargo build --locked --release -p loom-runtime --features jit
-          cargo test --locked --release -p loom-runtime --features jit
+          cargo build --locked --release -p loom-runner --features jit
+          cargo test --locked --release -p loom-runner --features jit
       - name: Run the exact committed plans
         run: python3 scripts/portable-runtime.py > evidence.json
       - uses: actions/upload-artifact@v4

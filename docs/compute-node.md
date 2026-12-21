@@ -8,7 +8,7 @@ aggregate over the included sensor sample.
 The [shared host](../crates/loom-host) owns immutable policy snapshots, plan
 verification and per-request worker limits. The HTTP node authenticates each
 bearer, selects a dataset grant and passes the submitted bytes to that grant.
-The [MCP adapter](../crates/loom-mcp/README.md) instead selects a principal at
+The [MCP adapter](../contrib/mcp-server/README.md) instead selects a principal at
 launch and pins reviewed plan bytes. The two transports share the host library
 and do not depend on one another.
 
@@ -19,7 +19,7 @@ In a shell with an unused loopback port, run
 
 ```sh
 cargo build --release --locked -p loom-cli -p loom-compute-node --features loom-cli/jit
-cargo build --release --locked -p loom-runtime --features jit
+cargo build --release --locked -p loom-runner --features jit
 bin="${CARGO_TARGET_DIR:-target}/release"
 tmp=$(mktemp -d)
 export LOOM_NODE_TOKEN=$(openssl rand -hex 32)
@@ -78,7 +78,7 @@ unset LOOM_NODE_TOKEN
   IDs with separate plan lists. A request for another ID or different bytes
   is rejected before starting a runtime worker.
 - HTTP ignores the optional plan `path` and runs the submitted bytes.
-  The [MCP host](../crates/loom-mcp/README.md#pinned-l2s1-plans) requires
+  The [MCP host](../contrib/mcp-server/README.md#pinned-l2s1-plans) requires
   absolute plan paths for the selected principal. It snapshots and inspects
   those bytes at startup. Restart to change grants on either transport.
 - **Migration for trusted local demos only.** Older configs with neither

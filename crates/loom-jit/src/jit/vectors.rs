@@ -105,7 +105,7 @@ impl VectorKernel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use loom_substrait_scan::record::{
+    use loom_decode::record::{
         encode, record_field::Kind, record_input::Repeat, verify_input, RecordField, RecordInput,
     };
 

@@ -64,7 +64,7 @@ indexes **all** entries in `Plan.relations`.
   leaf's producer, digest and binding. Use one bound leaf per plan and
   reference it for reuse. An unregistered physical leaf is rejected even when
   its binding is otherwise valid.
-- [Rust validation](../crates/loom-ir-core/src/substrait/plan) checks every
+- [Rust validation](../crates/loom-ir/src/substrait/plan) checks every
   PlanRel, resolves reachable detached trees and rejects cycles, unknown
   wire fields, unsupported semantic enhancements and invalid expressions.
   Optional optimizations may be ignored. The compiler produces a single
@@ -95,7 +95,7 @@ target/release/loom verify-plan "$plan" --stage authorize --table orders --table
 target/release/loom verify-plan "$plan" --table orders --table customers
 ```
 
-The [validator](../crates/loom-ir-core/src/substrait/plan/mod.rs) checks
+The [validator](../crates/loom-ir/src/substrait/plan/mod.rs) checks
 the message and its reachable expressions, references and schemas without
 a catalog or file grant. Each later stage requires that check to succeed.
 
@@ -106,11 +106,11 @@ a catalog or file grant. Each later stage requires that check to succeed.
 | `authorize` | Does the read-only policy permit all requested resources? | Granting just `orders` fails because the right side of the join also reads `customers`. |
 | `all` (default) | Do both checks pass on the same validated plan? | A valid insert reports both the missing capability and the denied mutation. |
 
-In Rust, `loom_substrait_scan::validate_plan` returns a reusable
-[ValidatedPlan](../crates/loom-ir-core/src/substrait/plan/policy.rs).
+In Rust, `loom_decode::validate_plan` returns a reusable
+[ValidatedPlan](../crates/loom-ir/src/substrait/plan/policy.rs).
 It holds the normalized Substrait tree, selected result, resolved output
 types and requirements from every entry. SQL and host grants are per-call.
-The [DuckDB adapter](../crates/loom-ir-core/src/substrait/plan/duckdb.rs)
+The [DuckDB adapter](../contrib/duckdb-ext/plan/src/lib.rs)
 checks backend capabilities and authorization independently, then generates
 SQL from that same tree. It verifies that the second traversal preserves
 the selected result, types and requirements. Existing `check_capabilities()`
@@ -172,7 +172,7 @@ a table or file grant.
 | Relations | Project, filter, aggregate, grouping sets, sort, fetch, TopN with ties, sets, expand, window, references | No distributed exchange. Write, update and DDL are denied. No custom single, multi or leaf relation handlers |
 | Joins | Cross, logical, lateral, hash, merge and nested-loop forms with supported keys and conditions | Physical forms preserve result semantics. DuckDB chooses the algorithm. No custom key comparison functions |
 | Values | Typed literals, fields, parameters, aliases, casts, CASE, IN, subqueries, execution variables, inline and named lambdas | Supported precisions and casts only. Map keys must be unique. The only supported extension type is Loom's `i128`. No function-valued outputs or subqueries inside lambdas |
-| Functions | [Scalar overloads](../crates/loom-ir-core/src/substrait/plan/expr/scalar.rs), [aggregates and windows](../crates/loom-ir-core/src/substrait/plan/expr/analytic.rs), list callbacks and integer `generate_series` | Only registered URN and signature pairs. Partial aggregation, frame bounds, options and return types are checked per function |
+| Functions | [Scalar overloads](../crates/loom-ir/src/substrait/plan/expr/scalar.rs), [aggregates and windows](../crates/loom-ir/src/substrait/plan/expr/analytic.rs), list callbacks and integer `generate_series` | Only registered URN and signature pairs. Partial aggregation, frame bounds, options and return types are checked per function |
 
 For a reproducible check, run `uv run scripts/duckdb-plan.py` after the
 default build. Use `--extension PATH` to test a separate LLVM build.
@@ -197,7 +197,7 @@ profile excludes window invocations and user-defined literals.
 
 ## L2S1 production profile
 
-`substrait-l2core` consumes the standard Substrait relation and expression tree
+`loom-runtime` consumes the standard Substrait relation and expression tree
 directly. Set the producer to `substrait-l2core/1`, use Substrait 0.110.0 and
 serialize one canonical `PlanRel.root`. The current profile accepts `Read`,
 `Filter`, `Project`, `Aggregate`, `Sort` and `Fetch` with registered literal,
@@ -237,11 +237,11 @@ fully qualified message name.
 
 | Extension | What the producer supplies | File binding |
 | --- | --- | --- |
-| [loom.scan.v1.RecordInput](../crates/loom-substrait-scan/scan.proto) | Checked record fields, offsets, sizes and expressions | Host-supplied anonymous input |
-| [loom.scan.v1.DecodeInput](../crates/loom-substrait-scan/scan.proto) | Bounded integer decode expressions and input ranges | Host-supplied anonymous input |
-| [loom.physical.v1.IndexedScan](../crates/loom-ir-core/physical.proto) | Ordered input files, fields and groups of column spans, including nulls, split vectors and FSST | `Bindings` for each input |
-| [loom.scan.v1.FixedWidthScan](../crates/loom-substrait-scan/scan.proto) | Contiguous offsets and dimensions | Internal file length and digest |
-| [loom.scan.v1.DecodeScan](../crates/loom-substrait-scan/scan.proto) | Two verified integer programs for the first and subsequent values | Internal file length and digest |
+| [loom.scan.v1.RecordInput](../crates/loom-decode/scan.proto) | Checked record fields, offsets, sizes and expressions | Host-supplied anonymous input |
+| [loom.scan.v1.DecodeInput](../crates/loom-decode/scan.proto) | Bounded integer decode expressions and input ranges | Host-supplied anonymous input |
+| [loom.physical.v1.IndexedScan](../crates/loom-ir/physical.proto) | Ordered input files, fields and groups of column spans, including nulls, split vectors and FSST | `Bindings` for each input |
+| [loom.scan.v1.FixedWidthScan](../crates/loom-decode/scan.proto) | Contiguous offsets and dimensions | Internal file length and digest |
+| [loom.scan.v1.DecodeScan](../crates/loom-decode/scan.proto) | Two verified integer programs for the first and subsequent values | Internal file length and digest |
 
 Record and decode reads are relative to their declared input ranges. Root names
 and the extension schema determine public columns. The declared nullability
@@ -299,7 +299,7 @@ including successful execution and invalid-plan rejection. Run the focused
 suite with:
 
 ```sh
-cargo test --release --locked -p substrait-l2core --no-default-features --test schema
+cargo test --release --locked -p loom-runtime --no-default-features --test schema
 ```
 
 RecordInput, DecodeInput, host binding, LLVM, Arrow and FFI are exercised by

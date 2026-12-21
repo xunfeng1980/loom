@@ -19,13 +19,13 @@ use loom_ffi::l2s1::{
     LoomStreamEventKind, LoomStreamOptions, LOOM_L2S1_ABI_VERSION, LOOM_L2S1_INVALID_ARGUMENT,
     LOOM_L2S1_INVALID_BUFFER, LOOM_L2S1_INVALID_HANDLE, LOOM_L2S1_OK, LOOM_L2S1_RUN_ERROR,
 };
+use loom_runtime::builder::{self, literal, PlanBuilder};
+use loom_runtime::proto::expression::literal::LiteralType;
+use loom_runtime::proto::r#type::{self as ty, Nullability};
+use loom_runtime::proto::{Rel, Type};
+use loom_runtime::record::{record_field, record_input, RecordField, RecordInput};
+use loom_runtime::RunLimits;
 use prost::Message;
-use substrait_l2core::builder::{self, literal, PlanBuilder};
-use substrait_l2core::proto::expression::literal::LiteralType;
-use substrait_l2core::proto::r#type::{self as ty, Nullability};
-use substrait_l2core::proto::{Rel, Type};
-use substrait_l2core::record::{record_field, record_input, RecordField, RecordInput};
-use substrait_l2core::RunLimits;
 
 fn names(names: &[&str]) -> Vec<String> {
     names.iter().map(|name| (*name).into()).collect()

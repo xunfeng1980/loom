@@ -1,5 +1,5 @@
 //! Only bounded and verified row programs reach the native code generator.
-use loom_substrait_scan::program::{self, Op};
+use loom_decode::program::{self, Op};
 use std::panic::catch_unwind;
 
 pub const LOOM_DECODE_MAX_OPS: usize = 16;
@@ -56,7 +56,7 @@ pub unsafe extern "C" fn loom_decode_verify(
     len: usize,
     out: *mut LoomDecodeProgram,
 ) -> i32 {
-    if bytes.is_null() || out.is_null() || len > loom_substrait_scan::MAX_BYTES {
+    if bytes.is_null() || out.is_null() || len > loom_decode::MAX_BYTES {
         return 1;
     }
     catch_unwind(|| {

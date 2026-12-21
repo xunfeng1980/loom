@@ -1,0 +1,14 @@
+[package]
+name = "loom-lance-layout"
+version = "0.1.0"
+edition = "2021"
+description = "Offline fixed-width Lance data file layout adapter for Loom"
+
+[dependencies]
+loom-ir = { path = "../../crates/loom-ir" }
+prost = "=0.14.3"
+serde_json = { workspace = true, optional = true }
+sha2 = { version = "0.10.9", optional = true }
+
+[features]
+generator = ["dep:serde_json", "dep:sha2"]

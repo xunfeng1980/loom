@@ -410,9 +410,9 @@ def main():
         result = protoc_main(
             [
                 "grpc_tools.protoc",
-                "-I" + str(ROOT / "crates/loom-ir-core"),
+                "-I" + str(ROOT / "crates/loom-ir"),
                 "--python_out=" + str(proto),
-                str(ROOT / "crates/loom-ir-core/physical.proto"),
+                str(ROOT / "crates/loom-ir/physical.proto"),
             ]
         )
         assert result == 0, result

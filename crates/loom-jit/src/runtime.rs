@@ -2,7 +2,7 @@
 #![cfg(feature = "jit")]
 use crate::Query;
 use anyhow::{bail, ensure, Context, Result};
-use loom_substrait_scan::program;
+use loom_decode::program;
 use prost::Message;
 use substrait_prost::{
     self as pb, plan_rel, rel::RelType as R, rel_common::EmitKind, Plan, PlanRel, Rel, RelRoot,

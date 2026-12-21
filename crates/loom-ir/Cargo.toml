@@ -1,0 +1,18 @@
+[package]
+name = "loom-ir"
+version = "0.1.0"
+edition = "2021"
+description = "Independent Loom decode IR — Indexed Substrait physical extensions, sidecar overlay, and runtime ABI — zero container or Arrow-builder dependencies"
+
+[dependencies]
+blake3 = { workspace = true }
+serde = { workspace = true }
+
+prost = "0.14"
+prost-reflect = "0.16.5"
+prost-types = "0.14"
+substrait-prost = { version = "=0.110.0", features = ["protox", "embed-descriptor"] }
+
+[build-dependencies]
+prost-build = "0.14"
+protox = "0.10"

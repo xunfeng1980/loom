@@ -328,11 +328,7 @@ fn source(plan: &mut Plan, f: &TableFactor, scope: &mut Scope) -> Result<Table> 
     } else {
         let (n, a) = table_ref(f)?;
         let mut t = if n == "input_i32le" {
-            decode::table(
-                plan,
-                "value",
-                &[loom_substrait_scan::program::Op::ReadI32Le],
-            )?
+            decode::table(plan, "value", &[loom_decode::program::Op::ReadI32Le])?
         } else {
             scope.tables.remove(&n).with_context(|| {
                 if scope.schema {

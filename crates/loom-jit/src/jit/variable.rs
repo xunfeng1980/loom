@@ -3,7 +3,7 @@
 //! committing that row's SQL state, step count or text charge.
 use super::emit::TextEncoding;
 use super::*;
-use loom_substrait_scan::record::{
+use loom_decode::record::{
     record_field::Kind, record_input::Repeat, record_term::Kind as Term, Input, RecordExpr,
     RecordField, RecordOp, RecordTerm,
 };

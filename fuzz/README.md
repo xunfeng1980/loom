@@ -14,7 +14,7 @@ cargo check --manifest-path fuzz/Cargo.toml --locked --bins
 
 The checked-in JSON corpus covers typed expressions, fixed and variable
 records, late stream failures, budget boundaries and input fragmentation. All
-plans pass through `substrait_l2core::Program::load`; buffer cases reuse a
+plans pass through `loom_runtime::Program::load`; buffer cases reuse a
 `BoundProgram`, and stream cases use `BoundProgram::stream` with
 `window_rows=None`.
 

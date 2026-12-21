@@ -42,7 +42,7 @@ fn supported_aggregates_match_the_independent_reference() -> Result<()> {
         assert_eq!(rows, [[Cell::Int(expected)]]);
         #[cfg(feature = "jit")]
         {
-            use substrait_l2core::{HostCatalog, Program, RunLimits};
+            use loom_runtime::{HostCatalog, Program, RunLimits};
             let program = Program::load(&loom_sql::distribution::compile(sql)?)?;
             let mut catalog = HostCatalog::new();
             if let Some(bytes) = input {

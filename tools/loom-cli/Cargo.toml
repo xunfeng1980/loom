@@ -1,0 +1,31 @@
+[package]
+name = "loom-cli"
+version = "0.1.0"
+edition = "2021"
+description = "Run standard Substrait programs and generate bound physical plans"
+
+[[bin]]
+name = "loom"
+path = "src/main.rs"
+
+[features]
+default = ["formats"]
+formats = ["dep:loom-lance-layout", "dep:loom-parquet-ingress", "dep:loom-safetensors-layout"]
+jit = ["loom-runtime/jit"]
+
+[dependencies]
+loom-runner = { path = "../loom-runner" }
+loom-sql = { path = "../../contrib/sql-ext", features = ["frontend"] }
+loom-runtime = { path = "../../crates/loom-runtime" }
+loom-duckdb-plan = { path = "../../contrib/duckdb-ext/plan" }
+loom-decode = { path = "../../crates/loom-decode" }
+loom-parquet-ingress = { optional = true, path = "../../formats/parquet-ingress" }
+loom-lance-layout = { optional = true, path = "../../formats/lance-layout", features = ["generator"] }
+loom-safetensors-layout = { optional = true, path = "../../formats/safetensors-layout" }
+reqwest = { version = "0.12.28", default-features = false, features = ["blocking"] }
+serde_json.workspace = true
+
+[dev-dependencies]
+loom-ir = { path = "../../crates/loom-ir" }
+serde.workspace = true
+tempfile.workspace = true

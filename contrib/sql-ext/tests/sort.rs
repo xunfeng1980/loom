@@ -55,7 +55,7 @@ fn compile_with_offset(sql: &str, offset: i64) -> Result<Query<'static>> {
     }
     ensure!(injected, "missing FetchRel");
     let checked =
-        loom_substrait_scan::validate_plan(&plan.encode_to_vec(), 0).map_err(anyhow::Error::msg)?;
+        loom_decode::validate_plan(&plan.encode_to_vec(), 0).map_err(anyhow::Error::msg)?;
     Ok(Query::from_checked(checked.into(), None, None))
 }
 

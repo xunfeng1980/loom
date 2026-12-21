@@ -2,7 +2,7 @@
 //! are diagnostics only. Typed records retain independent scalar and text reads.
 use super::*;
 use emit::TextEncoding;
-use loom_substrait_scan::record::{
+use loom_decode::record::{
     record_field::Kind, record_input::Repeat, record_term::Kind as Term, FixedField, Input,
 };
 

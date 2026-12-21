@@ -5,8 +5,8 @@ use crate::{
     sql::wire::{arg, col, declare, lit},
     LoomSqlResult,
 };
+use loom_decode::record::{self, record_field, record_input, RecordField, RecordInput};
 use loom_ffi::l2s1::{loom_l2s1_close, loom_l2s1_load};
-use loom_substrait_scan::record::{self, record_field, record_input, RecordField, RecordInput};
 use prost::Message;
 use std::{collections::BTreeSet, ffi::CString, panic::catch_unwind, slice};
 use substrait_prost::{

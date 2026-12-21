@@ -9,13 +9,12 @@ on:
       - "Cargo.toml"
       - "rust-toolchain.toml"
       - "contrib/spark-ext/**"
-      - "contrib/duckdb-ext/plan/**"
       - "crates/loom-jit/**"
       - "docs/spark.md"
       - "crates/loom-ffi/**"
-      - "crates/loom-ir-core/**"
-      - "crates/loom-substrait-scan/**"
-      - "crates/substrait-l2core/**"
+      - "crates/loom-ir/**"
+      - "crates/loom-decode/**"
+      - "crates/loom-runtime/**"
   pull_request:
     branches: ["**"]
     paths:
@@ -24,13 +23,12 @@ on:
       - "Cargo.toml"
       - "rust-toolchain.toml"
       - "contrib/spark-ext/**"
-      - "contrib/duckdb-ext/plan/**"
       - "crates/loom-jit/**"
       - "docs/spark.md"
       - "crates/loom-ffi/**"
-      - "crates/loom-ir-core/**"
-      - "crates/loom-substrait-scan/**"
-      - "crates/substrait-l2core/**"
+      - "crates/loom-ir/**"
+      - "crates/loom-decode/**"
+      - "crates/loom-runtime/**"
 
 permissions:
   contents: read
@@ -89,7 +87,7 @@ jobs:
         run: cargo build --release --locked -p loom-ffi --no-default-features --features jit
 
       - name: Run JIT Rust tests
-        run: CARGO_TARGET_DIR=target/spark-jit-tests cargo test --release --locked -p substrait-l2core --features jit --test extended
+        run: CARGO_TARGET_DIR=target/spark-jit-tests cargo test --release --locked -p loom-runtime --features jit --test extended
 
       - name: Run Java tests
         run: mvn --batch-mode --no-transfer-progress -f contrib/spark-ext/pom.xml test

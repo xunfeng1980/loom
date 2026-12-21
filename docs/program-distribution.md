@@ -4,7 +4,7 @@ A developer writes [analyze.sql](../assets/program-distribution/analyze.sql).
 The compiler emits one canonical Substrait 0.110.0 Plan with producer
 `substrait-l2core/1`. The plan contains the typed input, filter, projection and
 aggregates, but no host path, grant, backend choice or resource-limit override.
-`substrait-l2core` validates that same plan for inspection and execution.
+`loom-runtime` validates that same plan for inspection and execution.
 
 ## Try it on the development machine
 
@@ -39,7 +39,7 @@ Python and DuckDB. Transfer the plan bytes unchanged and bind a local input
 for each invocation. From the repository root, try the committed sensor plan.
 
 ```sh
-cargo build --locked --release -p loom-runtime --features jit
+cargo build --locked --release -p loom-runner --features jit
 runtime=target/release/loom-runtime
 plan=conformance/v1/plans/sensor.substrait
 "$runtime" inspect "$plan"
@@ -121,7 +121,7 @@ trying another executor.
 ## What the runtime checks
 
 1. **Load.** The plan must be canonical Substrait 0.110.0 with producer
-   `substrait-l2core/1`. `substrait-l2core` checks structure, types, functions,
+   `substrait-l2core/1`. `loom-runtime` checks structure, types, functions,
    the registered physical input and L2S1 semantics before opening data.
 2. **Bind.** The caller supplies a regular file or standard input for an
    anonymous `RecordInput` or `DecodeInput` extension table. Plans cannot choose
@@ -135,7 +135,7 @@ trying another executor.
 ## Reuse a program in a Rust host
 
 ```rust
-use substrait_l2core::{HostCatalog, Program, RunLimits};
+use loom_runtime::{HostCatalog, Program, RunLimits};
 
 let program = Program::load(&plan_bytes)?;
 for bytes in inputs {

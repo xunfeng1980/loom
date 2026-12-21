@@ -147,7 +147,7 @@ fn impossible_predicates_cannot_skip_record_validation() -> Result<()> {
 #[cfg(all(feature = "frontend", feature = "jit"))]
 #[test]
 fn native_vectors_match_verified_jit_across_chunk_boundary() -> Result<()> {
-    use substrait_l2core::{Backend, HostCatalog, Program, RunLimits};
+    use loom_runtime::{Backend, HostCatalog, Program, RunLimits};
     if !enabled() {
         return Ok(());
     }

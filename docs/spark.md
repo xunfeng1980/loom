@@ -21,7 +21,7 @@ policy remain host responsibilities.
 | Arrow and streaming owners | [`NativeArrowBatch`](../contrib/spark-ext/src/main/java/io/loom/spark/NativeArrowBatch.java), [`NativeStream`](../contrib/spark-ext/src/main/java/io/loom/spark/NativeStream.java) | Arrow C Data ownership, reusable vector roots, bounded push/finish sessions, window events and poisoned-session handling |
 | JNI bridge | [`contrib/spark-ext/native/loom_spark_jni.c`](../contrib/spark-ext/native/loom_spark_jni.c) | C11 JNI entry points, Java array/direct-buffer access, native-to-Java result copies and exception translation |
 | Stable C ABI | [`contrib/spark-ext/native/loom_l2s1.h`](../contrib/spark-ext/native/loom_l2s1.h), [`loom_l2s1_carray.h`](../contrib/spark-ext/native/loom_l2s1_carray.h), [`crates/loom-ffi/src/l2s1.rs`](../crates/loom-ffi/src/l2s1.rs) | ABI version 1, opaque program/stream tokens, per-call limits, backend selection, Arrow output and panic containment |
-| Execution | `substrait-l2core` | Plan validation, host catalog binding, bounded JIT execution, typed result cells and stream finalization |
+| Execution | `loom-runtime` | Plan validation, host catalog binding, bounded JIT execution, typed result cells and stream finalization |
 
 `NativeProgram.load` validates and retains an immutable `Program`. `preflight`
 resolves whole-plan backend support without executing input. Each `run` binds a
@@ -307,7 +307,7 @@ CARGO_TARGET_DIR=target/spark-no-jit-tests cargo build --release --locked -p loo
 CARGO_TARGET_DIR=target/spark-no-jit-tests cargo test --release --locked -p loom-ffi --no-default-features
 cargo build --release --locked -p loom-ffi --no-default-features \
   --features jit
-CARGO_TARGET_DIR=target/spark-jit-tests cargo test --release --locked -p substrait-l2core \
+CARGO_TARGET_DIR=target/spark-jit-tests cargo test --release --locked -p loom-runtime \
   --features jit --test extended
 mvn --batch-mode --no-transfer-progress -f contrib/spark-ext/pom.xml test
 ```

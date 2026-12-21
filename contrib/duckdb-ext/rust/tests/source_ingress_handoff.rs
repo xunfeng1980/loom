@@ -10,7 +10,7 @@ use arrow_array::{
 };
 use arrow_schema::{DataType, Field, Schema};
 use loom_duckdb::indexed_scan::{loom_index_close, loom_index_open, loom_index_read};
-use loom_ir_core::{
+use loom_ir::{
     indexed::{Kind, Plan},
     sidecar::SidecarOverlay,
 };

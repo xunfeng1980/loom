@@ -46,7 +46,7 @@ fall back to another backend.
 
 ### Constraints
 
-- **Core:** Rust workspace; `loom-ir-core` remains `#![forbid(unsafe_code)]`,
+- **Core:** Rust workspace; `loom-ir` remains `#![forbid(unsafe_code)]`,
   Arrow-free, and container/packaging-free.
 - **Interop:** Apache Arrow C Data Interface at the Rust↔C++ FFI boundary.
 - **Host boundary:** The host owns file paths, input buffers, capabilities,
@@ -58,7 +58,7 @@ fall back to another backend.
 - **Native boundary:** Keep `unsafe` confined to FFI/JIT adapters, document every
   pointer and buffer invariant, and differential-test buffered and streaming JIT
   or host-native execution. Treat generated native code as runtime-tested execution.
-- **Single production path:** `substrait-l2core` owns L2S1 validation and JIT
+- **Single production path:** `loom-runtime` owns L2S1 validation and JIT
   execution. Production source must not contain alternate plan representations
   or hidden Loom-native executors. Explicit host delegation is outside this
   runtime and must remain labeled and plan-time only.
@@ -116,17 +116,21 @@ points; see the rationale in `Cargo.toml` and `crates/loom-ffi`.
 
 | Path | Responsibility |
 | --- | --- |
-| `crates/substrait-l2core` | Production `substrait-l2core/1` L2S1 profile, canonical Substrait validation, NamedTable/VirtualTable/ExtensionTable requirements and JIT execution |
-| `crates/loom-ir-core` | Shared Substrait relational validation, Indexed types and checks, execution control types and host-neutral runtime ABI; no alternate physical execution |
-| `crates/loom-substrait-scan` | Typed physical scan extensions, checked Record layouts, buffered and resumable decoding |
-| `crates/loom-ffi` | Supported Indexed/Arrow readers, scalar lowering and C ABI without alternate physical fallback |
-| `crates/loom-cli` | Plan generation, validation, inspection, submission and DuckDB-facing CLI |
-| `crates/loom-runtime` | Standalone L2S1 run and inspect host, built without the frontend |
+| `crates/loom-runtime` | Production `substrait-l2core/1` L2S1 profile, canonical Substrait validation, NamedTable/VirtualTable/ExtensionTable requirements and JIT execution |
+| `crates/loom-ir` | Shared Substrait relational validation, Indexed types and checks, execution control types and host-neutral runtime ABI; no alternate physical execution |
+| `crates/loom-decode` | Typed physical scan extensions, checked Record layouts, buffered and resumable decoding |
+| `crates/loom-ffi` | L2S1 C ABI, policy JSON, Arrow C Data and IPC interchange |
+| `tools/loom-cli` | Plan generation, validation, inspection, submission and DuckDB-facing CLI |
+| `tools/loom-runner` | Standalone L2S1 run and inspect host, built without the frontend |
+| `crates/loom-host` | Shared grant and budget checks and bounded worker supervision |
+| `contrib/mcp-server` | MCP tools and host configuration |
+| `formats/` | Format layouts and SDK adapters |
+| `examples/sensor` | Standalone sensor report demonstration |
 | `contrib/compute-node` | Authenticated loopback supervisor for per-request runtime workers |
 | `contrib/sql-ext` | SQL/Kaitai L2S1 producers |
 | `crates/loom-jit` | Parser-free LLVM lowering, execution and streaming |
 | `contrib/duckdb-ext/plan` | DuckDB relational capabilities, source binding and final SQL |
-| `contrib/duckdb-ext` | C++ DuckDB extension and its thin Rust boundary |
+| `contrib/duckdb-ext` | C++ extension, Rust SQL/UDF, HTTP service and indexed Arrow readers |
 | `conformance` | Versioned L2S1 fixtures, JIT differential checks and real-producer Kaitai samples |
 | `fuzz` | Independent cargo-fuzz workspace for buffered/streaming JIT differential checks; never a production dependency |
 | `assets` | Runnable plans, example inputs and shared version fixtures |
@@ -167,7 +171,7 @@ CC=clang bash contrib/spark-ext/build.sh
 CARGO_TARGET_DIR=target/spark-no-jit-tests cargo build --release --locked -p loom-ffi --no-default-features
 CARGO_TARGET_DIR=target/spark-no-jit-tests cargo test --release --locked -p loom-ffi --no-default-features
 cargo build --release --locked -p loom-ffi --no-default-features --features jit
-CARGO_TARGET_DIR=target/spark-jit-tests cargo test --release --locked -p substrait-l2core --features jit --test extended
+CARGO_TARGET_DIR=target/spark-jit-tests cargo test --release --locked -p loom-runtime --features jit --test extended
 mvn --batch-mode --no-transfer-progress -f contrib/spark-ext/pom.xml test
 ```
 
@@ -176,8 +180,8 @@ The Ubuntu gate is `.github/workflows/spark-jni.yml`.
 ### Common focused checks
 
 ```sh
-cargo test --release --locked -p substrait-l2core --no-default-features
-cargo test --release --locked -p loom-substrait-scan
+cargo test --release --locked -p loom-runtime --no-default-features
+cargo test --release --locked -p loom-decode
 cargo test --release --locked -p loom-sql --no-default-features
 cargo test --release --locked -p loom-jit -p loom-sql --features jit
 cargo test --manifest-path fuzz/Cargo.toml --locked

@@ -2,12 +2,12 @@
 //! query with bounded integer values to the host's DuckDB CLI. No file names,
 //! source SQL, extension loading, or catalog grants cross this boundary.
 use anyhow::{bail, ensure, Context, Result};
-use loom_duckdb_plan as duckdb;
-use loom_jit::{Cell, Limits};
-use loom_substrait_scan::{
+use loom_decode::{
     program::{self, Op},
     ValidatedPlan,
 };
+use loom_duckdb_plan as duckdb;
+use loom_jit::{Cell, Limits};
 #[path = "decoder.rs"]
 mod decoder;
 use substrait_prost::{
@@ -305,7 +305,7 @@ fn lower(q: &Query, limits: &Limits) -> Result<(String, usize)> {
 
 pub(super) fn run(sql: &str, input: Option<&[u8]>, limits: &Limits) -> Result<Vec<Vec<Cell>>> {
     let bytes = loom_sql::distribution::compile(sql)?;
-    let checked = loom_substrait_scan::validate_plan(&bytes, 0).map_err(anyhow::Error::msg)?;
+    let checked = loom_decode::validate_plan(&bytes, 0).map_err(anyhow::Error::msg)?;
     ensure!(!checked.has_opaque_extensions(), "unverified extension");
     checked
         .authorize_buffer(input.is_some())

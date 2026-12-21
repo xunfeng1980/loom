@@ -12,7 +12,7 @@ pub fn compile<'a>(sql: &str, input: Option<&'a [u8]>) -> Result<Query<'a>> {
         Some(data) => pinned(sql, data)?,
         None => distribution::compile(sql)?,
     };
-    let checked = loom_substrait_scan::validate_plan(&bytes, 0).map_err(anyhow::Error::msg)?;
+    let checked = loom_decode::validate_plan(&bytes, 0).map_err(anyhow::Error::msg)?;
     ensure!(!checked.has_opaque_extensions(), "unverified extension");
     checked
         .authorize_buffer(input.is_some())
@@ -39,8 +39,7 @@ fn pinned(sql: &str, data: &[u8]) -> Result<Vec<u8>> {
     }
     let decoder = decoder::read(&plan, rel)?;
     let (first, next) = decoder.instructions();
-    let bound =
-        loom_substrait_scan::program::encode(data, first, next).map_err(anyhow::Error::msg)?;
+    let bound = loom_decode::program::encode(data, first, next).map_err(anyhow::Error::msg)?;
     let mut leaf = Plan::decode(bound.as_slice())?;
     let Some(plan_rel::RelType::Root(scan)) = leaf.relations.pop().and_then(|r| r.rel_type) else {
         bail!("expected pinned read")

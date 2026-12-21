@@ -1,7 +1,7 @@
 //! Integer and boolean expressions in Kaitai precedence order. Resolve field
 //! paths here so a device never has to parse text or look up identifiers.
 use anyhow::{bail, ensure, Context, Result};
-use loom_substrait_scan::record::{
+use loom_decode::record::{
     expression::MAX_TERMS, record_term::Kind, RecordExpr, RecordOp, RecordTerm,
 };
 use RecordOp::*;
@@ -297,7 +297,7 @@ pub(super) fn parse(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use loom_substrait_scan::record::expression::{eval, verify, ExprType::*};
+    use loom_decode::record::expression::{eval, verify, ExprType::*};
 
     #[test]
     fn honors_kaitai_precedence_and_checked_i64_literals() {
@@ -330,7 +330,7 @@ mod tests {
 
     #[test]
     fn converts_boolean_and_enum_fields_in_a_verified_record() {
-        use loom_substrait_scan::record::{verify_input, Value};
+        use loom_decode::record::{verify_input, Value};
         use prost::Message;
 
         let (_, mut plan) = super::super::schema(

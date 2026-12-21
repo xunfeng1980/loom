@@ -21,8 +21,8 @@ use crate::{
 };
 use anyhow::{bail, ensure, Context, Result};
 use emit::{Emitter, Slot, SlotType};
-use loom_substrait_scan::PortableInput as Decoder;
-use loom_substrait_scan::{
+use loom_decode::PortableInput as Decoder;
+use loom_decode::{
     program::{self, Op},
     record::FixedLayout,
 };
@@ -493,7 +493,7 @@ pub struct ScalarKernel {
 
 impl ScalarKernel {
     pub fn lower(plan: &[u8]) -> Result<Self> {
-        let checked = loom_substrait_scan::validate_plan(plan, 0).map_err(anyhow::Error::msg)?;
+        let checked = loom_decode::validate_plan(plan, 0).map_err(anyhow::Error::msg)?;
         let query = Query {
             checked: std::sync::Arc::new(checked),
             decoder: None,
@@ -1633,8 +1633,7 @@ mod tests {
             [Previous, ReadI16Le, Add],
         ] {
             let bytes = program::encode_input(&[ReadI32Le], &next).map_err(anyhow::Error::msg)?;
-            let checked =
-                loom_substrait_scan::validate_plan(&bytes, 0).map_err(anyhow::Error::msg)?;
+            let checked = loom_decode::validate_plan(&bytes, 0).map_err(anyhow::Error::msg)?;
             let decoder = Decoder::Fold(program::verify_input(&bytes).map_err(anyhow::Error::msg)?);
             let query = Query::from_checked(checked.into(), Some(&decoder), None);
             query.prepare_jit()?;

@@ -2,9 +2,9 @@
 //! producer input. The FFI boundary normalizes them to an L2S1 Plan for the
 //! shared scalar JIT; host-owned scalar buffers cross the C ABI.
 #[cfg(feature = "jit")]
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use loom_runtime::ScalarProgram;
 #[cfg(feature = "jit")]
-use substrait_l2core::ScalarProgram;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 
 #[cfg_attr(not(feature = "jit"), allow(dead_code))]
 mod substrait;

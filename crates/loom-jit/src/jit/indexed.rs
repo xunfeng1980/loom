@@ -1,5 +1,5 @@
 use super::*;
-use loom_ir_core::indexed::{Kind, Plan};
+use loom_ir::indexed::{Kind, Plan};
 
 pub(super) fn scan(
     plan: &Plan,

@@ -18,20 +18,20 @@ use loom_duckdb::indexed_scan::{loom_index_open_jit, LoomIndex};
 use loom_ffi::l2s1::l2s1_carray::loom_l2s1_free_carray;
 #[cfg(feature = "jit")]
 use loom_ffi::l2s1::{LoomPublicationProgress, LoomRunLimits};
-use loom_ir_core::indexed::{Field, Group, Kind, Plan, Span};
-use loom_ir_core::sidecar::{compute_chunk_hash, SidecarOverlay};
+use loom_ir::indexed::{Field, Group, Kind, Plan, Span};
+use loom_ir::sidecar::{compute_chunk_hash, SidecarOverlay};
+#[cfg(feature = "jit")]
+use loom_runtime::builder::{self, field, literal, PlanBuilder};
+#[cfg(feature = "jit")]
+use loom_runtime::proto::expression::literal::LiteralType;
+#[cfg(feature = "jit")]
+use loom_runtime::proto::r#type::{self as ty, Nullability};
+#[cfg(feature = "jit")]
+use loom_runtime::proto::{Plan as SubstraitPlan, Rel, Type};
+#[cfg(feature = "jit")]
+use loom_runtime::RunLimits;
 #[cfg(feature = "jit")]
 use prost::Message;
-#[cfg(feature = "jit")]
-use substrait_l2core::builder::{self, field, literal, PlanBuilder};
-#[cfg(feature = "jit")]
-use substrait_l2core::proto::expression::literal::LiteralType;
-#[cfg(feature = "jit")]
-use substrait_l2core::proto::r#type::{self as ty, Nullability};
-#[cfg(feature = "jit")]
-use substrait_l2core::proto::{Plan as SubstraitPlan, Rel, Type};
-#[cfg(feature = "jit")]
-use substrait_l2core::RunLimits;
 
 const BACKEND_UNAVAILABLE: i32 = 7;
 #[cfg(feature = "jit")]
@@ -73,7 +73,7 @@ fn indexed_relation(encoded: &[u8]) -> Rel {
     let [relation] = plan.relations.as_slice() else {
         panic!("fixture must have one root")
     };
-    let Some(substrait_l2core::proto::plan_rel::RelType::Root(root)) = &relation.rel_type else {
+    let Some(loom_runtime::proto::plan_rel::RelType::Root(root)) = &relation.rel_type else {
         panic!("fixture must have a root relation")
     };
     root.input.clone().unwrap()

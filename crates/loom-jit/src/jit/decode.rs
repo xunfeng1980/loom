@@ -131,7 +131,7 @@ pub struct DecodeKernel {
 
 impl DecodeKernel {
     pub fn lower(plan: &[u8], input: &[u8]) -> Result<Self> {
-        let checked = loom_substrait_scan::validate_plan(plan, 0).map_err(anyhow::Error::msg)?;
+        let checked = loom_decode::validate_plan(plan, 0).map_err(anyhow::Error::msg)?;
         checked.authorize_buffer(true).map_err(anyhow::Error::msg)?;
         let program = program::verify(plan).map_err(anyhow::Error::msg)?;
         ensure!(

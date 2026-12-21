@@ -9,10 +9,10 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 
 [features]
 default = ["jit"]
-jit = ["substrait-l2core/jit"]
+jit = ["loom-runtime/jit"]
 
 [dependencies]
-substrait-l2core = { path = "../substrait-l2core" }
+loom-runtime = { path = "../loom-runtime" }
 arrow-array = { workspace = true, features = ["ffi"] }
 arrow-schema = { workspace = true }
 arrow-ipc = { workspace = true }

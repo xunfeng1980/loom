@@ -308,7 +308,20 @@ dependencies = [
 ]
 
 [[package]]
-name = "loom-ir-core"
+name = "loom-decode"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "loom-ir",
+ "prost",
+ "prost-build",
+ "prost-types",
+ "protox",
+ "substrait-prost",
+]
+
+[[package]]
+name = "loom-ir"
 version = "0.1.0"
 dependencies = [
  "blake3",
@@ -328,8 +341,8 @@ dependencies = [
  "anyhow",
  "blake3",
  "cc",
- "loom-ir-core",
- "loom-substrait-scan",
+ "loom-decode",
+ "loom-ir",
  "prost",
  "serde",
  "substrait-prost",
@@ -342,10 +355,25 @@ dependencies = [
  "anyhow",
  "arbitrary",
  "libfuzzer-sys",
+ "loom-runtime",
  "loom-sql",
  "serde",
  "serde_json",
- "substrait-l2core",
+]
+
+[[package]]
+name = "loom-runtime"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "loom-decode",
+ "loom-ir",
+ "loom-jit",
+ "prost",
+ "prost-types",
+ "serde",
+ "substrait-prost",
 ]
 
 [[package]]
@@ -353,25 +381,11 @@ name = "loom-sql"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "loom-jit",
- "loom-substrait-scan",
+ "loom-decode",
  "prost",
  "sqlparser",
  "substrait-prost",
  "yaml-rust2",
-]
-
-[[package]]
-name = "loom-substrait-scan"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "loom-ir-core",
- "prost",
- "prost-build",
- "prost-types",
- "protox",
- "substrait-prost",
 ]
 
 [[package]]
@@ -662,21 +676,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dbf5ea8d4d7c808e1af1cbabebca9a2abe603bcefc22294c5b95018d53200cb7"
 dependencies = [
  "log",
-]
-
-[[package]]
-name = "substrait-l2core"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "blake3",
- "loom-ir-core",
- "loom-jit",
- "loom-substrait-scan",
- "prost",
- "prost-types",
- "serde",
- "substrait-prost",
 ]
 
 [[package]]

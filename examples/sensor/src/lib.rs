@@ -1,6 +1,5 @@
 //! Local evaluation for the host-checked sensor report example.
-use serde::{Deserialize, Serialize};
-use substrait_l2core::{
+use loom_runtime::{
     builder,
     proto::{
         plan_rel,
@@ -11,6 +10,7 @@ use substrait_l2core::{
     record::{record_field, record_input, RecordField, RecordInput},
     Cell, HostCatalog, Program as L2Program, RunLimits,
 };
+use serde::{Deserialize, Serialize};
 
 pub const SIZE: usize = 8;
 
@@ -150,8 +150,8 @@ pub fn evaluate(program: &Program, data: &[u8; SIZE]) -> Check<Status> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use loom_runtime::proto::Plan;
     use prost::Message;
-    use substrait_l2core::proto::Plan;
 
     const FIXTURE: &[u8] = include_bytes!("../../../assets/sensor-report/detect.plan");
 

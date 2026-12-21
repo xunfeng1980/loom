@@ -5,7 +5,7 @@ use super::{
     RecordTerm, Scope, Term,
 };
 use anyhow::{bail, ensure, Context, Result};
-use loom_substrait_scan::record::expression::MAX_TERMS;
+use loom_decode::record::expression::MAX_TERMS;
 use yaml_rust2::Yaml;
 
 pub(super) fn single(kind: Term) -> RecordExpr {

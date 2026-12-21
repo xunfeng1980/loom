@@ -78,7 +78,7 @@ FROM (VALUES (-5::BIGINT), (3), (100), (NULL)) AS t(x);
 The scores are `0, 16, 100, NULL`. The extension uses the Rust bindings
 and has no Python runtime dependency.
 
-The [Substrait boundary](../crates/loom-ffi/src/udf/substrait.rs) accepts
+The [Substrait boundary](../contrib/duckdb-ext/rust/src/udf/substrait.rs) accepts
 a narrow subset of release 0.110.0. It resolves function signatures and
 URN anchors locally and normalizes the expression directly to a bounded
 `substrait-l2core/1` `Plan`.
@@ -102,7 +102,7 @@ URN anchors locally and normalizes the expression directly to a bounded
    file through its file system. Each new bind checks file permissions and
    reads the bytes, including cache hits. The connection caches up to 32
    programs by exact contents and clears the cache when full.
-2. On a cache miss, [Rust](../crates/loom-ffi/src/udf.rs) validates and
+2. On a cache miss, [Rust](../contrib/duckdb-ext/rust/src/udf.rs) validates and
    normalizes the `ExtendedExpression` to a one-column L2S1 Project over a
    placeholder VirtualTable. The shared `ScalarProgram` loader checks and
    compiles that Plan. Host values are bound at execution time and do not

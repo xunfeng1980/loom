@@ -1,5 +1,5 @@
 //! Shared execution for checked L2S1 plans. Public hosts enter through
-//! `substrait-l2core`, which validates the plan and binds host-owned inputs.
+//! `loom-runtime`, which validates the plan and binds host-owned inputs.
 #[cfg(feature = "jit")]
 mod jit;
 #[cfg(feature = "jit")]
@@ -22,9 +22,9 @@ pub struct Execution {
 }
 
 pub struct Query<'a> {
-    checked: std::sync::Arc<loom_substrait_scan::ValidatedPlan>,
-    decoder: Option<&'a loom_substrait_scan::PortableInput>,
-    indexed: Option<&'a loom_ir_core::indexed::Plan>,
+    checked: std::sync::Arc<loom_decode::ValidatedPlan>,
+    decoder: Option<&'a loom_decode::PortableInput>,
+    indexed: Option<&'a loom_ir::indexed::Plan>,
     #[cfg(feature = "jit")]
     kernel: Option<&'a jit::Kernel>,
     input: Option<&'a [u8]>,
@@ -33,8 +33,8 @@ pub struct Query<'a> {
 impl<'a> Query<'a> {
     #[doc(hidden)]
     pub fn from_checked(
-        checked: std::sync::Arc<loom_substrait_scan::ValidatedPlan>,
-        decoder: Option<&'a loom_substrait_scan::PortableInput>,
+        checked: std::sync::Arc<loom_decode::ValidatedPlan>,
+        decoder: Option<&'a loom_decode::PortableInput>,
         input: Option<&'a [u8]>,
     ) -> Self {
         Self {
@@ -49,7 +49,7 @@ impl<'a> Query<'a> {
 
     #[cfg(feature = "jit")]
     #[doc(hidden)]
-    pub fn with_indexed(mut self, indexed: Option<&'a loom_ir_core::indexed::Plan>) -> Self {
+    pub fn with_indexed(mut self, indexed: Option<&'a loom_ir::indexed::Plan>) -> Self {
         self.indexed = indexed;
         self
     }
@@ -76,7 +76,7 @@ impl<'a> Query<'a> {
 }
 
 #[doc(hidden)]
-pub fn indexed_columns(checked: &loom_substrait_scan::ValidatedPlan) -> Result<Vec<usize>> {
+pub fn indexed_columns(checked: &loom_decode::ValidatedPlan) -> Result<Vec<usize>> {
     fn expression(
         expr: &substrait_prost::Expression,
         columns: &[Option<usize>],
@@ -362,11 +362,11 @@ impl Query<'_> {
 }
 
 fn check_input_len(
-    decoder: &loom_substrait_scan::PortableInput,
+    decoder: &loom_decode::PortableInput,
     len: usize,
     limits: &Limits,
 ) -> Result<()> {
-    use loom_substrait_scan::PortableInput;
+    use loom_decode::PortableInput;
     let row_limit = match decoder {
         PortableInput::Record(record) => record
             .fixed_layout()

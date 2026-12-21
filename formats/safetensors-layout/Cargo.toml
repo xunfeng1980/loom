@@ -1,0 +1,13 @@
+[package]
+name = "loom-safetensors-layout"
+version = "0.1.0"
+edition = "2021"
+description = "Offline SafeTensors layout discovery for Loom"
+
+[dependencies]
+loom-ir = { path = "../../crates/loom-ir" }
+loom-decode = { path = "../../crates/loom-decode" }
+blake3 = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+safetensors = "=0.8.0"

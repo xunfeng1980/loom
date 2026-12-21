@@ -1,10 +1,10 @@
 #![cfg(all(feature = "frontend", feature = "jit"))]
 
+use loom_decode::record::verify_input;
+use loom_runtime::{Backend, HostCatalog, Program, RunLimits, StreamOptions};
 use loom_sql::distribution::{compile_with_schema, kaitai::compile};
-use loom_substrait_scan::record::verify_input;
 use prost::Message;
 use serde_json::{json, Value};
-use substrait_l2core::{Backend, HostCatalog, Program, RunLimits, StreamOptions};
 use substrait_prost::Plan;
 
 const PACKETS: &str = include_str!("../../../assets/program-distribution/kaitai/sensor.ksy");

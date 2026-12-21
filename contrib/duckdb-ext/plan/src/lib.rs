@@ -1,6 +1,6 @@
 //! Read-only DuckDB adapter. SQL and bound path literals are local to one
 //! lowering, and can never become authorization for a subsequent execution.
-use loom_ir_core::substrait::plan::{self, Need, Requirement, ValidatedPlan};
+use loom_ir::substrait::plan::{self, Need, Requirement, ValidatedPlan};
 use substrait_prost::{
     read_rel::local_files::{file_or_files::FileFormat, FileOrFiles},
     NamedStruct,
@@ -31,11 +31,7 @@ pub fn compile_plan(
     input: Option<&str>,
     root: usize,
 ) -> Result<String> {
-    bind(
-        &loom_substrait_scan::validate_plan(bytes, root)?,
-        tables,
-        input,
-    )
+    bind(&loom_decode::validate_plan(bytes, root)?, tables, input)
 }
 
 fn capability(req: &Requirement) -> Result<()> {

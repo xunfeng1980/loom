@@ -4,16 +4,16 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 export CARGO_TARGET_DIR="$PWD/target"
 
-if [[ ! -f crates/substrait-l2core/Cargo.toml ]]; then
-    echo "TODO: crates/substrait-l2core is required; the runtime validation gate was not run." >&2
+if [[ ! -f crates/loom-runtime/Cargo.toml ]]; then
+    echo "TODO: crates/loom-runtime is required; the runtime validation gate was not run." >&2
     exit 1
 fi
 
-cargo test --locked --release --no-default-features -p substrait-l2core
-cargo test --locked --release --no-default-features -p loom-ir-core
-cargo test --locked --release --no-default-features -p loom-substrait-scan -p loom-duckdb-plan
+cargo test --locked --release --no-default-features -p loom-runtime
+cargo test --locked --release --no-default-features -p loom-ir
+cargo test --locked --release --no-default-features -p loom-decode -p loom-duckdb-plan
 cargo test --locked --release --no-default-features -p loom-cli -p loom-sensor
-cargo build --locked --release --no-default-features -p loom-cli
+cargo build --locked --release --no-default-features -p loom-cli -p loom-sensor
 python3 scripts/sensor-report.py
 cli=target/release/loom
 "$cli" verify-plan assets/quickstart.substrait --stage validate
@@ -26,8 +26,8 @@ fi
 test ! -s "$work/rows"
 grep -F 'backend_unavailable' "$work/errors"
 
-cargo test --locked --release -p substrait-l2core --features jit
-cargo test --locked --release -p loom-jit -p loom-sql -p loom-runtime --features jit
+cargo test --locked --release -p loom-runtime --features jit
+cargo test --locked --release -p loom-jit -p loom-sql -p loom-runner --features jit
 cargo test --locked --release -p loom-cli --features jit --test run --test distribution --test schema_sql --test conformance
 cargo build --locked --release -p loom-cli --features jit
 printf '\x01\x00\x00\x00\x02\x00\x00\x00' | "$cli" run assets/int32-pair.substrait --input - >"$work/jit-rows"

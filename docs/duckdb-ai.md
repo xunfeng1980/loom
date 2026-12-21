@@ -79,7 +79,7 @@ low-cardinality string column with bit-packed dictionary indices.
 
 Both paths use a single Substrait 0.110.0 `Plan`. The current
 [nine-file matrix](duckdb-file-versions.md), snapshots and richer columns use
-[`loom.physical.v1.IndexedScan`](../crates/loom-ir-core/physical.proto).
+[`loom.physical.v1.IndexedScan`](../crates/loom-ir/physical.proto).
 Contiguous layouts may use FixedWidthScan.
 Each group identifies a file and row count. Its columns contain ordered
 spans and optional page tails or FSST table offsets and row ends.

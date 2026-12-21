@@ -11,8 +11,8 @@ jit = ["dep:cc"]
 [dependencies]
 anyhow = "1"
 blake3.workspace = true
-loom-ir-core = { path = "../loom-ir-core" }
-loom-substrait-scan = { path = "../loom-substrait-scan" }
+loom-ir = { path = "../loom-ir" }
+loom-decode = { path = "../loom-decode" }
 prost = "0.14"
 serde.workspace = true
 substrait-prost = { version = "=0.110.0" }

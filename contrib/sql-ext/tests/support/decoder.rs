@@ -1,5 +1,5 @@
 use anyhow::{bail, Context, Result};
-use loom_substrait_scan::program;
+use loom_decode::program;
 use prost::Message;
 use substrait_prost::{plan_rel, rel::RelType as R, Plan, PlanRel, Rel, RelRoot};
 

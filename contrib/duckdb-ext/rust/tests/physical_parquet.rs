@@ -7,7 +7,7 @@ use arrow_array::ffi::{from_ffi, FFI_ArrowArray, FFI_ArrowSchema};
 use arrow_array::{make_array, ArrayRef, Int32Array, Int64Array, RecordBatch};
 use arrow_schema::{DataType, Field, Schema};
 use loom_duckdb::indexed_scan::{loom_index_close, loom_index_open, loom_index_read};
-use loom_ir_core::sidecar::{compute_chunk_hash, SidecarOverlay};
+use loom_ir::sidecar::{compute_chunk_hash, SidecarOverlay};
 use loom_parquet_ingress::generate_physical_sidecar;
 use parquet::arrow::ArrowWriter;
 use parquet::basic::{Compression, Encoding};

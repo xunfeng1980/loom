@@ -3145,18 +3145,18 @@ dependencies = [
 name = "loom-cli"
 version = "0.1.0"
 dependencies = [
+ "loom-decode",
  "loom-duckdb-plan",
- "loom-ir-core",
+ "loom-ir",
  "loom-lance-layout",
  "loom-parquet-ingress",
+ "loom-runner",
  "loom-runtime",
  "loom-safetensors-layout",
  "loom-sql",
- "loom-substrait-scan",
  "reqwest",
  "serde",
  "serde_json",
- "substrait-l2core",
  "tempfile",
 ]
 
@@ -3167,6 +3167,19 @@ dependencies = [
  "httparse",
  "loom-host",
  "subtle",
+]
+
+[[package]]
+name = "loom-decode"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "loom-ir",
+ "prost",
+ "prost-build",
+ "prost-types",
+ "protox",
+ "substrait-prost",
 ]
 
 [[package]]
@@ -3184,16 +3197,16 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "loom-decode",
  "loom-duckdb-plan",
  "loom-ffi",
- "loom-ir-core",
+ "loom-ir",
  "loom-parquet-ingress",
- "loom-substrait-scan",
+ "loom-runtime",
  "parquet",
  "prost",
  "serde",
  "serde_json",
- "substrait-l2core",
  "substrait-prost",
  "tempfile",
  "tokio",
@@ -3203,8 +3216,8 @@ dependencies = [
 name = "loom-duckdb-plan"
 version = "0.1.0"
 dependencies = [
- "loom-ir-core",
- "loom-substrait-scan",
+ "loom-decode",
+ "loom-ir",
  "prost",
  "substrait-prost",
 ]
@@ -3217,10 +3230,10 @@ dependencies = [
  "arrow-ipc",
  "arrow-schema",
  "cbindgen",
+ "loom-runtime",
  "prost",
  "serde",
  "serde_json",
- "substrait-l2core",
  "tempfile",
 ]
 
@@ -3236,7 +3249,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "loom-ir-core"
+name = "loom-ir"
 version = "0.1.0"
 dependencies = [
  "blake3",
@@ -3256,8 +3269,8 @@ dependencies = [
  "anyhow",
  "blake3",
  "cc",
- "loom-ir-core",
- "loom-substrait-scan",
+ "loom-decode",
+ "loom-ir",
  "prost",
  "serde",
  "substrait-prost",
@@ -3280,7 +3293,7 @@ dependencies = [
 name = "loom-lance-layout"
 version = "0.1.0"
 dependencies = [
- "loom-ir-core",
+ "loom-ir",
  "prost",
  "serde_json",
  "sha2",
@@ -3312,7 +3325,7 @@ dependencies = [
  "base64",
  "bytes",
  "crc32fast",
- "loom-ir-core",
+ "loom-ir",
  "loom-source-ingress",
  "parquet",
  "tempfile",
@@ -3320,12 +3333,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "loom-runner"
+version = "0.1.0"
+dependencies = [
+ "loom-runtime",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "loom-runtime"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
+ "blake3",
+ "loom-decode",
+ "loom-ir",
+ "loom-jit",
+ "loom-source-ingress",
+ "prost",
+ "prost-types",
  "serde",
- "serde_json",
- "substrait-l2core",
+ "substrait-prost",
 ]
 
 [[package]]
@@ -3333,8 +3362,8 @@ name = "loom-safetensors-layout"
 version = "0.1.0"
 dependencies = [
  "blake3",
- "loom-ir-core",
- "loom-substrait-scan",
+ "loom-decode",
+ "loom-ir",
  "safetensors",
  "serde",
  "serde_json",
@@ -3345,11 +3374,11 @@ name = "loom-sensor"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "loom-runtime",
  "prost",
  "reqwest",
  "serde",
  "serde_json",
- "substrait-l2core",
  "tempfile",
 ]
 
@@ -3363,28 +3392,15 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "libloading",
+ "loom-decode",
  "loom-duckdb-plan",
  "loom-jit",
- "loom-substrait-scan",
+ "loom-runtime",
  "prost",
  "serde_json",
  "sqlparser",
- "substrait-l2core",
  "substrait-prost",
  "yaml-rust2",
-]
-
-[[package]]
-name = "loom-substrait-scan"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "loom-ir-core",
- "prost",
- "prost-build",
- "prost-types",
- "protox",
- "substrait-prost",
 ]
 
 [[package]]
@@ -4839,22 +4855,6 @@ dependencies = [
  "quote",
  "rustversion",
  "syn 2.0.117",
-]
-
-[[package]]
-name = "substrait-l2core"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "blake3",
- "loom-ir-core",
- "loom-jit",
- "loom-source-ingress",
- "loom-substrait-scan",
- "prost",
- "prost-types",
- "serde",
- "substrait-prost",
 ]
 
 [[package]]

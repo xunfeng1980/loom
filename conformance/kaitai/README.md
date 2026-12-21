@@ -74,7 +74,7 @@ the unmodified upstream schemas and their imports with the official
 JavaScript compiler, and parses each complete sample. It then invokes
 `loom compile` on the original file with [explicit import grants](../../docs/kaitai.md#granting-imports-at-compilation)
 from that same archive. Supported plans run directly through
-`substrait-l2core` with `loom run`. The harness compares ordered names and values after
+`loom-runtime` with `loom run`. The harness compares ordered names and values after
 [flattening](cases.cjs) nested fields, repeating parent fields for each row and
 converting byte arrays to hexadecimal. It also requires both parsers to fail
 on a structural truncation of each directly matched sample, with no rows

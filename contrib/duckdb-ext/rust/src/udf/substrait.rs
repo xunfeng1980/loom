@@ -1,12 +1,12 @@
 //! Validate the producer ExtendedExpression and lower it directly to L2S1.
 use super::{LOOM_UDF_MAX_BYTES, LOOM_UDF_MAX_OPS};
-use prost::Message;
-use std::collections::HashMap;
-use substrait_l2core::{
+use loom_runtime::{
     builder::{self, PlanBuilder},
     proto::r#type::I64,
     MAX_PLAN_BYTES,
 };
+use prost::Message;
+use std::collections::HashMap;
 use substrait_prost::{
     expression::{
         field_reference::{ReferenceType::DirectReference, RootType::RootReference},
