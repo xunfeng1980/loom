@@ -1,8 +1,10 @@
-//! Closed set of required LIST<FP64> x LIST<FP64> tensor functions.
+//! Closed set of required floating-point list tensor functions.
 //! Dimensions are checked before either pointer can reach generated code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TensorOp {
     MatVec,
+    MatVecF32,
+    MatVecBf16,
     Rms,
     SwiGlu,
     Rope,
@@ -12,8 +14,10 @@ pub enum TensorOp {
 }
 
 impl TensorOp {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 9] = [
         Self::MatVec,
+        Self::MatVecF32,
+        Self::MatVecBf16,
         Self::Rms,
         Self::SwiGlu,
         Self::Rope,
@@ -25,6 +29,8 @@ impl TensorOp {
     pub fn name(self) -> &'static str {
         match self {
             Self::MatVec => "loom_matvec",
+            Self::MatVecF32 => "loom_matvec_f32",
+            Self::MatVecBf16 => "loom_matvec_bf16",
             Self::Rms => "loom_rms",
             Self::SwiGlu => "loom_swiglu",
             Self::Rope => "loom_rope",
@@ -36,17 +42,23 @@ impl TensorOp {
     pub fn signature(self) -> String {
         format!("{}:list_list", self.name())
     }
+    /// Both low-precision operators exchange FP32 lists. BF16 rounds
+    /// both operands in registers and accumulates into FP32.
+    pub fn uses_f32(self) -> bool {
+        matches!(self, Self::MatVecF32 | Self::MatVecBf16)
+    }
     pub fn scalar(self) -> bool {
         matches!(self, Self::Conv)
     }
 
-    /// Returns (LLVM loop trip count, output doubles, bounded work units).
+    /// Returns (LLVM loop trip count, output elements, bounded work units).
     pub fn shape(self, a: usize, b: usize) -> Option<(usize, usize, usize)> {
         match self {
-            Self::MatVec
+            Self::MatVec | Self::MatVecF32 | Self::MatVecBf16
                 if (1..=4096).contains(&b) && a > 0 && a <= 32 * b && a.is_multiple_of(b) =>
             {
-                Some((b, a / b, 4 * a))
+                let cost = if self == Self::MatVecBf16 { 16 } else { 4 };
+                Some((b, a / b, cost * a))
             }
             Self::Rms | Self::SwiGlu if a == b && (1..=4096).contains(&a) => Some((a, a, 16 * a)),
             Self::Rope if a == 256 && b == 257 => Some((256, 256, 16384)),

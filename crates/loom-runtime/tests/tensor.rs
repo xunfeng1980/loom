@@ -144,3 +144,107 @@ fn delta_and_rotary_reject_malformed_state() {
         )
         .is_err());
 }
+
+// Independent scalar oracle: compare discarded bits to half a BF16 ulp.
+fn bf16(x: f32) -> f32 {
+    let bits = x.to_bits();
+    let hi = bits >> 16;
+    let lo = bits & 0xffff;
+    let up = lo > 0x8000 || (lo == 0x8000 && hi & 1 != 0);
+    f32::from_bits((hi + u32::from(up)) << 16)
+}
+
+#[test]
+fn simd_matrix_tiles_cover_small_widths_unaligned_rows_and_tails() {
+    let allow = HostPolicy::portable();
+    let limits = RunLimits::default();
+    let fp64 = program(TensorOp::MatVec);
+    let fp32 = program(TensorOp::MatVecF32);
+    let low = program(TensorOp::MatVecBf16);
+    for (rows, width) in [
+        (1, 1),
+        (2, 2),
+        (3, 3),
+        (5, 4),
+        (7, 5),
+        (4, 6),
+        (31, 7),
+        (32, 4096),
+    ] {
+        let a: Vec<_> = (0..rows * width)
+            .map(|i| (i % 31) as f32 / 7.0 - 1.125)
+            .collect();
+        let b: Vec<_> = (0..width).map(|i| (i % 17) as f32 / 5.0 - 2.5).collect();
+        let aa: Vec<_> = a.iter().copied().map(f64::from).collect();
+        let bb: Vec<_> = b.iter().copied().map(f64::from).collect();
+        let mut z = vec![0.; rows];
+        fp64.run_authorized(&aa, &bb, &mut z, &limits, &allow)
+            .unwrap();
+        for (row, &got) in aa.chunks_exact(width).zip(&z) {
+            let expected = row.iter().zip(&bb).fold(0.0, |acc, (&x, &y)| acc + x * y);
+            assert_eq!(got.to_bits(), expected.to_bits());
+        }
+        for (p, round) in [(&fp32, false), (&low, true)] {
+            let mut out = vec![0.; rows];
+            p.run_f32_authorized(&a, &b, &mut out, &limits, &allow)
+                .unwrap();
+            for (row, got) in a.chunks_exact(width).zip(out) {
+                let mut sums = [0.0f32; 4];
+                for (j, (&x, &y)) in row.iter().zip(&b).enumerate() {
+                    sums[j % 4] += if round { bf16(x) * bf16(y) } else { x * y };
+                }
+                let expected = (sums[0] + sums[2]) + (sums[1] + sums[3]);
+                assert_eq!(got.to_bits(), expected.to_bits());
+            }
+        }
+    }
+}
+
+#[test]
+fn low_precision_is_explicit_and_rechecks_policy_and_byte_limits() {
+    let low = program(TensorOp::MatVecBf16);
+    let allowed = HostPolicy::portable();
+    let limits = RunLimits {
+        max_input_bytes: 20,
+        max_output_bytes: 16,
+        ..Default::default()
+    };
+    let even = 1.0 + 1.0 / 256.0;
+    let odd = 1.0 + 3.0 / 256.0;
+    let values = [even, odd, -even, -odd];
+    let mut output = [0.; 4];
+    low.run_f32_authorized(&values, &[1.], &mut output, &limits, &allowed)
+        .unwrap();
+    assert_eq!(output, [1., 1.015625, -1., -1.015625]);
+    let old = output;
+    let other = allowed
+        .clone()
+        .with_functions(&["loom_matvec_f32:list_list"])
+        .unwrap();
+    assert_eq!(
+        low.run_f32_authorized(&values, &[1.], &mut output, &limits, &other)
+            .unwrap_err()
+            .code(),
+        "policy_denied"
+    );
+    let short = RunLimits {
+        max_input_bytes: 19,
+        ..limits
+    };
+    assert_eq!(
+        low.run_f32_authorized(&values, &[1.], &mut output, &short, &allowed)
+            .unwrap_err()
+            .code(),
+        "input_budget"
+    );
+    assert!(low
+        .run_f32_authorized(&values, &[f32::INFINITY], &mut output, &limits, &allowed)
+        .is_err());
+    assert!(program(TensorOp::MatVec)
+        .run_f32_authorized(&values, &[1.], &mut output, &limits, &allowed)
+        .is_err());
+    assert!(low
+        .run_authorized(&[1.], &[1.], &mut [0.], &limits, &allowed)
+        .is_err());
+    assert_eq!(output, old);
+}

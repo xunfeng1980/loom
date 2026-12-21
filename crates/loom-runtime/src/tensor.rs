@@ -3,7 +3,7 @@
 use crate::{
     builder::{self, PlanBuilder},
     proto::{
-        r#type::{Fp64, Kind, List, Nullability},
+        r#type::{Fp32, Fp64, Kind, List, Nullability},
         Type,
     },
     *,
@@ -23,10 +23,17 @@ impl TensorProgram {
     pub fn encode(op: TensorOp) -> Vec<u8> {
         let required = Nullability::Required as i32;
         let fp = Type {
-            kind: Some(Kind::Fp64(Fp64 {
-                nullability: required,
-                ..Default::default()
-            })),
+            kind: Some(if op.uses_f32() {
+                Kind::Fp32(Fp32 {
+                    nullability: required,
+                    ..Default::default()
+                })
+            } else {
+                Kind::Fp64(Fp64 {
+                    nullability: required,
+                    ..Default::default()
+                })
+            }),
         };
         let list = Type {
             kind: Some(Kind::List(Box::new(List {
@@ -101,23 +108,53 @@ impl TensorProgram {
         limits: &RunLimits,
         policy: &HostPolicy,
     ) -> Result<bool> {
+        self.check(a.len(), b.len(), out.len(), false, limits, policy)?;
+        self.kernel
+            .run(a, b, out)
+            .map_err(|e| Error::new(Stage::Execute, "tensor_execution", e.to_string()))
+    }
+
+    pub fn run_f32_authorized(
+        &self,
+        a: &[f32],
+        b: &[f32],
+        out: &mut [f32],
+        limits: &RunLimits,
+        policy: &HostPolicy,
+    ) -> Result<bool> {
+        self.check(a.len(), b.len(), out.len(), true, limits, policy)?;
+        self.kernel
+            .run_f32(a, b, out)
+            .map_err(|e| Error::new(Stage::Execute, "tensor_execution", e.to_string()))
+    }
+
+    fn check(
+        &self,
+        a: usize,
+        b: usize,
+        out: usize,
+        fp32: bool,
+        limits: &RunLimits,
+        policy: &HostPolicy,
+    ) -> Result<()> {
+        if self.op.uses_f32() != fp32 {
+            return Err(Error::bind("tensor_type", "wrong tensor element type"));
+        }
+        let width = if fp32 { 4 } else { 8 };
         policy
             .authorize_requirements(&self.requirements, &self.fallibility)
             .map_err(|e| Error::validate("policy_denied", e.to_string()))?;
         let (_, n, steps) = self
             .op
-            .shape(a.len(), b.len())
-            .filter(|&(_, n, _)| n == out.len())
+            .shape(a, b)
+            .filter(|&(_, n, _)| n == out)
             .ok_or_else(|| Error::bind("tensor_shape", "invalid tensor dimensions"))?;
         limits.check_usage(ExecutionUsage {
             steps,
-            input_bytes: 8 * (a.len() + b.len()),
+            input_bytes: width * (a + b),
             output_cells: n,
-            output_bytes: n * 8,
-            scratch_bytes: (n + 128) * 8,
-        })?;
-        self.kernel
-            .run(a, b, out)
-            .map_err(|e| Error::new(Stage::Execute, "tensor_execution", e.to_string()))
+            output_bytes: n * width,
+            scratch_bytes: n * width + 128 * 8,
+        })
     }
 }
