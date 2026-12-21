@@ -190,7 +190,7 @@ def verify(work, base, sql):
 
     plan = base["loom"][-1]
     run([HOST, "unknown", plan, missing, "1"], "unknown policy mode")
-    run([*base["semantic"], missing, "1"], "No such file")
+    run([*base["semantic"], missing, "1"], "NotFound")
     raw = variants["raw"][0]["loom"][-1]
     malformed = work / "broken"
     malformed.write_bytes(plan.read_bytes()[:5])
@@ -355,7 +355,7 @@ def benchmark(work, smoke):
     sql = (HERE / "query.sql").read_text()
     base = build(work, "sensor", sql)
     checks = verify(work, base, sql)
-    n, rounds, repeats = (4096, 1, 3) if smoke else (1 << 20, 6, 31)
+    n, rounds, repeats = (4096, 1, 3) if smoke else (1 << 20, 16, 31)
     rng = random.Random(SEED)
     data = fixture(
         work / "sensor.bin", ((i + 1, rng.randrange(-100, 151)) for i in range(n))
@@ -368,7 +368,8 @@ def benchmark(work, smoke):
     names = list(base)
     for i in range(rounds):
         offset = i % len(names)
-        for name in names[offset:] + names[:offset]:
+        order = names if (i // len(names)) % 2 == 0 else names[::-1]
+        for name in order[offset:] + order[:offset]:
             samples[name].append(measure(base[name], data, repeats, expected))
     stats = {}
     for name, results in samples.items():
@@ -376,7 +377,15 @@ def benchmark(work, smoke):
         median = statistics.median(warm)
         summary = {
             k: statistics.median(r[k] for r in results)
-            for k in ("setup_ns", "copy_ns", "first_ns")
+            for k in (
+                "setup_ns",
+                "copy_ns",
+                "first_ns",
+                "validate_ns",
+                "bind_jit_ns",
+                "auth_ns",
+            )
+            if k in results[0]
         }
         summary["median_ns"] = median
         summary["first_with_setup_ns"] = statistics.median(
@@ -390,6 +399,13 @@ def benchmark(work, smoke):
         summary["artifact_bytes"] = base[name][-1].stat().st_size
         stats[name] = summary
         print(name, json.dumps(summary))
+    paired = statistics.median(
+        semantic - baseline
+        for semantic, baseline in zip(
+            stats["semantic"]["process_medians_ns"], stats["loom"]["process_medians_ns"]
+        )
+    )
+    print(f"Paired warm median difference (semantic - baseline): {paired} ns")
     return {
         "platform": platform.platform(),
         "machine": platform.machine(),
@@ -407,6 +423,7 @@ def benchmark(work, smoke):
         "input_sha256": hashlib.sha256(data.read_bytes()).hexdigest(),
         "row": expected,
         "summary": stats,
+        "paired_warm_delta_ns": paired,
         "samples": samples,
         "checks": checks,
     }

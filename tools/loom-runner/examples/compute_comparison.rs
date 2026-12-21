@@ -1,14 +1,17 @@
 //! In-process host for scripts/compute-comparison/run.py. No SQL parser.
 use loom_runtime::{Backend, HostCatalog, HostPolicy, Program, RunLimits};
 use serde_json::json;
-use std::{env, error::Error, fs, io::Read, time::Instant};
+use std::{env, error::Error, fs, hint::black_box, io::Read, time::Instant};
+
+const REFERENCE: &[u8] = include_bytes!("../../../assets/aggregate-policy/sensor.substrait");
+const AUTH_REPEATS: u32 = 10_000;
 
 fn main() -> Result<(), Box<dyn Error>> {
-    let [plan, input, repeats]: [String; 3] = env::args()
+    let [mode, plan, input, repeats]: [String; 4] = env::args()
         .skip(1)
         .collect::<Vec<_>>()
         .try_into()
-        .map_err(|_| "expected PLAN INPUT REPEATS")?;
+        .map_err(|_| "expected MODE PLAN INPUT REPEATS")?;
     let repeats: usize = repeats.parse()?;
     if !(1..=10000).contains(&repeats) {
         return Err("invalid repeat count".into());
@@ -22,6 +25,15 @@ fn main() -> Result<(), Box<dyn Error>> {
         "gte:any_any",
         "sum:i32",
     ])?;
+    let policy = match mode.as_str() {
+        "baseline" => policy,
+        "semantic" => policy.with_aggregate_policy(
+            &Program::load(REFERENCE)?,
+            &["reading"],
+            &["count", "sum", "avg"],
+        )?,
+        _ => return Err("unknown policy mode".into()),
+    };
     policy.authorize(&program)?;
     let validate_ns = start.elapsed().as_nanos();
 
@@ -44,6 +56,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     if data.len() > limits.max_input_bytes {
         return Err("input exceeds 8 MiB".into());
     }
+    let checker = policy.clone();
     let binding = Instant::now();
     let catalog = HostCatalog::new().with_input(data).with_policy(policy);
     let bound = program.bind(&catalog)?;
@@ -66,11 +79,17 @@ fn main() -> Result<(), Box<dyn Error>> {
             warm_ns.push(ns);
         }
     }
+    // Time repeated checks on an already loaded plan separately from execution.
+    let start = Instant::now();
+    for _ in 0..AUTH_REPEATS {
+        black_box(&checker).authorize(black_box(&program))?;
+    }
+    let auth_ns = start.elapsed().as_nanos() as f64 / f64::from(AUTH_REPEATS);
     println!(
         "{}",
         json!({
             "row": rows[0], "first_ns": first_ns, "warm_ns": warm_ns,
-            "validate_ns": validate_ns, "bind_jit_ns": bind_jit_ns,
+            "validate_ns": validate_ns, "bind_jit_ns": bind_jit_ns, "auth_ns": auth_ns,
             "setup_ns": validate_ns + bind_jit_ns, "copy_ns": 0,
             "reading_only_grant_denial": column_check,
         })
