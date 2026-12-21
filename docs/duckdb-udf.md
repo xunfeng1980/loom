@@ -59,7 +59,12 @@ SELECT affine(2, 1.5, 3);  -- 6.0
 [Small attention example](../scripts/duckdb-attention.sql) uses an eight-input
 dot product, SQL softmax and weighted values. Run it after loading Loom.
 
-The [Qwen3.5 example](../scripts/duckdb-qwen35.sql) reads three BF16 slices
+For end-to-end inference, the [Qwen3.5-0.8B text demo](../scripts/qwen35/README.md)
+runs SQL tokenization, all 24 text blocks and greedy decoding. After one-time
+weight preparation, run `sh scripts/qwen35/run.sh --text 'The capital of France is'`.
+The two generated tokens decode to ` Paris.`.
+
+The smaller [Qwen3.5 projection example](../scripts/duckdb-qwen35.sql) reads three BF16 slices
 from a pinned [Qwen3.5-0.8B checkpoint](https://huggingface.co/Qwen/Qwen3.5-0.8B/tree/2fc06364715b967f1860aea9cf38778875588b17).
 From the repository root with the JIT extension built, run
 
