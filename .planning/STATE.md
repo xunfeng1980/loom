@@ -5,6 +5,9 @@ physical reads and scalar expressions. Physical plans use typed read extensions.
 The current execution model is policy-governed and bounded, with host-owned
 grants and limits on every run.
 
+Quick task 261221-exk completed on 2026-12-21. [Offline TCP replay](quick/261221-exk-complete-offline-duckdb-loom-tcp-replay-/261221-exk-SUMMARY.md)
+checks both endpoints with DuckDB SQL and Loom JIT sequence arithmetic.
+
 Quick task 261221-epg completed on 2026-12-21. [SIMD matrix precision proof](quick/261221-epg-llvm-simd-matvec-fp32-and-bf16-proof-in-/261221-epg-SUMMARY.md)
 covers ordered FP64, FP32 and BF16-rounded matrix operands in the DuckDB SQL demo.
 
@@ -241,4 +244,5 @@ scalar wire format. Regenerate old artifacts using the [producer guide](../docs/
 | 261221-dut | Extend numeric SQL functions and check a Qwen3.5 projection | 2026-12-21 | 99bc02e, 22d2343 | [Summary](quick/261221-dut-multi-argument-numeric-loom-udfs-for-duc/261221-dut-SUMMARY.md) |
 | 261221-e58 | Generate text using DuckDB and Loom SQL with Qwen3.5-0.8B | 2026-12-21 | 486876d, 584ff2f | [Summary](quick/261221-e58-full-text-generation-demo-for-qwen3-5-0-/261221-e58-SUMMARY.md) |
 | 261221-ed2 | Run Qwen3.5 matrix projections and attention on verified LLVM kernels | 2026-12-21 | a24e026, cadfc07, 8c62714 | [Summary](quick/261221-ed2-verified-l2s1-matrix-and-attention-jit-f/261221-ed2-SUMMARY.md) |
+| 261221-exk | Replay offline TCP with DuckDB and Loom JIT | 2026-12-21 | ab3e6fc | [Summary](quick/261221-exk-complete-offline-duckdb-loom-tcp-replay-/261221-exk-SUMMARY.md) |
 | 261221-epg | Verify SIMD FP64, FP32 and BF16 matrix projections | 2026-12-21 | 13d845d, 36b4932 | [Summary](quick/261221-epg-llvm-simd-matvec-fp32-and-bf16-proof-in-/261221-epg-SUMMARY.md) |
