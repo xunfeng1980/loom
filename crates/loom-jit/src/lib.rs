@@ -3,7 +3,7 @@
 #[cfg(feature = "jit")]
 mod jit;
 #[cfg(feature = "jit")]
-pub use jit::{DecodeKernel, ScalarKernel, TensorKernel};
+pub use jit::{DecodeKernel, ScalarKernel, TensorKernel, TransitionKernel};
 #[cfg(feature = "jit")]
 #[doc(hidden)]
 pub use jit::{DirectKernel, DirectStream};
