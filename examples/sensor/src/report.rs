@@ -1,4 +1,4 @@
-//! A narrow, host-checked file -> L2Core -> loopback report experiment.
+//! A narrow, host-checked file -> L2S1 -> loopback report experiment.
 mod plan;
 
 use std::fs::{File, OpenOptions};
@@ -10,7 +10,7 @@ use loom_sensor::{Status, SIZE};
 use reqwest::{blocking::Client, redirect, retry};
 use serde::Serialize;
 
-pub const USAGE: &str = "loom <verify|execute> --plan TASK.json --policy POLICY.json";
+pub const USAGE: &str = "loom-sensor <verify|execute> --plan TASK.json --policy POLICY.json";
 type Check<T> = Result<T, &'static str>;
 
 #[derive(Serialize)]

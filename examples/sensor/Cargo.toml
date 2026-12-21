@@ -1,0 +1,18 @@
+[package]
+name = "loom-sensor"
+version = "0.1.0"
+edition = "2021"
+description = "Local Substrait L2S1 sensor report evaluation"
+
+[dependencies]
+serde = { workspace = true }
+substrait-l2core = { path = "../../crates/substrait-l2core", default-features = false }
+reqwest = { version = "0.12.28", default-features = false, features = ["blocking"] }
+serde_json.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile.workspace = true
+prost = "0.14"

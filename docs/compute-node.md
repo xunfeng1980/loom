@@ -5,6 +5,13 @@ The host grants each bearer specific datasets, reviewed plans, modes and limits.
 JSON `columns` and `rows` as `loom run`. This example uses a streaming global
 aggregate over the included sensor sample.
 
+The [shared host](../crates/loom-host) owns immutable policy snapshots, plan
+verification and per-request worker limits. The HTTP node authenticates each
+bearer, selects a dataset grant and passes the submitted bytes to that grant.
+The [MCP adapter](../crates/loom-mcp/README.md) instead selects a principal at
+launch and pins reviewed plan bytes. The two transports share the host library
+and do not depend on one another.
+
 ## Run from the workspace root
 
 Use the LLVM 22 build environment described in [runtime.md](runtime.md).

@@ -6,11 +6,15 @@ From the repository root, run all 25 local cases with Rust and Python
 3.10 or newer. No Docker daemon is required.
 
 ```sh
-cargo build --release --locked -p loom-cli
 python3 scripts/sensor-report.py --json target/sensor-audit.json
 ```
 
-The runner builds [the fixture generator](../../crates/loom-sensor/examples/detect.rs)
+The runner builds the standalone `loom-sensor` example without JIT. Its
+25 cases exercise static rejection, read bounds and failed execution. Even a
+valid plan reports `ir_execution` with this build, so no POST is sent.
+The main `loom` CLI has no sensor task or reporting commands.
+
+The runner also builds [the fixture generator](../../examples/sensor/examples/detect.rs)
 and checks that its normal output matches `detect.plan`. The generator constructs
 standard Substrait 0.110 directly: one `RecordInput` reads two little-endian
 signed 32-bit fields once, and a `Project` uses `least`, a comparison and
@@ -30,11 +34,11 @@ unnecessary.
 The sample policy resolves `sensor.bin` relative to the policy file and
 selects `http://127.0.0.1:8080/report`. To run manually, supply a host-owned
 copy of the policy, a matching file and a listening monitor. The first
-command only needs the plan, policy and program. The second performs a real POST.
+command only needs the plan, policy and program. The second attempts a POST only when the host can execute and approve the result.
 
 ```sh
-target/release/loom verify  --plan assets/sensor-report/task.json --policy /path/to/host/policy.json
-target/release/loom execute --plan assets/sensor-report/task.json --policy /path/to/host/policy.json
+target/release/loom-sensor verify  --plan assets/sensor-report/task.json --policy /path/to/host/policy.json
+target/release/loom-sensor execute --plan assets/sensor-report/task.json --policy /path/to/host/policy.json
 ```
 
 1. Check the exact `file.read → ir.execute → http.post` order, references,
@@ -65,8 +69,7 @@ target/release/loom execute --plan assets/sensor-report/task.json --policy /path
 | `result` | Released status on success. |
 | `violations` | Reason for rejection or execution failure. The process exits nonzero. |
 
-The wrong-rule case replaces `lt` with `gt`. On inputs 42 and −7 the program
-produces an allowed string, `OK`, but the reference check blocks the POST.
+The wrong-rule case replaces `lt` with `gt`. On inputs 42 and −7 it requests an allowed string, `OK`. When execution succeeds, the reference check would block the POST.
 This checks one application rule on one input. It does not establish
 equivalence on all inputs or protect against timing and omission channels.
 An unsuccessful request can still have reached the receiver.

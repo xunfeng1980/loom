@@ -1,7 +1,9 @@
 //! Shared host grants and bounded worker for loopback HTTP and stdio MCP.
 #![forbid(unsafe_code)]
 
-pub mod worker;
+mod worker;
+pub use worker::launch;
+pub const PROFILE: &str = "substrait-l2core/1";
 use serde::Deserialize;
 use std::{
     collections::HashSet,
@@ -21,9 +23,9 @@ pub struct Config {
     #[serde(default = "loopback")]
     pub listen: SocketAddrV4,
     runtime: PathBuf,
-    pub datasets: Vec<Dataset>,
+    datasets: Vec<Dataset>,
     #[serde(default)]
-    pub principals: Vec<Principal>,
+    principals: Vec<Principal>,
     max_scratch_bytes: Option<u64>,
     timeout_ms: u64,
     max_steps: u64,
@@ -34,7 +36,7 @@ pub struct Config {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Dataset {
+struct Dataset {
     pub id: String,
     #[serde(default)]
     pub plans: Vec<Plan>,
@@ -55,7 +57,7 @@ struct Stream {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Plan {
+struct Plan {
     pub hash: String,
     pub path: Option<PathBuf>,
 }
@@ -63,8 +65,8 @@ pub struct Plan {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Principal {
-    pub token_env: String,
-    pub datasets: Vec<String>,
+    token_env: String,
+    datasets: Vec<String>,
 }
 
 fn loopback() -> SocketAddrV4 {
@@ -89,7 +91,23 @@ impl Config {
         Ok(config)
     }
 
-    pub fn dataset(&self, principal: &Principal, id: &str) -> Option<&Dataset> {
+    pub fn principals(&self) -> impl Iterator<Item = &Principal> {
+        self.principals.iter()
+    }
+
+    /// Authenticate the principal in the transport before requesting a grant.
+    /// An identity from a different policy snapshot cannot be used here.
+    pub fn grant(&self, principal: &Principal, id: &str) -> Option<Grant<'_>> {
+        if !self.principals.iter().any(|p| std::ptr::eq(p, principal)) {
+            return None;
+        }
+        self.dataset(principal, id).map(|dataset| Grant {
+            config: self,
+            dataset,
+        })
+    }
+
+    fn dataset(&self, principal: &Principal, id: &str) -> Option<&Dataset> {
         if !principal.datasets.iter().any(|d| d == id) {
             return None;
         }
@@ -167,6 +185,87 @@ impl Config {
     }
 }
 
+impl Principal {
+    pub fn token_env(&self) -> &str {
+        &self.token_env
+    }
+}
+
+/// A dataset bound to the immutable configuration that authorized it.
+pub struct Grant<'a> {
+    config: &'a Config,
+    dataset: &'a Dataset,
+}
+
+impl Grant<'_> {
+    pub fn execute(&self, bytes: &[u8]) -> std::io::Result<Vec<u8>> {
+        worker::execute(self.config, self.dataset, bytes)
+    }
+}
+
+/// Only the approved identity and exact bytes are retained, never an open input.
+struct Pinned {
+    dataset: usize,
+    hash: String,
+    bytes: Vec<u8>,
+}
+
+pub struct PinnedSession {
+    config: Config,
+    plans: Vec<Pinned>,
+}
+
+impl PinnedSession {
+    /// For transports that select one principal at startup. Every plan must
+    /// pass inspection before any capabilities can be advertised.
+    pub fn open(path: &Path, token_env: &str) -> Result<Self, Box<dyn Error>> {
+        let config = Config::load(path, false)?;
+        let principal = config
+            .principals()
+            .find(|p| p.token_env() == token_env)
+            .ok_or("unknown principal")?;
+        let mut plans = Vec::new();
+        for (index, dataset) in config.datasets.iter().enumerate() {
+            if config.dataset(principal, &dataset.id).is_none() {
+                continue;
+            }
+            for plan in &dataset.plans {
+                let bytes = worker::inspect(&config, dataset, plan)
+                    .map_err(|_| "invalid L2S1 grant or runtime inspection failed")?;
+                plans.push(Pinned {
+                    dataset: index,
+                    hash: plan.hash.clone(),
+                    bytes,
+                });
+            }
+        }
+        Ok(Self { config, plans })
+    }
+
+    pub fn plans(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.plans
+            .iter()
+            .map(|p| (self.config.datasets[p.dataset].id.as_str(), p.hash.as_str()))
+    }
+
+    pub fn verify(&self, dataset: &str, hash: &str) -> Option<usize> {
+        self.plans()
+            .position(|(id, digest)| id == dataset && digest == hash)
+    }
+
+    pub fn execute(&self, index: usize) -> std::io::Result<Vec<u8>> {
+        let plan = self
+            .plans
+            .get(index)
+            .ok_or(std::io::ErrorKind::PermissionDenied)?;
+        worker::execute(
+            &self.config,
+            &self.config.datasets[plan.dataset],
+            &plan.bytes,
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -181,6 +280,20 @@ mod tests {
             "timeout_ms":500, "max_steps":1000, "max_cells":4,
             "max_bytes":100, "max_response_bytes":1000
         })
+    }
+
+    #[test]
+    fn grants_are_scoped_to_one_policy_and_recheck_plan_bytes() {
+        let config: Config = serde_json::from_value(policy()).unwrap();
+        let other: Config = serde_json::from_value(policy()).unwrap();
+        let principal = config.principals().next().unwrap();
+        assert!(other.grant(principal, "sensor").is_none());
+        assert!(config.grant(principal, "other").is_none());
+        let grant = config.grant(principal, "sensor").unwrap();
+        assert_eq!(
+            grant.execute(b"changed").unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
     }
 
     #[test]

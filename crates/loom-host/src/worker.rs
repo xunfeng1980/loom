@@ -14,7 +14,7 @@ enum Action {
     Run,
 }
 
-// Re-enter the node in a fresh process so resource limits apply before the
+// Re-enter the host executable in a fresh process so resource limits apply before the
 // runtime loads, without unsafe post-fork callbacks or changing the supervisor.
 pub fn launch(params: &[String]) -> Result<(), Box<dyn Error>> {
     let [cpu, size, runtime, args @ ..] = params else {
@@ -41,7 +41,7 @@ pub fn launch(params: &[String]) -> Result<(), Box<dyn Error>> {
     Err(Command::new(runtime).args(args).exec().into())
 }
 
-pub fn execute(config: &Config, dataset: &Dataset, plan: &[u8]) -> io::Result<Vec<u8>> {
+pub(crate) fn execute(config: &Config, dataset: &Dataset, plan: &[u8]) -> io::Result<Vec<u8>> {
     if plan.is_empty() || plan.len() > MAX_PLAN_BYTES {
         return Err(io::ErrorKind::InvalidData.into());
     }
@@ -55,7 +55,7 @@ pub fn execute(config: &Config, dataset: &Dataset, plan: &[u8]) -> io::Result<Ve
 }
 
 /// Pin and inspect the exact bytes the stdio host will retain. No input is opened.
-pub fn inspect(config: &Config, dataset: &Dataset, plan: &Plan) -> io::Result<Vec<u8>> {
+pub(crate) fn inspect(config: &Config, dataset: &Dataset, plan: &Plan) -> io::Result<Vec<u8>> {
     let file = File::open(plan.path.as_ref().ok_or(io::ErrorKind::InvalidInput)?)?;
     if !file.metadata()?.is_file() {
         return Err(io::ErrorKind::InvalidInput.into());
@@ -77,7 +77,7 @@ pub fn inspect(config: &Config, dataset: &Dataset, plan: &Plan) -> io::Result<Ve
         _ => return Err(io::ErrorKind::InvalidData.into()),
     };
     if inspected["hash"] != plan.hash
-        || inspected["profile"] != "substrait-l2core/1"
+        || inspected["profile"] != crate::PROFILE
         || (dataset.stream.is_some() && !stream)
     {
         return Err(io::ErrorKind::InvalidData.into());

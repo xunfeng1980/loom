@@ -1,7 +1,7 @@
 //! Only the host selects the stdio principal, executable, files and budgets.
 //! Client IR is a reference into immutable, inspected L2S1 bytes.
 use crate::gateway::Backend;
-use loom_compute_node::{worker, Config};
+use loom_host::{PinnedSession, PROFILE};
 use rmcp::schemars;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -25,44 +25,15 @@ pub struct Request {
     hash: String,
 }
 
-struct Pinned {
-    dataset: usize,
-    hash: String,
-    bytes: Vec<u8>,
-}
-
 pub struct Session {
-    config: Arc<Config>,
-    plans: Arc<Vec<Pinned>>,
+    host: Arc<PinnedSession>,
     worker: Arc<Mutex<()>>,
 }
 
 impl Host {
     pub fn connect(self) -> Result<Session, Box<dyn Error>> {
-        let config = Config::load(&self.config, false)?;
-        let principal = config
-            .principals
-            .iter()
-            .find(|p| p.token_env == self.principal_env)
-            .ok_or("unknown principal")?;
-        let mut plans = Vec::new();
-        for (index, dataset) in config.datasets.iter().enumerate() {
-            if config.dataset(principal, &dataset.id).is_none() {
-                continue;
-            }
-            for plan in &dataset.plans {
-                let bytes = worker::inspect(&config, dataset, plan)
-                    .map_err(|_| "invalid L2S1 grant or runtime inspection failed")?;
-                plans.push(Pinned {
-                    dataset: index,
-                    hash: plan.hash.clone(),
-                    bytes,
-                });
-            }
-        }
         Ok(Session {
-            config: Arc::new(config),
-            plans: Arc::new(plans),
+            host: Arc::new(PinnedSession::open(&self.config, &self.principal_env)?),
             worker: Arc::new(Mutex::new(())),
         })
     }
@@ -76,30 +47,24 @@ impl Backend for Session {
 
     fn capabilities(&self) -> Value {
         let plans: Vec<_> = self
-            .plans
-            .iter()
-            .map(|p| json!({"ir":{"dataset":self.config.datasets[p.dataset].id, "hash":p.hash}}))
+            .host
+            .plans()
+            .map(|(dataset, hash)| json!({"ir":{"dataset":dataset, "hash":hash}}))
             .collect();
-        json!({"profile":"substrait-l2core/1","plans":plans})
+        json!({"profile":PROFILE,"plans":plans})
     }
 
     fn verify(&self, ir: Request) -> Result<usize, &'static str> {
-        self.plans
-            .iter()
-            .position(|p| self.config.datasets[p.dataset].id == ir.dataset && p.hash == ir.hash)
-            .ok_or("plan_denied")
+        self.host.verify(&ir.dataset, &ir.hash).ok_or("plan_denied")
     }
 
     async fn execute(&self, index: usize) -> Result<Value, &'static str> {
         // Retain the permit in the worker even if an MCP cancellation drops the future.
         let permit = self.worker.clone().try_lock_owned().map_err(|_| "busy")?;
-        let config = self.config.clone();
-        let plans = self.plans.clone();
+        let host = self.host.clone();
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let plan = &plans[index];
-            let bytes = worker::execute(&config, &config.datasets[plan.dataset], &plan.bytes)
-                .map_err(|_| "execution_failed")?;
+            let bytes = host.execute(index).map_err(|_| "execution_failed")?;
             let result: Value = serde_json::from_slice(&bytes).map_err(|_| "execution_failed")?;
             if !result["columns"].is_array() || !result["rows"].is_array() {
                 return Err("execution_failed");

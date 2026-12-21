@@ -39,7 +39,7 @@ enum Command {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(unix)]
     if std::env::args().nth(1).as_deref() == Some("--worker") {
-        return loom_compute_node::worker::launch(&std::env::args().skip(2).collect::<Vec<_>>());
+        return loom_host::launch(&std::env::args().skip(2).collect::<Vec<_>>());
     }
     let cli = Cli::parse();
     match cli.command {
