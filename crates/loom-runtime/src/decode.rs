@@ -38,17 +38,7 @@ impl DecodeProgram {
                 "DecodeScan input length mismatch",
             ));
         }
-        // verify bounds rows by program::MAX_ROWS. Each fold row is one
-        // runtime step. Count the staged i32 output once per row as scratch.
-        let rows = scan.rows as usize;
-        let bytes = rows * size_of::<i32>();
-        let usage = ExecutionUsage {
-            steps: rows,
-            input_bytes: input.len(),
-            output_cells: rows,
-            output_bytes: bytes,
-            scratch_bytes: bytes,
-        };
+        let usage = crate::file::decode_usage(&scan);
         limits.check_usage(usage)?;
         let kernel = DecodeKernel::lower(plan, input)
             .map_err(|e| Error::bind("decode_input", e.to_string()))?;

@@ -3,6 +3,8 @@
 mod analysis;
 pub mod builder;
 mod error;
+mod file;
+pub use file::FileProgram;
 pub mod indexed;
 mod packed;
 #[path = "program.rs"]

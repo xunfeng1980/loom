@@ -147,7 +147,6 @@ impl Default for RunLimits {
 }
 
 impl RunLimits {
-    #[cfg(feature = "jit")]
     fn charge(&mut self, usage: ExecutionUsage) -> Result<()> {
         fn take(left: &mut usize, used: usize, code: &'static str) -> Result<()> {
             *left = left.checked_sub(used).ok_or_else(|| {
@@ -180,7 +179,6 @@ impl RunLimits {
     }
 
     /// Check a complete operation without consuming the caller's limits.
-    #[cfg(feature = "jit")]
     pub(crate) fn check_usage(mut self, usage: ExecutionUsage) -> Result<()> {
         self.charge(usage)
     }
@@ -1548,7 +1546,7 @@ fn ensure_no_opaque_extensions(checked: &loom_decode::ValidatedPlan) -> Result<(
     }
 }
 
-fn source_read(plan: &Plan) -> Result<&substrait_prost::ReadRel> {
+pub(crate) fn source_read(plan: &Plan) -> Result<&substrait_prost::ReadRel> {
     let mut current = root(plan)?.input.as_ref();
     let read = loop {
         let relation =
@@ -1866,7 +1864,7 @@ fn bound_plan(plan: &Plan, physical: Option<&PhysicalInput>) -> Result<Plan> {
     Ok(bound)
 }
 
-fn root_mut(plan: &mut Plan) -> Result<&mut RelRoot> {
+pub(crate) fn root_mut(plan: &mut Plan) -> Result<&mut RelRoot> {
     let [relation] = plan.relations.as_mut_slice() else {
         return Err(Error::validate("invalid_root", "expected exactly one root"));
     };
@@ -1876,7 +1874,7 @@ fn root_mut(plan: &mut Plan) -> Result<&mut RelRoot> {
     }
 }
 
-fn replace_read(
+pub(crate) fn replace_read(
     rel: Option<&mut Rel>,
     replace: impl FnOnce(&mut substrait_prost::ReadRel) -> Result<()>,
 ) -> Result<()> {

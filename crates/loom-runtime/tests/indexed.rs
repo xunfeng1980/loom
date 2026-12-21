@@ -616,3 +616,55 @@ fn versioned_multi_source_binding_executes_the_data_group() {
     );
     assert_eq!(window.usage.input_bytes, 12);
 }
+
+#[test]
+fn file_import_is_explicit_and_checks_binding_identity() {
+    use loom_runtime::FileProgram;
+    let data = source_bytes();
+    let mut overlay = physical_plan()
+        .overlay(vec![(data.len() as u64, compute_chunk_hash(&data))])
+        .unwrap();
+    let bytes = overlay.encode().unwrap();
+    assert!(Program::load(&bytes).is_err());
+    let file = FileProgram::parse(&bytes).unwrap().unwrap();
+    assert_eq!(file.hash(), &blake3::hash(&bytes));
+    assert_eq!(file.input_size(), data.len());
+    assert_eq!(file.schema().names, ["k", "v"]);
+    assert!(
+        FileProgram::parse(include_bytes!("../../../assets/int32-pair.substrait"))
+            .unwrap()
+            .is_none()
+    );
+    overlay.bindings[0].ir_identity = compute_chunk_hash(b"other");
+    assert!(FileProgram::parse(&overlay.encode().unwrap()).is_err());
+    let mut malformed = bytes;
+    malformed.extend([0xf8, 0x07, 0x01]);
+    assert!(FileProgram::parse(&malformed).is_err());
+}
+
+#[cfg(feature = "jit")]
+#[test]
+fn standalone_file_preserves_group_order_and_rechecks_policy() {
+    use loom_runtime::{FileProgram, HostPolicy};
+    let data = source_bytes();
+    let bytes = physical_plan()
+        .overlay(vec![(data.len() as u64, compute_chunk_hash(&data))])
+        .unwrap()
+        .encode()
+        .unwrap();
+    let file = FileProgram::parse(&bytes).unwrap().unwrap();
+    let limits = RunLimits::default();
+    let rows = file
+        .run(data.clone(), &HostPolicy::portable(), &limits)
+        .unwrap();
+    assert_eq!(
+        rows,
+        [1, 3, 5, 7].map(|k| [Cell::Int(k), Cell::Int(k * 10)])
+    );
+    assert_eq!(
+        file.run(data, &HostPolicy::only(&[]).unwrap(), &limits)
+            .unwrap_err()
+            .code(),
+        "policy_denied"
+    );
+}
