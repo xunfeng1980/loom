@@ -21,6 +21,7 @@ The default build includes format generators. Add `--no-default-features`
 to omit the Lance, SafeTensors and Parquet producers. The standalone
 `loom-runtime` binary is built with `cargo build --release --locked -p loom-runner --features jit`.
 The sensor example has its own `loom-sensor` command.
+See the [standalone TCP and Qwen examples](standalone-demos.md) for binary replay and text generation.
 For [bounded state transitions](transitions.md), compile with `loom compile STAGES.sql --transition ...` and run with `loom-runtime transition`.
 
 ## Read an adjacent plan

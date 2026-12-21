@@ -7,6 +7,8 @@ Set `DUCKDB_CLI` if the CLI is outside `.tools/duckdb`.
 
 ## One-time preparation
 
+The [standalone CLI](../../docs/standalone-demos.md#generate-text-with-qwen35-08b) reads the original weights and tokenizer directly. The steps below prepare the DuckDB example.
+
 Allow about 3 GiB of disk for the checkpoint and derived files. The preparation
 step needs Python 3.10+, NumPy, PyArrow and curl. It checks the checkpoint and
 tokenizer SHA-256 values, expands BF16 losslessly into FP32 and stores rows

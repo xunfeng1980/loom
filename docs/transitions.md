@@ -37,6 +37,8 @@ Omit `--until-action` to execute one transition per line.
 
 ## Run the TCP example
 
+Use [binary replay](standalone-demos.md#replay-tcp-segments) to run a recorded session without Python.
+
 The [six stages](../scripts/tcp/transition.sql) reuse the [11 functions](../scripts/tcp/rules.sql)
 from the [DuckDB loopback demo](duckdb-udf.md#live-loopback-with-a-python-client).
 Compile once and run the server with the resulting file.
