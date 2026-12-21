@@ -65,6 +65,44 @@ This is a synthetic replay with fixed 20-byte headers and one-way payloads.
 It opens no sockets and omits checksums, timers, reordering buffers and
 general wraparound ordering. The state machine itself runs in DuckDB SQL.
 
+## Live loopback with a Python client
+
+Build the JIT extension as above. Start the [server](../scripts/tcp/server.py)
+from the repository root with DuckDB 1.5.3 and the [client](../scripts/tcp/client.py)
+in another terminal. The client uses only the Python standard library.
+
+```sh
+# Terminal 1
+uv run --with duckdb==1.5.3 python scripts/tcp/server.py
+
+# Terminal 2
+python3 scripts/tcp/client.py 'Hello Loom'
+```
+
+The two processes exchange simplified TCP segments inside UDP datagrams on
+127.0.0.1:18080. Both accept `--port`. The 20-byte inner header uses fixed
+ports 50000 and 8080. This lets the client control SYN, sequence numbers and FIN
+without raw sockets. A regular TCP client cannot speak this protocol.
+
+The server binds each packet as a BLOB to [step.sql](../scripts/tcp/step.sql).
+DuckDB owns the session state and selects reply flags and data. The shared
+[Loom functions](../scripts/tcp/fields.sql) decode 32-bit fields and compute
+sequence increments. Python handles socket I/O, reply packing and limits.
+Expect `Echo: Hello Loom` on the client and `CLOSE CLOSED 112 512` on the server.
+The client combines its echo ACK with FIN. The server replies with ACK and FIN
+immediately and exits on the final ACK.
+
+Restart the server for each session. Try `python3 scripts/tcp/client.py --probe`
+for a repeated SYN, invalid ACKs, a gap, sequence wrap and a duplicate payload.
+This is a single-peer demonstration limited to 64 datagrams, 60 seconds and
+1024 payload bytes per segment. It omits checksums, automatic loss recovery,
+congestion control and TIME_WAIT. Run both processes and check the server
+trace, echo and payload limit automatically with
+
+```sh
+uv run --with duckdb==1.5.3 python scripts/tcp/test_loopback.py -v
+```
+
 ## Multiple inputs and a Qwen3.5 projection
 
 ```sql
