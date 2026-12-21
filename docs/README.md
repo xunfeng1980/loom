@@ -36,6 +36,7 @@ See [workspace boundaries](architecture.md) for library and host responsibilitie
 
 ## Build and verify
 
+- [Compare Native, WebAssembly and Loom](compute-comparison.md) on one binary aggregate and check what each host can enforce.
 - [L2S1 JIT P0 development plan (中文)](l2s1-jit-p0.md) defines proposed coverage, type, record and streaming gates.
 - [Produce Substrait plans and typed physical reads](substrait.md)
 - [Understand the runtime, C API and trust boundaries](runtime.md)
