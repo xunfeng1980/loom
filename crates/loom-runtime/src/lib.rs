@@ -50,3 +50,8 @@ mod transition;
 pub use transition::{
     TransitionOutput, TransitionProgram, TransitionSession, MAX_TRANSITION_EVENTS,
 };
+
+#[cfg(feature = "jit")]
+mod qwen;
+#[cfg(feature = "jit")]
+pub use qwen::QwenProgram;

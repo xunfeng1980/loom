@@ -46,6 +46,17 @@ impl ScalarProgram {
         limits: &RunLimits,
         policy: &HostPolicy,
     ) -> Result<bool> {
+        let mut remaining = *limits;
+        self.run_metered(input, output, &mut remaining, policy)
+    }
+
+    pub(crate) fn run_metered(
+        &self,
+        input: &[i64],
+        output: &mut [i64],
+        limits: &mut RunLimits,
+        policy: &HostPolicy,
+    ) -> Result<bool> {
         self.program.authorize(policy)?;
         if output.is_empty() || output.len().checked_mul(self.arity()) != Some(input.len()) {
             return Err(Error::bind(
@@ -62,7 +73,7 @@ impl ScalarProgram {
                 )
             })
         };
-        limits.check_usage(ExecutionUsage {
+        limits.charge(ExecutionUsage {
             steps: cost(self.row_steps)?,
             input_bytes: size_of_val(input),
             output_cells: output.len(),

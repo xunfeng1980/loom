@@ -108,10 +108,8 @@ impl TensorProgram {
         limits: &RunLimits,
         policy: &HostPolicy,
     ) -> Result<bool> {
-        self.check(a.len(), b.len(), out.len(), false, limits, policy)?;
-        self.kernel
-            .run(a, b, out)
-            .map_err(|e| Error::new(Stage::Execute, "tensor_execution", e.to_string()))
+        let mut remaining = *limits;
+        self.run_metered(a, b, out, &mut remaining, policy)
     }
 
     pub fn run_f32_authorized(
@@ -122,21 +120,35 @@ impl TensorProgram {
         limits: &RunLimits,
         policy: &HostPolicy,
     ) -> Result<bool> {
-        self.check(a.len(), b.len(), out.len(), true, limits, policy)?;
+        limits.check_usage(self.usage(a.len(), b.len(), out.len(), true, policy)?)?;
         self.kernel
             .run_f32(a, b, out)
             .map_err(|e| Error::new(Stage::Execute, "tensor_execution", e.to_string()))
     }
 
-    fn check(
+    pub(crate) fn run_metered(
+        &self,
+        a: &[f64],
+        b: &[f64],
+        out: &mut [f64],
+        limits: &mut RunLimits,
+        policy: &HostPolicy,
+    ) -> Result<bool> {
+        let usage = self.usage(a.len(), b.len(), out.len(), false, policy)?;
+        limits.charge(usage)?;
+        self.kernel
+            .run(a, b, out)
+            .map_err(|e| Error::new(Stage::Execute, "tensor_execution", e.to_string()))
+    }
+
+    fn usage(
         &self,
         a: usize,
         b: usize,
         out: usize,
         fp32: bool,
-        limits: &RunLimits,
         policy: &HostPolicy,
-    ) -> Result<()> {
+    ) -> Result<ExecutionUsage> {
         if self.op.uses_f32() != fp32 {
             return Err(Error::bind("tensor_type", "wrong tensor element type"));
         }
@@ -149,7 +161,7 @@ impl TensorProgram {
             .shape(a, b)
             .filter(|&(_, n, _)| n == out)
             .ok_or_else(|| Error::bind("tensor_shape", "invalid tensor dimensions"))?;
-        limits.check_usage(ExecutionUsage {
+        Ok(ExecutionUsage {
             steps,
             input_bytes: width * (a + b),
             output_cells: n,
