@@ -24,6 +24,7 @@ fn run() -> Result<(), String> {
         "verify" => execute::verify(args.collect()),
         "inspect" => execute::inspect(args.collect()),
         "compile" => compile::run(args),
+        "read" => execute::read(args.collect()),
         "run" => execute::run(args.collect()),
         "submit" => submit::run(args),
         #[cfg(feature = "formats")]
@@ -52,6 +53,8 @@ fn usage() -> String {
     s.push_str(execute::INSPECT_USAGE);
     s.push_str("\n  ");
     s.push_str(execute::USAGE);
+    s.push_str("\n  ");
+    s.push_str(execute::READ_USAGE);
     s.push_str("\n  ");
     s.push_str(submit::USAGE);
     s.push('\n');

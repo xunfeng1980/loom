@@ -4,18 +4,20 @@ fn main() -> ExitCode {
     let mut args = env::args().skip(1);
     let result = match args.next().as_deref() {
         Some("verify") => loom_runner::verify(args.collect()),
+        Some("read") => loom_runner::read(args.collect()),
         Some("run") => loom_runner::run(args.collect()),
         Some("inspect") => loom_runner::inspect(args.collect()),
         Some("--help" | "-h") => {
             println!(
-                "{}\n{}\n{}",
+                "{}\n{}\n{}\n{}",
                 loom_runner::USAGE,
+                loom_runner::READ_USAGE,
                 loom_runner::INSPECT_USAGE,
                 loom_runner::VERIFY_USAGE
             );
             Ok(())
         }
-        _ => Err("expected run, verify or inspect".into()),
+        _ => Err("expected run, read, verify or inspect".into()),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

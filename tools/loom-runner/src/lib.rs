@@ -3,17 +3,35 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 
 use loom_runtime::{
-    Backend, HostCatalog, HostPolicy, InputStream, Program, RunLimits, StreamOptions,
+    Backend, FileProgram, HostCatalog, HostPolicy, InputStream, Program, RunLimits, StreamOptions,
     MAX_PLAN_BYTES,
 };
 
 pub const USAGE: &str = "loom run PROGRAM.substrait [--input FILE|-] [--stream] [--chunk-bytes N] [--max-record-bytes N] [--max-input-bytes N] [--max-steps N] [--max-cells N] [--max-bytes N] [--max-scratch-bytes N] [--allow-capabilities CSV] [--allow-functions CSV]";
+pub const READ_USAGE: &str = "loom read FILE [run options except --input]  (loads FILE.substrait)";
 pub const INSPECT_USAGE: &str =
     "loom inspect PROGRAM.substrait [--allow-capabilities CSV] [--allow-functions CSV]";
 pub const VERIFY_USAGE: &str = "loom verify PROGRAM.substrait [--input FILE|-] [--stream] [--allow-capabilities CSV] [--allow-functions CSV]";
 
 pub fn run(args: Vec<String>) -> Result<(), String> {
     run_or_verify(args, false)
+}
+
+/// Discover one exact sibling. The plan never chooses a data path.
+pub fn read(mut args: Vec<String>) -> Result<(), String> {
+    let Some(path) = args.first() else {
+        return Err(READ_USAGE.into());
+    };
+    if matches!(path.as_str(), "-h" | "--help") {
+        println!("{READ_USAGE}");
+        return Ok(());
+    }
+    if path.is_empty() || path == "-" || path.starts_with("--") {
+        return Err(READ_USAGE.into());
+    }
+    let sibling = format!("{path}.substrait");
+    args.splice(0..0, [sibling, "--input".into()]);
+    run(args)
 }
 
 /// Verify the same L2S1 plan and binding shape without opening the input.
@@ -31,8 +49,7 @@ fn run_or_verify(args: Vec<String>, verify: bool) -> Result<(), String> {
         return Ok(());
     }
     let bytes = read_plan(path)?;
-    let program = Program::load(&bytes).map_err(|e| e.to_string())?;
-    run_l2core(program, &args[1..], verify)
+    run_plan(&bytes, &args[1..], verify)
 }
 
 fn host_policy(capabilities: Option<&str>, functions: Option<&str>) -> Result<HostPolicy, String> {
@@ -74,48 +91,82 @@ pub fn inspect(args: Vec<String>) -> Result<(), String> {
     }
     let policy = host_policy(capabilities, functions)?;
     let bytes = read_plan(path)?;
-    let program = Program::load(&bytes).map_err(|e| e.to_string())?;
-    policy
-        .authorize(&program)
-        .map_err(|e| format!("bind_input/policy_denied: {e}"))?;
-    let bounds = program.static_bounds();
-    // Shape-only binding for the anonymous CLI input. No file is opened
-    // or access granted by inspection. The run path repeats preflight.
-    let empty = HostCatalog::new()
-        .with_policy(policy)
-        .with_input(Vec::new());
-    let access = program.bind(&empty).ok().map(|bound| {
-        if bound.preflight(Backend::Jit).is_err() {
-            "unavailable"
-        } else if bound.supports_streaming(Backend::Jit) {
-            "sequential"
+    let pinned = FileProgram::parse(&bytes).map_err(|e| e.to_string())?;
+    let portable;
+    let (profile, hash, schema, requirements, fallibility, bounds, access) =
+        if let Some(file) = &pinned {
+            let access = match file.preflight(&policy) {
+                Ok(()) => "buffered",
+                Err(e) if e.code() == "backend_unavailable" => "unavailable",
+                Err(e) => return Err(e.to_string()),
+            };
+            (
+                file.profile(),
+                file.hash(),
+                file.schema(),
+                file.requirements(),
+                file.fallibility(),
+                file.static_bounds(),
+                Some(access),
+            )
         } else {
-            "buffered"
-        }
+            portable = Program::load(&bytes).map_err(|e| e.to_string())?;
+            let program = &portable;
+            policy
+                .authorize(program)
+                .map_err(|e| format!("bind_input/policy_denied: {e}"))?;
+
+            // Shape-only binding for the anonymous CLI input. No file is opened
+            // or access granted by inspection. The run path repeats preflight.
+            let empty = HostCatalog::new()
+                .with_policy(policy)
+                .with_input(Vec::new());
+            let access = program.bind(&empty).ok().map(|bound| {
+                if bound.preflight(Backend::Jit).is_err() {
+                    "unavailable"
+                } else if bound.supports_streaming(Backend::Jit) {
+                    "sequential"
+                } else {
+                    "buffered"
+                }
+            });
+            (
+                loom_runtime::builder::PRODUCER,
+                program.hash(),
+                program.schema(),
+                program.requirements(),
+                program.fallibility(),
+                program.static_bounds(),
+                access,
+            )
+        };
+    let mut report = serde_json::json!({
+        "anonymous_input_access": access,
+        "profile": profile,
+        "hash": hash.to_string(),
+        "columns": schema.names,
+        "requirements": requirements,
+        "fallibility": fallibility,
+        "static_bounds": {
+            "max_steps": bounds.max_steps,
+            "max_input_bytes": bounds.max_input_bytes,
+            "max_output_cells": bounds.max_output_cells,
+            "max_output_bytes": bounds.max_output_bytes,
+            "max_scratch_bytes": bounds.max_scratch_bytes,
+        },
     });
+    if let Some(file) = pinned {
+        report["file_binding"] =
+            serde_json::json!({"size":file.input_size(), "digest":file.input_digest()});
+    }
     println!(
         "{}",
-        serde_json::to_string_pretty(&serde_json::json!({
-            "anonymous_input_access": access,
-            "profile": "substrait-l2core/1",
-            "hash": program.hash().to_string(),
-            "columns": program.schema().names,
-            "requirements": program.requirements(),
-            "fallibility": program.fallibility(),
-            "static_bounds": {
-                "max_steps": bounds.max_steps,
-                "max_input_bytes": bounds.max_input_bytes,
-                "max_output_cells": bounds.max_output_cells,
-                "max_output_bytes": bounds.max_output_bytes,
-                "max_scratch_bytes": bounds.max_scratch_bytes,
-            },
-        }))
-        .map_err(|e| e.to_string())?
+        serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
     );
     Ok(())
 }
 
-fn run_l2core(program: Program, args: &[String], verify: bool) -> Result<(), String> {
+fn run_plan(bytes: &[u8], args: &[String], verify: bool) -> Result<(), String> {
     let mut input = None;
     let mut limits = RunLimits::default();
     let mut options = StreamOptions::default();
@@ -163,6 +214,26 @@ fn run_l2core(program: Program, args: &[String], verify: bool) -> Result<(), Str
         return Err("execute/unsupported_streaming: --stream requires --input FILE|-".into());
     }
 
+    if let Some(file) = FileProgram::parse(bytes).map_err(|e| e.to_string())? {
+        let path = input.ok_or("bind_input/missing_input: file-bound plans require --input")?;
+        if streaming {
+            return Err(
+                "execute/unsupported_streaming: file-bound plans require a verified buffer".into(),
+            );
+        }
+        file.preflight(&policy).map_err(|e| e.to_string())?;
+        if verify {
+            println!("Verified file plan {} and JIT binding shape. The input digest and budgets are checked at execution.", file.hash());
+            return Ok(());
+        }
+        file.check_limits(&limits).map_err(|e| e.to_string())?;
+        let data = read_input(path, file.input_size())?;
+        let rows = file
+            .run(data, &policy, &limits)
+            .map_err(|e| e.to_string())?;
+        return write_rows(&file.schema().names, rows);
+    }
+    let program = Program::load(bytes).map_err(|e| e.to_string())?;
     if verify {
         let mut catalog = HostCatalog::new().with_policy(policy);
         if input.is_some() {
@@ -212,7 +283,7 @@ fn run_l2core(program: Program, args: &[String], verify: bool) -> Result<(), Str
     }
     .with_policy(policy);
     let rows = program.run(&catalog, &limits).map_err(|e| e.to_string())?;
-    write_rows(&program, rows)
+    write_rows(&program.schema().names, rows)
 }
 
 fn run_stream(
@@ -233,14 +304,14 @@ fn run_stream(
         })
         .map_err(|e| e.to_string())?;
     let rows = rows.ok_or("windowless stream ended without a result")?;
-    write_rows(program, rows)
+    write_rows(&program.schema().names, rows)
 }
 
-fn write_rows(program: &Program, rows: Vec<Vec<loom_runtime::Cell>>) -> Result<(), String> {
+fn write_rows(columns: &[String], rows: Vec<Vec<loom_runtime::Cell>>) -> Result<(), String> {
     let mut output = io::stdout().lock();
     serde_json::to_writer(
         &mut output,
-        &serde_json::json!({"columns": program.schema().names, "rows": rows}),
+        &serde_json::json!({"columns": columns, "rows": rows}),
     )
     .map_err(|e| e.to_string())?;
     writeln!(output).map_err(|e| e.to_string())
