@@ -118,6 +118,36 @@ Rust unit tests, backend differential tests and integration suites exercise
 these mechanisms and their failure behavior. Native lowering, Arrow interop and
 format readers have their own runtime regression coverage.
 
+### Specialized JIT calls
+
+The runtime checks the same `HostPolicy` and five `RunLimits` dimensions for
+scalar batches and pinned decode windows. The unit of accounting is explicit.
+
+| Rust entry | Authorization and budget |
+| --- | --- |
+| [ScalarProgram](../crates/loom-runtime/src/scalar.rs) | `load_authorized` checks the normalized plan before lowering. `run_authorized` checks the current policy and limits before each non-null BIGINT batch. Charge a scan step plus the projection and its expression nodes per row, 8 input bytes, one cell, 8 output bytes and 24 scratch bytes per row. |
+| [DecodeProgram](../crates/loom-runtime/src/decode.rs) | `bind_authorized` analyzes both verified instruction sequences as a portable DecodeInput. It checks the whole scan before hashing or copying the supplied input. The kernel also verifies the original pinned envelope and digest. `read_authorized` checks the same whole-scan cost against the current limits on every window. Charge the pinned input length, one step and one cell per row, and 4 bytes each of output and staging per row. |
+
+`run` uses the stored scalar grant and default limits. `read` uses the grant and
+limits from binding. Hosts with changing permissions must use the authorized
+methods with current policy or replace the handle. DuckDB selects arithmetic
+and comparison for scalar calls and decode and arithmetic for pinned scans.
+Its pinned scan profile retains the 4,194,304-row format ceiling. DuckDB owns
+file access and SQL scheduling. These checks apply to the supplied buffers,
+without tracking cumulative work across independent calls or SQL statements.
+A failed window leaves its destination unchanged. Earlier successful windows
+remain visible.
+
+### Packed named input
+
+[Program::packed_named_catalog](../crates/loom-runtime/src/packed.rs) converts a
+host-supplied dotted name and packed bytes into a fresh host catalog. Binding
+matches the entire name, checks the schema and reauthorizes the added decoder.
+Required I32, I64, FP32 and FP64 values use little-endian order. Each Boolean
+is a 0 or 1 byte. Its checked conversion also requires comparison permission.
+Nullable and other field types have no packed layout. Native callers use the
+same mapping for support checks, preflight, buffered execution and streaming.
+
 ## Embed Loom
 
 The [runtime header](../crates/loom-ffi/include/loom.h) exposes the

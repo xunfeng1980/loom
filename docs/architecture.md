@@ -15,6 +15,7 @@ flowchart TD
     Python["Python / Spark"] --> FFI["loom-ffi · C ABI and Arrow"]
     FFI --> Runtime
     Duck["DuckDB"] --> FFI
+    Duck -->|scalar and pinned decode| Runtime
     Duck --> Adapter["loom-duckdb-plan · dialect and capabilities"]
     Adapter --> IR
     Host["MCP / Compute Node"] --> Policy["loom-host · grants and worker limits"]
@@ -36,7 +37,9 @@ and DuckDB as development dependencies.
   supply a lazy reader factory to `LocalFile::new`. The runtime checks access
   before requesting a reader and checks the bytes against the plan. The host
   decides which file to open. Input outside the host grants stays inaccessible.
-- **The runtime** selects the supported execution path. The JIT lowers checked
+- **The runtime** owns [packed NamedTable layouts and specialized execution
+  policy](runtime.md#specialized-jit-calls). The FFI converts host arguments
+  and publishes Arrow batches. The runtime selects the supported execution path. The JIT lowers checked
   operations. A runtime error never triggers SQL delegation.
 - **The gateways** use a shared Unix worker layer. MCP can expose pinned
   programs and the compute node can accept submitted programs. Each gateway
