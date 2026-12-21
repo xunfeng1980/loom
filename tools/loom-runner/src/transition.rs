@@ -7,7 +7,7 @@ use std::io::{self, BufRead, Read, Write};
 pub const TRANSITION_USAGE: &str = "loom-runtime transition PLAN --state '[0]' --allow-actions '[0,1]' --max-events N [--until-action ID] [--max-steps N] [--max-input-bytes N] [--max-cells N] [--max-bytes N] [--max-scratch-bytes N] [--allow-capabilities CSV] [--allow-functions CSV]\n  stdin: one integer array per line (4096 bytes including newline). stdout: state, action and args per accepted event.";
 const MAX_LINE: usize = 4096;
 
-fn words(input: &[u8]) -> Result<Vec<i64>, String> {
+pub(super) fn words(input: &[u8]) -> Result<Vec<i64>, String> {
     if input.len() > MAX_LINE {
         return Err(format!("integer array exceeds {MAX_LINE} bytes"));
     }

@@ -6,7 +6,7 @@ description = "Parser-free L2S1 execution host shared by the developer CLI and t
 
 [features]
 default = []
-jit = ["loom-runtime/jit"]
+jit = ["loom-runtime/jit", "dep:sha2", "dep:regex", "dep:unicode-normalization"]
 
 [[bin]]
 name = "loom-runtime"
@@ -14,6 +14,9 @@ path = "src/main.rs"
 required-features = ["jit"]
 
 [dependencies]
+sha2 = { version = "0.10", optional = true }
+regex = { version = "1", optional = true }
+unicode-normalization = { version = "0.1", optional = true }
 loom-runtime = { path = "../../crates/loom-runtime" }
 serde_json = { workspace = true, features = ["float_roundtrip"] }
 

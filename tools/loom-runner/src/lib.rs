@@ -8,18 +8,29 @@ use loom_runtime::{
 };
 
 #[cfg(feature = "jit")]
+mod qwen;
+#[cfg(feature = "jit")]
+mod tcp;
+#[cfg(feature = "jit")]
 mod transition;
+#[cfg(feature = "jit")]
+fn is_qwen(bytes: &[u8]) -> bool {
+    static PLAN: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    PLAN.get_or_init(loom_runtime::QwenProgram::encode)
+        .as_slice()
+        == bytes
+}
 #[cfg(feature = "jit")]
 pub use transition::{transition, TRANSITION_USAGE};
 
-pub const USAGE: &str = "loom run PROGRAM.substrait [--input FILE|-] [--stream] [--chunk-bytes N] [--max-record-bytes N] [--max-input-bytes N] [--max-steps N] [--max-cells N] [--max-bytes N] [--max-scratch-bytes N] [--allow-capabilities CSV] [--allow-functions CSV]";
+pub const USAGE: &str = "loom run PROGRAM.substrait [--input FILE|-] [--stream] [--chunk-bytes N] [--max-record-bytes N] [--max-input-bytes N] [--max-steps N] [--max-cells N] [--max-bytes N] [--max-scratch-bytes N] [--allow-capabilities CSV] [--allow-functions CSV]\n  Qwen JIT: --input TEXT [--model-dir DIR] [--max-new-tokens N] [--raw]\n  TCP JIT: --input FILE|- [--allow-actions JSON]";
 pub const READ_USAGE: &str = "loom read FILE [run options except --input]  (loads FILE.substrait)";
 pub const INSPECT_USAGE: &str =
     "loom inspect PROGRAM.substrait [--allow-capabilities CSV] [--allow-functions CSV]";
 pub const VERIFY_USAGE: &str = "loom verify PROGRAM.substrait [--input FILE|-] [--stream] [--allow-capabilities CSV] [--allow-functions CSV]";
 
 pub fn run(args: Vec<String>) -> Result<(), String> {
-    run_or_verify(args, false)
+    run_or_verify(args, false, false)
 }
 
 /// Discover one exact sibling. The plan never chooses a data path.
@@ -36,15 +47,15 @@ pub fn read(mut args: Vec<String>) -> Result<(), String> {
     }
     let sibling = format!("{path}.substrait");
     args.splice(0..0, [sibling, "--input".into()]);
-    run(args)
+    run_or_verify(args, false, true)
 }
 
 /// Verify the same L2S1 plan and binding shape without opening the input.
 pub fn verify(args: Vec<String>) -> Result<(), String> {
-    run_or_verify(args, true)
+    run_or_verify(args, true, false)
 }
 
-fn run_or_verify(args: Vec<String>, verify: bool) -> Result<(), String> {
+fn run_or_verify(args: Vec<String>, verify: bool, _adjacent: bool) -> Result<(), String> {
     let usage = if verify { VERIFY_USAGE } else { USAGE };
     let Some(path) = args.first() else {
         return Err(usage.into());
@@ -54,6 +65,10 @@ fn run_or_verify(args: Vec<String>, verify: bool) -> Result<(), String> {
         return Ok(());
     }
     let bytes = read_plan(path)?;
+    #[cfg(feature = "jit")]
+    if _adjacent && (is_qwen(&bytes) || bytes == tcp::PLAN) {
+        return Err("demo profiles require explicit loom run PLAN".into());
+    }
     run_plan(&bytes, &args[1..], verify)
 }
 
@@ -96,6 +111,11 @@ pub fn inspect(args: Vec<String>) -> Result<(), String> {
     }
     let policy = host_policy(capabilities, functions)?;
     let bytes = read_plan(path)?;
+    #[cfg(feature = "jit")]
+    if is_qwen(&bytes) {
+        println!("{}", qwen::inspect(&bytes, &policy)?);
+        return Ok(());
+    }
     let pinned = FileProgram::parse(&bytes).map_err(|e| e.to_string())?;
     let portable;
     let (profile, hash, schema, requirements, fallibility, bounds, access) =
@@ -173,7 +193,17 @@ pub fn inspect(args: Vec<String>) -> Result<(), String> {
 
 fn run_plan(bytes: &[u8], args: &[String], verify: bool) -> Result<(), String> {
     let mut input = None;
+    #[cfg(feature = "jit")]
+    let model = is_qwen(bytes);
+    #[cfg(feature = "jit")]
+    let mut actions = Vec::from([0, 1, 2, 3, 4, 5, 6, 7, 8]);
+    #[cfg(feature = "jit")]
+    let (mut dir, mut raw, mut count) = ("target/qwen35", false, 16usize);
     let mut limits = RunLimits::default();
+    #[cfg(feature = "jit")]
+    if model {
+        limits = qwen::limits();
+    }
     let mut options = StreamOptions::default();
     let mut capabilities = None;
     let mut functions = None;
@@ -185,6 +215,11 @@ fn run_plan(bytes: &[u8], args: &[String], verify: bool) -> Result<(), String> {
         if !seen.insert(flag) {
             return Err(format!("duplicate option {flag}"));
         }
+        #[cfg(feature = "jit")]
+        if model && flag == "--raw" {
+            raw = true;
+            continue;
+        }
         if flag == "--stream" {
             streaming = true;
             continue;
@@ -192,6 +227,14 @@ fn run_plan(bytes: &[u8], args: &[String], verify: bool) -> Result<(), String> {
         let value = args.next().ok_or(USAGE)?;
         match flag.as_str() {
             "--input" => input = Some(value),
+            #[cfg(feature = "jit")]
+            "--allow-actions" if bytes == tcp::PLAN => {
+                actions = transition::words(value.as_bytes())?
+            }
+            #[cfg(feature = "jit")]
+            "--model-dir" if model => dir = value,
+            #[cfg(feature = "jit")]
+            "--max-new-tokens" if model => count = value.parse().map_err(|_| USAGE)?,
             "--chunk-bytes" => {
                 stream_option = true;
                 options.chunk_bytes = value.parse().map_err(|_| USAGE)?;
@@ -213,6 +256,33 @@ fn run_plan(bytes: &[u8], args: &[String], verify: bool) -> Result<(), String> {
     let policy = host_policy(capabilities, functions)?;
     if stream_option && !streaming {
         return Err(USAGE.into());
+    }
+    #[cfg(feature = "jit")]
+    if model {
+        if streaming {
+            return Err("Qwen requires bounded prompt text".into());
+        }
+        let program = loom_runtime::QwenProgram::load_authorized(bytes, &policy)
+            .map_err(|e| e.to_string())?;
+        if verify {
+            println!(
+                "Verified Qwen3.5-0.8B graph and tensor grants. Weights are checked at execution."
+            );
+            return Ok(());
+        }
+        let text = input.ok_or("Qwen requires --input TEXT")?;
+        println!(
+            "{}",
+            qwen::run(program, std::path::Path::new(dir), text, raw, count, limits)?
+        );
+        return Ok(());
+    }
+    #[cfg(feature = "jit")]
+    if bytes == tcp::PLAN {
+        if streaming {
+            return Err("TCP replay requires buffered input".into());
+        }
+        return tcp::run(input.map(String::as_str), &policy, limits, &actions, verify);
     }
     options.max_input_bytes = u64::try_from(limits.max_input_bytes).map_err(|_| USAGE)?;
     if streaming && input.is_none() {

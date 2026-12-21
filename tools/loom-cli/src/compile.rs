@@ -6,7 +6,7 @@ use loom_runtime::{Program, MAX_PLAN_BYTES};
 use loom_sql::distribution::kaitai;
 
 pub const USAGE: &str =
-    "loom compile (QUERY.sql [--schema FORMAT.ksy] | FORMAT.ksy) [--ksy-import NAME=FILE.ksy]... -o PROGRAM.substrait\n  loom compile STAGES.sql --transition STATE,EVENT,... [--functions RULES.sql] -o PLAN.substrait";
+    "loom compile (QUERY.sql [--schema FORMAT.ksy] | FORMAT.ksy) [--ksy-import NAME=FILE.ksy]... -o PROGRAM.substrait\n  loom compile STAGES.sql --transition STATE,EVENT,... [--functions RULES.sql] -o PLAN.substrait\n  loom compile --qwen35 -o qwen.substrait (JIT build)";
 
 fn read(path: &str, limit: usize) -> Result<String, String> {
     let file = File::open(path).map_err(|e| format!("open {path}: {e}"))?;
@@ -32,6 +32,20 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     if matches!(path.as_str(), "-h" | "--help") {
         println!("{USAGE}");
         return Ok(());
+    }
+    #[cfg(feature = "jit")]
+    if path == "--qwen35" {
+        let args: Vec<_> = args.collect();
+        let [flag, output] = args.as_slice() else {
+            return Err(USAGE.into());
+        };
+        if !matches!(flag.as_str(), "-o" | "--output") {
+            return Err(USAGE.into());
+        }
+        let bytes = loom_runtime::QwenProgram::encode();
+        loom_runtime::QwenProgram::load_authorized(&bytes, &loom_runtime::HostPolicy::portable())
+            .map_err(|e| e.to_string())?;
+        return write(output, &bytes);
     }
     let mut output = None;
     let mut schema = None;
@@ -105,8 +119,12 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
         return Err(format!("plan exceeds {MAX_PLAN_BYTES} bytes"));
     }
     Program::load(&bytes).map_err(|e| e.to_string())?;
-    File::create_new(&output)
+    write(&output, &bytes)
+}
+
+fn write(output: &str, bytes: &[u8]) -> Result<(), String> {
+    File::create_new(output)
         .map_err(|e| format!("create {output}: {e}"))?
-        .write_all(&bytes)
+        .write_all(bytes)
         .map_err(|e| format!("write {output}: {e}"))
 }

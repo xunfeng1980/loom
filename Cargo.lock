@@ -3337,8 +3337,11 @@ name = "loom-runner"
 version = "0.1.0"
 dependencies = [
  "loom-runtime",
+ "regex",
  "serde",
  "serde_json",
+ "sha2",
+ "unicode-normalization",
 ]
 
 [[package]]
