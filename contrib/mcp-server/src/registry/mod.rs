@@ -1,6 +1,7 @@
 //! Runtime registration only narrows host grants. The MCP side never receives
 //! management tokens or constructs a URL from client arguments.
 mod admin;
+mod policy;
 
 use crate::{
     gateway::{self, Backend},
@@ -31,11 +32,28 @@ pub struct Config {
     /// Optional initial operation manifest. Repeat for additional operations.
     #[arg(long)]
     manifest: Vec<PathBuf>,
+    /// Host-approved order policy compiled with loom compile --transition.
+    #[arg(long, requires = "tenant_id")]
+    policy: Option<PathBuf>,
+    /// Trusted tenant for this single-agent stdio session.
+    #[arg(long, requires = "policy", value_parser = clap::value_parser!(i64).range(1..))]
+    tenant_id: Option<i64>,
 }
 
 pub async fn serve(config: Config) -> Result<(), Error> {
     let services = admin::load(&config.grants, config.admin_port)?;
-    let registry = Registry::default();
+    for grant in services.values() {
+        policy::check_scope(grant, config.policy.is_some())?;
+    }
+    let policy = match (config.policy, config.tenant_id) {
+        (Some(path), Some(tenant)) => Some(Arc::new(policy::Policy::start(path, tenant).await?)),
+        (None, None) => None,
+        _ => return Err("policy and tenant ID must be provided together".into()),
+    };
+    let registry = Registry {
+        policy,
+        ..Registry::default()
+    };
     for path in config.manifest {
         let manifest = Manifest::parse(&std::fs::read(path)?)?;
         let service = services
@@ -57,6 +75,7 @@ pub async fn serve(config: Config) -> Result<(), Error> {
 #[serde(deny_unknown_fields)]
 struct Grant {
     service: String,
+    tenant_id: Option<i64>,
     port: u16,
     collection: String,
     key: String,
@@ -145,6 +164,7 @@ struct Output {
 
 struct Operation {
     name: String,
+    tenant_id: Option<i64>,
     key: String,
     value: Value,
     api: LocalApi,
@@ -204,6 +224,7 @@ impl Manifest {
             .unwrap_or_else(|| grant.value.to_string());
         Ok(Operation {
             name: self.name,
+            tenant_id: grant.tenant_id,
             key: key.clone(),
             value: grant.value.clone(),
             api: LocalApi::new(grant.port, INVALID, "api_unavailable")
@@ -223,12 +244,15 @@ struct Invocation {
 }
 
 #[derive(Default, Clone)]
-struct Registry(Arc<RwLock<BTreeMap<String, Arc<Operation>>>>);
+struct Registry {
+    entries: Arc<RwLock<BTreeMap<String, Arc<Operation>>>>,
+    policy: Option<Arc<policy::Policy>>,
+}
 
 impl Registry {
     fn register(&self, grant: &Grant, manifest: Manifest) -> Result<(), &'static str> {
         let op = manifest.bind(grant)?;
-        let mut entries = self.0.write().unwrap();
+        let mut entries = self.entries.write().unwrap();
         if entries.contains_key(&op.name) {
             return Err("already_registered");
         }
@@ -242,15 +266,19 @@ impl Registry {
     fn unregister(&self, grant: &Grant, name: &str) -> bool {
         name.split_once('.')
             .is_some_and(|(ns, _)| ns == grant.service)
-            && self.0.write().unwrap().remove(name).is_some()
+            && self.entries.write().unwrap().remove(name).is_some()
     }
 
     // A remove followed by registration of the same name must invalidate old plans too.
     fn current(&self, op: &Arc<Operation>) -> Result<(), &'static str> {
-        match self.0.read().unwrap().get(&op.name) {
+        match self.entries.read().unwrap().get(&op.name) {
             Some(active) if Arc::ptr_eq(active, op) => Ok(()),
             _ => Err("operation_denied"),
         }
+    }
+
+    fn in_scope(&self, op: &Operation) -> bool {
+        op.tenant_id == self.policy.as_ref().map(|p| p.tenant)
     }
 }
 
@@ -261,9 +289,10 @@ impl Backend for Registry {
         "Verify and read a currently registered host-granted resource.";
 
     fn capabilities(&self) -> Value {
-        let entries = self.0.read().unwrap();
+        let entries = self.entries.read().unwrap();
         let plans: Vec<_> = entries
             .values()
+            .filter(|op| self.in_scope(op))
             .map(|op| {
                 let fields: Vec<_> = std::iter::once(&op.key).chain(op.fields.keys()).collect();
                 json!({"ir":{"op":op.name, (op.key.clone()):op.value}, "fields":fields})
@@ -273,8 +302,11 @@ impl Backend for Registry {
     }
 
     fn verify(&self, ir: Invocation) -> Result<Self::Plan, &'static str> {
-        let entries = self.0.read().unwrap();
-        let op = entries.get(&ir.op).ok_or("operation_denied")?;
+        let entries = self.entries.read().unwrap();
+        let op = entries
+            .get(&ir.op)
+            .filter(|op| self.in_scope(op))
+            .ok_or("operation_denied")?;
         if ir.args.len() != 1 || !ir.args.contains_key(&op.key) {
             return Err("invalid_ir");
         }
@@ -286,19 +318,40 @@ impl Backend for Registry {
 
     async fn execute(&self, op: Self::Plan) -> Result<Value, &'static str> {
         self.current(&op)?;
+        if let Some(policy) = &self.policy {
+            policy.dispatch(&op).await?;
+            // The administrator can replace this operation during the policy call.
+            self.current(&op)?;
+        }
         let mut reply: BTreeMap<String, Value> = op.api.get(&op.path).await?;
+        let mask = if let Some(policy) = &self.policy {
+            let current = self.current(&op);
+            let tenant = reply.get("tenant_id").and_then(Value::as_i64).unwrap_or(0);
+            let decision = policy.release(&op, tenant, current.is_ok()).await;
+            current?;
+            Some(decision?)
+        } else {
+            None
+        };
         self.current(&op)?;
         if reply.get(&op.key) != Some(&op.value) {
             return Err(INVALID);
         }
-        let mut data = json!({(op.key.clone()): op.value});
+        let mut data = serde_json::Map::new();
         for (key, field) in &op.fields {
+            if mask.is_some_and(|mask| !policy::permits(mask, key)) {
+                continue;
+            }
             let value = reply
                 .remove(key)
                 .filter(|v| field.accepts(v))
                 .ok_or(INVALID)?;
-            data[key] = value;
+            data.insert(key.clone(), value);
         }
+        if data.is_empty() {
+            return Err("policy_denied");
+        }
+        data.insert(op.key.clone(), op.value.clone());
         Ok(json!({"verified":true, "executed":true, "data":data}))
     }
 }
@@ -314,6 +367,32 @@ mod tests {
             "token":"ab".repeat(32)
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn order_policy_requires_scoped_and_releasable_grants() {
+        let mut g = grant();
+        assert!(policy::check_scope(&g, false).is_ok());
+        assert!(policy::check_scope(&g, true).is_err());
+        g.tenant_id = Some(7);
+        assert!(policy::check_scope(&g, false).is_err());
+        assert!(policy::check_scope(&g, true).is_err());
+        g.collection = "orders".into();
+        g.key = "order_id".into();
+        g.value = json!(1001);
+        g.fields = BTreeMap::from([("item_count".into(), Field::Uint)]);
+        assert!(policy::check_scope(&g, true).is_ok());
+        g.fields.insert("national_id".into(), Field::Uint);
+        assert!(policy::check_scope(&g, true).is_err());
+        g.fields.remove("national_id");
+        g.fields
+            .insert("status".into(), Field::Enum(vec!["secret".into()]));
+        assert!(policy::check_scope(&g, true).is_err());
+        g.fields.remove("status");
+        for id in [None, Some(0), Some(-1)] {
+            g.tenant_id = id;
+            assert!(policy::check_scope(&g, true).is_err());
+        }
     }
 
     #[test]
