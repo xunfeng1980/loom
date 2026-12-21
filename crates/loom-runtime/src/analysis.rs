@@ -16,6 +16,9 @@ use substrait_prost::{
     Expression, FunctionArgument, Rel,
 };
 
+#[path = "aggregate_policy.rs"]
+mod aggregate_policy;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Capability {
@@ -161,6 +164,7 @@ impl std::error::Error for PolicyDenial {}
 
 #[derive(Debug, Default, Clone)]
 pub struct HostPolicy {
+    aggregate: Option<std::sync::Arc<aggregate_policy::Grant>>,
     grants: BTreeSet<Capability>,
     functions: Option<BTreeSet<String>>,
     columns: Option<BTreeSet<String>>,
@@ -240,10 +244,45 @@ impl HostPolicy {
     }
 
     pub fn authorize(&self, program: &crate::Program) -> anyhow::Result<()> {
-        self.authorize_requirements(program.requirements(), &program.fallibility())
+        self.authorize_plan(
+            program.plan(),
+            program.requirements(),
+            &program.fallibility(),
+        )
     }
 
+    pub(crate) fn authorize_plan(
+        &self,
+        plan: &pb::Plan,
+        requirements: &Requirements,
+        fallibility: &Fallibility,
+    ) -> anyhow::Result<()> {
+        self.check_grants(requirements, fallibility)?;
+        if let Some(grant) = &self.aggregate {
+            grant.check(plan, requirements)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "jit")]
     pub(crate) fn authorize_requirements(
+        &self,
+        requirements: &Requirements,
+        fallibility: &Fallibility,
+    ) -> anyhow::Result<()> {
+        self.ensure_no_aggregate_policy()?;
+        self.check_grants(requirements, fallibility)
+    }
+
+    pub(crate) fn ensure_no_aggregate_policy(&self) -> anyhow::Result<()> {
+        ensure!(
+            self.aggregate.is_none(),
+            "aggregate policy requires an anonymous record plan"
+        );
+        Ok(())
+    }
+
+    fn check_grants(
         &self,
         requirements: &Requirements,
         fallibility: &Fallibility,

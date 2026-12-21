@@ -499,6 +499,17 @@ impl Program {
         matches!(self.source, Source::Anonymous)
     }
 
+    pub(crate) fn fixed_record(&self) -> Option<&record::Input> {
+        match (&self.source, self.decoder.as_ref()) {
+            (Source::Anonymous, Some(PhysicalDecoder::Record(input)))
+                if input.fixed_layout().is_some() =>
+            {
+                Some(input)
+            }
+            _ => None,
+        }
+    }
+
     pub fn load(bytes: &[u8]) -> Result<Self> {
         if bytes.is_empty() || bytes.len() > MAX_PLAN_BYTES {
             return Err(Error::load(
@@ -672,7 +683,11 @@ impl Program {
 
     pub(crate) fn authorize(&self, policy: &HostPolicy) -> Result<()> {
         policy
-            .authorize_requirements(&self.analysis.requirements, &self.analysis.fallibility)
+            .authorize_plan(
+                &self.plan,
+                &self.analysis.requirements,
+                &self.analysis.fallibility,
+            )
             .map_err(|e| Error::bind("policy_denied", e.to_string()))
     }
 
@@ -797,7 +812,7 @@ impl Program {
             .reads
             .clone_from(&self.analysis.requirements.reads);
         policy
-            .authorize_requirements(&analysis.requirements, &analysis.fallibility)
+            .authorize_plan(&plan, &analysis.requirements, &analysis.fallibility)
             .map_err(|e| Error::bind("policy_denied", e.to_string()))?;
         let stats = match self.source {
             Source::Values(stats) => stats,
@@ -1068,7 +1083,11 @@ impl BoundProgram<'_> {
         )?;
         self.preflight(Backend::Jit)?;
         self.policy
-            .authorize_requirements(&self.analysis.requirements, &self.analysis.fallibility)
+            .authorize_plan(
+                &self.plan,
+                &self.analysis.requirements,
+                &self.analysis.fallibility,
+            )
             .map_err(|error| Error::new(Stage::BindInput, "policy_denied", format!("{error:#}")))?;
         Ok(IndexedWindowSession {
             #[cfg(feature = "jit")]
@@ -1184,7 +1203,11 @@ impl BoundProgram<'_> {
         policy: &HostPolicy,
     ) -> Result<Execution> {
         policy
-            .authorize_requirements(&self.analysis.requirements, &self.analysis.fallibility)
+            .authorize_plan(
+                &self.plan,
+                &self.analysis.requirements,
+                &self.analysis.fallibility,
+            )
             .map_err(|error| Error::new(Stage::BindInput, "policy_denied", format!("{error:#}")))?;
         self.preflight(backend)?;
         if self.indexed.is_some() {
@@ -1247,7 +1270,11 @@ impl BoundProgram<'_> {
                 backend_unavailable("JIT streaming requires a regular record aggregate kernel")
             })?;
             self.policy
-                .authorize_requirements(&self.analysis.requirements, &self.analysis.fallibility)
+                .authorize_plan(
+                    &self.plan,
+                    &self.analysis.requirements,
+                    &self.analysis.fallibility,
+                )
                 .map_err(|error| {
                     Error::new(Stage::BindInput, "policy_denied", format!("{error:#}"))
                 })?;
@@ -1663,7 +1690,7 @@ fn check_envelope(plan: &Plan) -> Result<()> {
     Ok(())
 }
 
-fn root(plan: &Plan) -> Result<&RelRoot> {
+pub(crate) fn root(plan: &Plan) -> Result<&RelRoot> {
     let [relation] = plan.relations.as_slice() else {
         return Err(Error::validate(
             "invalid_root",

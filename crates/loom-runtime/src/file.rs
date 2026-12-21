@@ -172,6 +172,10 @@ impl FileProgram {
     }
 
     pub fn preflight(&self, policy: &HostPolicy) -> Result<()> {
+        // A gathered file can lower to a different anonymous byte layout.
+        policy
+            .ensure_no_aggregate_policy()
+            .map_err(|e| Error::bind("policy_denied", e.to_string()))?;
         let catalog = HostCatalog::new()
             .with_policy(policy.clone())
             .with_input(Vec::new());

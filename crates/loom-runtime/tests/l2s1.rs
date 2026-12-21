@@ -639,3 +639,156 @@ fn errors_and_budgets_have_stable_stage_and_code_golden_values() {
         .unwrap_err();
     assert_eq!((err.stage(), err.code()), (Stage::Execute, "execution"));
 }
+
+mod aggregate_policy {
+    use super::*;
+
+    fn sensor() -> RecordInput {
+        RecordInput {
+            row: ["private_id", "reading"]
+                .map(|name| RecordField {
+                    name: name.into(),
+                    kind: Kind::S4le as i32,
+                    ..Default::default()
+                })
+                .to_vec(),
+            ..record_layout()
+        }
+    }
+
+    fn load(plan: Plan) -> Program {
+        Program::load(&encoded(&plan)).unwrap()
+    }
+
+    fn reference() -> Program {
+        load(PlanBuilder::new().root(builder::record(&sensor()).unwrap(), names(&["a", "b"])))
+    }
+
+    fn policy() -> HostPolicy {
+        HostPolicy::portable()
+            .with_aggregate_policy(&reference(), &["reading"], &["count", "min"])
+            .unwrap()
+    }
+
+    fn minimum(mut producer: PlanBuilder, source: Rel, input: Expression) -> Program {
+        let measure = producer.measure("arithmetic", "min:i32", vec![input], integer32(true));
+        load(producer.root(
+            builder::aggregate(source, vec![], vec![measure]).unwrap(),
+            names(&["reading"]),
+        ))
+    }
+
+    #[test]
+    fn layout_and_grants_are_host_owned() {
+        let trusted = reference();
+        for (columns, functions) in [
+            (vec![], vec!["count"]),
+            (vec!["reading"], vec![]),
+            (vec!["a"], vec!["count"]),
+            (vec!["reading", "reading"], vec!["min"]),
+            (vec!["reading"], vec!["sum", "sum"]),
+            (vec!["reading"], vec!["add"]),
+        ] {
+            assert!(HostPolicy::portable()
+                .with_aggregate_policy(&trusted, &columns, &functions)
+                .is_err());
+        }
+        assert!(HostPolicy::portable()
+            .with_aggregate_policy(&load(simple_values()), &["n"], &["count"])
+            .is_err());
+        assert!(policy().authorize(&trusted).is_err()); // Raw rows.
+        let mut changed = sensor();
+        changed.row[1].kind = Kind::S4be as i32;
+        let forged = minimum(
+            PlanBuilder::new(),
+            builder::record(&changed).unwrap(),
+            field(1),
+        );
+        assert!(policy().authorize(&forged).is_err());
+    }
+
+    #[test]
+    fn alias_cast_arithmetic_and_case_follow_physical_field_indices() {
+        for source in [0, 1] {
+            let mut p = PlanBuilder::new();
+            let input = builder::record(&sensor()).unwrap();
+            let projected = project(input, vec![field(source)]).unwrap();
+            let add = p.function(
+                "arithmetic",
+                "add:i32_i32",
+                vec![field(0), int(1)],
+                integer32(false),
+            );
+            let projected = project(projected, vec![add]).unwrap();
+            let candidate = minimum(p, projected, field(0));
+            assert_eq!(policy().authorize(&candidate).is_ok(), source == 1);
+            let mut p = PlanBuilder::new();
+            let test = p.function(
+                "comparison",
+                "gte:any_any",
+                vec![field(source), int(20)],
+                boolean(),
+            );
+            let case = if_then(
+                vec![(test, cast(field(1), integer64()))],
+                literal(LiteralType::I64(0)),
+            );
+            let input = project(builder::record(&sensor()).unwrap(), vec![case]).unwrap();
+            let count = p.measure("aggregate_generic", "count:", vec![], integer64());
+            // Even a discarded projection is evaluated and could fail on private data.
+            let candidate = load(p.root(
+                builder::aggregate(input, vec![], vec![count]).unwrap(),
+                names(&["n"]),
+            ));
+            assert_eq!(policy().authorize(&candidate).is_ok(), source == 1);
+        }
+    }
+
+    #[test]
+    fn grouping_filters_measures_and_reauthorization() {
+        let read = builder::record(&sensor()).unwrap();
+        let mut p = PlanBuilder::new();
+        let test = p.function(
+            "comparison",
+            "gte:any_any",
+            vec![field(0), int(20)],
+            boolean(),
+        );
+        let candidate = minimum(p, filter(read.clone(), test), field(1));
+        let granted = HostCatalog::new().with_policy(policy()).with_input([]);
+        assert_eq!(
+            candidate.bind(&granted).err().unwrap().code(),
+            "policy_denied"
+        );
+        let open = HostCatalog::new().with_input([]);
+        let bound = candidate.bind(&open).unwrap();
+        assert_eq!(
+            bound
+                .run_authorized(Backend::Jit, &RunLimits::default(), &policy())
+                .unwrap_err()
+                .code(),
+            "policy_denied"
+        );
+        let mut p = PlanBuilder::new();
+        let count = p.measure("aggregate_generic", "count:", vec![], integer64());
+        let grouped = load(p.root(
+            builder::aggregate(read.clone(), vec![field(1)], vec![count]).unwrap(),
+            names(&["reading", "n"]),
+        ));
+        assert!(policy().authorize(&grouped).is_err());
+        let allowed = minimum(PlanBuilder::new(), read.clone(), field(1));
+        assert!(policy().authorize(&allowed).is_ok());
+        assert!(policy()
+            .with_functions(&["count:"])
+            .unwrap()
+            .authorize(&allowed)
+            .is_err());
+        let mut p = PlanBuilder::new();
+        let max = p.measure("arithmetic", "max:i32", vec![field(1)], integer32(true));
+        let blocked = load(p.root(
+            builder::aggregate(read, vec![], vec![max]).unwrap(),
+            names(&["min"]),
+        ));
+        assert!(policy().authorize(&blocked).is_err());
+    }
+}
