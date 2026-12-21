@@ -30,20 +30,54 @@ from the repository root to compare ten million rows with a strict SQL baseline.
 
 The [parser extension](../contrib/duckdb-ext/loom_udf_sql.cpp) recognizes
 `USING LOOM`. DuckDB parses the declaration and expression. The adapter accepts
-one named BIGINT argument, integer literals and up to 16 binary operations
-from `+`, `-`, `*`, `least` and `greatest`. Each operation must depend on the
-argument. The adapter builds one in-memory L2S1 projection for the shared
+1 to 16 named arguments of one type (`BIGINT`, `FLOAT` or `DOUBLE`). Numeric
+literals use that type. Each of up to 16 binary operations (`+`, `-`, `*`,
+`least` and `greatest`) must depend on at least one argument. The adapter builds one in-memory L2S1 projection for the shared
 authorized scalar JIT. There is no plan file, Python process or SQL fallback.
 
-- Inputs and results are BIGINT. A NULL argument yields NULL without running
+- The return type matches the arguments. A NULL in any position yields NULL without running
   the body, matching `loom_apply`. DuckDB's bare `greatest(0, NULL)` returns
   zero, so the differential test uses an explicit NULL guard. Overflow aborts
-  the query even if a later operation would clip the result.
+  the query even if a later operation would clip the result. Floating inputs and
+  intermediate results must be finite. File and service expressions retain
+  the single BIGINT interface.
 - This demo registers a scalar function in the current temporary catalog.
   Duplicate names, unsupported bodies and missing JIT support are errors.
   Rollback undoes registration. Close the connection to discard the definition.
   DuckDB 1.5.3 treats `DROP FUNCTION` as a macro drop. Replacing, dropping or
   persisting these scalar definitions is outside the demo.
+
+## Multiple inputs and a Qwen3.5 projection
+
+```sql
+CREATE FUNCTION affine(x FLOAT, w FLOAT, b FLOAT)
+AS x * w + b USING LOOM;
+
+SELECT affine(2, 1.5, 3);  -- 6.0
+```
+
+[Small attention example](../scripts/duckdb-attention.sql) uses an eight-input
+dot product, SQL softmax and weighted values. Run it after loading Loom.
+
+The [Qwen3.5 example](../scripts/duckdb-qwen35.sql) reads three BF16 slices
+from a pinned [Qwen3.5-0.8B checkpoint](https://huggingface.co/Qwen/Qwen3.5-0.8B/tree/2fc06364715b967f1860aea9cf38778875588b17).
+From the repository root with the JIT extension built, run
+
+```sh
+sh scripts/fetch-qwen35-slices.sh
+.tools/duckdb -no-init -unsigned -bail < scripts/duckdb-qwen35.sql
+```
+
+The download is 36 KiB. DuckDB checks SHA-256, decodes BF16, computes the
+inverse RMS and reduces products. Loom JIT scales token 0's 1024 embedding
+values and multiplies them by the first layer's `linear_attn.in_proj_a`
+weights. The result is 16 projection values. We use DOUBLE for the calculation
+and skip BF16 rounding between operations. The remaining attention and model
+layers and token generation are outside this example.
+
+For an independent check after fetching the slices, run
+`python3 scripts/duckdb-udf.py --jit --qwen35` with the test dependencies
+below. Python is only used for testing.
 
 ## Run a file expression
 

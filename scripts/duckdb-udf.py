@@ -4,6 +4,7 @@ import argparse
 from collections import defaultdict
 from importlib.util import find_spec
 import json
+import math
 import os
 from pathlib import Path
 import platform
@@ -186,7 +187,90 @@ def check_alias_differential():
     print("PASS loom_apply and loom_apply_jit execute identically through LOOM_L2S1_JIT")
 
 
+def check_qwen35_projection():
+    import struct
+
+    def tensor(name):
+        data = (ROOT / f"target/qwen35/{name}.bf16").read_bytes()
+        return [struct.unpack("<f", b"\0\0" + word)[0]
+                for (word,) in struct.iter_unpack("2s", data)]
+
+    sql = (ROOT / "scripts/duckdb-qwen35.sql").read_text()
+    rows, _ = query(sql.split("LOAD 'target/udf-jit/loom.duckdb_extension';", 1)[1])
+    assert rows[:2] == ["rms_scale,LOOM_L2S1_JIT", "qwen_product,LOOM_L2S1_JIT"] and len(rows) == 18, rows
+    x, w = tensor("embedding0"), tensor("in_proj_a")
+    gamma = tensor("norm")
+    assert len(x) == len(gamma) == 1024 and len(w) == 16 * len(x)
+    rms = math.sqrt(math.fsum(a*a for a in x) / len(x) + 1e-6)
+    x = [a / rms * (1 + g) for a, g in zip(x, gamma)]
+    errors = []
+    for i, row in enumerate(rows[2:]):
+        channel, actual = row.split(",")
+        assert int(channel) == i
+        expected = math.fsum(a * w[i * len(x) + j] for j, a in enumerate(x))
+        errors.append(abs(float(actual) - expected))
+    assert all(error <= 1e-14 for error in errors), errors
+    print("PASS Qwen3.5-0.8B in_proj_a, 16 outputs, max absolute error", max(errors))
+
+
+def check_numeric_definition(jit):
+    affine = "CREATE FUNCTION affine(x FLOAT, w FLOAT, b FLOAT) AS x*w+b USING LOOM;"
+    if not jit:
+        query(affine, "backend_unavailable")
+        return
+    signature = ", ".join(f"x{i} BIGINT" for i in range(16))
+    arguments = ", ".join(str(i) for i in range(16))
+    rows, _ = query(f"""
+        SET threads=4;
+        SET enable_external_access=false;
+        {affine}
+        CREATE FUNCTION score3(x BIGINT, w BIGINT, b BIGINT)
+            AS least(100, greatest(0,x*w+b)) USING LOOM;
+        CREATE FUNCTION inner2(a DOUBLE, b DOUBLE, c DOUBLE, d DOUBLE)
+            AS a*c+b*d USING LOOM;
+        CREATE FUNCTION edges16({signature}) AS x15-x0 USING LOOM;
+        SELECT edges16({arguments}), score3(3,3,7),
+               score3(9223372036854775807, 2, NULL) IS NULL,
+               affine(0.5,-3,2.5), inner2(0.25,-2.125,1.5,4);
+        CREATE TEMP TABLE vals AS
+            SELECT i, CASE WHEN i%11<>0 THEN i%201-100 END x,
+                   CASE WHEN i%7<>0 THEN i%9-4 END w,
+                   CASE WHEN i%13<>0 THEN i%17 END b
+            FROM range(500003) t(i);
+        SELECT count(*), count(*) FILTER (WHERE
+            score3(x,w,b) IS DISTINCT FROM CASE WHEN x*w+b IS NOT NULL
+                THEN least(100,greatest(0,x*w+b)) END OR
+            affine(x,w,b) IS DISTINCT FROM (x*w+b)::FLOAT OR
+            inner2(x,b,w,0.25) IS DISTINCT FROM (x*w+b*0.25)::DOUBLE)
+        FROM vals WHERE i%5<>0;
+    """)
+    assert rows == [f"{name},LOOM_L2S1_JIT" for name in
+                    ("affine", "score3", "inner2", "edges16")] + [
+                        "15,16,true,1.0,-8.125", "400002,0"], rows
+    query(f"CREATE FUNCTION bad({signature}, x16 BIGINT) AS x0 USING LOOM;", "USING LOOM")
+    query("CREATE FUNCTION bad(x BIGINT, X BIGINT) AS x USING LOOM;", "Parser Error")
+    query("CREATE FUNCTION prod2(x BIGINT, w BIGINT) AS x*w USING LOOM;\n"
+          "SELECT prod2(9223372036854775807,2);", "BIGINT overflow")
+    for dtype, large in [("FLOAT", "1e38"), ("DOUBLE", "1e308")]:
+        create = (f"CREATE FUNCTION clipped(x {dtype}, w {dtype}) "
+                  "AS least(1.25,greatest(0.25,x*w)) USING LOOM;\n")
+        rows, _ = query(create + "SELECT clipped(-1,2), clipped(0.25,2), clipped(1,2);")
+        assert rows[-1] == "0.25,0.5,1.25", rows
+        for value in ("'NaN'", "'Infinity'", large):
+            query(create + f"SELECT clipped({value}::{dtype},8);", "non-finite")
+    print("PASS 1..16 numeric arguments, 400002 filtered rows, NULLs, shape and overflow")
+
+    demo = (ROOT / "scripts/duckdb-attention.sql").read_text()
+    rows, _ = query(demo)
+    assert rows[:2] == ["dot4,LOOM_L2S1_JIT", "weighted_value,LOOM_L2S1_JIT"], rows
+    # Independent closed form for logits [2, 3] and scalar values [10, 20].
+    assert math.isclose(float(rows[2]), (10 + 20 * math.e) / (1 + math.e),
+                        rel_tol=1e-14), rows
+    print("PASS synthetic attention with SQL softmax and two JIT scalars")
+
+
 def check_sql_definition(jit):
+    check_numeric_definition(jit)
     create = f"CREATE FUNCTION score(x BIGINT) AS {SQL['clip']} USING LOOM;"
     if not jit:
         query(create, "backend_unavailable")
@@ -217,7 +301,7 @@ def check_sql_definition(jit):
     query(create + "\nSELECT score(9223372036854775807);", "BIGINT overflow")
     query("CREATE FUNCTION abs(x BIGINT) AS x USING LOOM;", "already exists")
     for signature, body in [
-        ("x INTEGER", "x+1"), ("x BIGINT, y BIGINT", "x+y"),
+        ("x INTEGER", "x+1"), ("x BIGINT, y DOUBLE", "x+y"),
         ("x BIGINT", "x/2"), ("x BIGINT", "x + y"),
         ("x BIGINT", "(SELECT 1)"), ("x BIGINT", "random()"),
         ("x BIGINT", "7"), ("x BIGINT", "x" + "+1"*17),
@@ -387,7 +471,10 @@ if __name__ == "__main__":
     parser.add_argument("--threads", type=int, default=1)
     parser.add_argument("--rounds", type=int, default=18)
     parser.add_argument("--json", type=Path)
+    parser.add_argument("--qwen35", action="store_true", help="also check the optional Qwen3.5-0.8B slices")
     args = parser.parse_args()
+    if args.qwen35 and not args.jit:
+        parser.error("--qwen35 requires --jit")
     if args.case and not args.bench:
         parser.error("--case requires --bench")
     if args.bench and not args.jit:
@@ -405,6 +492,8 @@ if __name__ == "__main__":
         generate_cases(fixtures)
         check_sql_definition(args.jit)
         if args.jit:
+            if args.qwen35:
+                check_qwen35_projection()
             check(args.bench, "loom_apply", fixtures)
             check(args.bench, "loom_apply_jit", fixtures)
             check_alias_differential()
