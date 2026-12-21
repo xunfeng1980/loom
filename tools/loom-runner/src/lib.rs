@@ -7,6 +7,7 @@ use loom_runtime::{
     MAX_PLAN_BYTES,
 };
 
+mod aggregate_policy;
 #[cfg(feature = "jit")]
 mod qwen;
 #[cfg(feature = "jit")]
@@ -23,11 +24,11 @@ fn is_qwen(bytes: &[u8]) -> bool {
 #[cfg(feature = "jit")]
 pub use transition::{transition, TRANSITION_USAGE};
 
-pub const USAGE: &str = "loom run PROGRAM.substrait [--input FILE|-] [--stream] [--chunk-bytes N] [--max-record-bytes N] [--max-input-bytes N] [--max-steps N] [--max-cells N] [--max-bytes N] [--max-scratch-bytes N] [--allow-capabilities CSV] [--allow-functions CSV]\n  Qwen JIT: --input TEXT [--model-dir DIR] [--max-new-tokens N] [--raw]\n  TCP JIT: --input FILE|- [--allow-actions JSON]";
+pub const USAGE: &str = "loom run PROGRAM.substrait [--input FILE|-] [--stream] [--chunk-bytes N] [--max-record-bytes N] [--max-input-bytes N] [--max-steps N] [--max-cells N] [--max-bytes N] [--max-scratch-bytes N] [--allow-capabilities CSV] [--allow-functions CSV] [--aggregate-policy FILE]\n  Qwen JIT: --input TEXT [--model-dir DIR] [--max-new-tokens N] [--raw]\n  TCP JIT: --input FILE|- [--allow-actions JSON]";
 pub const READ_USAGE: &str = "loom read FILE [run options except --input]  (loads FILE.substrait)";
 pub const INSPECT_USAGE: &str =
     "loom inspect PROGRAM.substrait [--allow-capabilities CSV] [--allow-functions CSV]";
-pub const VERIFY_USAGE: &str = "loom verify PROGRAM.substrait [--input FILE|-] [--stream] [--allow-capabilities CSV] [--allow-functions CSV]";
+pub const VERIFY_USAGE: &str = "loom verify PROGRAM.substrait [--input FILE|-] [--stream] [--allow-capabilities CSV] [--allow-functions CSV] [--aggregate-policy FILE]";
 
 pub fn run(args: Vec<String>) -> Result<(), String> {
     run_or_verify(args, false, false)
@@ -207,6 +208,7 @@ fn run_plan(bytes: &[u8], args: &[String], verify: bool) -> Result<(), String> {
     let mut options = StreamOptions::default();
     let mut capabilities = None;
     let mut functions = None;
+    let mut aggregate_policy = None;
     let mut streaming = false;
     let mut stream_option = false;
     let mut seen = HashSet::new();
@@ -248,6 +250,7 @@ fn run_plan(bytes: &[u8], args: &[String], verify: bool) -> Result<(), String> {
             "--max-cells" => limits.max_output_cells = value.parse().map_err(|_| USAGE)?,
             "--allow-capabilities" => capabilities = Some(value.as_str()),
             "--allow-functions" => functions = Some(value.as_str()),
+            "--aggregate-policy" => aggregate_policy = Some(value.as_str()),
             "--max-scratch-bytes" => limits.max_scratch_bytes = value.parse().map_err(|_| USAGE)?,
             "--max-bytes" => limits.max_output_bytes = value.parse().map_err(|_| USAGE)?,
             _ => return Err(USAGE.into()),
@@ -256,6 +259,10 @@ fn run_plan(bytes: &[u8], args: &[String], verify: bool) -> Result<(), String> {
     let policy = host_policy(capabilities, functions)?;
     if stream_option && !streaming {
         return Err(USAGE.into());
+    }
+    #[cfg(feature = "jit")]
+    if aggregate_policy.is_some() && (model || bytes == tcp::PLAN) {
+        return Err(aggregate_policy::UNSUPPORTED.into());
     }
     #[cfg(feature = "jit")]
     if model {
@@ -290,6 +297,9 @@ fn run_plan(bytes: &[u8], args: &[String], verify: bool) -> Result<(), String> {
     }
 
     if let Some(file) = FileProgram::parse(bytes).map_err(|e| e.to_string())? {
+        if aggregate_policy.is_some() {
+            return Err(aggregate_policy::UNSUPPORTED.into());
+        }
         let path = input.ok_or("bind_input/missing_input: file-bound plans require --input")?;
         if streaming {
             return Err(
@@ -309,6 +319,10 @@ fn run_plan(bytes: &[u8], args: &[String], verify: bool) -> Result<(), String> {
         return write_rows(&file.schema().names, rows);
     }
     let program = Program::load(bytes).map_err(|e| e.to_string())?;
+    let policy = match aggregate_policy {
+        Some(path) => aggregate_policy::load(path, policy)?,
+        None => policy,
+    };
     if verify {
         let mut catalog = HostCatalog::new().with_policy(policy);
         if input.is_some() {
@@ -422,6 +436,10 @@ fn open_input(path: &str) -> Result<InputReader, String> {
 }
 
 fn read_plan(path: &str) -> Result<Vec<u8>, String> {
+    read_bounded_file(path, MAX_PLAN_BYTES, "plan")
+}
+
+fn read_bounded_file(path: &str, max: usize, kind: &str) -> Result<Vec<u8>, String> {
     let file = File::open(path).map_err(|e| format!("open {path}: {e}"))?;
     if !file
         .metadata()
@@ -431,11 +449,11 @@ fn read_plan(path: &str) -> Result<Vec<u8>, String> {
         return Err("expected regular file".into());
     }
     let mut bytes = Vec::new();
-    file.take(MAX_PLAN_BYTES as u64 + 1)
+    file.take(max as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| format!("read {path}: {e}"))?;
-    if bytes.len() > MAX_PLAN_BYTES {
-        return Err(format!("plan exceeds {MAX_PLAN_BYTES} bytes"));
+    if bytes.len() > max {
+        return Err(format!("{kind} exceeds {max} bytes"));
     }
     Ok(bytes)
 }

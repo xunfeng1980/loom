@@ -18,7 +18,5 @@ sha2 = { version = "0.10", optional = true }
 regex = { version = "1", optional = true }
 unicode-normalization = { version = "0.1", optional = true }
 loom-runtime = { path = "../../crates/loom-runtime" }
-serde_json = { workspace = true, features = ["float_roundtrip"] }
-
-[dev-dependencies]
 serde.workspace = true
+serde_json = { workspace = true, features = ["float_roundtrip"] }
