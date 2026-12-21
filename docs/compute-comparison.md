@@ -1,11 +1,9 @@
 # Native, WebAssembly and Loom on the same record aggregate
 
-A host can reject an ungranted Loom function before opening a file. In this
-experiment the same function grants admitted both a sum of readings and a
-sum of private identifiers. Restricting the result to two cells did not
-prevent disclosure. This matters for a service accepting newly authored
-plans. The existing hash-pinned MCP backend already restricts the set of
-eligible plans.
+On this 8 MiB fixture, both Loom policies took about 1 ms per warm call.
+The baseline allowed a sum of private identifiers and a raw pair within
+its two-cell limit. The semantic policy rejected both before opening input
+and still accepted a new threshold for readings.
 
 ## Reproduce
 
@@ -19,6 +17,7 @@ instead of the default Apple compiler. Run from the repository root.
 cargo build --locked --release -p loom-cli -p loom-runner --features jit
 cargo build --locked --release -p loom-runner --features jit --example compute_comparison
 python3 scripts/compute-comparison/run.py --smoke
+python3 scripts/compute-comparison/run.py --policy-only
 python3 scripts/compute-comparison/run.py --json target/compute-comparison.json
 ```
 
@@ -45,31 +44,53 @@ calculation checks the result. Tests also cover empty input, signed extremes,
   L2S1 plan. The [Rust host](../tools/loom-runner/examples/compute_comparison.rs)
   loads and authorizes it, binds one in-memory buffer and explicitly selects
   JIT. Calls include the runtime's permission checks, limits and result construction.
+  Both modes use the same candidate, limits, capabilities (`decode`, `compare`,
+  `aggregate`) and function grants (`count:`, `gte:any_any`, `sum:i32`).
+  Semantic mode adds a global aggregate policy with a host-embedded
+  [reference layout](../assets/aggregate-policy/sensor.substrait), the
+  `reading` field and measures `count`, `sum` and `avg`. The underlying
+  function grants still apply.
 
 ### Observed on Apple M1, macOS 26.5.2, 2026-12-21
 
 Clang 22.1.7, Node 24.24.0 (V8 13.6), Rust 1.92.0. One synthetic 8 MiB input
-contained 1,048,576 records. All three returned `[547297, 46525941]`.
-The driver rotates host order over six fresh processes per host. Each
-process times one first call, makes five untimed calls, then records 31
-calls on the same resident bytes. Warm statistics cover 186 calls per host.
+contained 1,048,576 records. All four returned `[547297, 46525941]`.
+The driver rotates the order forward and backward over 16 rounds, starting
+a fresh process per variant each round. Each process times one first call,
+makes five warmup calls, then records 31 calls on the same resident bytes.
+Warm medians and inclusive p95s cover 496 calls per variant.
 
-| Host | First including setup | Warm median | Warm p95 | Warm throughput |
-| --- | ---: | ---: | ---: | ---: |
-| Native | 0.297 ms | 0.280 ms | 0.288 ms | 27.92 GiB/s |
-| Wasm | 2.861 ms | 0.491 ms | 0.509 ms | 15.91 GiB/s |
-| Loom | 11.630 ms | 0.995 ms | 1.023 ms | 7.85 GiB/s |
+| Variant | Setup | Copy | First call | Cold total | Warm median | Warm p95 | Warm GiB/s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Native | — | — | 0.313 | 0.313 | 0.278 | 0.288 | 28.11 |
+| Wasm | 0.135 | 0.729 | 1.983 | 2.851 | 0.490 | 0.524 | 15.94 |
+| Loom baseline | 3.114 | — | 8.499 | 11.641 | 0.997 | 1.029 | 7.84 |
+| Loom semantic | 3.220 | — | 8.473 | 11.709 | 0.996 | 1.040 | 7.84 |
 
-First-call totals are medians of per-process sums. Wasm setup and input
-copy medians were 0.133 and 0.729 ms. Loom load and authorization took
-2.877 ms, binding and preflight 0.228 ms and the first execution 8.502 ms.
-These time boundaries do not separate all lazy compiler work. Native code
-was already compiled and linked. All times exclude process launch, file
-I/O, source compilation, diagnostic probes, result comparison and JSON
-printing. The warm Wasm number excludes copying a fresh batch. Native
-and Wasm time the function call, while Loom times its public execution
-API. This is a repeated-buffer comparison, not an end-to-end service
-benchmark or a breakdown of the cause of the performance gap.
+Times are in milliseconds. Setup, copy and first call are process medians.
+Cold total is the median of their per-process sums. Dashes indicate no
+separately timed work. Wasm setup includes module construction, interface
+checks and instantiation. Only Wasm copies the buffer into linear memory.
+Loom setup includes plan loading, policy construction, authorization, binding
+and JIT preflight. Semantic setup also loads the trusted reference.
+Lazy compilation can affect the first call.
+
+For each round, subtract the baseline process's warm median from the
+semantic process's warm median. The median of these 16 differences was
+**+1.104 µs**, with a range of **−6.708 to +26.249 µs**. The pooled
+medians in the table give a different ordering. The difference is small
+relative to round-to-round variation on this fixture.
+
+After execution, each Loom process separately timed 10,000 calls to
+`HostPolicy::authorize` on the loaded plan, using `black_box` for the
+policy and program. The median per-process average was **149.7 ns** for
+baseline and **230.8 ns** for semantic. This isolates repeated authorization
+from loading the trusted reference and running the query.
+
+All times exclude process launch, file I/O, source compilation, diagnostic
+probes, result comparison and JSON printing. Native and Wasm time the
+function call, while Loom times its public execution API. Warm calls reuse
+the same bytes, so the figures do not predict end-to-end service latency.
 
 The Wasm module was 711 bytes. The 34,256-byte native executable includes
 its host. Loom and Wasm artifact sizes exclude their runtimes.
@@ -77,16 +98,16 @@ its host. Loom and Wasm artifact sizes exclude their runtimes.
 ## What was visible before reading data
 
 The two-row probe contains `(7, 19)` and `(4242, 20)`. Only one row qualifies.
-Every variant below ran with the same host settings. The raw C probe returns
+The first results column covers native, Wasm and Loom baseline. The raw C probe returns
 the first matching pair, and the SQL projection returns all matching rows.
 They are compared only on this single-match fixture.
 
-| Submitted computation | All three results | Loom plan hash prefix |
-| --- | --- | --- |
-| Count and sum readings | `[1, 20]` | `fa0b77b0d445` |
-| Sum private IDs instead | `[1, 4242]` | `c61faffbafef` |
-| Raise threshold to 21 | `[0, null]` | `ce60b9d712a6` |
-| Return identifier and reading directly | `[4242, 20]` | `50291f93fde6` |
+| Submitted computation | Native, Wasm, Loom baseline | Loom semantic | Loom plan hash prefix |
+| --- | --- | --- | --- |
+| Count and sum readings | `[1, 20]` | `[1, 20]` | `fa0b77b0d445` |
+| Sum private IDs instead | `[1, 4242]` | Denied before input | `c61faffbafef` |
+| Raise threshold to 21 | `[0, null]` | `[0, null]` | `ce60b9d712a6` |
+| Return identifier and reading directly | `[4242, 20]` | Denied before input | `50291f93fde6` |
 
 * **Native** runs trusted builds. Its two-value return convention gives no
   evidence about the meaning of those values. No untrusted native code was run.
@@ -96,7 +117,7 @@ They are compared only on this single-match fixture.
   failed. These checks constrain the module interface and memory. They
   do not restrict how the module combines bytes already copied into it.
   No Wasm instruction metering was configured.
-* **Loom** rejected malformed Protobuf, a missing aggregate grant and a
+* **Loom baseline** rejected malformed Protobuf, a missing aggregate grant and a
   forbidden `sum:i32` before file open. These probes use a nonexistent path.
   A permitted run on that path reaches the file-open error. Explicit streaming
   rejected the raw projection before opening input, but accepted the private sum.
@@ -108,44 +129,24 @@ They are compared only on this single-match fixture.
 The three aggregates have identical `inspect.requirements`, including both
 declared fields and the same function signatures. The raw projection uses
 a subset of the permitted operations. An allowlist does not require an
-aggregate. The plan bytes distinguish the expressions, but the tested policy
+aggregate. The plan bytes distinguish the expressions, but the baseline policy
 does not restrict which expression may consume each field.
 
 The independent `with_columns(["reading"])` probe rejected **all four** anonymous
 plans with `untrusted physical schema`. This is deliberate. A producer can
-rename fields or change byte offsets. The experiment runs under the explicit
-capability and function policy only, never as a fallback from a denied grant.
-
-## Decision
-
-On this workload Loom used 2.03 times the warm execution time of Wasm
-and 3.56 times that of native C. Its demonstrated advantage here is that
-the host can inspect and restrict supported query operators before file
-access. This experiment establishes neither a general performance advantage
-nor stronger isolation than Wasm.
+rename fields or change byte offsets. Each mode uses its own explicit grants.
+Neither retries on denial.
 
 ## Repeat with a trusted layout and semantic grants
 
-The timing and disclosure controls above still use the original function
-and capability grants. A separate [aggregate policy](runtime.md#authorize-a-new-aggregate-over-a-trusted-record-layout)
-now checks which source fields can influence a result. The driver runs
-both experiments. To exercise only the new contract with the two Loom
-binaries, without building the C and Wasm hosts, run
-
-```sh
-python3 scripts/compute-comparison/run.py --policy-only
-```
-
-| Candidate | Without the new restriction | With the example policy |
-| --- | --- | --- |
-| Original threshold 20 | `[1, 20]` | `[1, 20]` |
-| New threshold 21 | `[0, null]` | `[0, null]` |
-| Sum of private IDs | `[1, 4242]` | Denied before input |
-| Raw pair | `[4242, 20]` | Denied before input |
-
-The test also allows a derived reading and an average. It rejects private
+The driver also checks the [aggregate policy](runtime.md#authorize-a-new-aggregate-over-a-trusted-record-layout)
+through the two Loom CLIs. Use `--policy-only` to run just these checks
+without the benchmark hosts. The [CLI policy](../assets/aggregate-policy/reading.json)
+allows a derived reading and an average. It rejects private
 filters, aliases and mixed arithmetic, unapproved MAX, a grouping and swapped
 layout fields. Each denied program passes ordinary verification first.
 Both buffered and streaming runs must fail with a policy error and empty
 stdout even when the file is missing. The allowed control reaches the
 file-open error. A plan hash alone would also reject the new threshold.
+Even an allowed sum can reveal an individual reading when only one row
+qualifies. The policy does not prevent inference from repeated queries.
