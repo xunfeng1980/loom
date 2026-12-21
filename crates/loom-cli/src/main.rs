@@ -1,15 +1,12 @@
-use loom_ffi::plan::DuckDbPlan;
+use loom_duckdb_plan::{DuckDbPlan, LOOM_PLAN_MAX_BYTES};
 mod compile;
 use loom_runtime as execute;
-mod report;
 mod submit;
 
 use std::env;
 use std::fs;
 use std::io::Read;
 use std::path::Path;
-
-use loom_ir_core::sidecar::SidecarOverlay;
 
 fn main() {
     if let Err(err) = run() {
@@ -19,14 +16,11 @@ fn main() {
 }
 
 fn run() -> Result<(), String> {
-    let mut args = env::args().skip(1).peekable();
+    let mut args = env::args().skip(1);
     let command = args.next().ok_or_else(usage)?;
 
     match command.as_str() {
-        "verify" if !matches!(args.peek().map(String::as_str), Some("--plan" | "--policy")) => {
-            execute::verify(args.collect())
-        }
-        "verify" | "execute" => report::run(&command, args),
+        "verify" => execute::verify(args.collect()),
         "inspect" => execute::inspect(args.collect()),
         "compile" => compile::run(args),
         "run" => execute::run(args.collect()),
@@ -59,9 +53,7 @@ fn usage() -> String {
     s.push('\n');
     s.push_str("  ");
     s.push_str(execute::VERIFY_USAGE);
-    s.push_str("\n  ");
-    s.push_str(report::USAGE);
-    s.push_str("\n      Verify or execute the two-reading sensor report with a local monitor.\n");
+    s.push('\n');
     s.push_str("  loom sidecar generate <file.parquet|file.lance|dataset.lance> [--version N]\n");
     s.push_str("  loom sidecar generate <file.safetensors> [--tensor NAME] [--format indexed|fixed-width]\n");
     s.push_str("  loom verify-plan <plan.substrait> [--stage validate|capabilities|authorize|all] [--table NAME]... [--input FILE] [--root N]\n      Check the DuckDB relational adapter. Use loom verify for the L2S1 JIT.\n");
@@ -96,11 +88,11 @@ fn verify_plan(mut args: impl Iterator<Item = String>) -> Result<(), String> {
         return Err("expected a regular plan file".into());
     }
     let mut bytes = Vec::new();
-    file.take(loom_ffi::plan::LOOM_PLAN_MAX_BYTES as u64 + 1)
+    file.take(LOOM_PLAN_MAX_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| e.to_string())?;
     let root = root.unwrap_or(0);
-    let plan = loom_ffi::plan::validate_plan(&bytes, root)?;
+    let plan = loom_substrait_scan::validate_plan(&bytes, root)?;
     match stage.as_deref().unwrap_or("all") {
         "validate" => {
             if plan.has_opaque_extensions() {
@@ -198,7 +190,7 @@ fn sidecar_generate(path: &str, version: Option<u64>, tensor: Option<&str>) -> R
         if !root.join("_versions").is_dir() {
             return Err("expected a local Lance dataset".into());
         }
-        lance_index(root, version)?
+        loom_lance_layout::generate_index(root, version)?
     } else if safetensors && version.is_none() {
         loom_safetensors_layout::generate(root, tensor).map_err(|e| format!("{path}: {e}"))?
     } else {
@@ -210,7 +202,7 @@ fn sidecar_generate(path: &str, version: Option<u64>, tensor: Option<&str>) -> R
             match loom_lance_layout::generate(&file) {
                 Ok(overlay) => overlay,
                 Err(e) if e.contains("unsupported Lance trailer") => return Err(e),
-                Err(_) => lance_index(root, None)?,
+                Err(_) => loom_lance_layout::generate_index(root, None)?,
             }
         } else {
             match loom_parquet_ingress::generate_physical_sidecar(&file) {
@@ -228,42 +220,4 @@ fn sidecar_generate(path: &str, version: Option<u64>, tensor: Option<&str>) -> R
     fs::write(&out, plan).map_err(|e| format!("cannot write {out}: {e}"))?;
     println!("Generated bound Substrait plan: {out}");
     Ok(())
-}
-
-fn lance_index(root: &Path, version: Option<u64>) -> Result<SidecarOverlay, String> {
-    use loom_ir_core::indexed::Plan;
-    use loom_ir_core::sidecar::compute_chunk_hash;
-    use sha2::{Digest, Sha256};
-    let python = env::var_os("LOOM_PYTHON").unwrap_or_else(|| "python3".into());
-    let output = std::process::Command::new(python)
-        .args(["-I", "-c", loom_lance_layout::INDEX_PRODUCER])
-        .arg(root)
-        .arg(version.unwrap_or(0).to_string())
-        .output()
-        .map_err(|e| format!("Lance generation needs LOOM_PYTHON with pylance and pyarrow: {e}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "{} (check LOOM_PYTHON with pylance and pyarrow)",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
-    }
-    let (plan, hashes): (Plan, Vec<String>) =
-        serde_json::from_slice(&output.stdout).map_err(|e| e.to_string())?;
-    if hashes.len() != plan.sources.len() || version.is_some() && version != plan.version {
-        return Err("invalid snapshot metadata".into());
-    }
-    let mut inputs = Vec::new();
-    for (name, hash) in plan.sources.iter().zip(hashes) {
-        let path = if name.is_empty() {
-            root.to_owned()
-        } else {
-            root.join(name)
-        };
-        let bytes = fs::read(path).map_err(|e| e.to_string())?;
-        if format!("{:x}", Sha256::digest(&bytes)) != hash {
-            return Err("source changed while generating sidecar".into());
-        }
-        inputs.push((bytes.len() as u64, compute_chunk_hash(&bytes)));
-    }
-    plan.overlay(inputs)
 }

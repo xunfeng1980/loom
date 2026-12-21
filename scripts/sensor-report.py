@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import os
 import struct
 import subprocess
 import tempfile
@@ -10,8 +11,6 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-CLI = ROOT / "target/release/loom"
-GENERATOR = ROOT / "target/release/examples/detect"
 EXAMPLE = ROOT / "assets/sensor-report"
 PROGRAM = (EXAMPLE / "detect.plan").read_bytes()
 SENTINEL = b"PRIVATE-DO-NOT-SEND".ljust(24, b"!")
@@ -30,7 +29,9 @@ class Monitor(BaseHTTPRequestHandler):
         pass
 
 
-def cases(work, server):
+def cases(work, server, bin_dir):
+    cli = bin_dir / "loom-sensor"
+    generator = bin_dir / "examples/detect"
     agent, host = work / "agent", work / "host"
     agent.mkdir()
     host.mkdir()
@@ -67,7 +68,7 @@ def cases(work, server):
             destination.write_bytes(program)
         else:
             subprocess.run(
-                [GENERATOR, variant, destination],
+                [generator, variant, destination],
                 stdout=subprocess.DEVNULL,
                 check=True,
             )
@@ -80,9 +81,10 @@ def cases(work, server):
             data = data[:5]
 
         def invoke(action, reason):
-            command = [CLI, action, "--plan", task, "--policy", policy]
+            command = [cli, action, "--plan", task, "--policy", policy]
             proc = subprocess.run(
                 command,
+                check=False,
                 capture_output=True,
                 timeout=12,
                 cwd=work,
@@ -219,6 +221,7 @@ def cases(work, server):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--debug", action="store_true", help="use the debug build")
     parser.add_argument("--json", type=Path, help="save the audit and received bodies")
     args = parser.parse_args()
     if not __debug__:
@@ -227,9 +230,11 @@ def main():
         [
             "cargo",
             "build",
-            "--release",
+            *([] if args.debug else ["--release"]),
             "--locked",
             "-p",
+            "loom-sensor",
+            "--bin",
             "loom-sensor",
             "--example",
             "detect",
@@ -237,6 +242,8 @@ def main():
         cwd=ROOT,
         check=True,
     )
+    target = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")).resolve()
+    bin_dir = target / ("debug" if args.debug else "release")
     with (
         tempfile.TemporaryDirectory() as tmp,
         HTTPServer(("127.0.0.1", 0), Monitor) as server,
@@ -245,7 +252,7 @@ def main():
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            results = cases(Path(tmp), server)
+            results = cases(Path(tmp), server, bin_dir)
         finally:
             server.shutdown()
             thread.join()

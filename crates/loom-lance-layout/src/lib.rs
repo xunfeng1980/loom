@@ -6,8 +6,10 @@ use loom_ir_core::{
 };
 use prost::Message;
 
-/// Embedded in the offline CLI. No Python code is loaded by the extension.
-pub const INDEX_PRODUCER: &str = include_str!("indexed.py");
+#[cfg(feature = "generator")]
+mod generator;
+#[cfg(feature = "generator")]
+pub use generator::generate_index;
 
 // Subset of lance-file's file.proto, file2.proto and encodings_v2_1.proto.
 // Encoding descriptors are matched in full so an unknown encoding cannot be

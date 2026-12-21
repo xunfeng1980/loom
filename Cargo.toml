@@ -7,7 +7,7 @@ members = [
     "crates/loom-cli",
     "crates/loom-runtime",
     "crates/loom-mcp",
-    "crates/loom-sensor",
+    "examples/sensor",
     "crates/loom-source-ingress",
     "crates/loom-lance-ingress",
     "crates/loom-lance-layout",

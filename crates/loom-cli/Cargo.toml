@@ -15,17 +15,15 @@ jit = ["substrait-l2core/jit"]
 loom-runtime = { path = "../loom-runtime" }
 loom-sql = { path = "../../contrib/sql-ext", features = ["frontend"] }
 substrait-l2core = { path = "../substrait-l2core" }
-loom-sensor = { path = "../loom-sensor" }
-loom-ffi = { path = "../loom-ffi", default-features = false }
+loom-duckdb-plan = { path = "../../contrib/duckdb-ext/plan" }
+loom-substrait-scan = { path = "../loom-substrait-scan" }
 loom-ir-core = { path = "../loom-ir-core" }
 loom-parquet-ingress = { path = "../loom-parquet-ingress" }
-loom-lance-layout = { path = "../loom-lance-layout" }
+loom-lance-layout = { path = "../loom-lance-layout", features = ["generator"] }
 loom-safetensors-layout = { path = "../loom-safetensors-layout" }
 reqwest = { version = "0.12.28", default-features = false, features = ["blocking", "rustls-tls-native-roots"] }
-serde = { workspace = true }
-serde_json = { workspace = true }
-sha2 = "0.10.9"
-tempfile = { workspace = true }
+serde_json.workspace = true
 
-[target.'cfg(unix)'.dependencies]
-libc = "0.2"
+[dev-dependencies]
+serde.workspace = true
+tempfile.workspace = true
