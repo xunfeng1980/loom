@@ -8,10 +8,16 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 
 
-class LoopbackTest(unittest.TestCase):
+class LiveCases:
+    plan = None
+
     def session(self, message, probe=False):
+        command = [sys.executable, str(HERE / "server.py"), "--port", "0"]
+        if self.plan:
+            command[1:1] = ["-S"]
+            command.extend(["--plan", self.plan])
         with subprocess.Popen(
-            [sys.executable, str(HERE / "server.py"), "--port", "0"],
+            command,
             stdout=subprocess.PIPE, text=True,
         ) as server:
             try:
@@ -38,17 +44,6 @@ class LoopbackTest(unittest.TestCase):
                 if server.poll() is None:
                     server.kill()
 
-    def test_rule_backends(self):
-        import duckdb
-
-        with duckdb.connect(config={"allow_unsigned_extensions": "true"}) as db:
-            db.load_extension(str(HERE.parents[1] / "target/udf-jit/loom.duckdb_extension"))
-            rules = db.extract_statements((HERE / "rules.sql").read_text())
-            self.assertEqual(len(rules), 11)
-            for statement in rules:
-                name, backend = db.execute(statement).fetchone()
-                self.assertEqual(backend, "LOOM_L2S1_JIT", name)
-
     def test_echo(self):
         self.assertEqual(self.session("Hello Loom"), [
             "SYN SYN_RCVD 101 501", "OPEN ESTABLISHED 101 501",
@@ -66,6 +61,19 @@ class LoopbackTest(unittest.TestCase):
 
     def test_max_payload(self):
         self.assertEqual(self.session("x" * 1024)[-1], "CLOSE CLOSED 1126 1526")
+
+
+class LoopbackTest(LiveCases, unittest.TestCase):
+    def test_rule_backends(self):
+        import duckdb
+
+        with duckdb.connect(config={"allow_unsigned_extensions": "true"}) as db:
+            db.load_extension(str(HERE.parents[1] / "target/udf-jit/loom.duckdb_extension"))
+            rules = db.extract_statements((HERE / "rules.sql").read_text())
+            self.assertEqual(len(rules), 11)
+            for statement in rules:
+                name, backend = db.execute(statement).fetchone()
+                self.assertEqual(backend, "LOOM_L2S1_JIT", name)
 
 
 if __name__ == "__main__":

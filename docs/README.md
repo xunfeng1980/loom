@@ -15,6 +15,7 @@ See [workspace boundaries](architecture.md) for library and host responsibilitie
 
 ## Run computations
 
+- [Run a bounded state machine](transitions.md) with explicit action grants and a standalone TCP example.
 - [Run or stream a precompiled plan](program-distribution.md#standalone-runtime) with the parser-free runtime.
 - [Submit a plan to a loopback dataset](compute-node.md) with a host-controlled worker.
 

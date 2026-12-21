@@ -74,6 +74,8 @@ general wraparound ordering. The state machine itself runs in DuckDB SQL.
 
 ## Live loopback with a Python client
 
+The [standalone variant](transitions.md#run-the-tcp-example) compiles these rules into one L2S1 plan and runs without DuckDB. The commands below use DuckDB for orchestration.
+
 Build the JIT extension as above. Start the [server](../scripts/tcp/server.py)
 from the repository root with DuckDB 1.5.3 and the [client](../scripts/tcp/client.py)
 in another terminal. The client uses only the Python standard library.
