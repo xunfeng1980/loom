@@ -4840,6 +4840,7 @@ dependencies = [
  "blake3",
  "loom-ir-core",
  "loom-jit",
+ "loom-source-ingress",
  "loom-substrait-scan",
  "prost",
  "prost-types",

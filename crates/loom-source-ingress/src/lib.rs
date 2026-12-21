@@ -635,3 +635,21 @@ impl SourceIngressReport {
         }
     }
 }
+
+/// A deferred regular-file reader for a host-owned catalog grant. This never
+/// resolves a URI from a plan. Each call inspects the opened descriptor.
+pub fn regular_file(
+    path: impl Into<std::path::PathBuf>,
+) -> impl Fn() -> std::io::Result<Box<dyn std::io::Read>> + Send + Sync + 'static {
+    let path = path.into();
+    move || {
+        let file = std::fs::File::open(&path)?;
+        if !file.metadata()?.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "expected a regular file",
+            ));
+        }
+        Ok(Box::new(file))
+    }
+}

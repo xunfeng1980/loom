@@ -16,7 +16,10 @@ use prost::Message;
 use std::sync::Arc;
 #[cfg(feature = "jit")]
 use std::sync::OnceLock;
-use std::{collections::BTreeMap, fs::File, io::Read, path::PathBuf};
+use std::{
+    collections::BTreeMap,
+    io::{self, Read},
+};
 use substrait_prost::{
     plan_rel,
     r#type::Kind,
@@ -305,32 +308,41 @@ impl PhysicalInput {
     }
 }
 
-#[derive(Clone, Debug)]
+/// A host grant bound to content, not a path supplied by the producer.
+/// The host opens the source only after policy, JIT and budget checks.
+#[derive(Clone)]
 pub struct LocalFile {
-    path: PathBuf,
+    open: Arc<dyn Fn() -> io::Result<Box<dyn Read>> + Send + Sync>,
     len: u64,
     digest: blake3::Hash,
     input: PhysicalInput,
 }
 
+impl std::fmt::Debug for LocalFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LocalFile")
+            .field("len", &self.len)
+            .field("digest", &self.digest)
+            .finish_non_exhaustive()
+    }
+}
+
 impl LocalFile {
+    /// Supply a fresh, host-authorized reader on every call. A filesystem
+    /// host must reject non-regular sources with InvalidInput.
     pub fn new(
-        path: impl Into<PathBuf>,
+        open: impl Fn() -> io::Result<Box<dyn Read>> + Send + Sync + 'static,
         len: u64,
         digest: blake3::Hash,
         mut input: PhysicalInput,
     ) -> Self {
         input.bytes.clear();
         Self {
-            path: path.into(),
+            open: Arc::new(open),
             len,
             digest,
             input,
         }
-    }
-
-    pub fn path(&self) -> &std::path::Path {
-        &self.path
     }
 
     pub const fn len(&self) -> u64 {
@@ -351,30 +363,16 @@ impl LocalFile {
                 "authorized local file exceeds the input byte budget",
             ));
         }
-        let file = File::open(&self.path).map_err(|error| {
+        let file = (self.open)().map_err(|error| {
+            let code = match error.kind() {
+                io::ErrorKind::InvalidInput => "local_file_not_regular",
+                _ => "local_file_open",
+            };
             Error::bind(
-                "local_file_open",
+                code,
                 format!("unable to open authorized local file: {error}"),
             )
         })?;
-        let metadata = file.metadata().map_err(|error| {
-            Error::bind(
-                "local_file_metadata",
-                format!("unable to inspect authorized local file: {error}"),
-            )
-        })?;
-        if !metadata.is_file() {
-            return Err(Error::bind(
-                "local_file_not_regular",
-                "authorized local path is not a regular file",
-            ));
-        }
-        if metadata.len() != self.len {
-            return Err(Error::bind(
-                "local_file_length",
-                "authorized local file length changed",
-            ));
-        }
         let mut bytes = Vec::with_capacity(self.len as usize);
         let mut take = file.take(self.len.saturating_add(1));
         take.read_to_end(&mut bytes).map_err(|error| {

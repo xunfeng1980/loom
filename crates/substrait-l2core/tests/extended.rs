@@ -997,7 +997,12 @@ fn uri(path: &Path) -> String {
 }
 
 fn grant(path: &Path, data: &[u8]) -> LocalFile {
-    LocalFile::new(path, data.len() as u64, blake3::hash(data), physical(data))
+    LocalFile::new(
+        loom_source_ingress::regular_file(path),
+        data.len() as u64,
+        blake3::hash(data),
+        physical(data),
+    )
 }
 
 #[cfg(feature = "jit")]
@@ -1060,7 +1065,12 @@ fn local_file_binding_defers_io_and_checks_regular_file_length_and_digest() {
     );
     let wrong_length = HostCatalog::new().with_local_file(
         &uri,
-        LocalFile::new(&path, 4, blake3::hash(&data), physical(&data)),
+        LocalFile::new(
+            loom_source_ingress::regular_file(&path),
+            4,
+            blake3::hash(&data),
+            physical(&data),
+        ),
     );
     assert_eq!(
         program
@@ -1076,7 +1086,12 @@ fn local_file_binding_defers_io_and_checks_regular_file_length_and_digest() {
     let directory_program = load(&local_plan(&directory_uri));
     let catalog = HostCatalog::new().with_local_file(
         &directory_uri,
-        LocalFile::new(&directory, 0, blake3::hash(&[]), physical(&[])),
+        LocalFile::new(
+            loom_source_ingress::regular_file(&directory),
+            0,
+            blake3::hash(&[]),
+            physical(&[]),
+        ),
     );
     assert_eq!(
         directory_program
@@ -1217,5 +1232,37 @@ fn streaming_and_unsupported_relation_boundaries_are_explicit() {
             Program::load(&plan.encode_to_vec()).err().unwrap().code(),
             "unsupported_relation"
         );
+    }
+}
+
+#[test]
+#[cfg(feature = "jit")]
+fn host_reader_is_lazy_and_reopened_per_run() {
+    use std::sync::Arc;
+    let reads = Arc::new(AtomicU64::new(0));
+    let counter = reads.clone();
+    let bytes = 27_i32.to_le_bytes();
+    let grant = LocalFile::new(
+        move || {
+            counter.fetch_add(1, Ordering::Relaxed);
+            Ok(Box::new(std::io::Cursor::new(bytes)))
+        },
+        4,
+        blake3::hash(&bytes),
+        physical(&bytes),
+    );
+    let uri = "file:///opaque/grant";
+    let program = load(&local_plan(uri));
+    let catalog = HostCatalog::new().with_local_file(uri, grant);
+    let bound = program.bind(&catalog).unwrap();
+    let short = RunLimits {
+        max_input_bytes: 3,
+        ..RunLimits::default()
+    };
+    assert!(bound.run(&short).is_err());
+    assert_eq!(reads.load(Ordering::Relaxed), 0);
+    for n in 1..=2 {
+        assert_eq!(bound.run(&RunLimits::default()).unwrap(), [[Cell::Int(27)]]);
+        assert_eq!(reads.load(Ordering::Relaxed), n);
     }
 }
