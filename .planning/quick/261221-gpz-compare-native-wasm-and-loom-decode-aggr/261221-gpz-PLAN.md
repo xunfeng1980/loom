@@ -37,15 +37,15 @@ must_haves:
 <tasks>
 <task type="auto">
   <name>1. Establish equivalent workloads</name>
-  <files>scripts/compute-comparison/run.py, scripts/compute-comparison/kernel.c, scripts/compute-comparison/record.ksy, scripts/compute-comparison/query.sql</files>
-  <action>Generate deterministic little-endian signed i32 pairs (private_id, reading). Compute an independent count and wide sum for reading ≥ 20. Compile identical C for native and Wasm, and SQL plus KSY to L2S1. Exercise negatives, 19, 20 and wide sums. Define empty-result semantics explicitly.</action>
+  <files>scripts/compute-comparison/run.py, scripts/compute-comparison/kernel.c, scripts/compute-comparison/native.c, scripts/compute-comparison/wasm.cjs</files>
+  <action>Generate deterministic little-endian signed i32 pairs (private_id, reading). Compute an independent count and wide sum for reading ≥ 20. Compile identical C for native and Wasm and run via C and Node hosts. Exercise negatives, 19, 20 and wide sums. Define empty-result semantics explicitly.</action>
   <verify><automated>python3 scripts/compute-comparison/run.py --smoke</automated></verify>
-  <done>Both C builds match the oracle and the Loom plan compiles from source.</done>
+  <done>Both C builds match the oracle.</done>
 </task>
 <task type="auto">
   <name>2. Measure the three execution paths</name>
-  <files>tools/loom-runner/examples/compute_comparison.rs, scripts/compute-comparison/run.py, scripts/compute-comparison/native.c, scripts/compute-comparison/wasm.cjs</files>
-  <action>Use the existing Loom runtime with explicit JIT and host-owned grants. Time validation, setup, first execution and repeated runs where separable. Record timing boundaries, copies and any combined stages. Check every result against the oracle. Capture raw samples, sizes, warmups, versions and build flags.</action>
+  <files>tools/loom-runner/examples/compute_comparison.rs, scripts/compute-comparison/run.py, scripts/compute-comparison/record.ksy, scripts/compute-comparison/query.sql</files>
+  <action>Compile matching SQL plus KSY to L2S1. Use the existing Loom runtime with explicit JIT and host-owned grants. Time validation, setup, first execution and repeated runs where separable. Record timing boundaries, copies and any combined stages. Check every result against the oracle. Capture raw samples, sizes, warmups, versions and build flags.</action>
   <verify><automated>python3 scripts/compute-comparison/run.py</automated></verify>
   <done>One command reproduces three checked results and timing distributions.</done>
 </task>
