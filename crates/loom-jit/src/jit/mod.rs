@@ -8,6 +8,8 @@ mod indexed;
 mod record;
 mod sort;
 mod stream;
+mod tensor;
+pub use tensor::TensorKernel;
 mod variable;
 pub use decode::DecodeKernel;
 pub(crate) use engine::preflight_fixed_sum;
@@ -47,6 +49,7 @@ impl std::fmt::Display for Unsupported {
 impl std::error::Error for Unsupported {}
 
 enum Source<'a> {
+    Tensor(&'a [*const (); 7]),
     Bytes(&'a [u8]),
     Words(&'a [u8]),
     Values(Vec<i64>),

@@ -142,11 +142,12 @@ lowered program's policy requirements.
 ### Specialized JIT calls
 
 The runtime checks the same `HostPolicy` and five `RunLimits` dimensions for
-scalar batches and pinned decode windows. The unit of accounting is explicit.
+scalar batches, tensor projections and pinned decode windows. The unit of accounting is explicit.
 
 | Rust entry | Authorization and budget |
 | --- | --- |
 | [ScalarProgram](../crates/loom-runtime/src/scalar.rs) | `load_authorized` checks the normalized plan before lowering. `run_authorized` checks the current policy and limits before each non-null batch of 1–16 homogeneous BIGINT, FLOAT or DOUBLE arguments. Charge a scan step plus the projection and its expression nodes per row, 8 input bytes per argument per row, one cell, 8 output bytes and 24 scratch bytes per row. |
+| [TensorProgram](../crates/loom-runtime/src/tensor.rs) | The dedicated loader accepts only canonical L2S1 projections over the named `tensor(x,y)` input using `extension:loom:functions_tensor_v1`. Each call rechecks arithmetic, exact function and column grants, fallibility, [shape and work limits](../crates/loom-ir/src/tensor.rs), input/output bytes, output cells and staging plus 128 temporary doubles. |
 | [DecodeProgram](../crates/loom-runtime/src/decode.rs) | `bind_authorized` analyzes both verified instruction sequences as a portable DecodeInput. It checks the whole scan before hashing or copying the supplied input. The kernel also verifies the original pinned envelope and digest. `read_authorized` checks the same whole-scan cost against the current limits on every window. Charge the pinned input length, one step and one cell per row, and 4 bytes each of output and staging per row. |
 
 `run` uses the stored scalar grant and default limits. `read` uses the grant and

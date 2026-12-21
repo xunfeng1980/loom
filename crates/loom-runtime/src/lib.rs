@@ -39,3 +39,7 @@ pub use support::{
 mod decode;
 #[cfg(feature = "jit")]
 pub use decode::DecodeProgram;
+#[cfg(feature = "jit")]
+mod tensor;
+#[cfg(feature = "jit")]
+pub use tensor::{TensorOp, TensorProgram};

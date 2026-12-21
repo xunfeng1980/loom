@@ -199,7 +199,12 @@ impl HostPolicy {
             let Some((name, _)) = signature.split_once(':') else {
                 bail!("expected an exact function signature")
             };
-            Capability::function(name)?;
+            if !loom_ir::tensor::TensorOp::ALL
+                .iter()
+                .any(|op| op.signature() == signature)
+            {
+                Capability::function(name)?;
+            }
             ensure!(
                 allowed.insert(signature.to_owned()),
                 "duplicate function: {signature}"

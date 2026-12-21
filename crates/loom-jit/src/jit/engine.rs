@@ -150,6 +150,7 @@ pub(super) unsafe fn call(
     let p = match data {
         Source::Bytes(b) | Source::Words(b) => b.as_ptr().cast(),
         Source::Values(v) => v.as_ptr().cast(),
+        Source::Tensor(v) => v.as_ptr().cast(),
     };
     // SAFETY: caller binds buffers to this exact module. The Arc keeps
     // the entry alive even if another caller evicts it during execution.

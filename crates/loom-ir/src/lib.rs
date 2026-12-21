@@ -11,3 +11,4 @@ pub mod execution;
 pub mod indexed;
 pub mod sidecar;
 pub mod substrait;
+pub mod tensor;
