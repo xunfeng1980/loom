@@ -42,7 +42,7 @@ impl Planner<'_> {
             RexType::Subquery(s) => {
                 let value =
                     self.subquery(s.subquery_type.as_ref().ok_or("missing subquery")?, cols, c)?;
-                check_len(value.sql.len())?;
+                check_len(value.fragment.len())?;
                 self.functions.bind(e, value)
             }
             RexType::Selection(field) => match &field.root_type {
@@ -144,27 +144,23 @@ impl Planner<'_> {
         let q = self.rel(rel.as_deref())?;
         self.outer.pop();
         let mut nullable = false;
-        let sql = match s {
+        let fragment = match s {
             SubqueryType::Scalar(_) => {
                 let [ty] = q.types.as_slice() else {
                     return Err("scalar subquery requires one column".into());
                 };
                 return Ok(Expr {
-                    sql: format!("({})", q.sql),
+                    fragment: (self.functions.emit)(Step::ScalarQuery(&q.fragment))?,
                     ty: expr::make_nullable(ty)?,
                 });
             }
             SubqueryType::SetPredicate(s) => match s.predicate_op() {
-                PredicateOp::Exists => format!("EXISTS ({})", q.sql),
+                PredicateOp::Exists => (self.functions.emit)(Step::Exists(&q.fragment))?,
                 PredicateOp::Unique => {
                     if q.types.is_empty() {
                         return Err("empty UNIQUE subquery".into());
                     }
-                    let fields = (0..q.types.len())
-                        .map(|i| format!("c{i} IS NOT NULL"))
-                        .collect::<Vec<_>>()
-                        .join(" AND ");
-                    format!("NOT EXISTS (SELECT * FROM ({}) u WHERE {fields} GROUP BY ALL HAVING count(*)>1)",q.sql)
+                    (self.functions.emit)(Step::Unique(&q.fragment, q.types.len()))?
                 }
                 _ => return Err("missing predicate operation".into()),
             },
@@ -177,9 +173,9 @@ impl Planner<'_> {
                     let e = self.eval(n, cols, c)?;
                     same_type(&e.ty, t)?;
                     nullable |= expr::nullable(t)? || expr::nullable(&e.ty)?;
-                    fields.push(e.sql);
+                    fields.push(e.fragment);
                 }
-                format!("(({}) IN ({}))", fields.join(","), q.sql)
+                (self.functions.emit)(Step::InQuery(&fields, &q.fragment))?
             }
             SubqueryType::SetComparison(x) => {
                 let [t] = q.types.as_slice() else {
@@ -192,25 +188,30 @@ impl Planner<'_> {
                 )?;
                 same_type(&left.ty, t)?;
                 nullable = expr::nullable(t)? || expr::nullable(&left.ty)?;
-                let op = match x.comparison_op() {
-                    ComparisonOp::Eq => "=",
-                    ComparisonOp::Ne => "<>",
-                    ComparisonOp::Lt => "<",
-                    ComparisonOp::Gt => ">",
-                    ComparisonOp::Le => "<=",
-                    ComparisonOp::Ge => ">=",
-                    _ => return Err("unknown comparison".into()),
-                };
-                let reduce = match x.reduction_op() {
-                    ReductionOp::Any => "ANY",
-                    ReductionOp::All => "ALL",
-                    _ => return Err("missing reduction".into()),
-                };
-                format!("({} {op} {reduce} ({}))", left.sql, q.sql)
+                if !matches!(
+                    x.comparison_op(),
+                    ComparisonOp::Eq
+                        | ComparisonOp::Ne
+                        | ComparisonOp::Lt
+                        | ComparisonOp::Gt
+                        | ComparisonOp::Le
+                        | ComparisonOp::Ge
+                ) {
+                    return Err("unknown comparison".into());
+                }
+                if !matches!(x.reduction_op(), ReductionOp::Any | ReductionOp::All) {
+                    return Err("missing reduction".into());
+                }
+                (self.functions.emit)(Step::CompareSet(
+                    &left.fragment,
+                    &q.fragment,
+                    x.comparison_op(),
+                    x.reduction_op(),
+                ))?
             }
         };
         Ok(Expr {
-            sql,
+            fragment,
             ty: bool_type(nullable),
         })
     }

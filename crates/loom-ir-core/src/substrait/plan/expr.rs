@@ -1,6 +1,6 @@
 //! Resolve Substrait function declarations and compile checked expressions.
-//! All SQL operators and function names come from the fixed lowering tables.
-use super::{quote, Expr, Result, NUMERIC_URN};
+//! Expression checks run independently of the optional backend emitter.
+use super::{Aggregate, Emit, Expr, FrameEndpoint, OffsetCheck, Result, Step, NUMERIC_URN};
 use expression::{field_reference, reference_segment, RexType};
 use r#type::{self as ty, Kind as K};
 use std::{
@@ -18,12 +18,13 @@ mod types;
 mod values;
 
 use types::*;
-pub(super) use types::{make_nullable, nullable, sql_type};
+pub(super) use types::{make_nullable, nullable};
 
 const MAX_DEPTH: usize = 32;
 const WORK_LIMIT: usize = 32 * 1024 * 1024;
 
 pub(super) struct Functions {
+    pub(super) emit: Emit,
     lambdas: lambda::Lambdas,
     declarations: HashMap<u32, (String, String, String)>,
     i128_anchor: Option<u32>,
@@ -36,9 +37,14 @@ pub(super) struct Functions {
 }
 
 impl Functions {
-    pub(super) fn new(plan: &Plan) -> Result<Self> {
+    #[cfg(test)]
+    fn new(plan: &Plan) -> Result<Self> {
+        Self::with_emitter(plan, super::fragments::discard)
+    }
+    pub(super) fn with_emitter(plan: &Plan, emit: Emit) -> Result<Self> {
         use extensions::simple_extension_declaration::MappingType;
         let mut this = Self {
+            emit,
             lambdas: lambda::Lambdas::default(),
             declarations: HashMap::new(),
             i128_anchor: None,
@@ -199,7 +205,7 @@ impl Functions {
         let value = build();
         self.depth.set(d);
         let value = value?;
-        self.charge(value.sql.len() + sql_type(&value.ty)?.len())?;
+        self.charge(value.fragment.len() + 16 * check_type(&value.ty)?)?;
         Ok(value)
     }
 
@@ -284,7 +290,7 @@ impl Functions {
                         self.expr(c.then.as_ref().ok_or("missing if value")?, cols)?,
                     ));
                 }
-                case(
+                self.case(
                     None,
                     cases,
                     self.expr(i.r#else.as_deref().ok_or("missing else")?, cols)?,
@@ -304,7 +310,7 @@ impl Functions {
                         self.expr(c.then.as_ref().ok_or("missing switch value")?, cols)?,
                     ));
                 }
-                case(
+                self.case(
                     Some(value),
                     cases,
                     self.expr(s.r#else.as_deref().ok_or("missing switch else")?, cols)?,
@@ -313,18 +319,12 @@ impl Functions {
             RexType::SingularOrList(s) => {
                 let value = self.expr(s.value.as_deref().ok_or("missing IN operand")?, cols)?;
                 let options = self.exprs(&s.options, cols)?;
-                if options.is_empty() {
-                    return Ok(Expr {
-                        sql: "FALSE".into(),
-                        ty: bool_type(false),
-                    });
-                }
                 if options.iter().any(|e| e.ty != value.ty) {
                     return Err("IN operand type mismatch".into());
                 }
                 Ok(Expr {
-                    sql: format!("({} IN ({}))", value.sql, join(&options, ", ")),
-                    ty: bool_type(nullable(&value.ty)?),
+                    fragment: (self.emit)(Step::Member(&value, &options))?,
+                    ty: bool_type(!options.is_empty() && nullable(&value.ty)?),
                 })
             }
             RexType::MultiOrList(m) => {
@@ -332,14 +332,6 @@ impl Functions {
                     return Err("missing tuple IN operand".into());
                 }
                 let row = self.exprs(&m.value, cols)?;
-                if m.options.is_empty() {
-                    return Ok(Expr {
-                        sql: "FALSE".into(),
-                        ty: bool_type(false),
-                    });
-                }
-                // DuckDB compares NULL members of a ROW as equal. Use explicit
-                // three-valued comparisons for Substrait multi-column IN.
                 let mut disjunction = Vec::new();
                 let mut optional = false;
                 for candidate in &m.options {
@@ -353,37 +345,32 @@ impl Functions {
                             return Err("tuple IN operand type mismatch".into());
                         }
                         optional |= nullable(&item.ty)?;
-                        self.charge(v.sql.len() + item.sql.len() + 16)?;
-                        conjunction.push(format!("({} = {})", v.sql, item.sql));
+                        self.charge(v.fragment.len() + item.fragment.len() + 16)?;
+                        conjunction.push(item);
                     }
-                    disjunction.push(format!("({})", conjunction.join(" AND ")));
+                    disjunction.push(conjunction);
                 }
                 Ok(Expr {
-                    sql: format!("({})", disjunction.join(" OR ")),
+                    fragment: (self.emit)(Step::TupleMember(&row, &disjunction))?,
                     ty: bool_type(optional),
                 })
             }
             RexType::ExecutionContextVariable(v) => {
                 use expression::execution_context_variable::ExecutionContextVariableType as V;
-                let (sql, kind) = match v
+                let kind = match v
                     .execution_context_variable_type
                     .as_ref()
                     .ok_or("missing execution variable")?
                 {
-                    V::CurrentDate(d) => ("CURRENT_DATE", K::Date(*d)),
-                    V::CurrentTimestamp(t) if t.precision == 6 => {
-                        ("CURRENT_TIMESTAMP", K::PrecisionTimestampTz(*t))
-                    }
-                    V::CurrentTimestamp(_) => {
-                        return Err("unsupported current timestamp precision".into())
-                    }
-                    V::CurrentTimezone(s) => ("current_setting('TimeZone')", K::String(*s)),
+                    V::CurrentDate(d) => K::Date(*d),
+                    V::CurrentTimestamp(t) => K::PrecisionTimestampTz(*t),
+                    V::CurrentTimezone(s) => K::String(*s),
                 };
                 let ty = typed(kind);
                 if nullable(&ty)? {
                     return Err("execution context variable must be required".into());
                 }
-                cast_sql(sql, &ty)
+                self.cast_result(Step::Context(&ty), &ty)
             }
             RexType::DetachedExpressionOrdinal(_) => Err("unresolved detached expression".into()),
             RexType::LambdaInvocation(call) => self.invoke(call, cols),
@@ -397,25 +384,24 @@ impl Functions {
         use expression::cast::FailureBehavior;
         let value = self.expr(c.input.as_deref().ok_or("missing cast input")?, cols)?;
         let ty = self.resolve_type(c.r#type.as_ref().ok_or("missing cast target")?)?;
-        let mode = match FailureBehavior::try_from(c.failure_behavior) {
-            Ok(FailureBehavior::ReturnNull) => "TRY_CAST",
-            Ok(FailureBehavior::ThrowException) => "CAST",
+        let tolerant = match FailureBehavior::try_from(c.failure_behavior) {
+            Ok(FailureBehavior::ReturnNull) => true,
+            Ok(FailureBehavior::ThrowException) => false,
             _ => return Err("unspecified or invalid cast failure behavior".into()),
         };
-        if !nullable(&ty)? && (mode == "TRY_CAST" || nullable(&value.ty)?) {
+        if !nullable(&ty)? && (tolerant || nullable(&value.ty)?) {
             return Err("cast result may be null".into());
-        }
-        if !same_type(&ty, &value.ty)?
-            && (matches!(kind(&ty)?,K::PrecisionTime(t) if t.precision < 6)
-                || matches!(kind(&ty)?,K::PrecisionTimestampTz(t) if t.precision < 6))
-        {
-            return Err("unsupported precision-reducing time cast".into());
         }
         if !same_type(&ty, &value.ty)? && !cast_allowed(short(&value.ty)?, short(&ty)?) {
             return Err("unsupported cast source and target".into());
         }
         Ok(Expr {
-            sql: format!("{mode}({} AS {})", value.sql, sql_type(&ty)?),
+            fragment: (self.emit)(Step::Convert(
+                &value,
+                &ty,
+                tolerant,
+                !same_type(&ty, &value.ty)?,
+            ))?,
             ty,
         })
     }
@@ -453,8 +439,8 @@ impl Functions {
             _ => return Err("invalid selection scope".into()),
         };
         while let Some(segment) = next {
-            self.charge(value.sql.len() + 128)?;
-            let (sql, ty, optional, child) =
+            self.charge(value.fragment.len() + 128)?;
+            let (fragment, ty, optional, child) =
                 match (kind(&value.ty)?, segment.reference_type.as_ref()) {
                     (K::Struct(s), Some(StructField(f))) => {
                         let child_ty = s
@@ -462,21 +448,18 @@ impl Functions {
                             .get(f.field as usize)
                             .ok_or("nested field out of range")?;
                         (
-                            format!("struct_extract_at({}, {})", value.sql, f.field + 1),
+                            (self.emit)(Step::Field(&value.fragment, f.field as usize))?,
                             child_ty,
                             nullable(&value.ty)?,
                             f.child.as_deref(),
                         )
                     }
-                    (K::List(l), Some(ListElement(i))) => {
-                        let index = i64::from(i.offset) + i64::from(i.offset >= 0);
-                        (
-                            format!("list_extract({}, {index})", value.sql),
-                            l.r#type.as_deref().ok_or("missing list element type")?,
-                            true,
-                            i.child.as_deref(),
-                        )
-                    }
+                    (K::List(l), Some(ListElement(i))) => (
+                        (self.emit)(Step::Index(&value.fragment, i.offset))?,
+                        l.r#type.as_deref().ok_or("missing list element type")?,
+                        true,
+                        i.child.as_deref(),
+                    ),
                     (K::Map(m), Some(MapKey(k))) => {
                         let key =
                             self.literal(k.map_key.as_ref().ok_or("missing selection map key")?)?;
@@ -484,7 +467,7 @@ impl Functions {
                             return Err("map key type mismatch".into());
                         }
                         (
-                            format!("map_extract_value({}, {})", value.sql, key.sql),
+                            (self.emit)(Step::Lookup(&value.fragment, &key.fragment))?,
                             m.value.as_deref().ok_or("missing map value type")?,
                             true,
                             k.child.as_deref(),
@@ -493,7 +476,7 @@ impl Functions {
                     _ => return Err("reference segment does not match its input type".into()),
                 };
             value = Expr {
-                sql,
+                fragment,
                 ty: if optional {
                     make_nullable(ty)?
                 } else {
@@ -520,34 +503,25 @@ fn cast_allowed(src: &str, dst: &str) -> bool {
     }
 }
 
-fn case(input: Option<Expr>, cases: Vec<(Expr, Expr)>, fallback: Expr) -> Result<Expr> {
-    if cases.is_empty() {
-        return Err("CASE needs at least one branch".into());
-    }
-    let mut sql = format!("CASE {}", input.map(|e| e.sql).unwrap_or_default());
-    for (test, result) in cases {
-        if result.ty != fallback.ty {
+impl Functions {
+    fn case(&self, input: Option<Expr>, cases: Vec<(Expr, Expr)>, fallback: Expr) -> Result<Expr> {
+        if cases.is_empty() {
+            return Err("CASE needs at least one branch".into());
+        }
+        if cases.iter().any(|(_, result)| result.ty != fallback.ty) {
             return Err("CASE branch type mismatch".into());
         }
-        sql.push_str(&format!(" WHEN {} THEN {}", test.sql, result.sql));
+        Ok(Expr {
+            fragment: (self.emit)(Step::Case(input, cases, &fallback))?,
+            ty: fallback.ty,
+        })
     }
-    Ok(Expr {
-        sql: format!("({sql} ELSE {} END)", fallback.sql),
-        ty: fallback.ty,
-    })
-}
 
-fn join(expressions: &[Expr], sep: &str) -> String {
-    expressions
-        .iter()
-        .map(|e| e.sql.as_str())
-        .collect::<Vec<_>>()
-        .join(sep)
-}
-
-fn cast_sql(sql: &str, ty: &Type) -> Result<Expr> {
-    Ok(Expr {
-        sql: format!("CAST({sql} AS {})", sql_type(ty)?),
-        ty: ty.clone(),
-    })
+    fn cast_result(&self, value: Step<'_>, ty: &Type) -> Result<Expr> {
+        let value = (self.emit)(value)?;
+        Ok(Expr {
+            fragment: (self.emit)(Step::Cast(&value, ty, false))?,
+            ty: ty.clone(),
+        })
+    }
 }

@@ -93,7 +93,7 @@ impl Planner<'_> {
         let types = self.mutation_schema("UpdateRel", x.table_schema.as_ref())?;
         // All right-hand sides see the original table row, including when
         // another transformation assigns a column they reference.
-        let cols = Query::schema(types).cols(&self.alias());
+        let cols = Query::schema(types).cols(&self.alias(), self.functions.emit)?;
         let condition = x
             .condition
             .as_deref()

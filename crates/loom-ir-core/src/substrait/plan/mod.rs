@@ -4,23 +4,20 @@ use substrait_prost::Type;
 type Result<T> = std::result::Result<T, String>;
 
 #[derive(Clone, Debug)]
-struct Expr {
-    sql: String,
-    ty: Type,
+pub struct Expr {
+    pub fragment: String,
+    pub ty: Type,
 }
 
-fn quote(s: &str) -> Result<String> {
-    if s.contains('\0') {
-        return Err("NUL in string".into());
-    }
-    Ok(format!("'{}'", s.replace('\'', "''")))
-}
+pub const LOOM_PLAN_MAX_BYTES: usize = 1 << 20;
+mod fragments;
+pub use fragments::{Aggregate, Emit, FrameEndpoint, OffsetCheck, Step};
 
-fn ident(s: &str) -> Result<String> {
+fn ident(s: &str) -> Result<()> {
     if s.is_empty() || s.contains('\0') {
         return Err("invalid identifier".into());
     }
-    Ok(format!("\"{}\"", s.replace('"', "\"\"")))
+    Ok(())
 }
 
 mod compiler;
@@ -48,8 +45,12 @@ pub enum RowOp {
 }
 
 /// A host adapter for a second walk of a checked tree. Validation never
-/// has access to a renderer, bound path, backend catalog or executable SQL.
+/// has access to a renderer, bound path, backend catalog or executable backend code.
 pub trait Renderer {
+    fn emitter(&self) -> Emit;
+    fn project(&self, types: &[Type], names: &[String], alias: Option<&str>)
+        -> Result<Vec<String>>;
+    fn table(&self, names: &[String]) -> Result<String>;
     fn rows(&self, input: &str, alias: &str, op: RowOp) -> String;
     fn entry(&mut self, index: usize, relation: &str) -> Result<String>;
     fn fields(&mut self, fields: Vec<String>);

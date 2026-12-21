@@ -45,3 +45,80 @@ fn buffer_does_not_authorize_unselected_catalog_reads() {
         assert!(checked.bind(&[], Some("sensor.bin")).is_err());
     }
 }
+
+#[test]
+fn timestamp_representation_belongs_to_the_backend() {
+    use substrait_prost::{
+        expression::{self, literal::LiteralType, RexType},
+        r#type as ty, *,
+    };
+    let checked = |precision, value| {
+        let required = ty::Nullability::Required as i32;
+        let table = read_rel::VirtualTable {
+            expressions: vec![expression::nested::Struct {
+                fields: vec![Expression {
+                    rex_type: Some(RexType::Literal(expression::Literal {
+                        literal_type: Some(LiteralType::PrecisionTimestamp(
+                            expression::literal::PrecisionTimestamp { precision, value },
+                        )),
+                        ..Default::default()
+                    })),
+                }],
+            }],
+        };
+        let read = ReadRel {
+            base_schema: Some(NamedStruct {
+                names: vec!["when".into()],
+                r#struct: Some(ty::Struct {
+                    nullability: required,
+                    types: vec![Type {
+                        kind: Some(ty::Kind::PrecisionTimestamp(ty::PrecisionTimestamp {
+                            precision,
+                            nullability: required,
+                            ..Default::default()
+                        })),
+                    }],
+                    ..Default::default()
+                }),
+            }),
+            read_type: Some(read_rel::ReadType::VirtualTable(table)),
+            ..Default::default()
+        };
+        let p = Plan {
+            version: Some(Version {
+                minor_number: 110,
+                ..Default::default()
+            }),
+            execution_behavior: Some(ExecutionBehavior {
+                variable_eval_mode: 1,
+            }),
+            relations: vec![PlanRel {
+                rel_type: Some(plan_rel::RelType::Root(RelRoot {
+                    input: Some(Rel {
+                        rel_type: Some(rel::RelType::Read(Box::new(read))),
+                    }),
+                    names: vec!["ts".into()],
+                })),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        validate_plan(&p.encode_to_vec(), 0)
+    };
+    assert!(checked(-1, 0).is_err());
+    let ordinary = checked(6, 123).unwrap();
+    assert!(ordinary
+        .bind(&[], None)
+        .unwrap()
+        .contains("make_timestamp(123)"));
+    let sentinel = checked(6, i64::MAX).unwrap();
+    assert!(sentinel
+        .bind(&[], None)
+        .unwrap_err()
+        .contains("outside DuckDB range"));
+    assert!(checked(4, 1)
+        .unwrap()
+        .bind(&[], None)
+        .unwrap_err()
+        .contains("timestamp precision"));
+}
