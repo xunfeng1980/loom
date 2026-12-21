@@ -47,6 +47,24 @@ authorized scalar JIT. There is no plan file, Python process or SQL fallback.
   DuckDB 1.5.3 treats `DROP FUNCTION` as a macro drop. Replacing, dropping or
   persisting these scalar definitions is outside the demo.
 
+## Offline TCP replay
+
+Run the [single-connection trace](../scripts/duckdb-tcp.sql) with the JIT build.
+
+```sh
+.tools/duckdb -no-init -unsigned -bail < scripts/duckdb-tcp.sql
+```
+
+Loom compiles the two numeric functions for big-endian sequence and ACK fields
+and sequence advancement. DuckDB handles the fixed header layout, wraparound,
+recursive state transitions and assertions. The trace checks a handshake,
+loss, a gap, scripted retries, a duplicate, stale ACKs and both endpoints
+closing after a simulated TIME_WAIT expiry. Expect one `Hello Loom` and `PASS`.
+
+This is a synthetic replay with fixed 20-byte headers and one-way payloads.
+It opens no sockets and omits checksums, timers, reordering buffers and
+general wraparound ordering. The state machine itself runs in DuckDB SQL.
+
 ## Multiple inputs and a Qwen3.5 projection
 
 ```sql
