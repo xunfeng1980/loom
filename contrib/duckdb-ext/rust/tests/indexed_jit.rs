@@ -1,9 +1,9 @@
 use std::ffi::{c_void, CString};
 use std::path::Path;
 
-use arrow::ffi::FFI_ArrowSchema;
+use arrow_array::ffi::FFI_ArrowSchema;
 #[cfg(feature = "jit")]
-use arrow::ffi::{from_ffi, FFI_ArrowArray};
+use arrow_array::ffi::{from_ffi, FFI_ArrowArray};
 #[cfg(feature = "jit")]
 use arrow_array::{Int32Array, Int64Array};
 #[cfg(feature = "jit")]

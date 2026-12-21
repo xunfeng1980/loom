@@ -23,7 +23,7 @@ use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
 
 use loom_ir_core::sidecar::SidecarOverlay;
-use loom_parquet_ingress::sidecar_parquet::extract_sidecar_from_parquet_metadata;
+use loom_parquet_ingress::sidecar_parquet::read_embedded;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(i32)]
@@ -76,9 +76,8 @@ pub unsafe extern "C" fn loom_extract(
         }
 
         let file = std::fs::File::open(path).map_err(|_| LoomSidecarError::IoError)?;
-        let builder = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(file)
-            .map_err(|_| LoomSidecarError::IoError)?;
-        let overlay = extract_sidecar_from_parquet_metadata(builder.metadata())
+        let overlay = read_embedded(file)
+            .map_err(|_| LoomSidecarError::IoError)?
             .map_err(|_| LoomSidecarError::DecodeFailed)?
             .ok_or(LoomSidecarError::NoSidecar)?;
         overlay.encode().map_err(|_| LoomSidecarError::DecodeFailed)

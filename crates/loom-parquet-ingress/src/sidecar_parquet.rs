@@ -29,6 +29,16 @@ const SIDECAR_KEY: &str = "loom.sidecar.v1";
 /// Prefix for per-column content-hash KeyValue keys.
 const HASH_KEY_PREFIX: &str = "loom.hash.";
 
+/// Read the embedded sidecar from an already authorized file. Metadata I/O
+/// and an invalid sidecar have separate errors at the host boundary.
+pub fn read_embedded(
+    file: std::fs::File,
+) -> std::io::Result<Result<Option<SidecarOverlay>, SidecarCodecError>> {
+    let reader = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(file)
+        .map_err(std::io::Error::other)?;
+    Ok(extract_sidecar_from_parquet_metadata(reader.metadata()))
+}
+
 /// Extract a sidecar overlay from Parquet file metadata.
 ///
 /// Scans `FileMetaData.key_value_metadata()` for the `"loom.sidecar.v1"` key.

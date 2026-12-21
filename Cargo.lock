@@ -3145,19 +3145,17 @@ dependencies = [
 name = "loom-cli"
 version = "0.1.0"
 dependencies = [
- "libc",
- "loom-ffi",
+ "loom-duckdb-plan",
  "loom-ir-core",
  "loom-lance-layout",
  "loom-parquet-ingress",
  "loom-runtime",
  "loom-safetensors-layout",
- "loom-sensor",
  "loom-sql",
+ "loom-substrait-scan",
  "reqwest",
  "serde",
  "serde_json",
- "sha2",
  "substrait-l2core",
  "tempfile",
 ]
@@ -3166,20 +3164,15 @@ dependencies = [
 name = "loom-compute-node"
 version = "0.1.0"
 dependencies = [
- "blake3",
  "httparse",
- "rustix",
- "serde",
- "serde_json",
+ "loom-host",
  "subtle",
- "tempfile",
 ]
 
 [[package]]
 name = "loom-duckdb"
 version = "0.1.0"
 dependencies = [
- "arrow",
  "arrow-array",
  "arrow-buffer",
  "arrow-data",
@@ -3228,6 +3221,17 @@ dependencies = [
  "serde",
  "serde_json",
  "substrait-l2core",
+ "tempfile",
+]
+
+[[package]]
+name = "loom-host"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "rustix",
+ "serde",
+ "serde_json",
  "tempfile",
 ]
 
@@ -3281,6 +3285,8 @@ version = "0.1.0"
 dependencies = [
  "loom-ir-core",
  "prost",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]
@@ -3292,7 +3298,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
- "loom-compute-node",
+ "loom-host",
  "reqwest",
  "rmcp",
  "serde",
@@ -3341,9 +3347,13 @@ dependencies = [
 name = "loom-sensor"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "prost",
+ "reqwest",
  "serde",
+ "serde_json",
  "substrait-l2core",
+ "tempfile",
 ]
 
 [[package]]

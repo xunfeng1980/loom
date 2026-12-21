@@ -3,7 +3,7 @@ use std::ffi::{c_void, CString};
 use std::io::Write;
 use std::sync::Arc;
 
-use arrow::ffi::{from_ffi, FFI_ArrowArray, FFI_ArrowSchema};
+use arrow_array::ffi::{from_ffi, FFI_ArrowArray, FFI_ArrowSchema};
 use arrow_array::{make_array, ArrayRef, Int32Array, Int64Array, RecordBatch};
 use arrow_schema::{DataType, Field, Schema};
 use loom_duckdb::indexed_scan::{loom_index_close, loom_index_open, loom_index_read};

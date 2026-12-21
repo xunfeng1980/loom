@@ -505,6 +505,12 @@ pub struct Program {
 }
 
 impl Program {
+    /// The single read that was validated at load time. Adapters use this
+    /// instead of walking the relation tree independently.
+    pub fn source_read(&self) -> Result<&substrait_prost::ReadRel> {
+        source_read(&self.plan)
+    }
+
     pub fn load(bytes: &[u8]) -> Result<Self> {
         if bytes.is_empty() || bytes.len() > MAX_PLAN_BYTES {
             return Err(Error::load(
@@ -1540,7 +1546,7 @@ fn ensure_no_opaque_extensions(checked: &loom_substrait_scan::ValidatedPlan) -> 
     }
 }
 
-fn physical_input(plan: &Plan) -> Result<Option<PhysicalDecoder>> {
+fn source_read(plan: &Plan) -> Result<&substrait_prost::ReadRel> {
     let mut current = root(plan)?.input.as_ref();
     let read = loop {
         let relation =
@@ -1560,6 +1566,11 @@ fn physical_input(plan: &Plan) -> Result<Option<PhysicalDecoder>> {
             }
         }
     };
+    Ok(read)
+}
+
+fn physical_input(plan: &Plan) -> Result<Option<PhysicalDecoder>> {
+    let read = source_read(plan)?;
     let (detail, url) = match read.read_type.as_ref() {
         Some(ReadType::ExtensionTable(table))
             if table

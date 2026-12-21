@@ -18,8 +18,6 @@ use arrow_ipc::writer::StreamWriter;
 use arrow_schema::{DataType, Field, Schema as ArrowSchema};
 use substrait_l2core::proto::r#type::{Kind, Nullability};
 use substrait_l2core::proto::read_rel::ReadType;
-use substrait_l2core::proto::rel::RelType;
-use substrait_l2core::proto::{Plan, ReadRel, Rel, RelRoot};
 use substrait_l2core::record::{record_field, record_input, RecordField, RecordInput};
 use substrait_l2core::{
     Backend as CoreBackend, BoundProgram, Cell, HostCatalog, HostPolicy, InputStream,
@@ -613,58 +611,10 @@ fn parse_policy(data: &[u8]) -> Result<HostPolicy, FfiError> {
     Ok(policy)
 }
 
-fn root(plan: &Plan) -> Result<&RelRoot, FfiError> {
-    match plan.relations.as_slice() {
-        [relation] => match &relation.rel_type {
-            Some(substrait_l2core::proto::plan_rel::RelType::Root(root)) => Ok(root),
-            _ => Err(FfiError::run("loaded program has no relation root")),
-        },
-        _ => Err(FfiError::run("loaded program has no unique relation root")),
-    }
-}
-
-fn read_rel(rel: Option<&Rel>) -> Result<&ReadRel, FfiError> {
-    let mut current = rel.ok_or_else(|| FfiError::run("loaded program has no root input"))?;
-    loop {
-        match current.rel_type.as_ref() {
-            Some(RelType::Read(read)) => return Ok(read),
-            Some(RelType::Filter(filter)) => {
-                current = filter
-                    .input
-                    .as_deref()
-                    .ok_or_else(|| FfiError::run("loaded filter has no input"))?;
-            }
-            Some(RelType::Project(project)) => {
-                current = project
-                    .input
-                    .as_deref()
-                    .ok_or_else(|| FfiError::run("loaded projection has no input"))?;
-            }
-            Some(RelType::Aggregate(aggregate)) => {
-                current = aggregate
-                    .input
-                    .as_deref()
-                    .ok_or_else(|| FfiError::run("loaded aggregate has no input"))?;
-            }
-            Some(RelType::Sort(sort)) => {
-                current = sort
-                    .input
-                    .as_deref()
-                    .ok_or_else(|| FfiError::run("loaded sort has no input"))?;
-            }
-            Some(RelType::Fetch(fetch)) => {
-                current = fetch
-                    .input
-                    .as_deref()
-                    .ok_or_else(|| FfiError::run("loaded fetch has no input"))?;
-            }
-            _ => return Err(FfiError::run("loaded program has an unsupported read path")),
-        }
-    }
-}
-
 fn named_record_layout(program: &Program) -> Result<RecordInput, FfiError> {
-    let read = read_rel(root(program.plan())?.input.as_ref())?;
+    let read = program
+        .source_read()
+        .map_err(|e| FfiError::run(e.to_string()))?;
     if !matches!(read.read_type, Some(ReadType::NamedTable(_))) {
         return Err(FfiError::invalid(
             "table_name requires a program whose source is NamedTable",
@@ -1111,7 +1061,10 @@ pub unsafe extern "C" fn loom_l2s1_preflight(
             })?;
         let input = if table_name.is_null()
             && matches!(
-                read_rel(root(program.plan())?.input.as_ref())?.read_type,
+                program
+                    .source_read()
+                    .map_err(|e| FfiError::run(e.to_string()))?
+                    .read_type,
                 Some(ReadType::ExtensionTable(_))
             ) {
             Some(&[][..])
@@ -1151,7 +1104,10 @@ fn support_impl(
         .ok_or_else(|| FfiError::new(LOOM_L2S1_INVALID_HANDLE, "handle is closed or invalid"))?;
     let input = if table_name.is_null()
         && matches!(
-            read_rel(root(program.plan())?.input.as_ref())?.read_type,
+            program
+                .source_read()
+                .map_err(|e| FfiError::run(e.to_string()))?
+                .read_type,
             Some(ReadType::ExtensionTable(_))
         ) {
         Some(&[][..])

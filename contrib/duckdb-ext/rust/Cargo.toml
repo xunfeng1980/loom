@@ -24,12 +24,10 @@ blake3 = { workspace = true }
 loom-ir-core = { path = "../../../crates/loom-ir-core" }
 loom-parquet-ingress = { path = "../../../crates/loom-parquet-ingress" }
 substrait-l2core = { path = "../../../crates/substrait-l2core" }
-arrow         = { workspace = true }
 arrow-array   = { workspace = true }
 arrow-buffer  = { workspace = true }
 arrow-schema  = { workspace = true }
 arrow-data    = { workspace = true }
-parquet       = { workspace = true }
 # Link the shared C ABI into the extension archive without the optional LLVM backend.
 loom-ffi = { path = "../../../crates/loom-ffi", default-features = false }
 loom-substrait-scan = { path = "../../../crates/loom-substrait-scan" }
@@ -39,6 +37,7 @@ serde_json = { workspace = true }
 substrait-prost = { version = "=0.110.0", features = ["protox"] }
 
 [dev-dependencies]
+parquet = { workspace = true }
 tempfile = { workspace = true }
 
 [build-dependencies]

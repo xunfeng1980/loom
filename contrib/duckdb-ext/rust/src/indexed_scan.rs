@@ -3,7 +3,7 @@
 //! are visible; JIT never substitutes a second physical plan or native reader.
 use crate::ffi::LoomSidecarError::{self as Error, *};
 use crate::scan::{check_snapshot, read_at, status};
-use arrow::ffi::{FFI_ArrowArray, FFI_ArrowSchema};
+use arrow_array::ffi::{FFI_ArrowArray, FFI_ArrowSchema};
 use arrow_buffer::{Buffer, NullBuffer};
 use arrow_data::ArrayData;
 use arrow_schema::{DataType, Field, Schema};
