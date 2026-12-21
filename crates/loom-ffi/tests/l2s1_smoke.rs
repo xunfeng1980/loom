@@ -439,7 +439,7 @@ fn anonymous_and_named_direct_inputs_execute() {
 fn backend_selection_rejects_interpreter_and_never_retries_jit() {
     let input = [4_i32, 8].map(|value| value.to_le_bytes()).concat();
     let handle = unsafe { load(&anonymous_plan()) };
-    let mut out = 1_usize as *mut u8;
+    let mut out = std::ptr::dangling_mut::<u8>();
     let mut out_len = 1;
     let mut actual = LoomBackend::LOOM_BACKEND_AUTO;
     assert_eq!(
@@ -732,7 +732,7 @@ fn interpreter_stream_tag_and_windows_are_rejected() {
         (anonymous_plan(), LoomBackend::LOOM_BACKEND_JIT, 0),
     ] {
         let handle = unsafe { load(&plan) };
-        let mut out = 1_usize as *mut LoomL2S1StreamHandle;
+        let mut out = std::ptr::dangling_mut::<LoomL2S1StreamHandle>();
         assert_eq!(
             unsafe {
                 loom_l2s1_stream_open(
@@ -760,7 +760,7 @@ fn failures_clear_outputs_and_errors_are_thread_local() {
     assert!(last_error().contains("load/"));
 
     let handle = unsafe { load(&virtual_plan()) };
-    let mut out = 1_usize as *mut u8;
+    let mut out = std::ptr::dangling_mut::<u8>();
     let mut out_len = 1;
     assert_eq!(
         unsafe {
@@ -816,7 +816,7 @@ fn failures_clear_outputs_and_errors_are_thread_local() {
     assert!(last_error().contains("unexpected_input"));
     loom_l2s1_close(handle);
 
-    out = 1_usize as *mut u8;
+    out = std::ptr::dangling_mut::<u8>();
     out_len = 1;
     assert_eq!(
         unsafe {

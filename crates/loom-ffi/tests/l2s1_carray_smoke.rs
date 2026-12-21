@@ -464,9 +464,9 @@ fn result_schema_exports_without_execution() {
     assert!(schema.release.is_some());
     assert_eq!(format(&schema), "+s");
     assert_eq!(schema.n_children, 6);
-    for column in 0..6 {
+    for (column, expected) in FORMATS.into_iter().enumerate() {
         let child = unsafe { child_schema(&schema, column) };
-        assert_eq!(format(child), FORMATS[column]);
+        assert_eq!(format(child), expected);
         assert_eq!(child.flags & ARROW_FLAG_NULLABLE, ARROW_FLAG_NULLABLE);
     }
     assert_eq!(
