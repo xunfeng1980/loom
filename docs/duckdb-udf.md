@@ -1,10 +1,51 @@
-# DuckDB scalar functions from Substrait ExtendedExpression
+# DuckDB scalar functions with Loom JIT
 
 `loom_apply(ir_path, x)` applies a verified expression to one `BIGINT` column.
 Change the IR to change the computation without rebuilding the extension.
 The column can come from a table, a SQL expression, or a scan.
 
-## Try it
+## Define a function in SQL
+
+Build the extension with LLVM using the [instructions below](#run-a-file-expression).
+Load it first in the DuckDB CLI, then submit the definition in the same session.
+
+```sql
+LOAD 'target/udf-jit/loom.duckdb_extension';
+
+CREATE FUNCTION score(x BIGINT)
+AS least(100, greatest(0, x * 3 + 7))
+USING LOOM;
+
+SELECT x, score(x) AS result
+FROM (VALUES (-5::BIGINT), (3), (100), (NULL)) AS t(x);
+```
+
+The definition returns `score` and `LOOM_L2S1_JIT`. The four results are
+`0, 16, 100, NULL`. Run the [complete demo](../scripts/duckdb-create-function.sql)
+from the repository root to compare ten million rows with a strict SQL baseline.
+
+```sh
+.tools/duckdb -no-init -unsigned -bail < scripts/duckdb-create-function.sql
+```
+
+The [parser extension](../contrib/duckdb-ext/loom_udf_sql.cpp) recognizes
+`USING LOOM`. DuckDB parses the declaration and expression. The adapter accepts
+one named BIGINT argument, integer literals and up to 16 binary operations
+from `+`, `-`, `*`, `least` and `greatest`. Each operation must depend on the
+argument. The adapter builds one in-memory L2S1 projection for the shared
+authorized scalar JIT. There is no plan file, Python process or SQL fallback.
+
+- Inputs and results are BIGINT. A NULL argument yields NULL without running
+  the body, matching `loom_apply`. DuckDB's bare `greatest(0, NULL)` returns
+  zero, so the differential test uses an explicit NULL guard. Overflow aborts
+  the query even if a later operation would clip the result.
+- This demo registers a scalar function in the current temporary catalog.
+  Duplicate names, unsupported bodies and missing JIT support are errors.
+  Rollback undoes registration. Close the connection to discard the definition.
+  DuckDB 1.5.3 treats `DROP FUNCTION` as a macro drop. Replacing, dropping or
+  persisting these scalar definitions is outside the demo.
+
+## Run a file expression
 
 From the repository root, with DuckDB CLI v1.5.3 on PATH, Rust, CMake,
 a C++17 compiler, LLVM 22 development headers and shared libLLVM, Python 3.10+
