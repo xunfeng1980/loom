@@ -310,5 +310,3 @@ impl plan::Renderer for Renderer {
         }
     }
 }
-
-pub const LOOM_PLAN_MAX_BYTES: usize = 1048576;
