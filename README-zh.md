@@ -11,16 +11,20 @@
   <a href="README.md">English</a>
 </p>
 
-**随数据一起分发解码程序。** 一份 `.substrait` 计划描述如何将原始字节读成表格。Loom 校验计划和输入文件后，DuckDB 就能查询这张表。文件布局变了，只要 Loom 支持所需的操作，更新计划即可，无需重新编译扩展。生产环境使用标准 Substrait 的 [L2S1 子集](docs/substrait.md#l2s1-production-profile)，支持 `NamedTable`、`VirtualTable` 和类型化 `ExtensionTable`。
+**把原件和读法一起发给同事。** 对方拿到一个 `.loom.tar` 文件，用带 LLVM JIT 的 Loom 读取器在本地导出 CSV。下一批原件到了，可以继续用包里的读法。
 
-## 独立读取文件
+## 试读两批文件
 
 ```sh
 cargo build --release --locked -p loom-runner --features jit
-target/release/loom-runtime read assets/data.parquet
+reader=target/release/loom-runtime
+"$reader" read assets/neware/first.loom.tar
+"$reader" export assets/neware/first.loom.tar --input assets/neware/next.nda -o next-batch
 ```
 
-[独立运行时](docs/program-distribution.md#read-a-file-with-its-plan)自动读取相邻计划，核对文件摘要，再通过 LLVM JIT 解码，返回五行 JSON 数据。这条路径支持部分单文件标量列，无需 DuckDB。
+第一份有 3 条记录，每条 52 字节。第二份有 2 条，每条 56 字节。查看 `next-batch/0001.csv` 和 `report.json`。以上是自制样例，也可以[用公开电池数据逐行核对](examples/neware/README.md)，或[在 DuckDB、pandas 打开同一个包](docs/program-distribution.md#one-file-for-the-recipient)。
+
+包内包含完整原件、[Substrait 计划](docs/substrait.md#l2s1-production-profile)和校验和。权限与资源上限由本机决定。新布局用得上现有操作时，换计划即可。需要新操作时，仍须更新读取器。 同事后来想看第一张表里没有的工步，也可以[只补发一份读法](examples/neware/README.md#ask-a-new-question-about-the-same-file)。
 
 ## 在 DuckDB 里查询模型文件
 

@@ -86,17 +86,25 @@ if(LOOM_UDF_JIT)
     else()
         find_program(LOOM_LLVM_CONFIG NAMES llvm-config-22 llvm-config llvm-config-21 llvm-config-20 REQUIRED)
     endif()
-    execute_process(COMMAND "${LOOM_LLVM_CONFIG}" --link-shared --libfiles
-        OUTPUT_VARIABLE llvm_library OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
-    if(NOT EXISTS "${llvm_library}")
-        message(FATAL_ERROR "LOOM_UDF_JIT requires the shared libLLVM library from llvm-config")
+    if(APPLE AND LOOM_STATIC_ZSTD_DIR)
+        # A relocatable macOS build links only the native JIT components.
+        execute_process(COMMAND "${LOOM_LLVM_CONFIG}" --link-static --libfiles orcjit native asmparser
+            OUTPUT_VARIABLE llvm_files OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
+        separate_arguments(llvm_library UNIX_COMMAND "${llvm_files}")
+        list(APPEND llvm_library "${LOOM_STATIC_ZSTD_DIR}/libzstd.a" z)
+        target_link_options(loom_loadable_extension PRIVATE "-Wl,-dead_strip" "-Wl,-dead_strip_dylibs")
+    else()
+        execute_process(COMMAND "${LOOM_LLVM_CONFIG}" --link-shared --libfiles
+            OUTPUT_VARIABLE llvm_library OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
+        if(NOT EXISTS "${llvm_library}")
+            message(FATAL_ERROR "LOOM_UDF_JIT requires the shared libLLVM library from llvm-config")
+        endif()
     endif()
     target_sources(loom_loadable_extension PRIVATE
         loom_decode_jit.cpp
         loom_execution_provider.cpp
     )
     target_compile_definitions(loom_loadable_extension PRIVATE LOOM_UDF_JIT)
-    target_link_libraries(loom_loadable_extension PRIVATE "${llvm_library}")
 endif()
 
 add_dependencies(loom_loadable_extension loom_duckdb_build)
@@ -110,6 +118,7 @@ target_include_directories(loom_loadable_extension PRIVATE
 # Link the Rust decoder on both platforms.
 target_link_libraries(loom_loadable_extension PRIVATE
     "${LIBLOOM_DUCKDB}"
+    ${llvm_library}
 )
 
 # ---------------------------------------------------------------------------

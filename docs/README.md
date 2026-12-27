@@ -8,6 +8,7 @@ See [workspace boundaries](architecture.md) for library and host responsibilitie
 
 | Goal | Guide |
 | --- | --- |
+| Send raw bytes and reuse the decoder on a second batch | [Package a dataset](program-distribution.md#one-file-for-the-recipient) · [Compare against a published table](../examples/neware/README.md) |
 | Read a model checkpoint directly | [MiniLM embeddings in SafeTensors](duckdb-safetensors.md) |
 | Check Parquet and Lance file versions | [Version fixtures](duckdb-file-versions.md) |
 | Query a dataset at a specific version | [Lance snapshots, embeddings and FSST](duckdb-ai.md) |

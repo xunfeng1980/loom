@@ -25,6 +25,8 @@ fn run() -> Result<(), String> {
         "inspect" => execute::inspect(args.collect()),
         "compile" => compile::run(args),
         "read" => execute::read(args.collect()),
+        "pack" => execute::pack(args.collect()),
+        "export" => execute::export(args.collect()),
         "run" => execute::run(args.collect()),
         "submit" => submit::run(args),
         #[cfg(feature = "formats")]
@@ -55,6 +57,10 @@ fn usage() -> String {
     s.push_str(execute::USAGE);
     s.push_str("\n  ");
     s.push_str(execute::READ_USAGE);
+    s.push_str("\n  ");
+    s.push_str(execute::PACK_USAGE);
+    s.push_str("\n  ");
+    s.push_str(execute::EXPORT_USAGE);
     s.push_str("\n  ");
     s.push_str(submit::USAGE);
     s.push('\n');

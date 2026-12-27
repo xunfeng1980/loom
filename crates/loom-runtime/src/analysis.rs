@@ -340,6 +340,13 @@ pub(crate) struct Analysis {
     pub fallibility: Fallibility,
 }
 
+// CAST is a built-in expression. It can fail without declaring a function.
+#[derive(Default)]
+struct Checks {
+    requirements: Requirements,
+    risks: BTreeSet<Risk>,
+}
+
 pub(crate) fn analyze(
     checked: &loom_decode::ValidatedPlan,
     decoder: Option<&PhysicalDecoder>,
@@ -396,10 +403,7 @@ fn analyze_inner(
             "wrong function library"
         );
     }
-    let mut requirements = Requirements {
-        outputs: schema.names.clone(),
-        ..Default::default()
-    };
+    let mut checks = Checks::default();
     let mut input = decoder;
     let mut indexed_input = indexed;
     let root = checked.root();
@@ -408,9 +412,14 @@ fn analyze_inner(
         root.input.as_ref(),
         &mut input,
         &mut indexed_input,
-        &mut requirements,
+        &mut checks,
         0,
     )?;
+    let Checks {
+        mut requirements,
+        risks,
+    } = checks;
+    requirements.outputs = schema.names.clone();
     ensure!(
         input.is_none() && indexed_input.is_none(),
         "unused verified input"
@@ -465,7 +474,7 @@ fn analyze_inner(
             "unexpected input declarations"
         );
     }
-    let mut fallibility = fallibility(decoder, &requirements, schema);
+    let mut fallibility = fallibility(decoder, &requirements, schema, risks);
     if indexed.is_some() {
         fallibility.risks.insert(Risk::InvalidInput);
     }
@@ -479,8 +488,8 @@ fn fallibility(
     decoder: Option<&PhysicalDecoder>,
     requirements: &Requirements,
     schema: &crate::Schema,
+    mut risks: BTreeSet<Risk>,
 ) -> Fallibility {
-    let mut risks = BTreeSet::new();
     if let Some(decoder) = decoder {
         risks.insert(Risk::InvalidInput);
         let may_overflow = match decoder {
@@ -609,7 +618,7 @@ fn index(expression: &Expression) -> anyhow::Result<usize> {
 
 fn expr(
     plan: &pb::Plan,
-    needs: &mut Requirements,
+    needs: &mut Checks,
     expression: &Expression,
     columns: &[Ty],
 ) -> anyhow::Result<Ty> {
@@ -656,9 +665,17 @@ fn expr(
                                 ("i32", "i64" | "fp32" | "fp64")
                                     | ("i64", "fp32" | "fp64")
                                     | ("fp32", "fp64")
+                                    | ("fp64", "fp32")
                             )),
                     "unsupported cast"
                 );
+                if (from, to) == ("fp64", "fp32") {
+                    needs
+                        .requirements
+                        .capabilities
+                        .insert(Capability::Arithmetic);
+                    needs.risks.insert(Risk::NonFiniteFloat);
+                }
                 to
             }
             X::IfThen(if_then) => {
@@ -694,7 +711,7 @@ fn expr(
                     .map(|argument| expr(plan, needs, self::argument(argument)?, columns))
                     .collect::<anyhow::Result<Vec<_>>>()?;
                 let signature = self::signature(plan, function.function_reference)?;
-                needs.function(signature)?;
+                needs.requirements.function(signature)?;
                 let operator = op(plan, function.function_reference)?;
                 let mut checked = false;
                 let output = match (signature, arguments.as_slice()) {
@@ -755,7 +772,7 @@ fn relation(
     relation: Option<&Rel>,
     input: &mut Option<&PhysicalDecoder>,
     indexed: &mut Option<&loom_ir::indexed::Plan>,
-    needs: &mut Requirements,
+    needs: &mut Checks,
     depth: usize,
 ) -> anyhow::Result<Vec<Ty>> {
     ensure!(depth < 32, "program depth exceeded");
@@ -770,7 +787,7 @@ fn relation(
                 ReadType::ExtensionTable(_) if indexed.is_some() => ("indexed", vec![]),
                 _ => ("anonymous", vec![]),
             };
-            needs.reads.push(ReadRequirement {
+            needs.requirements.reads.push(ReadRequirement {
                 kind,
                 table,
                 columns: read
@@ -913,7 +930,10 @@ fn relation(
                 needs,
                 depth + 1,
             )?;
-            needs.capabilities.insert(Capability::Aggregate);
+            needs
+                .requirements
+                .capabilities
+                .insert(Capability::Aggregate);
             let mut types = aggregate
                 .grouping_expressions
                 .iter()
@@ -943,7 +963,7 @@ fn relation(
                     .map(|argument| expr(plan, needs, self::argument(argument)?, &columns))
                     .collect::<anyhow::Result<Vec<_>>>()?;
                 let signature = self::signature(plan, function.function_reference)?;
-                needs.function(signature)?;
+                needs.requirements.function(signature)?;
                 let operator = op(plan, function.function_reference)?;
                 let output = match (signature, arguments.as_slice()) {
                     ("count:", [])
@@ -987,7 +1007,7 @@ fn relation(
                 needs,
                 depth + 1,
             )?;
-            needs.capabilities.insert(Capability::Sort);
+            needs.requirements.capabilities.insert(Capability::Sort);
             ensure!((1..=16).contains(&sort.sorts.len()), "invalid sort count");
             for key in &sort.sorts {
                 let expression = key.expr.as_ref().context("missing sort key")?;

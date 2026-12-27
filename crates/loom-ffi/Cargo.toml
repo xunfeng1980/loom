@@ -12,7 +12,7 @@ default = ["jit"]
 jit = ["loom-runtime/jit"]
 
 [dependencies]
-loom-runtime = { path = "../loom-runtime" }
+loom-runtime = { path = "../loom-runtime", features = ["dataset"] }
 arrow-array = { workspace = true, features = ["ffi"] }
 arrow-schema = { workspace = true }
 arrow-ipc = { workspace = true }

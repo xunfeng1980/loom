@@ -7,6 +7,7 @@ description = "Canonical Substrait L2S1 programs with direct JIT execution"
 [features]
 default = []
 jit = ["loom-jit/jit"]
+dataset = ["dep:tar"]
 
 [dependencies]
 anyhow = "1"
@@ -18,6 +19,7 @@ prost = "0.14"
 prost-types = "0.14"
 serde.workspace = true
 substrait-prost = { version = "=0.110.0" }
+tar = { version = "=0.4.47", default-features = false, optional = true }
 
 [dev-dependencies]
 loom-source-ingress = { path = "../../formats/source-ingress" }

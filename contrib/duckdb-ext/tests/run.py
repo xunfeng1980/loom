@@ -34,6 +34,59 @@ class DirectRun(unittest.TestCase):
     def query(self, plan, path, options=""):
         return self.db.execute("SELECT * FROM loom_run(?, ?" + options + ")", [str(plan), str(path)])
 
+    def pack(self, plan, path, name):
+        dest = self.tmp / name
+        subprocess.run([CLI, "pack", plan, "--input", path, "-o", dest],
+                       check=True, capture_output=True)
+        return dest
+
+    def test_dataset_uses_no_sibling_plan(self):
+        sample = ROOT / "assets/neware/first.loom.tar"
+        second = self.pack(sample, sample.with_name("next.nda"), "new.loom.tar")
+        rows = self.db.execute(
+            "SELECT record_index, current_ampere FROM loom_run(?) WHERE voltage_volt > 3.5",
+            [str(sample)],
+        ).fetchall()
+        self.assertEqual(rows, [(2, 0.0), (3, 0.5)])
+        self.assertEqual(self.db.execute("SELECT * FROM loom_run(?)", [str(second)]).fetchall(), [
+            (1, 10.0, 3.25, 0.75, 10, 0), (2, 131072.0, 3.5, -0.25, 131072, 1000000)
+        ])
+        with self.assertRaisesRegex(duckdb.Error, "supplies its input"):
+            self.query(second, self.tmp / "missing")
+        for option, message in [("max_input_bytes:=1", "input_budget"), ("max_steps:=0", "step_budget"),
+                                ("stream:=true", "backend_unavailable")]:
+            with self.assertRaisesRegex(duckdb.Error, message):
+                self.db.execute(f"SELECT * FROM loom_run({quote(second)}, {option})").fetchall()
+
+    def test_dataset_reopens_the_path_and_checks_the_complete_file(self):
+        path = self.tmp / "current.loom.tar"
+        original = (ROOT / "assets/neware/first.loom.tar").read_bytes()
+        path.write_bytes(original)
+        other = self.pack(path, ROOT / "assets/neware/next.nda", "other.loom.tar")
+        self.db.execute(f"PREPARE latest AS FROM loom_run({quote(path)}) LIMIT 1")
+        self.assertEqual(self.db.execute("EXECUTE latest").fetchone()[0], 1)
+        for data, error in [(original[:-1], "invalid_dataset"), (original + b"!", "invalid_dataset"),
+                            (other.read_bytes(), "changed after binding")]:
+            path.write_bytes(data)
+            with self.assertRaisesRegex(duckdb.Error, error):
+                self.db.execute("EXECUTE latest").fetchall()
+        path.write_bytes(original)
+        self.db.execute("SET enable_external_access=false")
+        with self.assertRaisesRegex(duckdb.Error, "Permission|disabled"):
+            self.db.execute("EXECUTE latest").fetchall()
+
+    def test_pinned_and_streaming_datasets(self):
+        foo = ROOT / "assets/foozip"
+        package = self.pack(foo / "foozip.substrait", foo / "sample.bin", "pinned.loom.tar")
+        self.assertEqual(self.db.execute(f"FROM loom_run({quote(package)})").fetchall(),
+                         [(100,), (103,), (105,), (109,)])
+        sample = self.pack(PLANS / "packets.substrait", DATA / "kaitai/packets.bin", "packets.loom.tar")
+        sql = f"FROM loom_run({quote(sample)}, stream:=true, chunk_bytes:=1)"
+        self.assertEqual(self.db.execute(sql).fetchall(), [(3, 25.0, 31)])
+        sample.write_bytes(sample.read_bytes()[:-1])
+        with self.assertRaisesRegex(duckdb.Error, "invalid_dataset"):
+            self.db.execute(sql).fetchall()
+
     def test_virtual_table_without_a_file(self):
         query = "SELECT * FROM loom_run(?)"
         rows = self.db.execute(query, [str(PLANS / "nullable.substrait")]).fetchall()

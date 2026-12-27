@@ -8,6 +8,8 @@ use loom_runtime::{
 };
 
 mod aggregate_policy;
+mod delivery;
+pub use delivery::{export, pack, EXPORT_USAGE, PACK_USAGE};
 #[cfg(feature = "jit")]
 mod qwen;
 #[cfg(feature = "jit")]
@@ -24,17 +26,18 @@ fn is_qwen(bytes: &[u8]) -> bool {
 #[cfg(feature = "jit")]
 pub use transition::{transition, TRANSITION_USAGE};
 
-pub const USAGE: &str = "loom run PROGRAM.substrait [--input FILE|-] [--stream] [--chunk-bytes N] [--max-record-bytes N] [--max-input-bytes N] [--max-steps N] [--max-cells N] [--max-bytes N] [--max-scratch-bytes N] [--allow-capabilities CSV] [--allow-functions CSV] [--aggregate-policy FILE]\n  Qwen JIT: --input TEXT [--model-dir DIR] [--max-new-tokens N] [--raw]\n  TCP JIT: --input FILE|- [--allow-actions JSON]";
-pub const READ_USAGE: &str = "loom read FILE [run options except --input]  (loads FILE.substrait)";
+pub const USAGE: &str = "loom run PROGRAM.substrait [--input FILE|-] [--stream] [--chunk-bytes N] [--max-record-bytes N] [--max-input-bytes N] [--max-steps N] [--max-cells N] [--max-bytes N] [--max-scratch-bytes N] [--expect-plan HASH] [--allow-capabilities CSV] [--allow-functions CSV] [--aggregate-policy FILE]\n  Qwen JIT: --input TEXT [--model-dir DIR] [--max-new-tokens N] [--raw]\n  TCP JIT: --input FILE|- [--allow-actions JSON]";
+pub const READ_USAGE: &str =
+    "loom read FILE.loom.tar|FILE [run options except --input]  (raw files require FILE.substrait)";
 pub const INSPECT_USAGE: &str =
-    "loom inspect PROGRAM.substrait [--allow-capabilities CSV] [--allow-functions CSV]";
-pub const VERIFY_USAGE: &str = "loom verify PROGRAM.substrait [--input FILE|-] [--stream] [--allow-capabilities CSV] [--allow-functions CSV] [--aggregate-policy FILE]";
+    "loom inspect PROGRAM.substrait|FILE.loom.tar [--allow-capabilities CSV] [--allow-functions CSV]";
+pub const VERIFY_USAGE: &str = "loom verify PROGRAM.substrait|FILE.loom.tar [--input FILE|-] [--stream] [--expect-plan HASH] [--allow-capabilities CSV] [--allow-functions CSV] [--aggregate-policy FILE]";
 
 pub fn run(args: Vec<String>) -> Result<(), String> {
     run_or_verify(args, false, false)
 }
 
-/// Discover one exact sibling. The plan never chooses a data path.
+/// Read a dataset or discover one exact sibling. The plan never chooses a data path.
 pub fn read(mut args: Vec<String>) -> Result<(), String> {
     let Some(path) = args.first() else {
         return Err(READ_USAGE.into());
@@ -45,6 +48,9 @@ pub fn read(mut args: Vec<String>) -> Result<(), String> {
     }
     if path.is_empty() || path == "-" || path.starts_with("--") {
         return Err(READ_USAGE.into());
+    }
+    if delivery::is_dataset(path) {
+        return delivery::read(path, &args[1..], false);
     }
     let sibling = format!("{path}.substrait");
     args.splice(0..0, [sibling, "--input".into()]);
@@ -64,6 +70,9 @@ fn run_or_verify(args: Vec<String>, verify: bool, _adjacent: bool) -> Result<(),
     if matches!(path.as_str(), "-h" | "--help") {
         println!("{usage}");
         return Ok(());
+    }
+    if verify && delivery::is_dataset(path) {
+        return delivery::read(path, &args[1..], true);
     }
     let bytes = read_plan(path)?;
     #[cfg(feature = "jit")]
@@ -111,7 +120,18 @@ pub fn inspect(args: Vec<String>) -> Result<(), String> {
         }
     }
     let policy = host_policy(capabilities, functions)?;
-    let bytes = read_plan(path)?;
+    let (bytes, dataset) = if delivery::is_dataset(path) {
+        let dataset = delivery::open(path)?;
+        let metadata = serde_json::json!({
+            "input_bytes": dataset.input_size(),
+            "declared_blake3": dataset.input_digest().to_string(),
+            "payload_checked": false,
+            "reusable": dataset.reusable(),
+        });
+        (dataset.plan_bytes().to_owned(), Some(metadata))
+    } else {
+        (read_plan(path)?, None)
+    };
     #[cfg(feature = "jit")]
     if is_qwen(&bytes) {
         println!("{}", qwen::inspect(&bytes, &policy)?);
@@ -181,6 +201,9 @@ pub fn inspect(args: Vec<String>) -> Result<(), String> {
             "max_scratch_bytes": bounds.max_scratch_bytes,
         },
     });
+    if let Some(dataset) = dataset {
+        report["dataset"] = dataset;
+    }
     if let Some(file) = pinned {
         report["file_binding"] =
             serde_json::json!({"size":file.input_size(), "digest":file.input_digest()});
@@ -192,6 +215,76 @@ pub fn inspect(args: Vec<String>) -> Result<(), String> {
     Ok(())
 }
 
+// All execution routes share the same limit knobs and grant parsing.
+#[derive(Default)]
+struct Settings<'a> {
+    limits: RunLimits,
+    options: StreamOptions,
+    capabilities: Option<&'a str>,
+    functions: Option<&'a str>,
+    aggregate_policy: Option<&'a str>,
+    expected: Option<blake3::Hash>,
+    stream_option: bool,
+}
+
+impl<'a> Settings<'a> {
+    fn set(&mut self, flag: &str, value: &'a str, usage: &str) -> Result<(), String> {
+        match flag {
+            "--chunk-bytes" => {
+                self.stream_option = true;
+                self.options.chunk_bytes = value.parse().map_err(|_| usage)?;
+            }
+            "--max-record-bytes" => {
+                self.stream_option = true;
+                self.options.max_record_bytes = value.parse().map_err(|_| usage)?;
+            }
+            "--max-input-bytes" => {
+                self.limits.max_input_bytes = value.parse().map_err(|_| usage)?
+            }
+            "--max-steps" => self.limits.max_steps = value.parse().map_err(|_| usage)?,
+            "--max-cells" => self.limits.max_output_cells = value.parse().map_err(|_| usage)?,
+            "--allow-capabilities" => self.capabilities = Some(value),
+            "--allow-functions" => self.functions = Some(value),
+            "--aggregate-policy" => self.aggregate_policy = Some(value),
+            "--expect-plan" => {
+                self.expected =
+                    Some(blake3::Hash::from_hex(value).map_err(|_| {
+                        "--expect-plan requires the 64-digit BLAKE3 hash from inspect"
+                    })?);
+            }
+            "--max-scratch-bytes" => {
+                self.limits.max_scratch_bytes = value.parse().map_err(|_| usage)?
+            }
+            "--max-bytes" => self.limits.max_output_bytes = value.parse().map_err(|_| usage)?,
+            _ => return Err(format!("unknown option {flag}\n{usage}")),
+        }
+        Ok(())
+    }
+
+    fn policy(&self, streaming: bool, usage: &str) -> Result<HostPolicy, String> {
+        if self.stream_option && !streaming {
+            return Err(format!(
+                "--chunk-bytes and --max-record-bytes require --stream\n{usage}"
+            ));
+        }
+        host_policy(self.capabilities, self.functions)
+    }
+
+    fn stream_options(&self) -> Result<StreamOptions, String> {
+        Ok(StreamOptions {
+            max_input_bytes: u64::try_from(self.limits.max_input_bytes).map_err(|_| USAGE)?,
+            ..self.options
+        })
+    }
+}
+
+fn check_plan(bytes: &[u8], expected: Option<blake3::Hash>) -> Result<(), String> {
+    if expected.is_some_and(|hash| blake3::hash(bytes) != hash) {
+        return Err("bind_input/plan_mismatch: expected a different decoder. Inspect the new plan before use.".into());
+    }
+    Ok(())
+}
+
 fn run_plan(bytes: &[u8], args: &[String], verify: bool) -> Result<(), String> {
     let mut input = None;
     #[cfg(feature = "jit")]
@@ -200,17 +293,12 @@ fn run_plan(bytes: &[u8], args: &[String], verify: bool) -> Result<(), String> {
     let mut actions = Vec::from([0, 1, 2, 3, 4, 5, 6, 7, 8]);
     #[cfg(feature = "jit")]
     let (mut dir, mut raw, mut count) = ("target/qwen35", false, 16usize);
-    let mut limits = RunLimits::default();
+    let mut settings = Settings::default();
     #[cfg(feature = "jit")]
     if model {
-        limits = qwen::limits();
+        settings.limits = qwen::limits();
     }
-    let mut options = StreamOptions::default();
-    let mut capabilities = None;
-    let mut functions = None;
-    let mut aggregate_policy = None;
     let mut streaming = false;
-    let mut stream_option = false;
     let mut seen = HashSet::new();
     let mut args = args.iter();
     while let Some(flag) = args.next() {
@@ -237,29 +325,13 @@ fn run_plan(bytes: &[u8], args: &[String], verify: bool) -> Result<(), String> {
             "--model-dir" if model => dir = value,
             #[cfg(feature = "jit")]
             "--max-new-tokens" if model => count = value.parse().map_err(|_| USAGE)?,
-            "--chunk-bytes" => {
-                stream_option = true;
-                options.chunk_bytes = value.parse().map_err(|_| USAGE)?;
-            }
-            "--max-record-bytes" => {
-                stream_option = true;
-                options.max_record_bytes = value.parse().map_err(|_| USAGE)?;
-            }
-            "--max-input-bytes" => limits.max_input_bytes = value.parse().map_err(|_| USAGE)?,
-            "--max-steps" => limits.max_steps = value.parse().map_err(|_| USAGE)?,
-            "--max-cells" => limits.max_output_cells = value.parse().map_err(|_| USAGE)?,
-            "--allow-capabilities" => capabilities = Some(value.as_str()),
-            "--allow-functions" => functions = Some(value.as_str()),
-            "--aggregate-policy" => aggregate_policy = Some(value.as_str()),
-            "--max-scratch-bytes" => limits.max_scratch_bytes = value.parse().map_err(|_| USAGE)?,
-            "--max-bytes" => limits.max_output_bytes = value.parse().map_err(|_| USAGE)?,
-            _ => return Err(USAGE.into()),
+            _ => settings.set(flag, value, USAGE)?,
         }
     }
-    let policy = host_policy(capabilities, functions)?;
-    if stream_option && !streaming {
-        return Err(USAGE.into());
-    }
+    check_plan(bytes, settings.expected)?;
+    let policy = settings.policy(streaming, USAGE)?;
+    let aggregate_policy = settings.aggregate_policy;
+    let limits = settings.limits;
     #[cfg(feature = "jit")]
     if aggregate_policy.is_some() && (model || bytes == tcp::PLAN) {
         return Err(aggregate_policy::UNSUPPORTED.into());
@@ -291,7 +363,7 @@ fn run_plan(bytes: &[u8], args: &[String], verify: bool) -> Result<(), String> {
         }
         return tcp::run(input.map(String::as_str), &policy, limits, &actions, verify);
     }
-    options.max_input_bytes = u64::try_from(limits.max_input_bytes).map_err(|_| USAGE)?;
+    let options = settings.stream_options()?;
     if streaming && input.is_none() {
         return Err("execute/unsupported_streaming: --stream requires --input FILE|-".into());
     }
@@ -424,7 +496,21 @@ fn open_input(path: &str) -> Result<InputReader, String> {
     if path == "-" {
         return Ok(InputReader::Stdin(io::stdin()));
     }
-    let file = File::open(path).map_err(|e| format!("open {path}: {e}"))?;
+    open_regular(path).map(InputReader::File)
+}
+
+fn open_regular(path: &str) -> Result<File, String> {
+    let mut options = File::options();
+    options.read(true);
+    // Reject special files by handle without blocking on a named pipe.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
+    }
+    let file = options
+        .open(path)
+        .map_err(|e| format!("open {path}: {e}"))?;
     if !file
         .metadata()
         .map_err(|e| format!("metadata {path}: {e}"))?
@@ -432,7 +518,7 @@ fn open_input(path: &str) -> Result<InputReader, String> {
     {
         return Err("expected regular file".into());
     }
-    Ok(InputReader::File(file))
+    Ok(file)
 }
 
 fn read_plan(path: &str) -> Result<Vec<u8>, String> {
@@ -440,14 +526,7 @@ fn read_plan(path: &str) -> Result<Vec<u8>, String> {
 }
 
 fn read_bounded_file(path: &str, max: usize, kind: &str) -> Result<Vec<u8>, String> {
-    let file = File::open(path).map_err(|e| format!("open {path}: {e}"))?;
-    if !file
-        .metadata()
-        .map_err(|e| format!("metadata {path}: {e}"))?
-        .is_file()
-    {
-        return Err("expected regular file".into());
-    }
+    let file = open_regular(path)?;
     let mut bytes = Vec::new();
     file.take(max as u64 + 1)
         .read_to_end(&mut bytes)
@@ -467,14 +546,7 @@ fn read_input(path: &str, max: usize) -> Result<Vec<u8>, String> {
             .read_to_end(&mut bytes)
             .map_err(|e| format!("read stdin: {e}"))?;
     } else {
-        let file = File::open(path).map_err(|e| format!("open {path}: {e}"))?;
-        if !file
-            .metadata()
-            .map_err(|e| format!("metadata {path}: {e}"))?
-            .is_file()
-        {
-            return Err("expected regular file".into());
-        }
+        let file = open_regular(path)?;
         file.take((max as u64).saturating_add(1))
             .read_to_end(&mut bytes)
             .map_err(|e| format!("read {path}: {e}"))?;

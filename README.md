@@ -11,23 +11,29 @@
   <a href="README-zh.md">简体中文</a>
 </p>
 
-**Ship the decoder with the data.** A small `.substrait` file tells Loom how to
-turn bytes into columns. Loom checks the plan and its input before DuckDB
-reads the rows. If a new layout uses operations Loom already supports, you
-can change the plan without rebuilding the DuckDB extension. The production
-[L2S1 profile](docs/substrait.md#l2s1-production-profile) uses standard
-Substrait `NamedTable`, `VirtualTable` and typed `ExtensionTable` reads.
+**Send the original file with its decoder.** Give a colleague one `.loom.tar`
+file. They can open it locally, export a CSV and use the same decoder on
+the next batch. The recipient needs a Loom reader with LLVM JIT support.
 
-## Read a file without DuckDB
+## Try two batches
 
 ```sh
 cargo build --release --locked -p loom-runner --features jit
-target/release/loom-runtime read assets/data.parquet
+reader=target/release/loom-runtime
+"$reader" read assets/neware/first.loom.tar
+"$reader" export assets/neware/first.loom.tar --input assets/neware/next.nda -o next-batch
 ```
 
-The [standalone runtime](docs/program-distribution.md#read-a-file-with-its-plan)
-finds the adjacent plan, checks the file digest and returns five rows as JSON.
-It needs LLVM and supports a subset of single-file scans with scalar columns.
+The first sample has three 52-byte records. The second has two 56-byte
+records. Check `next-batch/0001.csv` and `report.json`. Both samples are
+synthetic. [Try a published battery dataset](examples/neware/README.md)
+or [use the same package in DuckDB and pandas](docs/program-distribution.md#one-file-for-the-recipient).
+
+A package carries the raw data, a [Substrait plan](docs/substrait.md#l2s1-production-profile)
+and checksums. The reader enforces local permissions and resource limits.
+Change the plan to handle a new layout using existing operations. A new
+operation still requires a reader update. [Ask a new question about a file
+you already have](examples/neware/README.md#ask-a-new-question-about-the-same-file).
 
 ## Query a model file in DuckDB
 

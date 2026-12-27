@@ -811,8 +811,15 @@ fn preflight_with(q: &Query, allow_bigint: bool, word_values: bool) -> Result<Ke
     let mut e = Emitter::default();
     e.allow_bigint = allow_bigint;
     e.word_values = word_values || post;
-    e.scalar_projection = word_values;
     let (layout, mut fields) = scan(q, rel, &mut e)?;
+    e.float_arithmetic = matches!(
+        layout,
+        Layout::Words(_)
+            | Layout::Values { .. }
+            | Layout::Records(_)
+            | Layout::TypedRecords(_)
+            | Layout::Variable(_)
+    );
     let mut start = String::new();
     let mut phis = String::new();
     if let Layout::Decode(decode, _) = &layout {
@@ -1476,7 +1483,7 @@ pub(super) fn run(q: &Query, limits: &Limits) -> Result<Execution> {
     let mut native_rows = None;
     let hit = if let (Layout::Variable(layout), Source::Bytes(data)) = (&kernel.layout, &source) {
         let mut budget = variable::Budget {
-            rows: (program::MAX_ROWS as usize).min(limits.max_steps / layout.row_steps),
+            steps: limits.max_steps,
             cap: layout.max_bytes,
             text: layout.max_bytes.min(limits.max_bytes),
         };

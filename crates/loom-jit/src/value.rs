@@ -213,6 +213,7 @@ impl Query<'_> {
                     (Int(i), Some(Kind::Fp32(_))) => Cell::float(i as f32),
                     (Int(i), Some(Kind::Fp64(_))) => Cell::double(i as f64),
                     (Float(v), Some(Kind::Fp64(_))) => Cell::double(v.get() as f64),
+                    (Double(v), Some(Kind::Fp32(_))) => Cell::float(v.get() as f32),
                     (v, _) => Ok(v), // identity, integer widening or nullability
                 }
             }

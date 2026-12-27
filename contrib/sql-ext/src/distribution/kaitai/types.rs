@@ -137,7 +137,15 @@ impl<'a> Definitions<'a> {
                 let id = field["id"].id()?;
                 ensure!(ids.insert(id), "duplicate Kaitai field {id}");
             } else {
-                ensure!(field["contents"].present(), "missing seq field id");
+                // A size-only unnamed slot consumes bytes but has no column.
+                // The regular primitive path still validates its extent.
+                let padding = !field["type"].present()
+                    && !field["repeat"].present()
+                    && (field["size"].present() || field["size-eos"].present());
+                ensure!(
+                    field["contents"].present() || padding,
+                    "missing seq field id"
+                );
             }
             let repeat = field["repeat"].optional_str()?;
             ensure!(

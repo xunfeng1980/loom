@@ -25,7 +25,16 @@ table = loom.run_arrow(plan, data, limits=loom.Limits(max_input_bytes=1024))
 assert list(df.itertuples(index=False, name=None)) == [(3, 25.0, 31)]
 ```
 
-Use paths or immutable bytes. Omit the input for virtual tables. An empty
+Pass a [packaged dataset](../../docs/program-distribution.md#one-file-for-the-recipient)
+as a single local path. The package includes both the plan and its original
+input. To change the input, use a standalone plan.
+
+```python
+sample = loom.run("assets/neware/first.loom.tar")
+assert list(sample.voltage_volt) == [3.5, 3.75, 4.0]
+```
+
+For a standalone plan, use paths or immutable bytes. Omit the input for virtual tables. An empty
 buffer counts as a supplied input. The host checks the plan and input binding
 before opening the input file. Plans are capped at 64 KiB. Buffered file
 input is capped at 64 MiB. Each call has fresh

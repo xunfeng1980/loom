@@ -21,7 +21,15 @@ SELECT * FROM loom_run('conformance/v1/plans/packets.substrait',
                        max_input_bytes := 1024);
 ```
 
-The host checks both local paths through DuckDB's filesystem. Plan
+A [packaged dataset](../../docs/program-distribution.md#one-file-for-the-recipient)
+supplies the original bytes and its plan. Give it one local path. A prepared
+query checks access again at execution and rejects a changed binding.
+
+```sql
+SELECT record_index, voltage_volt FROM loom_run('assets/neware/first.loom.tar');
+```
+
+The host checks local paths through DuckDB's filesystem. Plan
 validation and JIT preflight precede input I/O. Each execution reads fresh
 bytes and applies `max_steps`, `max_input_bytes`, `max_output_cells`,
 `max_output_bytes` and `max_scratch_bytes`. Defaults match Loom's runtime.

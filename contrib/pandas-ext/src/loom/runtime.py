@@ -101,6 +101,18 @@ def _native(path):
         typedef struct LoomL2S1StreamHandle LoomL2S1StreamHandle;
         typedef struct LoomStreamEvent LoomStreamEvent;
         typedef struct { uint64_t chunk_bytes, max_record_bytes, max_input_bytes, window_rows; } LoomStreamOptions;
+        typedef intptr_t (*LoomDatasetRead)(void *, uint8_t *, uintptr_t);
+        typedef struct {
+            LoomDatasetRead read;
+            void *context;
+            LoomRunLimits limits;
+            const LoomStreamOptions *stream;
+            const uint8_t *policy_bytes;
+            uintptr_t policy_len;
+        } LoomDatasetSource;
+        typedef struct LoomDatasetBinding LoomDatasetBinding;
+        int32_t loom_l2s1_dataset_run_carray(
+            const LoomDatasetSource *, const LoomDatasetBinding *, struct ArrowArray *, struct ArrowSchema *);
         typedef int32_t (*LoomStreamEmit)(void *, const LoomStreamEvent *);
         int32_t loom_l2s1_stream_open(const LoomL2S1Handle *,const char *, const LoomRunLimits *, const LoomStreamOptions *, int, LoomL2S1StreamHandle **);
         int32_t loom_l2s1_stream_push(const LoomL2S1StreamHandle *, const uint8_t *, uintptr_t, LoomStreamEmit, void *);
@@ -173,14 +185,66 @@ def _chunks(source, size, cap):
             raise LoomError("input size changed while reading")
 
 
+def _dataset(ffi, lib, path, stream, grants, policy, array, schema, error):
+    if not hasattr(lib, "loom_l2s1_dataset_run_carray"):
+        raise LoomError("Dataset support requires rebuilding loom-ffi")
+    options = ffi.NULL
+    if stream is not None:
+        if not isinstance(stream, Stream):
+            raise ValueError("expected a loom.Stream")
+        options = ffi.new(
+            "LoomStreamOptions *",
+            [stream.chunk_bytes, stream.max_record_bytes, grants.max_input_bytes, 0],
+        )
+
+    # Only the native reader knows the framing. Do not prefetch any payload
+    # while it is still validating the decoder, grants or declared length.
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    with os.fdopen(os.open(path, flags), "rb", buffering=0) as f:
+        info = os.fstat(f.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise LoomError("dataset requires a regular file")
+        failure = None
+
+        @ffi.callback("LoomDatasetRead", error=-1)
+        def read(_ctx, dest, size):
+            nonlocal failure
+            try:
+                return f.readinto(ffi.buffer(dest, size))
+            except BaseException as exc:
+                # Propagate only after Rust has unwound the read request.
+                failure = exc
+                return -1
+
+        restriction = ffi.from_buffer("const uint8_t[]", policy) if policy else ffi.NULL
+        source = ffi.new(
+            "LoomDatasetSource *",
+            [read, ffi.NULL, grants[0], options, restriction, len(policy)],
+        )
+        rc = lib.loom_l2s1_dataset_run_carray(source, ffi.NULL, array, schema)
+        if failure is not None:
+            raise failure
+        if rc:
+            raise error()
+        if os.fstat(f.fileno()).st_size != info.st_size:
+            raise LoomError("dataset size changed while reading")
+
+
+def _import_batch(ffi, array, schema):
+    import pyarrow as pa
+
+    batch = pa.RecordBatch._import_from_c(
+        int(ffi.cast("uintptr_t", array)), int(ffi.cast("uintptr_t", schema))
+    )
+    return pa.Table.from_batches([batch])
+
+
 def _execute(
     plan, source, limits, *, table=None, policy=None, stream=None, verify=False
 ):
-    import pyarrow as pa
-
     if not isinstance(limits, Limits):
         raise TypeError("limits must be a loom.Limits instance")
-    payload = _read(plan, _PLAN_CAP, "plan")
+    dataset = not isinstance(plan, bytes) and str(Path(plan)).endswith(".loom.tar")
     ffi, lib = _native(_library_path())
 
     def error():
@@ -196,6 +260,16 @@ def _execute(
     if policy is not None and not isinstance(policy, Policy):
         raise TypeError("policy must be a loom.Policy")
     restriction = b"" if policy is None else policy.encode()
+    if dataset:
+        if source is not None or table is not None or verify:
+            raise ValueError("a dataset supplies its own input")
+        try:
+            _dataset(ffi, lib, plan, stream, grants, restriction, array, schema, error)
+            return _import_batch(ffi, array, schema)
+        finally:
+            lib.loom_l2s1_free_carray(array, schema)
+
+    payload = _read(plan, _PLAN_CAP, "plan")
     handle = lib.loom_l2s1_load_with_policy(
         payload, len(payload), restriction or ffi.NULL, len(restriction)
     )
@@ -265,10 +339,7 @@ def _execute(
         try:
             if stream is None and actual[0] != _JIT:
                 raise LoomError("Unexpected execution backend")
-            batch = pa.RecordBatch._import_from_c(
-                int(ffi.cast("uintptr_t", array)), int(ffi.cast("uintptr_t", schema))
-            )
-            return pa.Table.from_batches([batch])
+            return _import_batch(ffi, array, schema)
         finally:
             # A successful import clears both release pointers. The ABI
             # releases only unmoved roots if an import fails partway.
@@ -278,7 +349,7 @@ def _execute(
 
 
 def run_arrow(plan, input=None, *, limits=Limits(), policy=None, stream=None):
-    """Return a PyArrow Table. Plan and optional input are paths or immutable bytes."""
+    """Read one .loom.tar path or a plan and optional input (paths or bytes)."""
     return _execute(plan, input, limits, policy=policy, stream=stream)
 
 

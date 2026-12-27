@@ -26,9 +26,11 @@ fi
 test ! -s "$work/rows"
 grep -F 'backend_unavailable' "$work/errors"
 
-cargo test --locked --release -p loom-runtime --features jit
+cargo test --locked --release -p loom-runtime --features jit,dataset
 cargo test --locked --release -p loom-jit -p loom-sql -p loom-runner --features jit
-cargo test --locked --release -p loom-cli --features jit --test run --test distribution --test schema_sql --test conformance
-cargo build --locked --release -p loom-cli --features jit
+cargo test --locked --release -p loom-cli --features jit --test run --test distribution --test schema_sql --test conformance --test neware
+cargo build --locked --release -p loom-cli -p loom-runner --features jit
+python3 examples/neware/update/make_demo.py "$cli" "$work/update" \
+    --reader target/release/loom-runtime
 printf '\x01\x00\x00\x00\x02\x00\x00\x00' | "$cli" run assets/int32-pair.substrait --input - >"$work/jit-rows"
 grep -F '"rows":[[1],[2]]' "$work/jit-rows"

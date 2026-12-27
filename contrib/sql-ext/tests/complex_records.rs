@@ -76,6 +76,83 @@ fn packets_match_partial_projection_empty_filter_and_exact_header_steps() {
 }
 
 #[test]
+fn variable_records_charge_steps_and_limit_buffered_rows_separately() {
+    const SCHEMA: &str = r#"meta: {id: ticks, endian: le}
+seq:
+  - contents: [171]
+  - {id: readings, type: reading, repeat: eos}
+types:
+  reading:
+    seq:
+      - {id: tick, type: u1}
+      - {id: extra, type: u1, if: "tick == 0"}
+"#;
+    let mut plan = Plan::decode(compile(SCHEMA).unwrap().as_slice()).unwrap();
+    plan.execution_behavior = None;
+    let (header, row) = verify_input(&plan.encode_to_vec()).unwrap().step_cost();
+    let max_rows = loom_decode::program::MAX_ROWS as usize;
+    let n = (max_rows - header) / row + 1;
+    let exact = header + n * row;
+    assert!(n < max_rows && exact > max_rows);
+    let mut data = vec![1; n + 1];
+    data[0] = 171;
+    let agg = program_with(SCHEMA, "SELECT count(*) FROM ticks");
+    let filtered = program_with(SCHEMA, "SELECT tick FROM ticks WHERE tick = 0");
+    let grant = |max_steps| RunLimits {
+        max_steps,
+        ..RunLimits::default()
+    };
+    assert_eq!(
+        run(&agg, &data, &grant(exact)).unwrap()["rows"],
+        json!([[n]])
+    );
+    assert_eq!(
+        run(&filtered, &data, &grant(exact)).unwrap()["rows"],
+        json!([])
+    );
+    for program in [&agg, &filtered] {
+        assert!(run(program, &data, &grant(exact - 1))
+            .unwrap_err()
+            .contains("step budget"));
+    }
+    let catalog = HostCatalog::new().with_input([]);
+    let bound = agg.bind(&catalog).unwrap();
+    let opts = StreamOptions {
+        chunk_bytes: 8192,
+        max_record_bytes: 16,
+        max_input_bytes: data.len() as u64,
+        window_rows: None,
+    };
+    for limit in [exact, exact - 1] {
+        let limits = grant(limit);
+        let mut stream = bound.stream(Backend::Jit, &limits, opts).unwrap();
+        let mut chunks = data.chunks(8192);
+        let result =
+            chunks.try_for_each(|chunk| stream.push(chunk, |_| panic!("premature result")));
+        if limit < exact {
+            assert!(result.unwrap_err().to_string().contains("step budget"));
+        } else {
+            result.unwrap();
+            let mut rows = Vec::new();
+            stream
+                .finish(|execution| {
+                    rows.extend(execution.rows);
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(json!(rows), json!([[n]]));
+        }
+    }
+
+    // A larger step allowance must not waive the buffered scan's row cap.
+    data.resize(max_rows + 2, 1);
+    let limits = grant(header + (max_rows + 1) * row);
+    let error = run(&agg, &data, &limits).unwrap_err();
+    assert!(error.contains("record row budget"), "{error}");
+    assert!(!error.contains("step_budget"), "{error}");
+}
+
+#[test]
 fn packets_validate_filtered_fields_and_reject_truncation_without_rows() {
     let filtered = program("SELECT count(*) FROM sensor WHERE temperature > 1000");
     let mut invalid = DATA.to_vec();
@@ -89,6 +166,78 @@ fn packets_validate_filtered_fields_and_reject_truncation_without_rows() {
             "cut {cut}: {error}"
         );
     }
+}
+
+const MEASUREMENTS: &str = r#"meta: {id: measurements, endian: le}
+seq:
+  - {id: readings, type: reading, repeat: eos}
+types:
+  reading:
+    seq:
+      - {id: tick, type: s4}
+      - {id: count_value, type: u4}
+      - {id: level, type: f8}
+"#;
+
+#[test]
+fn unit_conversion_preserves_the_sign_and_precision_of_each_input() {
+    let program = program_with(
+        MEASUREMENTS,
+        "SELECT CAST(tick AS DOUBLE) * 0.001 AS seconds, \
+         CAST(count_value AS DOUBLE) AS full_count, \
+         CAST(CAST(count_value AS REAL) AS DOUBLE) AS rounded_count, \
+         CAST(CAST(level AS REAL) AS DOUBLE) AS single_value FROM measurements",
+    );
+    let mut data = Vec::new();
+    data.extend((-1250i32).to_le_bytes());
+    data.extend(u32::MAX.to_le_bytes());
+    data.extend(10.001f64.to_le_bytes());
+    assert_eq!(
+        run(&program, &data, &RunLimits::default()).unwrap()["rows"],
+        json!([[
+            -1.25,
+            u32::MAX as f64,
+            (u32::MAX as f32) as f64,
+            10.001f32 as f64
+        ]])
+    );
+    for ty in ["INTEGER", "BIGINT"] {
+        let sql = format!("SELECT CAST(level AS {ty}) FROM measurements");
+        assert!(compile_with_schema(&sql, MEASUREMENTS).is_err());
+    }
+}
+
+#[test]
+fn non_finite_results_abort_live_rows_but_not_dead_branches() {
+    let mut data = Vec::new();
+    for (tick, value) in [(0_i32, 1.25_f64), (1, f64::MAX)] {
+        data.extend(tick.to_le_bytes());
+        data.extend(0u32.to_le_bytes());
+        data.extend(value.to_le_bytes());
+    }
+    let execute = |sql| {
+        run(
+            &program_with(MEASUREMENTS, sql),
+            &data,
+            &RunLimits::default(),
+        )
+    };
+    for sql in [
+        "SELECT CAST(level AS REAL) FROM measurements",
+        "SELECT level * 2.0 FROM measurements",
+        "SELECT tick FROM measurements WHERE CAST(level AS REAL) > 0.0",
+    ] {
+        let err = execute(sql).unwrap_err();
+        assert!(err.contains("non-finite"), "{sql}: {err}");
+    }
+    assert_eq!(
+        execute("SELECT CASE WHEN tick = 0 THEN CAST(level AS REAL) ELSE NULL END AS v FROM measurements").unwrap()["rows"],
+        json!([[1.25], [null]])
+    );
+    assert_eq!(
+        execute("SELECT level * 2.0 AS v FROM measurements WHERE tick = 0").unwrap()["rows"],
+        json!([[2.5]])
+    );
 }
 
 const UDP: &str = r#"meta: {id: udp_datagram, endian: be}

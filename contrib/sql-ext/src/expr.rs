@@ -231,7 +231,7 @@ pub(crate) fn lit(value: LiteralType) -> Expression {
         ..Default::default()
     }))
 }
-fn widen(bound: Bound, data_type: &DataType) -> Result<Bound> {
+fn explicit_cast(bound: Bound, data_type: &DataType) -> Result<Bound> {
     let k = match data_type {
         DataType::BigInt(None) => K::I64,
         DataType::Integer(None) | DataType::Int(None) => K::I32,
@@ -242,8 +242,8 @@ fn widen(bound: Bound, data_type: &DataType) -> Result<Bound> {
         _ => bail!("unsupported CAST target"),
     };
     ensure!(
-        bound.1.kind.merge(k)? == k,
-        "only widening casts are supported"
+        bound.1.kind.merge(k)? == k || (bound.1.kind, k) == (K::Double, K::Float),
+        "only widening casts and explicit DOUBLE to REAL are supported"
     );
     let ty = k.ty(bound.1.nullable);
     Ok((cast(bound, ty), ty))
@@ -258,7 +258,7 @@ pub(crate) fn constant(x: &Expr) -> Result<Bound> {
         format: None,
     } = x
     {
-        return widen(constant(expr)?, data_type);
+        return explicit_cast(constant(expr)?, data_type);
     }
     use LiteralType as L;
     let (v, negative) = match x {
@@ -501,7 +501,7 @@ impl Binder<'_> {
                 format: None,
             } if self.transition.is_none() => {
                 let bound = self.scalar(expr, depth + 1)?;
-                widen(bound, data_type)
+                explicit_cast(bound, data_type)
             }
             Expr::BinaryOp { left, op, right } => {
                 let op = match op {

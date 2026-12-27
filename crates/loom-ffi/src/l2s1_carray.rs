@@ -359,9 +359,9 @@ pub unsafe extern "C" fn loom_l2s1_export_schema(
 ///
 /// # Safety
 /// Each non-NULL pointer must point to a valid Arrow C Data root initialized by
-/// `loom_l2s1_run_carray`, `loom_l2s1_run_carray_backend` or
-/// `loom_l2s1_export_schema`, or to a root whose ownership was moved by an
-/// Arrow consumer. Passing any other pointer is invalid.
+/// one of the Loom Arrow batch or schema export functions (including
+/// dataset and stream exports), or to a root whose ownership was moved
+/// by an Arrow consumer. Passing any other pointer is invalid.
 #[no_mangle]
 pub unsafe extern "C" fn loom_l2s1_free_carray(
     array: *mut FFI_ArrowArray,

@@ -24,6 +24,7 @@ int32_t loom_l2s1_run_carray_backend_usage(const LoomL2S1Handle *handle, const c
                                            uint64_t *out_output_cells, uint64_t *out_output_bytes);
 }
 
+#include <exception>
 #include <limits>
 #include <mutex>
 
@@ -631,6 +632,7 @@ constexpr idx_t RUN_PLAN_LIMIT = 64 * 1024;
 
 struct RunBindData : TableFunctionData {
     shared_ptr<JitProgram> program;
+    shared_ptr<LoomDatasetBinding> dataset;
     string plan_path, input_path;
     bool has_input = false;
     bool stream = false;
@@ -644,8 +646,9 @@ struct RunBindData : TableFunctionData {
     }
 
     bool Equals(const FunctionData &other_p) const override {
-        // Only copies of this binding share the immutable validated handle.
-        return program == other_p.Cast<RunBindData>().program;
+        // Only copies of this binding share the immutable handle or pins.
+        const auto &other = other_p.Cast<RunBindData>();
+        return program == other.program && dataset == other.dataset;
     }
 };
 
@@ -679,6 +682,44 @@ vector<uint8_t> ReadRunFile(ClientContext &context, const string &path, idx_t li
     if (file->GetFileSize() != size) throw IOException("loom_run[%s] size changed during read", kind);
     return bytes;
 }
+
+// The connection owns access to the file. Rust decides when and how many
+// bytes to request and does all framing, admission, checksums and execution.
+struct DatasetFile {
+    ClientContext &context;
+    unique_ptr<FileHandle> file;
+    const idx_t size;
+    idx_t offset = 0;
+    std::exception_ptr failure;
+    LoomDatasetSource source;
+
+    DatasetFile(ClientContext &context, const RunBindData &bind)
+        : context(context), file(OpenRunFile(context, bind.plan_path, "dataset")), size(file->GetFileSize()),
+          source {Read, this, bind.limits, bind.stream ? &bind.options : nullptr, nullptr, 0} {}
+
+    static intptr_t Read(void *opaque, uint8_t *dest, uintptr_t capacity) noexcept {
+        auto &reader = *static_cast<DatasetFile *>(opaque);
+        try {
+            if (reader.context.IsInterrupted()) throw InterruptException();
+            auto count = MinValue<idx_t>(capacity, reader.size - reader.offset);
+            if (count) reader.file->Read(dest, count, reader.offset);
+            reader.offset += count;
+            return static_cast<intptr_t>(count);
+        } catch (...) {
+            // Never let a C++ exception cross the Rust callback boundary.
+            reader.failure = std::current_exception();
+            return -1;
+        }
+    }
+
+    void Check(int32_t rc) {
+        if (failure) std::rethrow_exception(failure);
+        if (rc != LOOM_L2S1_OK) {
+            throw IOException("loom_run[dataset]: %s", ErrorOrEmpty(loom_l2s1_last_error()));
+        }
+        if (file->GetFileSize() != size) throw IOException("loom_run[dataset] size changed during read");
+    }
+};
 
 using RunStream = std::unique_ptr<LoomL2S1StreamHandle, decltype(&loom_l2s1_stream_close)>;
 
@@ -727,6 +768,10 @@ unique_ptr<FunctionData> RunBind(ClientContext &context, TableFunctionBindInput 
     auto data = make_uniq<RunBindData>();
     data->plan_path = StringValue::Get(input.inputs[0]);
     data->has_input = input.inputs.size() == 2;
+    if (StringUtil::EndsWith(data->plan_path, ".loom.tar")) {
+        if (data->has_input) throw BinderException("loom_run dataset already supplies its input");
+        data->dataset = make_shared_ptr<LoomDatasetBinding>();
+    }
     if (data->has_input) data->input_path = StringValue::Get(input.inputs[1]);
     auto &limits = data->limits;
     uint64_t *fields[] = {&limits.max_steps, &limits.max_input_bytes, &limits.max_output_cells,
@@ -742,7 +787,9 @@ unique_ptr<FunctionData> RunBind(ClientContext &context, TableFunctionBindInput 
         if (stream->second.IsNull()) throw BinderException("loom_run requires a non-null stream");
         data->stream = stream->second.GetValue<bool>();
     }
-    if (data->stream && !data->has_input) throw BinderException("loom_run streaming requires an input path");
+    if (data->stream && !data->has_input && !data->dataset) {
+        throw BinderException("loom_run streaming requires an input path");
+    }
     auto stream_option = [&](const char *name, uint64_t &value) {
         auto entry = input.named_parameters.find(name);
         if (entry == input.named_parameters.end()) return;
@@ -753,27 +800,32 @@ unique_ptr<FunctionData> RunBind(ClientContext &context, TableFunctionBindInput 
     stream_option("chunk_bytes", data->options.chunk_bytes);
     stream_option("max_record_bytes", data->options.max_record_bytes);
     data->options.max_input_bytes = limits.max_input_bytes;
-    data->plan = ReadRunFile(context, data->plan_path, RUN_PLAN_LIMIT, "plan");
-    data->program = make_shared_ptr<JitProgram>();
-    auto &handle = data->program->handle;
-    handle = loom_l2s1_load(data->plan.data(), data->plan.size());
-    if (!handle) throw BinderException("loom_run[plan]: %s", ErrorOrEmpty(loom_l2s1_last_error()));
-    if (data->stream) {
-        // Preflight without opening the input. Each execution gets a fresh session.
-        OpenRunStream(*data);
-    } else if (data->has_input) {
-        uint64_t ceiling = 0;
-        if (loom_l2s1_preflight_buffer(handle, &ceiling) != LOOM_L2S1_OK) {
-            throw BinderException("loom_run[preflight]: %s", ErrorOrEmpty(loom_l2s1_last_error()));
-        }
-        limits.max_input_bytes = MinValue<uint64_t>(limits.max_input_bytes, ceiling);
-    } else if (loom_l2s1_preflight(handle, nullptr, LOOM_BACKEND_JIT, nullptr) != LOOM_L2S1_OK) {
-        throw BinderException("loom_run[preflight]: %s", ErrorOrEmpty(loom_l2s1_last_error()));
-    }
     ArrowSchema schema {};
     std::unique_ptr<ArrowSchema, ReleaseSchema> guard(&schema);
-    if (loom_l2s1_export_schema(handle, &schema) != LOOM_L2S1_OK) {
-        throw BinderException("loom_run[schema]: %s", ErrorOrEmpty(loom_l2s1_last_error()));
+    if (data->dataset) {
+        DatasetFile reader(context, *data);
+        reader.Check(loom_l2s1_dataset_schema(&reader.source, data->dataset.get(), &schema));
+    } else {
+        data->plan = ReadRunFile(context, data->plan_path, RUN_PLAN_LIMIT, "plan");
+        data->program = make_shared_ptr<JitProgram>();
+        auto &handle = data->program->handle;
+        handle = loom_l2s1_load(data->plan.data(), data->plan.size());
+        if (!handle) throw BinderException("loom_run[plan]: %s", ErrorOrEmpty(loom_l2s1_last_error()));
+        if (data->stream) {
+            // Preflight without opening the input. Each execution gets a fresh session.
+            OpenRunStream(*data);
+        } else if (data->has_input) {
+            uint64_t ceiling = 0;
+            if (loom_l2s1_preflight_buffer(handle, &ceiling) != LOOM_L2S1_OK) {
+                throw BinderException("loom_run[preflight]: %s", ErrorOrEmpty(loom_l2s1_last_error()));
+            }
+            limits.max_input_bytes = MinValue<uint64_t>(limits.max_input_bytes, ceiling);
+        } else if (loom_l2s1_preflight(handle, nullptr, LOOM_BACKEND_JIT, nullptr) != LOOM_L2S1_OK) {
+            throw BinderException("loom_run[preflight]: %s", ErrorOrEmpty(loom_l2s1_last_error()));
+        }
+        if (loom_l2s1_export_schema(handle, &schema) != LOOM_L2S1_OK) {
+            throw BinderException("loom_run[schema]: %s", ErrorOrEmpty(loom_l2s1_last_error()));
+        }
     }
     if (!schema.release || schema.n_children <= 0 || !schema.children) {
         throw BinderException("loom_run requires a nonempty Arrow schema");
@@ -793,12 +845,15 @@ unique_ptr<FunctionData> RunBind(ClientContext &context, TableFunctionBindInput 
 
 unique_ptr<GlobalTableFunctionState> RunInit(ClientContext &context, TableFunctionInitInput &input) {
     const auto &bind = input.bind_data->Cast<RunBindData>();
-    if (ReadRunFile(context, bind.plan_path, RUN_PLAN_LIMIT, "plan") != bind.plan) {
+    if (!bind.dataset && ReadRunFile(context, bind.plan_path, RUN_PLAN_LIMIT, "plan") != bind.plan) {
         throw IOException("loom_run plan changed after binding");
     }
     auto state = make_uniq<RunState>();
     auto &result = state->result;
-    if (bind.stream) {
+    if (bind.dataset) {
+        DatasetFile reader(context, bind);
+        reader.Check(loom_l2s1_dataset_run_carray(&reader.source, bind.dataset.get(), &result.array, &result.schema));
+    } else if (bind.stream) {
         StreamRunFile(context, bind, result);
     } else {
         vector<uint8_t> bytes;

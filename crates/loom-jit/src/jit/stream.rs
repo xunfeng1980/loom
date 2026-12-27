@@ -50,7 +50,7 @@ impl<'a> Stream<'a> {
         let (min_stride, steps, header_steps) = match &kernel.layout {
             Layout::Records(f) => (f.stride, f.row_steps, 0),
             Layout::TypedRecords(f) => (f.stride, f.row_steps, 0),
-            Layout::Variable(v) => (v.min_stride, v.decode_row_steps, v.header_steps),
+            Layout::Variable(v) => (v.min_stride, v.row_steps, v.header_steps),
             _ => return Err(Unsupported.into()),
         };
         ensure!(steps != 0, "invalid record step cost");
@@ -65,20 +65,12 @@ impl<'a> Stream<'a> {
             .checked_mul(8)
             .context("materialization size overflow")?;
         limits.check_output(1, kernel.width, scratch)?;
-        // (2^32 - 1) i32s cannot overflow i64 or collide with the NULL
-        // sentinel. AVG carries its own ordered binary64 sum.
-        let ceiling = u32::MAX as usize;
-        let budget_rows = match &kernel.layout {
-            Layout::Records(_) | Layout::TypedRecords(_) => ceiling.min(limits.max_steps / steps),
-            Layout::Variable(_) => limits.max_steps,
-            _ => unreachable!(),
-        };
         Ok(Self {
             kernel,
             limits: *limits,
             out: kernel.initial.clone(),
             budget: Budget {
-                rows: budget_rows,
+                steps: limits.max_steps,
                 cap: max_record_bytes,
                 text: limits.max_bytes,
             },
@@ -120,12 +112,15 @@ impl<'a> Stream<'a> {
                 let used = rows
                     .checked_mul(stride)
                     .context("record input size overflow")?;
-                let remaining = self
-                    .budget
-                    .rows
-                    .checked_sub(self.rows)
-                    .context("record row budget underflow")?;
-                ensure!(rows <= remaining, "record row or step budget exceeded");
+                // Bounded i32 sums cannot overflow i64 or reach its NULL sentinel.
+                ensure!(
+                    rows <= (u32::MAX as usize).saturating_sub(self.rows),
+                    "record row budget exceeded"
+                );
+                ensure!(
+                    rows <= self.budget.steps.saturating_sub(self.steps) / self.row_steps,
+                    "record step budget exceeded"
+                );
                 if let Layout::TypedRecords(layout) = &self.kernel.layout {
                     self.budget.text = rows
                         .checked_mul(layout.text_bytes)

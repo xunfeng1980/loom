@@ -10,7 +10,7 @@ pub(super) struct Emitter {
     pub globals: String,
     pub allow_bigint: bool,
     pub word_values: bool,
-    pub scalar_projection: bool,
+    pub float_arithmetic: bool,
     counter: usize,
     validity: HashMap<String, String>,
     text: HashMap<String, Text>,
@@ -275,6 +275,10 @@ impl Emitter {
         // No fast-math flags. Check each intermediate before a later clamp
         // could hide an infinity or NaN from the caller.
         let v = self.temp(format!("{inst} {native} {af}, {bf}"));
+        Ok(self.checked_float(native, bits, &v, active))
+    }
+
+    fn checked_float(&mut self, native: &str, bits: u32, v: &str, active: &str) -> String {
         let raw = self.temp(format!("bitcast {native} {v} to i{bits}"));
         let (word, mask) = if bits == 32 {
             (self.temp(format!("zext i32 {raw} to i64")), 0x7f800000_i64)
@@ -286,7 +290,39 @@ impl Emitter {
         let fail = self.both(active, &bad);
         let n = self.unique();
         self.body.push_str(&format!("  br i1 {fail}, label %fp_bad{n}, label %fp_ok{n}\nfp_bad{n}:\n  ret i32 -1\nfp_ok{n}:\n"));
-        Ok(word)
+        word
+    }
+
+    fn cast_value(&mut self, slot: &Slot, to: SlotType, live: &str, valid: &str) -> Result<String> {
+        use SlotType::*;
+        let value = &slot.value;
+        Ok(match (slot.ty, to) {
+            (from, to) if from == to => value.clone(),
+            // All INTEGER payloads are already sign-extended to a word. Convert
+            // directly to the requested precision to avoid double rounding.
+            (Integer | BigInt | RequiredBigInt, Float32) => {
+                let f = self.temp(format!("sitofp i64 {value} to float"));
+                let raw = self.temp(format!("bitcast float {f} to i32"));
+                self.temp(format!("zext i32 {raw} to i64"))
+            }
+            (Integer | BigInt | RequiredBigInt, Float64) => {
+                let f = self.temp(format!("sitofp i64 {value} to double"));
+                self.temp(format!("bitcast double {f} to i64"))
+            }
+            (Float32, Float64) => {
+                let single = self.temp(format!("trunc i64 {value} to i32"));
+                let single = self.temp(format!("bitcast i32 {single} to float"));
+                let double = self.temp(format!("fpext float {single} to double"));
+                self.temp(format!("bitcast double {double} to i64"))
+            }
+            (Float64, Float32) if self.float_arithmetic => {
+                let double = self.temp(format!("bitcast i64 {value} to double"));
+                let single = self.temp(format!("fptrunc double {double} to float"));
+                let active = self.both(live, valid);
+                self.checked_float("float", 32, &single, &active)
+            }
+            _ => return Err(Unsupported.into()),
+        })
     }
 
     fn float_compare(&mut self, cond: &str, a: &Slot, b: &Slot) -> Result<String> {
@@ -376,35 +412,18 @@ impl Emitter {
             RexType::Cast(c) => {
                 let target = c.r#type.as_ref().context("missing type")?;
                 let target_ty = self.narrow_type(target)?;
-                let mut slot = self.expr(
+                let mut slot = self.project(
                     q,
                     c.input.as_deref().context("missing cast input")?,
                     row,
                     live,
                 )?;
-                if slot.ty == target_ty {
-                    let valid = self.valid(&slot);
-                    slot.required &= self.required_type(target);
-                    if !slot.required {
-                        self.validity.insert(slot.value.clone(), valid);
-                    }
-                    return Ok(slot);
-                }
-                if slot.ty == SlotType::Float32 && target_ty == SlotType::Float64 {
-                    let valid = self.valid(&slot);
-                    let single = self.temp(format!("trunc i64 {} to i32", slot.value));
-                    let single = self.temp(format!("bitcast i32 {single} to float"));
-                    let double = self.temp(format!("fpext float {single} to double"));
-                    slot.value = self.temp(format!("bitcast double {double} to i64"));
-                    slot.ty = SlotType::Float64;
-                    slot.required &= self.required_type(target);
-                    if !slot.required {
-                        self.validity.insert(slot.value.clone(), valid);
-                    }
-                    Ok(slot)
-                } else {
-                    Err(Unsupported.into())
-                }
+                let valid = self.valid(&slot);
+                slot.value = self.cast_value(&slot, target_ty, live, &valid)?;
+                slot.ty = target_ty;
+                slot.required &= self.required_type(target);
+                self.set_valid(&mut slot, valid);
+                Ok(slot)
             }
             RexType::IfThen(c) => {
                 let mut pending = live.to_owned();
@@ -578,7 +597,7 @@ impl Emitter {
                 };
                 let value = match op {
                     "add" | "subtract" | "multiply"
-                        if self.scalar_projection
+                        if self.float_arithmetic
                             && matches!(a.ty, SlotType::Float32 | SlotType::Float64) =>
                     {
                         ensure!(a.ty == ty, "floating result type mismatch");
@@ -586,7 +605,7 @@ impl Emitter {
                         self.float_math(op, &a, &b, &active)?
                     }
                     "least" | "greatest"
-                        if self.scalar_projection
+                        if self.float_arithmetic
                             && matches!(a.ty, SlotType::Float32 | SlotType::Float64) =>
                     {
                         ensure!(a.ty == ty, "floating result type mismatch");

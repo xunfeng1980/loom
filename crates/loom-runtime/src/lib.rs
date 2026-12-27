@@ -2,6 +2,8 @@
 
 mod analysis;
 pub mod builder;
+#[cfg(feature = "dataset")]
+pub mod dataset;
 mod error;
 mod file;
 pub use file::FileProgram;

@@ -28,7 +28,8 @@ grep -Eq '^panic *= *"unwind"' Cargo.toml
 grep -A1 '^#\[global_allocator\]' crates/loom-ffi/src/lib.rs | grep -Eq ': System = System;'
 nm -g "$CARGO_TARGET_DIR/release/libloom_ffi.a" > "$work/symbols" 2>"$work/nm.log" || { cat "$work/nm.log" >&2; exit 1; }
 for name in loom_l2s1_load loom_l2s1_run loom_l2s1_close loom_l2s1_free_bytes \
-            loom_l2s1_load_with_policy loom_l2s1_stream_finish_carray; do
+            loom_l2s1_load_with_policy loom_l2s1_stream_finish_carray \
+            loom_l2s1_dataset_schema loom_l2s1_dataset_run_carray; do
     # cbindgen attaches the pointer star to the function for handle returns.
     grep -Eq "^[[:alpha:]][[:alnum:]_ ]*[ *]${name}[(]" "$header"
     grep -Eq "[[:space:]]T[[:space:]]_?$name$" "$work/symbols"

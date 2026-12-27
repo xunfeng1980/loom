@@ -123,6 +123,31 @@ typedef struct LoomPublicationProgress {
 } LoomPublicationProgress;
 
 /**
+ * One freshly authorized, unbuffered source, positioned at byte zero.
+ * The callback returns bytes copied, zero for EOF, or a negative error.
+ * It must not read ahead, unwind, keep pointers, or write outside dest.
+ * NULL stream selects buffered JIT. A stream requires a global aggregate.
+ */
+typedef struct LoomDatasetSource {
+  intptr_t (*read)(void *context, uint8_t *dest, uintptr_t capacity);
+  void *context;
+  struct LoomRunLimits limits;
+  const struct LoomStreamOptions *stream;
+  const uint8_t *policy_bytes;
+  uintptr_t policy_len;
+} LoomDatasetSource;
+
+/**
+ * Unauthenticated metadata used to detect changes between binding and
+ * execution. The payload digest is checked only on successful execution.
+ */
+typedef struct LoomDatasetBinding {
+  uint8_t plan_blake3[32];
+  uint8_t input_blake3[32];
+  uint64_t input_bytes;
+} LoomDatasetBinding;
+
+/**
  * Return the stable L2S1 C ABI version.
  */
 uint32_t loom_l2s1_abi_version(void);
@@ -446,9 +471,9 @@ int32_t loom_l2s1_export_schema(const struct LoomL2S1Handle *handle, FFI_ArrowSc
  *
  * # Safety
  * Each non-NULL pointer must point to a valid Arrow C Data root initialized by
- * `loom_l2s1_run_carray`, `loom_l2s1_run_carray_backend` or
- * `loom_l2s1_export_schema`, or to a root whose ownership was moved by an
- * Arrow consumer. Passing any other pointer is invalid.
+ * one of the Loom Arrow batch or schema export functions (including
+ * dataset and stream exports), or to a root whose ownership was moved
+ * by an Arrow consumer. Passing any other pointer is invalid.
  */
 int32_t loom_l2s1_free_carray(FFI_ArrowArray *array, FFI_ArrowSchema *schema);
 
@@ -463,5 +488,33 @@ int32_t loom_l2s1_free_carray(FFI_ArrowArray *array, FFI_ArrowSchema *schema);
 int32_t loom_l2s1_stream_finish_carray(struct LoomL2S1StreamHandle *handle,
                                        FFI_ArrowArray *out_array,
                                        FFI_ArrowSchema *out_schema);
+
+/**
+ * Preflight metadata and return the Arrow schema without reading data.
+ * On success the caller owns out_schema and must invoke its release callback.
+ *
+ * # Safety
+ * The source and any referenced policy, stream options and context must
+ * be valid for the call. The callback must obey LoomDatasetSource. Outputs
+ * must be writable, aligned and disjoint from each other and all inputs.
+ */
+int32_t loom_l2s1_dataset_schema(const struct LoomDatasetSource *source,
+                                 struct LoomDatasetBinding *out_binding,
+                                 FFI_ArrowSchema *out_schema);
+
+/**
+ * Execute one whole dataset through the JIT, rechecking all grants and
+ * any expected binding. On error both Arrow outputs are empty. On success
+ * transfer or release both with loom_l2s1_free_carray.
+ *
+ * # Safety
+ * As for loom_l2s1_dataset_schema. If supplied, expected must point to a
+ * readable binding returned by a previous schema call. All inputs must
+ * remain immutable except for state owned by the read callback.
+ */
+int32_t loom_l2s1_dataset_run_carray(const struct LoomDatasetSource *source,
+                                     const struct LoomDatasetBinding *expected,
+                                     FFI_ArrowArray *out_array,
+                                     FFI_ArrowSchema *out_schema);
 
 #endif  /* LOOM_L2S1_H */

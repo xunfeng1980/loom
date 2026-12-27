@@ -13,6 +13,7 @@ const BAD_SIZE: i32 = 256;
 const EXPR_LIMIT: i32 = 384;
 const TEXT_LIMIT: i32 = 512;
 const ROW_LIMIT: i32 = 768;
+const STEP_LIMIT: i32 = 769;
 const RECORD_LIMIT: i32 = 1024;
 const TRAILING_LIMIT: i32 = 1152;
 const MAX_SLOTS: usize = 128;
@@ -21,12 +22,9 @@ pub(super) const DYNAMIC_PREFIX_TEXT: usize = usize::MAX - 2;
 
 pub(super) struct Cursor {
     pub min_stride: usize,
-    // The host divides its step allowance by this value. The generated loop
-    // meters the exact header and row costs from the checked layout.
-    pub row_steps: usize,
     pub max_bytes: usize,
     pub header_steps: usize,
-    pub decode_row_steps: usize,
+    pub row_steps: usize,
     pub streamable: bool,
     pub prefix: bool,
     retain_header: bool,
@@ -1123,7 +1121,7 @@ pub(super) fn scan(input: &Input, e: &mut Emitter) -> Result<(Layout, Vec<Slot>)
         "  br i1 {first}, label %record_header, label %record_resume\nrecord_header:\n"
     ));
     let enough_header = c.e.test("ult", "%steplimit", &header_steps.to_string());
-    c.guard(&enough_header, ROW_LIMIT);
+    c.guard(&enough_header, STEP_LIMIT);
     let context = RecordContext {
         origin: "0".into(),
         length: "%n".into(),
@@ -1283,7 +1281,7 @@ pub(super) fn scan(input: &Input, e: &mut Emitter) -> Result<(Layout, Vec<Slot>)
     let row_cost = c.e.temp(format!("mul i64 {next_index}, {row_steps}"));
     let total_cost = c.e.temp(format!("add i64 {row_cost}, {header_steps}"));
     let step_over = c.e.test("ugt", &total_cost, "%steplimit");
-    c.guard(&step_over, ROW_LIMIT);
+    c.guard(&step_over, STEP_LIMIT);
     let row_context = RecordContext {
         origin: "%origin".into(),
         length: "%n".into(),
@@ -1328,10 +1326,9 @@ pub(super) fn scan(input: &Input, e: &mut Emitter) -> Result<(Layout, Vec<Slot>)
     Ok((
         Layout::Variable(Cursor {
             min_stride,
-            row_steps: 1,
             max_bytes: input.max_bytes(),
             header_steps,
-            decode_row_steps: row_steps,
+            row_steps,
             // An unsized delimiter search needs its entire containing
             // span. Keep such layouts buffered to avoid quadratic rescans.
             streamable: input.supports_streaming()
@@ -1788,7 +1785,7 @@ pub(super) struct Progress {
 
 pub(super) struct Budget {
     // Maximum cumulative steps for this invocation or stream session.
-    pub rows: usize,
+    pub steps: usize,
     pub cap: usize,
     pub text: usize,
 }
@@ -1845,16 +1842,18 @@ impl Kernel {
         ensure!(
             layout
                 .header_steps
-                .checked_add(layout.decode_row_steps)
+                .checked_add(layout.row_steps)
                 .is_some_and(|steps| steps > 0),
             "invalid record step cost"
         );
         let header_only = buffered.is_none() && layout.prefix && !resume.initialized();
         let arena = buffered.map_or(0, |(_, arena)| arena);
-        let rows = if self.aggregate {
-            u32::MAX as usize
-        } else {
-            buffered.context("streaming requires a global aggregate")?.0
+        // The buffered capacity is capped by MAX_ROWS even for aggregates.
+        // Streams only materialize one output and use a 32-bit input index.
+        let rows = match buffered {
+            Some((capacity, _)) => capacity,
+            None if self.aggregate => u32::MAX as usize,
+            None => bail!("streaming requires a global aggregate"),
         };
         let words = if self.aggregate {
             self.initial.len()
@@ -1875,7 +1874,7 @@ impl Kernel {
         let mut frame = Frame {
             out: out.as_mut_ptr(),
             rowlimit: rows as u64,
-            steplimit: budget.rows as u64,
+            steplimit: budget.steps as u64,
             cap: budget.cap as u64,
             text: budget.text as u64,
             used: u64::MAX,
@@ -1915,8 +1914,15 @@ impl Kernel {
         if code == 1 {
             bail!("JIT INTEGER overflow");
         }
+        // Negative field errors start at -2. -1 is reserved for projections.
+        if code == -1 {
+            bail!("non-finite scalar arithmetic result");
+        }
         if code == ROW_LIMIT {
-            bail!("record row or step budget exceeded");
+            bail!("record row budget exceeded");
+        }
+        if code == STEP_LIMIT {
+            bail!("record step budget exceeded");
         }
         if code == record::TEXT_INVALID {
             bail!("record text validation failed");

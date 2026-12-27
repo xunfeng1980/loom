@@ -190,7 +190,8 @@ mod integration {
         ] {
             denied(Node::start(dir, limits).submit(PAIR, "pair", TOKEN), "422");
         }
-        // A FIFO stalls opening input, independently of CPU speed.
+        // Opening a path should reject special files promptly. In particular
+        // a FIFO without a writer must not occupy the worker until timeout.
         let fifo = dir.join("blocked");
         assert!(Command::new("mkfifo")
             .arg(&fifo)
@@ -207,7 +208,7 @@ mod integration {
                 ]
             }),
         );
-        // Invalid bindings must fail before the runtime even opens the FIFO.
+        // Neither an incompatible plan nor a valid plan can read this FIFO.
         denied(
             node.submit(
                 Path::new(PAIR).with_file_name("quickstart.substrait"),
@@ -216,7 +217,20 @@ mod integration {
             ),
             "422",
         );
-        denied(node.submit(PAIR, "blocked", TOKEN), "504");
+        denied(node.submit(PAIR, "blocked", TOKEN), "422");
         assert_eq!(rows(node.submit(PAIR, "pair", TOKEN)), json!([[0], [0]]));
+
+        // Exercise the timeout separately, with an actual partial response.
+        // exec keeps the sleeper in the supervised process, without orphans.
+        use std::os::unix::fs::PermissionsExt;
+        let delayed = dir.join("delayed-runtime");
+        fs::write(
+            &delayed,
+            b"#!/bin/sh\nprintf '{\"rows\":[[1]]'\nexec /bin/sleep 5\n",
+        )
+        .unwrap();
+        fs::set_permissions(&delayed, fs::Permissions::from_mode(0o700)).unwrap();
+        let slow = Node::start(dir, json!({"timeout_ms":500, "runtime":delayed}));
+        denied(slow.submit(PAIR, "pair", TOKEN), "504");
     }
 }

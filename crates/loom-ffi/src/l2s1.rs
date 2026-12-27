@@ -2,6 +2,8 @@
 
 #[path = "l2s1_carray.rs"]
 pub mod l2s1_carray;
+#[path = "l2s1_dataset.rs"]
+pub mod l2s1_dataset;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -521,6 +523,17 @@ pub unsafe extern "C" fn loom_l2s1_load(
     unsafe { loom_l2s1_load_with_policy(plan_bytes, plan_len, std::ptr::null(), 0) }
 }
 
+// SAFETY: a non-null policy is readable for policy_len bytes during this call.
+unsafe fn host_policy(policy_bytes: *const u8, policy_len: usize) -> Result<HostPolicy, FfiError> {
+    if policy_bytes.is_null() && policy_len == 0 {
+        return Ok(HostPolicy::portable());
+    }
+    if policy_len == 0 || policy_len > 65536 {
+        return Err(FfiError::invalid("expected 1..65536 host policy bytes"));
+    }
+    parse_policy(unsafe { input_slice(policy_bytes, policy_len, "policy_bytes") }?)
+}
+
 /// Load a fresh handle with optional UTF-8 JSON host restrictions. The host
 /// controls the policy. Missing lists use portable defaults, empty lists deny.
 /// This never grants access to an input. Close the handle when grants change.
@@ -536,15 +549,7 @@ pub unsafe extern "C" fn loom_l2s1_load_with_policy(
     policy_len: usize,
 ) -> *mut LoomL2S1Handle {
     entry(|| {
-        let policy = if policy_bytes.is_null() && policy_len == 0 {
-            HostPolicy::portable()
-        } else {
-            if policy_len == 0 || policy_len > 65536 {
-                return Err(FfiError::invalid("expected 1..65536 host policy bytes"));
-            }
-            let data = unsafe { input_slice(policy_bytes, policy_len, "policy_bytes") }?;
-            parse_policy(data)?
-        };
+        let policy = unsafe { host_policy(policy_bytes, policy_len) }?;
         let bytes = unsafe { input_slice(plan_bytes, plan_len, "plan_bytes") }?;
         let program = Program::load(bytes)
             .map_err(|error| FfiError::new(LOOM_L2S1_LOAD_ERROR, error.to_string()))?;
@@ -684,7 +689,10 @@ fn column_values(
 }
 
 pub fn result_schema(program: &Program) -> Result<ArrowSchema, FfiError> {
-    let schema = program.schema();
+    arrow_schema_for(program.schema())
+}
+
+fn arrow_schema_for(schema: &loom_runtime::Schema) -> Result<ArrowSchema, FfiError> {
     if schema.names.len() != schema.types.len() {
         return Err(FfiError::run("program result schema is ragged"));
     }
@@ -697,7 +705,10 @@ pub fn result_schema(program: &Program) -> Result<ArrowSchema, FfiError> {
 }
 
 pub fn record_batch(program: &Program, rows: &[Vec<Cell>]) -> Result<RecordBatch, FfiError> {
-    let schema = result_schema(program)?;
+    batch_with_schema(result_schema(program)?, rows)
+}
+
+fn batch_with_schema(schema: ArrowSchema, rows: &[Vec<Cell>]) -> Result<RecordBatch, FfiError> {
     let mut columns: Vec<ArrayRef> = Vec::with_capacity(schema.fields().len());
     for (column, field) in schema.fields().iter().enumerate() {
         let data_type = field.data_type();

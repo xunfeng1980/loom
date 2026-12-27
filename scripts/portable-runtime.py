@@ -86,6 +86,35 @@ def exercise(work):
         evidence["stream-" + name] = result
         call(work, *args, "--max-steps", "0", data=data, failure="step_limit")
         evidence["denied-" + name] = "step_limit"
+    # One relocatable dataset and a second, independently laid out raw
+    # batch. No loose producer files are copied into the working directory.
+    first = work / "first.loom.tar"
+    first.write_bytes((ROOT / "assets/neware" / first.name).read_bytes())
+    second = work / "second.loom.tar"
+    source = work / "next.nda"
+    source.write_bytes((ROOT / "assets/neware" / source.name).read_bytes())
+    result = call(work, "read", first)
+    assert canonical(result["rows"]) == canonical([
+        [1, 0.0, 3.5, -1.25, 0, 0],
+        [2, 0.25, 3.75, 0.0, 0, 250000000],
+        [3, 1.25, 4.0, 0.5, 1, 250000000],
+    ])
+    info = call(work, "inspect", first)
+    evidence["dataset-first"] = [info["hash"], result]
+    subprocess.run([RUNTIME, "pack", first.name, "--input", source.name, "-o", second.name,
+                    "--expect-plan", info["hash"]], env={**os.environ, "PATH": ""}, cwd=work,
+                   check=True, capture_output=True, timeout=60)
+    first.unlink()
+    source.unlink()
+    again = call(work, "read", second, "--expect-plan", info["hash"])
+    assert again["columns"] == result["columns"]
+    assert canonical(again["rows"]) == canonical([
+        [1, 10.0, 3.25, 0.75, 10, 0], [2, 131072.0, 3.5, -0.25, 131072, 1000000],
+    ])
+    evidence["dataset-next"] = [hashlib.sha256(second.read_bytes()).hexdigest(), again]
+    second.write_bytes(second.read_bytes()[:-1])
+    call(work, "read", second, failure="invalid_dataset")
+    evidence["dataset-truncated"] = "invalid_dataset"
     print(canonical({"cases": len(evidence) + len(suite["invalid_plans"]),
                      "sha256": hashlib.sha256(canonical(evidence).encode()).hexdigest()}))
 

@@ -2,6 +2,7 @@
 
 import gc
 import os
+import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -38,6 +39,41 @@ class NativeHost(unittest.TestCase):
         )
         self.assertEqual(df.to_dict("records"), table.to_pylist())
         self.assertEqual([x.pyarrow_dtype for x in df.dtypes], table.schema.types)
+
+    def test_single_file_dataset_without_a_database_or_cli(self):
+        sample = ROOT / "assets/neware/first.loom.tar"
+        with (
+            patch.dict("sys.modules", {"duckdb": None}),
+            patch("subprocess.Popen", side_effect=AssertionError),
+        ):
+            table = loom.run_arrow(sample)
+            df = loom.run(str(sample))
+        gc.collect()
+        self.assertEqual(df.to_dict("records"), table.to_pylist())
+        self.assertEqual(df[df.voltage_volt > 3.5].record_index.tolist(), [2, 3])
+        self.assertEqual(df.current_ampere.tolist(), [-1.25, 0.0, 0.5])
+        self.assertEqual(df.raw_nanoseconds.tolist(), [0, 250000000, 250000000])
+        with self.assertRaisesRegex(ValueError, "supplies its own input"):
+            loom.run(sample, DATA / "missing")
+        with self.assertRaisesRegex(loom.LoomError, "policy_denied"):
+            loom.run(sample, policy=loom.Policy(capabilities=()))
+        with self.assertRaisesRegex(loom.LoomError, "input_budget"):
+            loom.run(sample, limits=loom.Limits(max_input_bytes=1615))
+        with self.assertRaisesRegex(loom.LoomError, "step_budget"):
+            loom.run(sample, limits=loom.Limits(max_steps=0))
+        with self.assertRaisesRegex(loom.LoomError, "backend_unavailable"):
+            loom.run(sample, stream=loom.Stream())
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "same.loom.tar"
+            original = sample.read_bytes()
+            for bad in [original[:-1], original + b"!", original[:-1] + b"!"]:
+                path.write_bytes(bad)
+                with self.assertRaisesRegex(loom.LoomError, "invalid_dataset"):
+                    loom.run_arrow(path)
+            path.write_bytes(original)
+            with ThreadPoolExecutor(4) as pool:
+                for result in pool.map(loom.run_arrow, [path] * 8):
+                    self.assertTrue(result.equals(table))
 
     def test_rebinding_and_concurrency(self):
         plan = (PLANS / "sensor.substrait").read_bytes()

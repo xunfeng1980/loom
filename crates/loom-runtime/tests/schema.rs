@@ -47,6 +47,36 @@ fn output_nullability(program: &Program) -> i32 {
 }
 
 #[test]
+fn narrowing_float_requires_arithmetic_and_reports_risk_without_a_function() {
+    use loom_runtime::{Capability, HostPolicy, Risk};
+    let input = values(
+        builder::schema(vec!["seed".into()], vec![integer32(false)]),
+        vec![vec![literal(LiteralType::I32(1))]],
+    );
+    let target = Type {
+        kind: Some(ty::Kind::Fp32(ty::Fp32 {
+            nullability: nullability(false),
+            ..Default::default()
+        })),
+    };
+    let expr = cast(literal(LiteralType::Fp64(3.25)), target);
+    let program =
+        load(PlanBuilder::new().root(project(input, vec![expr]).unwrap(), vec!["x".into()]))
+            .unwrap();
+    assert!(program.requirements().functions.is_empty());
+    assert_eq!(
+        program.requirements().capabilities,
+        [Capability::Arithmetic].into()
+    );
+    assert_eq!(program.fallibility().risks, [Risk::NonFiniteFloat].into());
+    assert!(HostPolicy::portable()
+        .reject_fallible()
+        .authorize(&program)
+        .is_err());
+    assert!(HostPolicy::only(&[]).unwrap().authorize(&program).is_err());
+}
+
+#[test]
 fn cast_preserves_target_nullability() {
     let plan = PlanBuilder::new().root(
         values(

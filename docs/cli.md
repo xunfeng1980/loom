@@ -24,6 +24,21 @@ The sensor example has its own `loom-sensor` command.
 See the [standalone TCP and Qwen examples](standalone-demos.md) for binary replay and text generation.
 For [bounded state transitions](transitions.md), compile with `loom compile STAGES.sql --transition ...` and run with `loom-runtime transition`.
 
+## Open a dataset and reuse its decoder
+
+```sh
+target/release/loom read assets/neware/first.loom.tar
+target/release/loom export assets/neware/first.loom.tar --input assets/neware/next.nda -o results
+```
+
+Inspect `results/0001.csv` and `results/report.json`. Use a new directory for
+each run. To apply a different anonymous plan to the retained bytes, use
+`loom export review.substrait --data-from first.loom.tar -o review`.
+The [Neware example](../examples/neware/README.md#ask-a-new-question-about-the-same-file)
+builds the plan and shows the expected result. See
+[how to pack the original data, choose limits and verify the
+receipt](program-distribution.md#one-file-for-the-recipient).
+
 ## Read an adjacent plan
 
 ```sh

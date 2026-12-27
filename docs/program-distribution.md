@@ -53,6 +53,128 @@ The last command is a test harness. It compares successful results, rejections
 and budgets against frozen expectations. The [platform workflow](../.github/workflows/runtime-portability.yml)
 compares the evidence on ARM64 macOS, ARM64 Linux and x86-64 Linux.
 
+## One file for the recipient
+
+Use a package when a colleague needs the **original data** and the ability to
+repeat the calculation locally. For a one-off report or a recipient who may
+only see selected columns, send the exported table instead.
+
+From the repository root, use a fresh output directory for each batch.
+
+```sh
+reader=target/release/loom-runtime
+first=assets/neware/first.loom.tar
+"$reader" inspect "$first"
+"$reader" export "$first" -o first-batch
+"$reader" export "$first" --input assets/neware/next.nda -o second-batch
+"$reader" pack "$first" --input assets/neware/next.nda -o second.loom.tar
+"$reader" read second.loom.tar
+```
+
+The checked-in samples contain three and two **synthetic** records. The
+[Neware walkthrough](../examples/neware/README.md) builds the decoder from
+SQL and a Kaitai schema and checks it against a public reference table.
+
+There are two directions of reuse in the CLI.
+
+| A colleague sends | Run | Program that executes |
+| --- | --- | --- |
+| A new raw file | `loom-runtime export first.loom.tar --input next.nda -o results` | The anonymous plan in the first package |
+| A new question | `loom-runtime export question.substrait --data-from first.loom.tar -o results` | The separate question plan, using the preserved bytes |
+
+Pass multiple paths after either flag for a batch. Keep raw inputs and
+archives in separate batches. In the second case the host validates the
+archive metadata and verifies the payload before executing the selected
+plan. No member is extracted. `--expect-plan` pins the **executing** plan.
+The report records its BLAKE3 digest in `plan_blake3`. Each opened source
+archive's plan is identified separately by `source_plan_blake3`. An input
+digest is reported on success. Check each file's status before using it.
+The source plan does not grant access or restrict the owner of the original
+bytes to its initial projection.
+
+Two other hosts can read the same package without the developer CLI.
+
+```sql
+-- DuckDB with the JIT extension loaded
+FROM loom_run('assets/neware/first.loom.tar');
+```
+
+```python
+import loom
+df = loom.run("assets/neware/first.loom.tar")
+assert len(df) == 3
+```
+
+See the [DuckDB extension](../contrib/duckdb-ext/README.md) and
+[Python adapter](../contrib/pandas-ext/README.md) for setup. Both use the
+same runtime and Arrow C Data. Both require a separate plan when supplying
+another input directly. A DuckDB prepared statement rechecks file access
+and the expected binding before execution.
+
+### What the package contains
+
+The suffix `.loom.tar` selects the packaging convention. The only members,
+in order, are `data.substrait`, `BLAKE3SUMS`, and `data`. These are regular
+files in an uncompressed POSIX ustar archive with fixed headers, zero
+padding and two end blocks. The program uses the existing L2S1 profile.
+The runtime checks the structure without extracting member paths or
+executing an installer. Renaming or repacking an arbitrary tar will fail.
+A standard tar tool can recover the original bytes, for example
+`tar -xOf assets/neware/first.loom.tar data > recovered.nda`.
+
+- `pack PLAN.substrait --input FILE -o OUT.loom.tar` stages the package
+  privately and executes it successfully before publishing. The original
+  bytes, including metadata, are recoverable. The package has no grants.
+- `inspect` and `verify` cover metadata and the plan. They do not certify
+  the data body. `read` and `export` check the actual bytes. A checksum
+  detects accidental changes. Authenticate the sender separately and
+  use `--expect-plan HASH` with a previously trusted BLAKE3 plan digest.
+- `pack` and `export` with an existing package and a new `--input` verify
+  the original transport and reuse its anonymous plan. They do not rerun
+  the old query or allow substitution for a file-bound plan.
+- `export` buffers each execution. It writes a numbered CSV per successful
+  input and a `report.json` with paths, available digests, row counts, step
+  allowance and errors. Check the report before sharing local paths. A valid
+  empty result has a header. Failures have no CSV and give a nonzero batch
+  exit status. Each input gets the host's limits afresh.
+- CSV uses `\N` for NULL. The exporter rejects text colliding with that
+  marker, NUL characters and common spreadsheet formula prefixes. Use
+  JSON or Arrow when exact text cannot be represented. The receipt is
+  for traceability. It does not guarantee the physical meaning of a column.
+
+For a streaming global aggregate use `pack --stream` and `read --stream`
+with explicit bounds on both hosts. Windowed output is unsupported in
+this package interface.
+
+### Build a reader that carries LLVM
+
+The default build uses a shared LLVM library. The following optional
+builds link the native ORC components into the reader. Operating-system
+runtime libraries are still required.
+
+- On Apple Silicon with LLVM 22 and zstd from Homebrew, run
+  `bash scripts/build-reader-macos.sh` or add `--adapters` for the
+  standalone Python library and DuckDB extension. Output goes to
+  `target/reader`. Build the optional window with
+  `bash tools/loom-runner/macos/build.sh "/tmp/Loom Reader.app"`.
+  This is a locally signed development build without Apple notarization.
+  Open or drag a package. To try a new question on the same data, drop a
+  single `.substrait` together with one or more `.loom.tar` files. Review
+  the plan fingerprint and select Export. The app can also take raw inputs
+  for a reusable plan. It prompts before raising the step limit for a
+  single failed file. The next batch starts at the default limit.
+- On GNU/Linux, install a C++ toolchain, LLVM development archives for
+  the native target, zlib and zstd development files. For LLVM 19, use
+  the command below. Both compression archives should be in the same
+  library directory. Verify shared dependencies on the intended target
+  with `readelf -d target/release/loom-runtime`.
+
+```sh
+LLVM_CONFIG=llvm-config-19 \
+LOOM_STATIC_ZSTD_DIR="$(dirname "$(cc -print-file-name=libzstd.a)")" \
+cargo rustc --release --locked -p loom-runner --features jit --bin loom-runtime -- -C strip=symbols
+```
+
 ## Read a file with its plan
 
 Ship the original file and a small Substrait plan. The standalone host needs
@@ -70,7 +192,8 @@ runtime=target/release/loom-runtime
 
 The first command reads the five-row fixture with nulls and UTF-8 text.
 The last two return `[[100],[103],[105],[109]]` and `[[214]]`.
-`read FILE` is shorthand for `run FILE.substrait --input FILE`. It appends the
+Outside the `.loom.tar` convention, `read FILE` is shorthand for
+`run FILE.substrait --input FILE`. It appends the
 suffix to the entire name and never searches another location or generates
 a plan. Use explicit `run` for other names, including
 `FILE.fixed-width.substrait`, or for standard input via `--input -`.
