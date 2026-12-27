@@ -5,6 +5,9 @@ physical reads and scalar expressions. Physical plans use typed read extensions.
 The current execution model is policy-governed and bounded, with host-owned
 grants and limits on every run.
 
+Quick task 261226-sc2 completed locally on 2026-12-27. [Self-decoding datasets](quick/261226-sc2-ship-self-decoding-datasets-for-standalo/261226-sc2-SUMMARY.md)
+let the recipient use an existing reader with a new recording or a new question about the original bytes.
+
 Quick task 261221-ivj completed on 2026-12-21. [Four-way aggregate comparison](quick/261221-ivj-publish-four-way-aggregate-policy-compar/261221-ivj-SUMMARY.md)
 measures Native, Wasm and two Loom policy modes against the same oracle.
 
@@ -282,3 +285,4 @@ scalar wire format. Regenerate old artifacts using the [producer guide](../docs/
 | 261221-ezi | Connect a Python client to the DuckDB SQL loopback server | 2026-12-21 | 98726a3 | [Summary](quick/261221-ezi-loopback-python-client-for-duckdb-loom-t/261221-ezi-SUMMARY.md) |
 | 261221-exk | Replay offline TCP with DuckDB and Loom JIT | 2026-12-21 | ab3e6fc | [Summary](quick/261221-exk-complete-offline-duckdb-loom-tcp-replay-/261221-exk-SUMMARY.md) |
 | 261221-epg | Verify SIMD FP64, FP32 and BF16 matrix projections | 2026-12-21 | 13d845d, 36b4932 | [Summary](quick/261221-epg-llvm-simd-matvec-fp32-and-bf16-proof-in-/261221-epg-SUMMARY.md) |
+| 261226-sc2 | Ship a portable reader with a repeatable dataset handoff | 2026-12-27 | 55749733 | [Summary](quick/261226-sc2-ship-self-decoding-datasets-for-standalo/261226-sc2-SUMMARY.md) |
